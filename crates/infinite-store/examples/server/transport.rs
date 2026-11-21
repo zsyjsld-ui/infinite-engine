@@ -39,7 +39,7 @@ pub struct Transport{
 impl Transport{
     pub fn new(sim:&Simulation,peers:usize,first_stream:u64,rtt:u64,loss_every:usize,tcp:bool)->Self{
         let mut net=CombatConnections::with_window(first_stream,NetworkConfig{connections:peers,quantum_bytes:2048,
-            retry_ms:250,ack_timeout_ms:20000,blocked_timeout_ms:20000,
+            retry_ms:250,ack_timeout_ms:20000,blocked_timeout_ms:20000,retry_backoff:false,
             combat:CombatSyncConfig{pending_events:8192,events_per_packet:128}},4).unwrap();
         let view=full_view();let mut connections=Vec::new();let mut owners=Vec::new();
         for i in 0..peers{let id=net.connect().unwrap();let owner=sim.ids[i%sim.ids.len()];

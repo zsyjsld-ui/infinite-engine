@@ -52,9 +52,10 @@ impl Default for SkillColumns {
 impl SkillColumns {
     pub(crate) fn next_due(&self)->Option<Tick>{self.queue.peek().map(|t|t.due)}
     pub(crate) fn spawn(&mut self){self.rows.push(None);}
-    pub(crate) fn has_pending(&self,row:usize)->bool{self.rows[row].is_some_and(|i|self.actors[(i.get()-1)as usize].pending.is_some())}
+    pub(crate) fn row_capacity_bytes(&self)->usize{self.rows.capacity()*std::mem::size_of::<Option<NonZeroU32>>()+self.queue.capacity_bytes()}
+    pub(crate) fn has_pending(&self,row:usize)->bool{self.rows.get(row).and_then(|v|*v).is_some_and(|i|self.actors[(i.get()-1)as usize].pending.is_some())}
     pub(crate) fn reset_recovery(&mut self,row:usize){
-        if let Some(index)=self.rows[row]{let actor=&mut self.actors[(index.get()-1)as usize];debug_assert!(actor.pending.is_none());
+        if let Some(index)=self.rows.get(row).and_then(|v|*v){let actor=&mut self.actors[(index.get()-1)as usize];debug_assert!(actor.pending.is_none());
             for skill in &mut actor.learned{skill.ready=Tick(0);skill.grace=0;}actor.recovery=[Tick(0);MAX_RECOVERY_GROUPS];actor.recovery_grace=[0;MAX_RECOVERY_GROUPS];}
     }
     pub(crate) fn despawn(&mut self,row:usize){
@@ -66,7 +67,7 @@ impl SkillColumns {
         self.rows.swap_remove(row);
         if let Some(Some(index))=self.rows.get(row){self.actors[(index.get()-1)as usize].row=row;}
     }
-    fn actor(&self,row:usize)->Result<usize,SkillError>{self.rows[row].map(|i|(i.get()-1)as usize).ok_or(SkillError::UnknownSkill)}
+    fn actor(&self,row:usize)->Result<usize,SkillError>{self.rows.get(row).and_then(|v|*v).map(|i|(i.get()-1)as usize).ok_or(SkillError::UnknownSkill)}
 }
 fn ready(now:Tick,due:Tick,grace:u16)->bool{now>=due||due.0-now.0<=u64::from(grace)}
 fn next(now:Tick,previous:Tick,duration:u16)->Result<Tick,SkillError>{
@@ -79,6 +80,7 @@ impl World {
     pub fn learn_skill(&mut self,entity:EntityId,spec:SkillSpec)->Result<(),SkillError>{
         let row=self.dense_index(entity).map_err(|_|SkillError::InvalidEntity)?;
         if spec.ingress_grace_ticks>spec.cooldown_ticks||spec.recovery.is_some_and(|r|usize::from(r.group)>=MAX_RECOVERY_GROUPS||r.ingress_grace_ticks>r.ticks){return Err(SkillError::InvalidSpec);}
+        self.ensure_domain_columns();
         let index=match self.skills.rows[row]{Some(i)=>(i.get()-1)as usize,None=>{
             let index=self.skills.actors.len();self.skills.actors.push(SkillActor{row,learned:Vec::new(),recovery:[Tick(0);MAX_RECOVERY_GROUPS],recovery_grace:[0;MAX_RECOVERY_GROUPS],pending:None,last:None});self.skills.rows[row]=NonZeroU32::new((index+1)as u32);index
         }};
@@ -133,7 +135,7 @@ impl World {
     /// removes pending work directly; call this first if a cancel event is needed.
     pub fn cancel_cast(&mut self,entity:EntityId)->Result<Option<SkillEvent>,SkillError>{
         let row=self.dense_index(entity).map_err(|_|SkillError::InvalidEntity)?;
-        let Some(index)=self.skills.rows[row]else{return Ok(None);};let actor=&mut self.skills.actors[(index.get()-1)as usize];
+        let Some(index)=self.skills.rows.get(row).and_then(|v|*v)else{return Ok(None);};let actor=&mut self.skills.actors[(index.get()-1)as usize];
         let Some(task)=actor.pending.take()else{return Ok(None);};
         Ok(self.skills.queue.cancel(task).map(|t|SkillEvent::Cancelled{cast:t.value,reason:CastCancelReason::Manual}))
     }

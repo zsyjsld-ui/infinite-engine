@@ -47,7 +47,7 @@ impl World {
         self.start_attack_impl(attacker,target,profile,Some(chase))
     }
     pub(super) fn stop_owned_chase(&mut self, row: usize) {
-        let Some(index) = self.combat.rows[row].map(|n|usize::from(n.get()-1)) else { return; };
+        let Some(index) = self.combat.rows.get(row).and_then(|v| *v).map(|n|usize::from(n.get()-1)) else { return; };
         if self.combat.active[index].chase.is_some_and(|c|c.owns_motion) {
             self.halt_movement_at(row);
             self.combat.active[index].chase.as_mut().unwrap().owns_motion = false;

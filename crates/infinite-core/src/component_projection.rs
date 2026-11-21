@@ -74,26 +74,51 @@ impl World {
     /// explicitly choose public effects. Default callers should use Owner.
     pub fn publish_effect_components(&mut self, entity: EntityId, scope: ComponentScope) -> Result<bool, ComponentError> {
         if scope == ComponentScope::Map { return Err(ComponentError::InvalidScope); }
-        let mut ids = Vec::new(); self.entity_effects(entity, &mut ids).map_err(ComponentError::Effect)?;
-        let mut records = Vec::with_capacity(ids.len());
-        for id in ids {
+        let ids_len = {
+            let slice = self.entity_effect_slice(entity).map_err(ComponentError::Effect)?;
+            slice.len()
+        };
+        if ids_len == 0 {
+            return self.replace_component_kind(entity, ComponentKind::Effect, &[]);
+        }
+        let mut id_buf = [crate::TickTaskId { index: 0, generation: 0 }; crate::MAX_EFFECTS_PER_ENTITY];
+        id_buf[..ids_len].copy_from_slice(self.entity_effect_slice(entity).map_err(ComponentError::Effect)?);
+        let dummy = ComponentRecord { key: ComponentKey { kind: ComponentKind::Effect, instance: 0 }, scope, fields: crate::ComponentFields::default() };
+        let mut records = [dummy; crate::MAX_EFFECTS_PER_ENTITY];
+        for (slot, &raw_id) in records[..ids_len].iter_mut().zip(&id_buf[..ids_len]) {
+            let id = crate::EffectId(raw_id);
             let state = self.effect_state(id).map_err(ComponentError::Effect)?;
             let kind = match state.kind {
                 EffectStateKind::Buff(_) => 0,
+                EffectStateKind::Control {kind,..} => 5+kind as u32,
                 EffectStateKind::Periodic { kind, .. } => match kind {
                     PeriodicKind::Damage => 1, PeriodicKind::Heal => 2,
                     PeriodicKind::RestoreResource => 3, PeriodicKind::DrainResource => 4,
                 },
             };
-            let mut words = vec![u32::from(state.key), id.0.generation, state.source.index, state.source.generation,
-                low(state.expires_at), high(state.expires_at), kind];
+            let mut words = [0u32; crate::COMPONENT_FIELDS];
+            words[..7].copy_from_slice(&[
+                u32::from(state.key), id.0.generation, state.source.index, state.source.generation,
+                low(state.expires_at), high(state.expires_at), kind,
+            ]);
+            let mut wlen = 7;
+            if let EffectStateKind::Control { move_bps, .. } = state.kind {
+                words[wlen] = u32::from(move_bps);
+                wlen += 1;
+            }
             if scope == ComponentScope::Owner {
                 if let EffectStateKind::Periodic { amount, interval, remaining, .. } = state.kind {
-                    words.extend([amount.get(), u32::from(interval.get()), u32::from(remaining), low(state.next_due), high(state.next_due)]);
+                    words[wlen..wlen + 5].copy_from_slice(&[
+                        amount.get(), u32::from(interval.get()), u32::from(remaining),
+                        low(state.next_due), high(state.next_due),
+                    ]);
+                    wlen += 5;
                 }
             }
-            records.push(record(ComponentKind::Effect, id.0.index, scope, &words));
+            *slot = record(ComponentKind::Effect, id.0.index, scope, &words[..wlen]);
         }
-        self.replace_component_kind(entity, ComponentKind::Effect, &records)
+        let active_records = &mut records[..ids_len];
+        active_records.sort_unstable_by_key(|r| r.key);
+        self.replace_component_kind(entity, ComponentKind::Effect, active_records)
     }
 }

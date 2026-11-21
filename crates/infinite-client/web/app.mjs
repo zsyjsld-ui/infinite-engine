@@ -1,0 +1,1269 @@
+import { NativeClient } from './client.mjs';
+import { SpriteView } from './renderer.mjs';
+import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
+import { SoundScheduler } from './audio.mjs';
+import { StagedResourceLoader } from './resource-loader.mjs';
+import {
+  PointerGestureController,
+  ClassicKeyboardController,
+  SmartCastCursor,
+  WorldPrimaryHold,
+  VirtualJoystick,
+  MobileSkillPad,
+  classifyViewport,
+} from './touch-input.mjs';
+
+const $ = id => document.getElementById(id);
+const us = () => Math.round(performance.now() * 1000);
+
+let boot, wasmModule, wasmInstance = null, activeMapId;
+let applyMapDeltaFn = null;
+let client, view, scene, socket, session, heartbeat, ping, reconnectTimer;
+let capacityRetries = 0, sessionRetries = 0, connection = 0;
+let showBlocked = false, diagnostics = false, goal = null, lastSample;
+let dragGoal = null, pendingRoute = null, lastTime = performance.now();
+let hidden = document.hidden, pendingStop = false, continuousFrame = false, hudCollapsed = false;
+let lastStatusText = '';
+let decodeRingIdx = 0, frameMsRingIdx = 0, sampleRingIdx = 0;
+
+const metrics = {
+  receivedBytes: 0,
+  sentBytes: 0,
+  frames: 0,
+  backgroundSamples: 0,
+  backgroundSampleMs: 0,
+  decodeMs: [],
+  frameMs: [],
+  frameCosts: [],
+  lifecycle: [],
+  samples: [],
+  errors: [],
+  maxRawPx: 0,
+  maxReplayPx: 0,
+  maxDisplayLagPx: 0,
+  displayFailures: 0,
+  runMode: true,
+};
+
+let battlePanel = null,
+  performanceCapture = null,
+  performanceButton = null,
+  performanceMemoryAt = 0,
+  performanceFinished = false,
+  sound = null,
+  loader = null,
+  gestures = null,
+  keyboard = null,
+  smartCursor = new SmartCastCursor(),
+  primaryHold = new WorldPrimaryHold(),
+  worldInteraction = null,
+  joystick = null,
+  skillPad = null;
+
+worldInteraction = new WorldInteraction({
+  smartCursor,
+  getScene: () => scene,
+  getRemotes: () => metrics.remotes ?? [],
+  getActors: () => battlePanel?.actors ?? new Map(),
+  getVitals: () => battlePanel?.vitalById ?? new Map(),
+  getDrops: () => battlePanel?.groundDrops ?? [],
+  getStalls: () => battlePanel?.extension?.getStalls?.() ?? [],
+});
+globalThis.infiniteWorldInteraction = worldInteraction;
+globalThis.registerInfiniteClientExtension = ext => worldInteraction.registerExtension(ext);
+
+function pushRing(arr, val, cap, idx) {
+  if (arr.length < cap) arr.push(val);
+  else arr[idx % cap] = val;
+  return idx + 1;
+}
+
+function syncViewportLayout() {
+  const vp = classifyViewport(globalThis.innerWidth, globalThis.innerHeight);
+  document.body.classList?.toggle?.('compact-hud', vp.compact);
+  document.body.classList?.toggle?.('battle-mode', Boolean(battlePanel));
+  const toggle = $('hud-toggle');
+  if (toggle) toggle.hidden = !vp.compact || !battlePanel;
+}
+
+function lifecycle(type) {
+  metrics.lifecycle.push({ type, at: performance.now(), hidden, connection, pendingStop });
+  if (metrics.lifecycle.length > 64) metrics.lifecycle.shift();
+}
+
+function distribution(values) {
+  if (!values.length) return null;
+  const v = [...values].sort((a, b) => a - b);
+  const q = p => v[Math.min(v.length - 1, Math.ceil(v.length * p) - 1)];
+  return {
+    count: v.length,
+    mean: v.reduce((s, x) => s + x, 0) / v.length,
+    p50: q(0.5),
+    p95: q(0.95),
+    p99: q(0.99),
+    max: v.at(-1),
+  };
+}
+
+function timing() {
+  const f = metrics.frameCosts;
+  return {
+    scope:
+      'Recent bounded samples. CPU excludes browser layout/composite/GPU; frameGap is rAF spacing, not GPU duration. Background/resume gaps are separate, not discarded.',
+    frames: f.length,
+    frameGapMs: distribution(f.filter(x => x.continuous).map(x => x.gapMs)),
+    resumeGapMs: distribution(f.filter(x => !x.continuous).map(x => x.gapMs)),
+    sampleMs: distribution(f.map(x => x.sampleMs)),
+    remotesMs: distribution(f.map(x => x.remotesMs)),
+    renderSubmitMs: distribution(f.map(x => x.renderMs)),
+    pageMs: distribution(f.map(x => x.pageMs)),
+    callbackCpuMs: distribution(f.map(x => x.cpuMs)),
+    decodeMs: distribution(metrics.decodeMs),
+  };
+}
+
+function error(e) {
+  const message = e instanceof Error ? e.message : String(e);
+  metrics.errors.push(message);
+  performanceCapture?.count('errors');
+  $('error').textContent = message;
+  console.error(e);
+}
+
+function send(kind, x = 0, y = 0) {
+  if (kind === 0) {
+    pendingStop = true;
+    pendingRoute = null;
+  }
+  if (kind === 3) {
+    if (pendingStop) kind = 0;
+    else if (pendingRoute) {
+      kind = 4;
+      ({ x, y } = pendingRoute);
+    }
+  }
+  try {
+    const inputAt = performance.now();
+    if (!client?.send(socket, kind, x, y, Math.round(inputAt * 1000))) return false;
+    performanceCapture?.command(connection, client.seq, kind, lastSample, inputAt);
+    if (kind !== 3) {
+      pendingStop = false;
+      pendingRoute = null;
+    }
+    metrics.sentBytes += 40;
+    return true;
+  } catch (e) {
+    error(e);
+    socket?.close();
+    return false;
+  }
+}
+
+function requestApplication(kind, argument, extra) {
+  try {
+    const length = client?.sendApplication?.(socket, kind, argument, us(), extra) ?? 0;
+    metrics.sentBytes += length;
+    return length > 0;
+  } catch (e) {
+    error(e);
+    return false;
+  }
+}
+
+function requestVariableApplication(kind, payloadBytes, options) {
+  try {
+    const length =
+      client?.sendVariableApplication?.(socket, kind, payloadBytes, us(), options) ?? 0;
+    metrics.sentBytes += length;
+    return length > 0;
+  } catch (e) {
+    error(e);
+    return false;
+  }
+}
+
+function buildTower(towerId, x, y) {
+  if (![towerId, x, y].every(n => Number.isInteger(n) && n >= 0 && n <= 65535)) return false;
+  if (x <= 255 && y <= 255) return requestApplication(100, towerId * 65536 + x * 256 + y);
+  return requestApplication(103, x * 65536 + y, towerId);
+}
+
+function stop() {
+  gestures?.pointerCancel();
+  joystick?.pointerCancel();
+  primaryHold.clear();
+  battlePanel?.cancelPendingApproach?.();
+  dragGoal = pendingRoute = null;
+  goal = null;
+  pendingStop = true;
+  send(0);
+}
+
+function suspendHeld() {
+  keyboard?.blur();
+  if (gestures?.isDragging || joystick?.active) stop();
+}
+
+function backgroundProgress(updates) {
+  if (!hidden || !client.ready || !updates.some(u => [2, 3, 8].includes(u.result))) return;
+  const start = performance.now();
+  client.sample(us());
+  metrics.backgroundSamples++;
+  metrics.backgroundSampleMs += performance.now() - start;
+}
+
+function destinations() {
+  for (const d of (scene.destinations ?? []).slice(0, 8)) {
+    const url = new URL(d.url, location.href);
+    if (!['http:', 'https:'].includes(url.protocol)) continue;
+    const button = document.createElement('button');
+    button.textContent = d.label;
+    button.onclick = () => {
+      sound?.play('ui');
+      stop();
+      ++connection;
+      clearInterval(heartbeat);
+      clearInterval(ping);
+      clearTimeout(reconnectTimer);
+      client.disconnect();
+      socket?.close();
+      location.assign(url.href);
+    };
+    $('destinations').append(button);
+  }
+}
+
+function resolveReachableGoal(targetUnits) {
+  if (!client?.ready) return null;
+  const direct = client.selectGoal(targetUnits, scene.targetRadius);
+  if (direct) return direct;
+  // Connected-component shoreline fallback for deep lake / large palace obstacles (> 32 cells)
+  const startUnits = lastSample?.authority ?? lastSample?.logical ?? null;
+  if (!startUnits) return null;
+  const edgeClear =
+    typeof client.segmentClear === 'function'
+      ? (ax, ay, bx, by) => client.segmentClear({ x: ax, y: ay }, { x: bx, y: by })
+      : null;
+  const shore = selectConnectedShorelineGoal(scene, startUnits, targetUnits, edgeClear);
+  if (!shore) return null;
+  return client.selectGoal(shore, 2) ?? shore;
+}
+
+function selectHoldPoint(point) {
+  if (!client?.ready) return false;
+  const selected = resolveReachableGoal({
+    x: Math.round(point.x * 16),
+    y: Math.round(point.y * 16),
+  });
+  if (!selected) {
+    $('error').textContent = '附近没有可达落点，请换个位置';
+    return false;
+  }
+  battlePanel?.cancelPendingApproach?.();
+  if (send(2, selected.x, selected.y)) {
+    dragGoal = selected;
+    goal = { x: selected.x / 16, y: selected.y / 16 };
+    $('error').textContent = '';
+    return true;
+  }
+  return false;
+}
+
+function commitRouteWorldPoint(point) {
+  if (!client?.ready) return false;
+  const selected = resolveReachableGoal({
+    x: Math.round(point.x * 16),
+    y: Math.round(point.y * 16),
+  });
+  if (!selected) {
+    $('error').textContent = '附近没有可达落点，请换个位置';
+    return false;
+  }
+  battlePanel?.cancelPendingApproach?.();
+  dragGoal = null;
+  if (!send(4, selected.x, selected.y)) {
+    pendingRoute = selected;
+    return false;
+  }
+  goal = { x: selected.x / 16, y: selected.y / 16 };
+  $('error').textContent = '';
+  return true;
+}
+
+function navigate(point) {
+  if (!client?.ready) return false;
+  const selected = resolveReachableGoal(point);
+  if (!selected) return false;
+  gestures?.pointerCancel();
+  dragGoal = pendingRoute = null;
+  if (!send(4, selected.x, selected.y)) return false;
+  goal = { x: selected.x / 16, y: selected.y / 16 };
+  return true;
+}
+
+async function connect(handover = null) {
+  const generation = ++connection;
+  gestures?.pointerCancel();
+  joystick?.pointerCancel();
+  primaryHold.clear();
+  smartCursor.clear();
+  dragGoal = pendingRoute = null;
+  goal = null;
+  pendingStop = false;
+  clearInterval(heartbeat);
+  clearInterval(ping);
+  heartbeat = ping = null;
+  clearTimeout(reconnectTimer);
+  if (client) client.disconnect();
+  socket?.close();
+  $('status').textContent = lastStatusText = '正在连接…';
+  continuousFrame = false;
+  lifecycle('connect');
+
+  if (!handover) {
+    let response, fresh;
+    try {
+      response = await fetch('/session' + location.search, { cache: 'no-store' });
+      if (!response.ok) throw Error('获取会话失败（HTTP ' + response.status + '）');
+      fresh = await response.json();
+    } catch (e) {
+      if (generation !== connection) return;
+      if (
+        response &&
+        response.status >= 400 &&
+        response.status < 500 &&
+        ![408, 429].includes(response.status)
+      ) {
+        throw e;
+      }
+      const delay = Math.min(30000, 1500 * 2 ** Math.min(sessionRetries++, 5));
+      $('status').textContent = lastStatusText = '会话暂时不可用，正在重试…';
+      reconnectTimer = setTimeout(() => {
+        if (generation === connection) connect().catch(error);
+      }, delay);
+      return;
+    }
+    if (generation !== connection) return;
+    if (fresh.error) throw Error(fresh.error);
+    sessionRetries = 0;
+    session = fresh;
+  }
+
+  const targetMap = handover ? handover.mapId : (session.mapId ?? boot.scene.mapId);
+  if ((!handover || targetMap != null) && activeMapId !== targetMap) {
+    $('loading').style.display = '';
+    $('loading').textContent = '正在加载目标地图…';
+    try {
+      const bundle =
+        targetMap === boot.scene.mapId
+          ? boot
+          : await loader.loadMapBundle(
+              targetMap,
+              scene === boot.scene && boot.scene.mapId == null,
+            );
+      if (generation !== connection) return;
+      if (bundle) await activateScene(bundle, generation);
+    } catch (e) {
+      if (generation !== connection) return;
+      error(e);
+      $('loading').textContent = '地图加载失败，正在重新获取会话…';
+      reconnectTimer = setTimeout(() => {
+        if (generation === connection) connect().catch(error);
+      }, 1500);
+      return;
+    }
+    if (generation !== connection) return;
+    activeMapId = targetMap;
+  }
+
+  if (session.wireBootstrap) {
+    client.configureSecurity(
+      Uint8Array.from(atob(session.wireBootstrap), c => c.charCodeAt(0)),
+    );
+  } else {
+    client.configureSecurity(null);
+  }
+
+  socket = new WebSocket(handover?.ws ?? session.ws);
+  socket.binaryType = 'arraybuffer';
+  const ws = socket;
+  if (performanceCapture) {
+    const nativeSend = ws.send.bind(ws);
+    ws.send = data => {
+      nativeSend(data);
+      performanceCapture.count('sentBytes', data.byteLength ?? data.length);
+    };
+  }
+
+  ws.onopen = () => {
+    if (generation !== connection) return;
+    const token =
+      handover?.hello ?? Uint8Array.from(atob(session.token), c => c.charCodeAt(0));
+    const packet = client.hello(token);
+    ws.send(packet);
+    metrics.sentBytes += packet.length;
+  };
+
+  ws.onmessage = event => {
+    if (generation !== connection) return;
+    try {
+      const bytes = new Uint8Array(event.data);
+      const begin = performance.now();
+      performanceCapture?.count('receivedBytes', bytes.length);
+      performanceCapture?.count('packets');
+
+      const packet = client.receive(bytes, us());
+      const updates = packet.updates ?? [packet];
+
+      if (battlePanel?.receiveBatch) {
+        battlePanel.receiveBatch(updates);
+      } else {
+        for (const u of updates) battlePanel?.receive(u);
+      }
+
+      for (const update of updates) {
+        if (update.result === 1 && applyMapDeltaFn) {
+          applyMapDeltaFn(scene, null, true);
+        }
+        if (update.mapDelta && applyMapDeltaFn) {
+          applyMapDeltaFn(scene, update.mapDelta, false);
+        }
+        if (update.privateDelta) {
+          worldInteraction.notifyPrivateDelta(update.privateDelta);
+        }
+        worldInteraction.notifyBattleUpdate(update);
+        if (update.rejected) {
+          performanceCapture?.rejected(connection, update.rejected.sequence);
+          if (update.rejected.reason === 2) keyboard?.noteInterrupted();
+        }
+        if ([2, 3, 4, 8].includes(update.result) && battlePanel?.state) {
+          performanceCapture?.receipt(connection, battlePanel.state.received);
+        }
+        if (update.result === 8) {
+          // Preserve physically held WASD keys across relocation so movement resumes cleanly!
+          keyboard?.noteInterrupted();
+          gestures?.pointerCancel();
+          primaryHold.clear();
+          battlePanel?.cancelPendingApproach?.();
+          dragGoal = pendingRoute = null;
+          goal = null;
+          pendingStop = false;
+          lifecycle('relocation');
+        }
+      }
+
+      const flushedBytes = client.flushApplicationQueue?.(ws, us()) ?? 0;
+      if (flushedBytes > 0) metrics.sentBytes += flushedBytes;
+
+      const decodeMs = performance.now() - begin;
+      performanceCapture?.record('decodeMs', decodeMs);
+      decodeRingIdx = pushRing(metrics.decodeMs, decodeMs, 2048, decodeRingIdx);
+      backgroundProgress(updates);
+      metrics.receivedBytes += bytes.length;
+
+      if (packet.ack) {
+        ws.send(packet.ack);
+        metrics.sentBytes += packet.ack.length;
+      }
+      if (updates.some(u => u.result === 14)) {
+        const next = client.takeRedirect?.();
+        if (next) {
+          connect(next).catch(error);
+          return;
+        }
+      }
+      if (client.ready) {
+        capacityRetries = 0;
+        $('loading').style.display = 'none';
+        if (!heartbeat) {
+          heartbeat = setInterval(() => {
+            metrics.sentBytes += client.retryApplication?.(socket, us()) ?? 0;
+            if (!hidden && keyboard?.syncHeldDirection(lastSample)) return;
+            if (
+              pendingStop ||
+              pendingRoute ||
+              (!hidden &&
+                ((keyboard?.wasdEnabled && keyboard.heldMoveKeys.size > 0) ||
+                  gestures?.isDragging ||
+                  joystick?.active))
+            ) {
+              send(3);
+            }
+          }, 250);
+          ping = setInterval(() => {
+            if (ws.readyState === 1 && !hidden) {
+              try {
+                const p = client.ping(us());
+                ws.send(p);
+                metrics.sentBytes += p.length;
+              } catch (e) {
+                error(e);
+              }
+            }
+          }, 500);
+        }
+      }
+    } catch (e) {
+      error(e);
+      ws.close();
+    }
+  };
+
+  ws.onclose = event => {
+    if (generation !== connection) return;
+    clearInterval(heartbeat);
+    clearInterval(ping);
+    heartbeat = ping = null;
+    client.disconnect();
+    gestures?.pointerCancel();
+    joystick?.pointerCancel();
+    primaryHold.clear();
+    dragGoal = pendingRoute = null;
+    goal = null;
+    let delay = 1500;
+    let message = '连接已断开，正在恢复…';
+    if (event.code === 1013) {
+      capacityRetries = Math.min(capacityRetries + 1, 4);
+      delay = Math.min(30000, 5000 * 2 ** (capacityRetries - 1));
+      message = `服务端暂未接纳角色，${delay / 1000}秒后重试…`;
+      if ($('loading').style.display !== 'none') $('loading').textContent = message;
+    }
+    $('status').textContent = lastStatusText = message;
+    reconnectTimer = setTimeout(() => connect().catch(error), delay);
+  };
+
+  ws.onerror = () => {
+    if (generation === connection) $('status').textContent = lastStatusText = '连接暂时不可用';
+  };
+}
+
+function draw(now) {
+  const dt = now - lastTime;
+  lastTime = now;
+  if (client?.ready && !hidden) {
+    try {
+      const begin = performance.now();
+      const s = client.sample(us());
+      const sampleEnd = performance.now();
+      lastSample = s;
+      metrics.frames++;
+      metrics.maxRawPx = Math.max(metrics.maxRawPx, s.rawError / 16);
+      metrics.maxReplayPx = Math.max(metrics.maxReplayPx, s.replayError / 16);
+      const displayLagPx =
+        Math.hypot(
+          s.predictedPresentation.x - s.presentation.x,
+          s.predictedPresentation.y - s.presentation.y,
+        ) / 16;
+      metrics.maxDisplayLagPx = Math.max(metrics.maxDisplayLagPx, displayLagPx);
+      metrics.displayFailures = s.displayFailures;
+
+      keyboard?.syncHeldDirection(s);
+      keyboard?.tick(now, document.activeElement);
+
+      const remoteBegin = performance.now();
+      const remotes = client
+        .remotes(us())
+        .filter(r => !battlePanel || (battlePanel.remoteVisible?.(r) ?? true));
+      const remoteEnd = performance.now();
+      battlePanel?.prepareRemotes?.(remotes);
+      metrics.remotes = remotes;
+
+      if (s.motion?.moving) sound?.play('step', now);
+      const position = { x: s.presentation.x / 16, y: s.presentation.y / 16 };
+      const serverNowMs = battlePanel?.serverNow?.(now) ?? now;
+      battlePanel?.render(view, remotes, s, now);
+      const extOverlay = worldInteraction.collectExtensionOverlays(now, {
+        position,
+        sample: s,
+        remotes,
+        serverNowMs,
+      });
+      if (battlePanel?.worldOverlay) {
+        if (extOverlay.vfx.length) battlePanel.worldOverlay.vfx.push(...extOverlay.vfx);
+        if (extOverlay.stalls.length) battlePanel.worldOverlay.stalls.push(...extOverlay.stalls);
+        if (extOverlay.expressions.length) {
+          battlePanel.worldOverlay.expressions.push(...extOverlay.expressions);
+        }
+        if (extOverlay.labels.length) battlePanel.worldOverlay.labels.push(...extOverlay.labels);
+        if (extOverlay.bars.length) battlePanel.worldOverlay.bars.push(...extOverlay.bars);
+      }
+      view.draw(position, now, {
+        motion: s.motion,
+        epoch: s.epoch,
+        blocked: showBlocked,
+        goal,
+        remotes,
+        combat: battlePanel?.presentation,
+        owner: battlePanel?.state?.owner.id,
+        appearances: battlePanel?.appearances,
+        actors: battlePanel?.actors,
+        groundDrops: battlePanel?.groundDrops,
+        worldOverlay: battlePanel?.worldOverlay ?? extOverlay,
+        serverNowMs,
+        authority: diagnostics ? { x: s.authority.x / 16, y: s.authority.y / 16 } : null,
+      });
+      const renderEnd = performance.now();
+      frameMsRingIdx = pushRing(metrics.frameMs, renderEnd - begin, 2048, frameMsRingIdx);
+
+      if (diagnostics) {
+        sampleRingIdx = pushRing(
+          metrics.samples,
+          {
+            at: now,
+            tick: String(s.tick),
+            intent: String(s.intent),
+            phase: s.phase,
+            authorityPhase: s.authorityPhase,
+            pending: s.pending,
+            authority: s.authority,
+            logical: s.logical,
+            display: s.presentation,
+            predictedDisplay: s.predictedPresentation,
+            displayLagPx,
+            displayWork: s.displayWork,
+            displayWaiting: s.displayWaiting,
+            moving: s.motion.moving,
+            facing: view.animation.angle,
+            rawPx: s.rawError / 16,
+            replayPx: s.replayError / 16,
+            frameGapMs: dt,
+          },
+          4096,
+          sampleRingIdx,
+        );
+      }
+
+      const nextStatus =
+        s.frozen && (s.pending || s.phase === 1 || s.phase === 2)
+          ? '等待服务器确认…'
+          : s.pending
+            ? '目标已发送…'
+            : [
+                '右键地面移动 / 左键交互攻击',
+                '正在规划路线…',
+                metrics.runMode ? '正在跑步移动' : '正在走路移动',
+                s.authorityPhase === 3 ? '已到达目标' : '正在确认到达',
+                '前方有阻挡',
+                '没有可达路线',
+                '已停止移动',
+                '移动已暂停',
+              ][s.phase];
+      if (nextStatus !== lastStatusText) {
+        lastStatusText = nextStatus;
+        $('status').textContent = nextStatus;
+      }
+
+      if (diagnostics) {
+        $('metrics').textContent = `服务 tick ${s.tick} / 输入 ${s.intent}\n预测待确认 ${s.pending} / 本地工作 ${s.navigationWork}\n纠正峰值 ${metrics.maxReplayPx.toFixed(2)} px\n显示滞后 ${displayLagPx.toFixed(2)} px / 恢复失败 ${s.displayFailures}\n收 / 发 ${(metrics.receivedBytes / 1024).toFixed(1)} / ${(metrics.sentBytes / 1024).toFixed(1)} KiB\n绘制 ${view.drawCalls} 批 / 裁剪 ${view.culledCount} / 纹理 ${(view.textureBytes / 1048576).toFixed(1)} MiB (驱逐 ${view.evictions})\nWASM ${(client.e.memory.buffer.byteLength / 1048576).toFixed(2)} MiB / 音效 ${sound?.metrics.played ?? 0}`;
+      }
+
+      gestures?.tick(now);
+      const end = performance.now();
+      metrics.frameCosts[(metrics.frames - 1) % 2048] = {
+        at: now,
+        continuous: continuousFrame,
+        gapMs: dt,
+        sampleMs: sampleEnd - begin,
+        remotesMs: remoteEnd - remoteBegin,
+        renderMs: renderEnd - remoteEnd,
+        pageMs: remoteBegin - sampleEnd + (end - renderEnd),
+        cpuMs: end - begin,
+        phase: s.phase,
+        diagnostics,
+        loading: view.loading,
+        queued: view.queue.length,
+        textureBytes: view.textureBytes,
+      };
+
+      if (performanceCapture) {
+        const actorsInView = remotes.filter(
+          p =>
+            p.x >= view.left &&
+            p.x <= view.left + view.width / view.zoom &&
+            p.y >= view.top &&
+            p.y <= view.top + view.height / view.zoom,
+        ).length;
+        const visibleProjectiles = battlePanel?.visibleProjectileCount ?? 0;
+        performanceCapture.frame({
+          at: end,
+          gap: dt,
+          continuous: continuousFrame,
+          sample: s,
+          connection,
+          costs: {
+            sampleMs: sampleEnd - begin,
+            remotesMs: remoteEnd - remoteBegin,
+            renderMs: renderEnd - remoteEnd,
+            pageMs: remoteBegin - sampleEnd + (end - renderEnd),
+            cpuMs: end - begin,
+          },
+          drawCalls: view.drawCalls,
+          visibleActors: actorsInView + 1,
+          visibleProjectiles,
+          wasmBytes: client.e.memory.buffer.byteLength,
+          textureBytes: view.textureBytes,
+          queuedResources: view.queue.length,
+        });
+        if (now - performanceMemoryAt >= 1000) {
+          performanceMemoryAt = now;
+          const heap = performance.memory?.usedJSHeapSize;
+          performanceCapture.capabilities.jsHeap = Number.isFinite(heap);
+          performanceCapture.peak('jsHeapBytes', heap);
+        }
+        if (performanceCapture.phase() === 'done' && !performanceFinished) {
+          performanceFinished = true;
+          performanceCapture.dispose();
+          performanceButton.textContent = '采样已完成';
+          dispatchEvent(new CustomEvent('infinite-performance-complete'));
+        }
+      }
+      continuousFrame = true;
+    } catch (e) {
+      error(e);
+      continuousFrame = false;
+      client.disconnect();
+      socket?.close();
+    }
+  } else {
+    continuousFrame = false;
+  }
+  requestAnimationFrame(draw);
+}
+
+keyboard = new ClassicKeyboardController({
+  wasdEnabled: false,
+  smartCastEnabled: false,
+  onDirection: (dx, dy) => {
+    gestures?.pointerCancel();
+    battlePanel?.cancelPendingApproach?.();
+    dragGoal = pendingRoute = null;
+    goal = null;
+    return send(1, dx, dy);
+  },
+  onStop: () => stop(),
+  onSkillSlot: (slot, { smartCast }) => {
+    if (!battlePanel) return null;
+    const worldPt =
+      smartCast && view ? smartCursor.project(pt => view.worldPoint(pt.x, pt.y)) : null;
+    return battlePanel.triggerSkillSlot?.(slot, {
+      smartCast,
+      worldPoint: worldPt,
+      remotes: metrics.remotes ?? [],
+    });
+  },
+  onQuickItem: slot => {
+    battlePanel?.triggerQuickItem?.(slot);
+  },
+  onToggleMoveMode: isRun => {
+    metrics.runMode = isRun;
+    sound?.play('ui');
+    // Optional application hook (3006 walk/run mode) when hosted by full realm rules
+    requestApplication(24, isRun ? 1 : 0);
+  },
+});
+
+gestures = new PointerGestureController({
+  minZoom: 0.65,
+  maxZoom: 2.5,
+  dragIntervalMs: 100,
+  tapSlopPx: 10,
+  longPressMs: 500,
+  onUnlockAudio: () => sound?.unlock(),
+  onPointerHover: (cx, cy) => smartCursor.remember({ x: cx, y: cy }),
+  onSecondaryContext: (cx, cy) => {
+    if (!view) return false;
+    if (
+      worldInteraction.dispatchSecondary(
+        { x: cx, y: cy },
+        { ctrlHeld: keyboard?.ctrlHeld ?? false },
+      )
+    ) {
+      return true;
+    }
+    return Boolean(
+      battlePanel?.secondaryContext?.(
+        view.worldPoint(cx, cy),
+        { x: cx, y: cy },
+        metrics.remotes ?? [],
+      ),
+    );
+  },
+  onLongPress: (cx, cy) => {
+    if (!view) return false;
+    if (
+      worldInteraction.dispatchSecondary(
+        { x: cx, y: cy },
+        { ctrlHeld: keyboard?.ctrlHeld ?? false, longPress: true },
+      )
+    ) {
+      return true;
+    }
+    return Boolean(
+      battlePanel?.secondaryContext?.(
+        view.worldPoint(cx, cy),
+        { x: cx, y: cy },
+        metrics.remotes ?? [],
+      ),
+    );
+  },
+  onTapPrimary: (cx, cy, event) => {
+    if (!view) return false;
+    const extAction = worldInteraction.dispatchPrimary(
+      { x: cx, y: cy },
+      { ctrlHeld: keyboard?.ctrlHeld ?? false, event },
+    );
+    if (extAction) {
+      primaryHold.clear();
+      return extAction;
+    }
+    const worldPt = view.worldPoint(cx, cy);
+    if (!battlePanel) {
+      // Pure movement demo scene fallback: left-click also moves cleanly.
+      return commitRouteWorldPoint(worldPt);
+    }
+    const action = battlePanel.pick(worldPt, metrics.remotes ?? [], lastSample, {
+      ctrlHeld: keyboard.ctrlHeld,
+    });
+    if (action && typeof action === 'object' && action.combat) {
+      const scope = {
+        connection,
+        owner: battlePanel.state?.owner.id ?? '',
+        selectedSkill: action.kind === 'skill' ? action.skillId : null,
+      };
+      primaryHold.begin(scope, true, action.target ?? null, Boolean(action.repeatable));
+    } else {
+      primaryHold.clear();
+    }
+    return action;
+  },
+  onPrimaryRepeatPlan: (_cx, _cy, action) => {
+    if (!battlePanel || !action?.combat) return null;
+    const scope = {
+      connection,
+      owner: battlePanel.state?.owner.id ?? '',
+      selectedSkill: action.kind === 'skill' ? action.skillId : null,
+    };
+    const plan = primaryHold.repeatPlan(
+      scope,
+      client?.ready,
+      scene?.attackSpeed ?? 1,
+      Boolean(action.repeatable),
+      id => battlePanel.state?.targets.find(t => t.id === id),
+    );
+    if (!plan) return null;
+    return {
+      ...plan,
+      repeat: () => {
+        if (!client?.ready || !battlePanel) return false;
+        const stillValid = primaryHold.repeatPlan(
+          scope,
+          client.ready,
+          scene?.attackSpeed ?? 1,
+          Boolean(action.repeatable),
+          id => battlePanel.state?.targets.find(t => t.id === id),
+        );
+        if (!stillValid) return false;
+        if (action.kind === 'skill') return send(7, action.skillId, 0);
+        if (action.target) return battlePanel.choose(action.target);
+        return false;
+      },
+    };
+  },
+  onCommitRoute: (cx, cy) => {
+    if (!view) return;
+    primaryHold.clear();
+    commitRouteWorldPoint(view.worldPoint(cx, cy));
+  },
+  onDragStep: (cx, cy) => {
+    if (!view) return;
+    primaryHold.clear();
+    dragGoal = pendingRoute = null;
+    selectHoldPoint(view.worldPoint(cx, cy));
+  },
+  onReleaseRoute: () => {
+    if (dragGoal) {
+      pendingRoute = dragGoal;
+      send(4, dragGoal.x, dragGoal.y);
+    }
+    dragGoal = null;
+  },
+  onCancelHold: () => stop(),
+  onZoom: nextZoom => {
+    if (view) view.zoom = nextZoom;
+  },
+});
+
+const joyEl = $('touch-joystick');
+const joyKnob = joyEl?.querySelector?.('.knob');
+joystick = new VirtualJoystick({
+  radius: 44,
+  deadzone: 4,
+  onMove: (vx, vy, moving) => {
+    if (joyEl) {
+      joyEl.style.transform = `translate(${joystick.baseOffset.x}px,${joystick.baseOffset.y}px)`;
+    }
+    if (joyKnob) {
+      joyKnob.style.transform = `translate(${joystick.knobOffset.x}px,${joystick.knobOffset.y}px)`;
+    }
+    battlePanel?.cancelPendingApproach?.();
+    dragGoal = pendingRoute = null;
+    goal = null;
+    if (!moving) send(0);
+    else send(1, vx, vy);
+  },
+});
+
+const padEl = $('touch-skill-pad');
+skillPad = new MobileSkillPad({
+  onAimChange: ({ slot, canceled }) => {
+    const btn = padEl?.querySelector?.(`[data-pad-slot="${slot}"]`);
+    btn?.classList?.toggle?.('canceling', canceled);
+  },
+  onCast: slot => {
+    const btn = padEl?.querySelector?.(`[data-pad-slot="${slot}"]`);
+    btn?.classList?.remove?.('canceling');
+    if (!battlePanel || !client?.ready) return;
+    if (slot === 'attack') {
+      const target = battlePanel.state?.targets.find(
+        t => (battlePanel.vitalById?.get(t.id)?.health?.current ?? 0) > 0,
+      );
+      if (target) battlePanel.choose(target);
+      return;
+    }
+    battlePanel.triggerSkillSlot?.(Number(slot), {
+      smartCast: true,
+      remotes: metrics.remotes ?? [],
+    });
+  },
+});
+
+if (joyEl) {
+  joyEl.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    sound?.unlock();
+    if (joystick.pointerDown(e)) joyEl.setPointerCapture?.(e.pointerId);
+  });
+  joyEl.addEventListener('pointermove', e => joystick.pointerMove(e));
+  joyEl.addEventListener('pointerup', e => joystick.pointerUp(e));
+  joyEl.addEventListener('pointercancel', e => joystick.pointerCancel(e));
+}
+
+if (padEl) {
+  for (const btn of padEl.querySelectorAll?.('[data-pad-slot]') ?? []) {
+    btn.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      sound?.unlock();
+      if (skillPad.pointerDown(btn.dataset.padSlot, e)) btn.setPointerCapture?.(e.pointerId);
+    });
+    btn.addEventListener('pointermove', e => skillPad.pointerMove(e));
+    btn.addEventListener('pointerup', e => skillPad.pointerUp(e));
+    btn.addEventListener('pointercancel', e => {
+      btn.classList?.remove?.('canceling');
+      skillPad.pointerCancel(e);
+    });
+  }
+}
+
+$('world').addEventListener('contextmenu', e => e.preventDefault());
+$('world').addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (!view) return;
+  if (gestures.pointerDown(e, view.zoom)) e.target.setPointerCapture?.(e.pointerId);
+});
+$('world').addEventListener('pointermove', e => gestures.pointerMove(e));
+addEventListener('pointerup', e => gestures.pointerUp(e));
+addEventListener('pointercancel', e => gestures.pointerCancel(e));
+$('world').addEventListener(
+  'wheel',
+  e => {
+    e.preventDefault();
+    sound?.unlock();
+    if (view) {
+      view.zoom = Math.max(0.65, Math.min(2.5, view.zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1)));
+    }
+  },
+  { passive: false },
+);
+
+addEventListener('compositionstart', () => keyboard.compositionStart());
+addEventListener('compositionend', () => keyboard.compositionEnd());
+addEventListener('keydown', e => {
+  sound?.unlock();
+  keyboard.keyDown(e, document.activeElement, performance.now());
+});
+addEventListener('keyup', e => keyboard.keyUp(e));
+addEventListener('resize', syncViewportLayout);
+addEventListener('blur', () => {
+  suspendHeld();
+  lifecycle('blur');
+});
+document.addEventListener('visibilitychange', () => {
+  hidden = document.hidden;
+  sound?.setHidden(hidden);
+  performanceCapture?.visibilityChanged(hidden);
+  continuousFrame = false;
+  if (hidden) suspendHeld();
+  else if (socket?.readyState === 1) send(3);
+  lifecycle('visibility');
+});
+
+$('stop').onclick = () => {
+  sound?.unlock();
+  sound?.play('ui');
+  stop();
+};
+$('cancel').onclick = () => {
+  sound?.unlock();
+  sound?.play('ui');
+  stop();
+};
+$('blocked').onclick = () => {
+  sound?.unlock();
+  sound?.play('ui');
+  showBlocked = !showBlocked;
+  $('blocked').textContent = showBlocked ? '隐藏阻挡' : '显示阻挡';
+};
+if ($('wasd-toggle')) {
+  $('wasd-toggle').onclick = () => {
+    sound?.unlock();
+    sound?.play('ui');
+    const next = !keyboard.wasdEnabled;
+    keyboard.setWasdEnabled(next);
+    $('wasd-toggle').textContent = next ? 'WASD：开' : 'WASD：关';
+  };
+}
+if ($('smartcast-toggle')) {
+  $('smartcast-toggle').onclick = () => {
+    sound?.unlock();
+    sound?.play('ui');
+    const next = !keyboard.smartCastEnabled;
+    keyboard.setSmartCastEnabled(next);
+    $('smartcast-toggle').textContent = next ? '智能施法：开' : '智能施法：关';
+  };
+}
+if ($('mute')) {
+  $('mute').onclick = () => {
+    sound?.unlock();
+    const next = !(sound?.muted ?? false);
+    sound?.setMuted(next);
+    $('mute').textContent = next ? '音效：关' : '音效：开';
+    if (!next) sound?.play('ui');
+  };
+}
+if ($('hud-toggle')) {
+  $('hud-toggle').onclick = () => {
+    sound?.unlock();
+    sound?.play('ui');
+    hudCollapsed = !hudCollapsed;
+    document.body.classList.toggle('hud-collapsed', hudCollapsed);
+    $('hud-toggle').textContent = hudCollapsed ? '展开面板' : '收起面板';
+  };
+}
+$('diagnostics').onclick = () => {
+  sound?.unlock();
+  sound?.play('ui');
+  diagnostics = !diagnostics;
+  $('metrics').style.display = diagnostics ? 'block' : 'none';
+  $('export').hidden = !diagnostics;
+  if (!diagnostics) $('trace').hidden = true;
+};
+$('reconnect').onclick = () => {
+  if (!client) return;
+  sound?.unlock();
+  sound?.play('ui');
+  connect().catch(error);
+};
+
+globalThis.infiniteDiagnostics = () => ({
+  performanceWindow: performanceCapture?.snapshot() ?? null,
+  metrics,
+  timing: timing(),
+  loader: loader?.snapshot() ?? null,
+  audio: sound?.snapshot() ?? null,
+  controls: {
+    wasdEnabled: keyboard?.wasdEnabled ?? false,
+    smartCastEnabled: keyboard?.smartCastEnabled ?? false,
+    runMode: metrics.runMode,
+  },
+  environment: {
+    userAgent: globalThis.navigator?.userAgent,
+    hardwareConcurrency: globalThis.navigator?.hardwareConcurrency,
+    devicePixelRatio: globalThis.devicePixelRatio,
+    viewport: [globalThis.innerWidth, globalThis.innerHeight],
+    compact: Boolean(document.body.classList?.contains?.('compact-hud')),
+    hidden,
+  },
+  lastSample: lastSample
+    ? {
+        ...lastSample,
+        tick: String(lastSample.tick),
+        intent: String(lastSample.intent),
+        epoch: String(lastSample.epoch),
+      }
+    : null,
+  renderer: view
+    ? {
+        remoteAnimations: [...view.remoteAnimation].map(([id, a]) => ({
+          id,
+          moving: a.moving,
+          angle: a.angle,
+        })),
+        failures: view.failures,
+        loading: view.loading,
+        queued: view.queue.length,
+        textureBytes: view.textureBytes,
+        evictions: view.evictions,
+        evictedBytes: view.evictedBytes,
+        culledCount: view.culledCount,
+        drawCalls: view.drawCalls,
+      }
+    : null,
+});
+
+$('export').onclick = () => {
+  $('trace').value = JSON.stringify(globalThis.infiniteDiagnostics());
+  $('trace').hidden = false;
+};
+
+async function activateScene(bundle, generation) {
+  const nextScene = bundle.scene;
+  const battle = nextScene.mode === 'battle';
+  // Instantiate WASM linear memory ONCE and reuse across all map cutovers via init_battle_map / init_map!
+  const [battleMod, { BattlePanel }, extension, instance] = await Promise.all([
+    battle ? import('./battle-client.mjs') : {},
+    battle ? import('./battle-panel.mjs') : {},
+    battle && nextScene.applicationModule ? import(nextScene.applicationModule) : null,
+    wasmInstance ? Promise.resolve(wasmInstance) : WebAssembly.instantiate(wasmModule, {}),
+  ]);
+  if (!wasmInstance) wasmInstance = instance;
+  if (battleMod?.applyMapDeltaToScene) applyMapDeltaFn = battleMod.applyMapDeltaToScene;
+  if (generation !== connection) return;
+
+  const ClientType = battle ? battleMod.NativeBattleClient : NativeClient;
+  let nextClient;
+  if (client && client.constructor === ClientType && typeof client.resetMap === 'function') {
+    client.resetMap(bundle.mapBuffer);
+    nextClient = client;
+  } else {
+    nextClient = new ClientType(wasmInstance, bundle.mapBuffer);
+  }
+
+  if (view) {
+    battlePanel?.dispose();
+    battlePanel = null;
+    $('destinations').replaceChildren();
+    view.switchScene(nextScene);
+    sound.setManifest(nextScene.sounds);
+  } else {
+    view = new SpriteView(
+      $('world'),
+      nextScene,
+      nextScene.performanceCapture ? event => performanceCapture?.upload(event) : null,
+    );
+    sound = new SoundScheduler({ soundManifest: nextScene.sounds ?? null });
+  }
+
+  scene = nextScene;
+  client = nextClient;
+  worldInteraction.setView(view);
+  lastSample = null;
+  smartCursor.clear();
+  primaryHold.clear();
+  metrics.remotes = [];
+  $('title').textContent = `无限引擎 · ${scene.name}`;
+  destinations();
+  if (performanceButton) $('destinations').append(performanceButton);
+  if (battle) {
+    nextScene.castHandlers = {
+      castPoint: (skillId, aimX, aimY, flags = 0) =>
+        Boolean(client?.castPoint?.(socket, skillId, aimX, aimY, us(), flags)),
+      castDirection: (skillId, dx, dy, flags = 0) =>
+        Boolean(client?.castDirection?.(socket, skillId, dx, dy, us(), flags)),
+      castEntity: (skillId, target, flags = 0) =>
+        Boolean(client?.castEntity?.(socket, skillId, target, us(), flags)),
+      chargeSkill: (skillId, phase, aimX, aimY, flags = 0) =>
+        Boolean(client?.chargeSkill?.(socket, skillId, phase, aimX, aimY, us(), flags)),
+      requestVariableApplication,
+    };
+    battlePanel = new BattlePanel(
+      client,
+      target => {
+        gestures?.pointerCancel();
+        dragGoal = pendingRoute = null;
+        goal = null;
+        return send(5, target.index, target.generation);
+      },
+      () => send(6),
+      scene,
+      (kind, x, y) => send(kind, x, y),
+      navigate,
+      requestApplication,
+      sound,
+    );
+    if (extension?.createApplicationExtension) {
+      battlePanel.attachExtension(
+        extension.createApplicationExtension({
+          client,
+          battlePanel,
+          scene,
+          requestApplication,
+          requestVariableApplication,
+          buildTower,
+          navigate,
+          sound,
+        }),
+      );
+    }
+    globalThis.infiniteBattleDiagnostics = () => battlePanel?.snapshot() ?? null;
+  }
+  syncViewportLayout();
+}
+
+try {
+  loader = new StagedResourceLoader({
+    onProgress: p => {
+      if ($('loading').style.display !== 'none') {
+        $('loading').textContent = `正在加载资源 (${p.completedItems}/${p.totalItems})…`;
+      }
+    },
+  });
+  boot = await loader.loadBootBundle();
+  wasmModule = await WebAssembly.compile(boot.wasmBuffer);
+  await activateScene(boot, connection);
+  activeMapId = boot.scene.mapId;
+  if (scene.performanceCapture) {
+    const { PerformanceWindow } = await import('./performance-window.mjs');
+    performanceCapture = new PerformanceWindow({ ...scene.performanceCapture, hidden });
+    performanceCapture.observeBrowser();
+    performanceButton = document.createElement('button');
+    performanceButton.textContent = '开始性能采样';
+    performanceButton.id = 'performance-start';
+    performanceButton.onclick = () => {
+      if (!client.ready || performanceCapture.startAt !== null) return;
+      performanceCapture.start();
+      performanceButton.disabled = true;
+      performanceButton.textContent = '性能采样中';
+      dispatchEvent(
+        new CustomEvent('infinite-performance-start', {
+          detail: {
+            at: performanceCapture.startAt,
+            warmupMs: performanceCapture.warmupMs,
+            durationMs: performanceCapture.durationMs,
+          },
+        }),
+      );
+    };
+    $('destinations').append(performanceButton);
+  }
+  const initVp = classifyViewport(globalThis.innerWidth, globalThis.innerHeight);
+  if (initVp.hudCollapsedDefault && $('hud-toggle')) {
+    $('hud-toggle').click();
+  }
+  requestAnimationFrame(draw);
+  await connect();
+} catch (e) {
+  $('loading').textContent = '启动失败：' + e.message;
+  error(e);
+}

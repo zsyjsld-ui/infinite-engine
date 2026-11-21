@@ -4,17 +4,23 @@ use crate::{CombatEndReason,CombatFeedback,CombatFeedbackKind,CombatSyncError,En
 use crate::{combat_sync::VitalChange,sync::key};
 pub const COMBAT_SYNC_HEADER_BYTES:usize=40;
 const LEGACY_PACKET_LIMIT:usize=COMBAT_SYNC_HEADER_BYTES+MAX_VISIBLE_ENTITIES*51+MAX_COMBAT_EVENTS_PER_PACKET*41;
-pub const MAX_COMBAT_SYNC_PACKET_BYTES:usize=COMBAT_SYNC_HEADER_BYTES+5+MAX_VISIBLE_ENTITIES*63+MAX_COMBAT_EVENTS_PER_PACKET*41;
+pub const MAX_COMBAT_SYNC_PACKET_BYTES:usize=COMBAT_SYNC_HEADER_BYTES+5+MAX_VISIBLE_ENTITIES*63+MAX_COMBAT_EVENTS_PER_PACKET*55;
 const HP:u8=1;const MAX:u8=2;const WINDUP:u8=4;const ENTER:u8=8;const LEAVE:u8=16;const CLEAR:u8=32;
 const COMMON_MAX:u8=64;const FULL_HP:u8=128;
 mod compact;
-pub(crate) use compact::{encode_compact,encode_batched};
+pub(crate) use compact::{encode_compact,encode_batched,encode_milliseconds,encode_reactions_milliseconds,encode_controls_milliseconds,encode_treatments_milliseconds};
 fn id(out:&mut Vec<u8>,id:EntityId){out.extend_from_slice(&id.index.to_le_bytes());out.extend_from_slice(&id.generation.to_le_bytes());}
 fn tick(out:&mut Vec<u8>,tick:Tick){out.extend_from_slice(&tick.0.to_le_bytes());}
 fn reason_code(reason:CombatEndReason)->u8{match reason{
     CombatEndReason::AttackerDepleted=>0,CombatEndReason::TargetDepleted=>1,CombatEndReason::TargetGone=>2,
     CombatEndReason::HealthUnavailable=>3,CombatEndReason::CooldownOverflow=>4,
 }}
+fn effect_end_code(reason:crate::EffectEnd)->u8{use crate::EffectEnd::*;match reason{
+    Completed=>0,Expired=>1,Manual=>2,SourceGone=>3,TargetDepleted=>4,ResourceDepleted=>5,StateUnavailable=>6,PolicyDenied=>7,
+}}
+fn decode_effect_end(code:u8)->Result<crate::EffectEnd,SyncError>{use crate::EffectEnd::*;Ok(match code{
+    0=>Completed,1=>Expired,2=>Manual,3=>SourceGone,4=>TargetDepleted,5=>ResourceDepleted,6=>StateUnavailable,7=>PolicyDenied,_=>return Err(SyncError::Malformed),
+})}
 pub(crate) fn encode(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
     out.clear();out.extend_from_slice(b"IC\x01");out.push(u8::from(h.reset));
     for n in [h.stream,h.sequence,h.base,h.tick.0]{out.extend_from_slice(&n.to_le_bytes());}
@@ -34,17 +40,17 @@ pub(crate) fn encode(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],
         if mask&WINDUP!=0{out.push(u8::from(after.windup.is_some()));if let Some(w)=after.windup{id(out,w.target);tick(out,w.started_at);tick(out,w.hit_at);}}
     }
     for event in events{
-        out.push(match event.kind{CombatFeedbackKind::WindupStarted{..}=>0,CombatFeedbackKind::WindupCancelled{..}=>1,CombatFeedbackKind::Hit{..}=>2,CombatFeedbackKind::Ended(_)=>3});
+        out.push(match event.kind{CombatFeedbackKind::WindupStarted{..}=>0,CombatFeedbackKind::WindupCancelled{..}=>1,CombatFeedbackKind::Hit{..}=>2,CombatFeedbackKind::Treatment{..}|CombatFeedbackKind::ControlApplied{..}|CombatFeedbackKind::ControlEnded{..}|CombatFeedbackKind::ReflectedHit{..}=>unreachable!("legacy sender rejects extended events"),CombatFeedbackKind::Ended(_)=>3});
         tick(out,event.tick);id(out,event.attacker);id(out,event.target);
         match event.kind{
             CombatFeedbackKind::WindupStarted{started_at,hit_at}=>{tick(out,started_at);tick(out,hit_at);},
             CombatFeedbackKind::WindupCancelled{started_at}=>tick(out,started_at),
-            CombatFeedbackKind::Hit{damage,remaining}=>{out.extend_from_slice(&damage.to_le_bytes());out.extend_from_slice(&remaining.to_le_bytes());},
-            CombatFeedbackKind::Ended(reason)=>out.push(reason_code(reason)),
+            CombatFeedbackKind::Hit{damage,remaining}|CombatFeedbackKind::ReflectedHit{damage,remaining}=>{out.extend_from_slice(&damage.to_le_bytes());out.extend_from_slice(&remaining.to_le_bytes());},
+            CombatFeedbackKind::Ended(reason)=>out.push(reason_code(reason)),CombatFeedbackKind::Treatment{..}|CombatFeedbackKind::ControlApplied{..}|CombatFeedbackKind::ControlEnded{..}=>unreachable!("legacy sender rejects extended events"),
         }
     }
 }
-struct Reader<'a,const COMPACT:bool>{bytes:&'a[u8],at:usize}
+struct Reader<'a,const COMPACT:bool>{bytes:&'a[u8],at:usize,time_scale:u64}
 impl<const COMPACT:bool> Reader<'_,COMPACT>{
     fn take<const N:usize>(&mut self)->Result<[u8;N],SyncError>{let value=self.bytes.get(self.at..self.at+N).ok_or(SyncError::Malformed)?;self.at+=N;Ok(value.try_into().unwrap())}
     #[inline]
@@ -79,9 +85,9 @@ impl<const COMPACT:bool> Reader<'_,COMPACT>{
         Ok((self.id()?,self.byte()?))
     }
     #[inline]
-    fn ago(&mut self,now:Tick)->Result<Tick,SyncError>{now.0.checked_sub(self.var()?).map(Tick).ok_or(SyncError::Malformed)}
+    fn ago(&mut self,now:Tick)->Result<Tick,SyncError>{let delta=self.var()?.checked_mul(self.time_scale).ok_or(SyncError::Malformed)?;now.0.checked_sub(delta).map(Tick).ok_or(SyncError::Malformed)}
     #[inline]
-    fn later(&mut self,start:Tick)->Result<Tick,SyncError>{start.0.checked_add(self.var()?).map(Tick).ok_or(SyncError::Malformed)}
+    fn later(&mut self,start:Tick)->Result<Tick,SyncError>{let delta=self.var()?.checked_mul(self.time_scale).ok_or(SyncError::Malformed)?;start.0.checked_add(delta).map(Tick).ok_or(SyncError::Malformed)}
     fn windup(&mut self,now:Tick)->Result<Option<WindupView>,SyncError>{
         match self.byte()?{0=>Ok(None),1=>{let target=self.id()?;let started_at=if COMPACT{self.ago(now)?}else{Tick(self.u64()?)};
             let hit_at=if COMPACT{self.later(started_at)?}else{Tick(self.u64()?)};let w=WindupView{target,started_at,hit_at};
@@ -100,12 +106,21 @@ pub(crate) fn decode_ack(bytes:&[u8])->Result<(u64,u64),SyncError>{
 /// Atomic state+event application. Drain feedback before accepting a different
 /// packet. Exact retransmissions can be acknowledged without replaying events.
 pub struct CombatReplica {
+    milliseconds:bool,reactions:bool,controls:bool,treatments:bool,
     stream:u64,sequence:u64,tick:Tick,last_event:Option<Tick>,
     windowed:bool,recent:VecDeque<(u64,Vec<u8>)>,
     states:Vec<VitalState>,scratch:Vec<VitalState>,feedback:VecDeque<CombatFeedback>,event_scratch:VecDeque<CombatFeedback>,last_packet:Vec<u8>,
 }
 impl CombatReplica{
-    pub fn new(stream:u64)->Self{Self{stream,sequence:0,tick:Tick(0),last_event:None,windowed:false,recent:VecDeque::new(),states:Vec::new(),scratch:Vec::new(),feedback:VecDeque::new(),event_scratch:VecDeque::new(),last_packet:Vec::new()}}
+    pub fn retained_payload_capacity_bytes(&self)->usize{(self.states.capacity()+self.scratch.capacity())*std::mem::size_of::<VitalState>()+(self.feedback.capacity()+self.event_scratch.capacity())*std::mem::size_of::<CombatFeedback>()+self.last_packet.capacity()+self.recent.capacity()*std::mem::size_of::<(u64,Vec<u8>)>()+self.recent.iter().map(|(_,p)|p.capacity()).sum::<usize>()}
+    pub fn new(stream:u64)->Self{Self{milliseconds:false,reactions:false,controls:false,treatments:false,stream,sequence:0,tick:Tick(0),last_event:None,windowed:false,recent:VecDeque::new(),states:Vec::new(),scratch:Vec::new(),feedback:VecDeque::new(),event_scratch:VecDeque::new(),last_packet:Vec::new()}}
+    /// IC v6 only. Returned header/feedback/windup Tick values are milliseconds;
+    /// movement replicas retain their independent simulation tick timebase.
+    pub fn new_milliseconds(stream:u64)->Self{let mut replica=Self::new(stream);replica.milliseconds=true;replica}
+    pub fn new_reactions_milliseconds(stream:u64)->Self{let mut replica=Self::new_milliseconds(stream);replica.reactions=true;replica}
+    pub fn new_controls_milliseconds(stream:u64)->Self{let mut replica=Self::new_reactions_milliseconds(stream);replica.controls=true;replica}
+    pub fn new_treatments_milliseconds(stream:u64)->Self{let mut replica=Self::new_controls_milliseconds(stream);replica.treatments=true;replica}
+    pub fn timebase(&self)->crate::CombatTimebase{if self.milliseconds{crate::CombatTimebase::Milliseconds}else{crate::CombatTimebase::SimulationTicks}}
     /// Explicit IC v5 receiver with bounded exact-packet replay history and
     /// cumulative ACKs. A legacy replica continues to reject v5 packets.
     pub fn new_windowed(stream:u64)->Self{let mut replica=Self::new(stream);replica.windowed=true;replica}
@@ -124,19 +139,25 @@ impl CombatReplica{
         if bytes.len()<COMBAT_SYNC_HEADER_BYTES||bytes.len()>MAX_COMBAT_SYNC_PACKET_BYTES{return Err(SyncError::Malformed);}
         if &bytes[..2]!=b"IC"{return Err(SyncError::Malformed);}
         if self.windowed!=(bytes[2]==5){return Err(SyncError::Malformed);}
+        if self.milliseconds!=matches!(bytes[2],6|7|8|9)||self.reactions!=matches!(bytes[2],7|8|9)||self.controls!=matches!(bytes[2],8|9)||self.treatments!=(bytes[2]==9){return Err(SyncError::Malformed);}
         match bytes[2]{
-            1 if bytes.len()<=LEGACY_PACKET_LIMIT=>self.apply_format::<false,false,false>(bytes),
-            2=>self.apply_format::<true,false,false>(bytes),
-            3=>self.apply_format::<true,true,false>(bytes),
-            4=>self.apply_format::<true,true,true>(bytes),
-            5=>self.apply_format::<true,true,true>(bytes),
+            1 if bytes.len()<=LEGACY_PACKET_LIMIT=>self.apply_format::<false,false,false,false,false,false>(bytes),
+            2=>self.apply_format::<true,false,false,false,false,false>(bytes),
+            3=>self.apply_format::<true,true,false,false,false,false>(bytes),
+            4=>self.apply_format::<true,true,true,false,false,false>(bytes),
+            5=>self.apply_format::<true,true,true,false,false,false>(bytes),
+            6=>self.apply_format::<true,true,true,false,false,false>(bytes),
+            7=>self.apply_format::<true,true,true,true,false,false>(bytes),
+            8=>self.apply_format::<true,true,true,true,true,false>(bytes),
+            9=>self.apply_format::<true,true,true,true,true,true>(bytes),
             _=>Err(SyncError::Malformed),
         }
     }
     // Specialize once per packet; field readers do not branch on wire version.
-    fn apply_format<const COMPACT:bool,const BATCHED:bool,const SHIELDED:bool>(&mut self,bytes:&[u8])->Result<CombatApplyReport,SyncError>{
-        let mut r=Reader::<COMPACT>{bytes,at:3};
-        let flags=r.byte()?;if flags>1{return Err(SyncError::Malformed);}let reset=flags==1;
+    fn apply_format<const COMPACT:bool,const BATCHED:bool,const SHIELDED:bool,const REACTIONS:bool,const CONTROLS:bool,const TREATMENTS:bool>(&mut self,bytes:&[u8])->Result<CombatApplyReport,SyncError>{
+        let mut r=Reader::<COMPACT>{bytes,at:3,time_scale:1};
+        let flags=r.byte()?;if flags>if self.milliseconds{3}else{1}{return Err(SyncError::Malformed);}let reset=flags&1!=0;
+        if self.milliseconds&&flags&2!=0{r.time_scale=50;}
         let stream=r.u64()?;let sequence=r.u64()?;let base=r.u64()?;let now=Tick(r.u64()?);
         let count=u16::from_le_bytes(r.take()?)as usize;let event_count=u16::from_le_bytes(r.take()?)as usize;
         if count>MAX_VISIBLE_ENTITIES*2||event_count>MAX_COMBAT_EVENTS_PER_PACKET{return Err(SyncError::LimitExceeded);}
@@ -214,7 +235,13 @@ impl CombatReplica{
         self.event_scratch.clear();let mut last=self.last_event;
         for _ in 0..event_count{
             let tag=r.byte()?;
-            if BATCHED&&tag&0xe0!=0{return Err(SyncError::Malformed);}
+            if BATCHED&&tag&(if CONTROLS{0x80}else if REACTIONS{0xc0}else{0xe0})!=0{return Err(SyncError::Malformed);}
+            let extended=CONTROLS&&tag&64!=0;
+            let treatment=TREATMENTS&&extended&&tag&3==2;
+            let control=extended&&!treatment;
+            let reflected=REACTIONS&&tag&32!=0;
+            if extended&&(reflected||tag&3>if TREATMENTS{2}else{1}){return Err(SyncError::Malformed);}
+            if reflected&&tag&3!=2{return Err(SyncError::Malformed);}
             // References are packet-local, never to an ACK baseline or the
             // previous packet. A first-record reuse bit is malformed.
             let previous=if BATCHED{self.event_scratch.back().copied()}else{None};
@@ -223,14 +250,28 @@ impl CombatReplica{
                 else if COMPACT{r.ago(now)?}else{Tick(r.u64()?)};
             let attacker=if BATCHED&&tag&8!=0{previous.ok_or(SyncError::Malformed)?.attacker}else{r.id()?};
             let target=if BATCHED&&tag&16!=0{previous.ok_or(SyncError::Malformed)?.target}else{r.id()?};
-            if at>now||last.is_some_and(|t|at<t)||(attacker==target&&(!SHIELDED||code!=2)){return Err(SyncError::Malformed);}last=Some(at);
-            let kind=match code{
+            if at>now||last.is_some_and(|t|at<t)||(attacker==target&&!control&&!treatment&&(!SHIELDED||code!=2||reflected)){return Err(SyncError::Malformed);}last=Some(at);
+            let kind=if treatment{
+                let skill=u16::try_from(r.value()?).map_err(|_|SyncError::Malformed)?;
+                let amount=r.value()?;let remaining=r.value()?;
+                if remaining==0||amount>remaining{return Err(SyncError::Malformed);}
+                CombatFeedbackKind::Treatment{skill,amount,remaining}
+            }else if control{
+                let effect=crate::EffectId(crate::TickTaskId{index:r.value()?,generation:r.value()?});
+                let kind=match r.byte()?{0=>crate::ControlKind::Slow,1=>crate::ControlKind::Freeze,2=>crate::ControlKind::Stun,3=>crate::ControlKind::Paralysis,4=>crate::ControlKind::Petrify,_=>return Err(SyncError::Malformed)};
+                if code==0{
+                    let move_bps=u16::try_from(r.value()?).map_err(|_|SyncError::Malformed)?;
+                    let expires_at=r.later(at)?;
+                    if !crate::combat_sync::valid_control(kind,move_bps)||expires_at<=at{return Err(SyncError::Malformed);}
+                    CombatFeedbackKind::ControlApplied{effect,kind,move_bps,expires_at}
+                }else{CombatFeedbackKind::ControlEnded{effect,kind,reason:decode_effect_end(r.byte()?)?}}
+            }else{match code{
                 0=>{let started_at=if COMPACT{at}else{Tick(r.u64()?)};let hit_at=if COMPACT{r.later(started_at)?}else{Tick(r.u64()?)};if started_at!=at||hit_at<started_at{return Err(SyncError::Malformed);}CombatFeedbackKind::WindupStarted{started_at,hit_at}},
                 1=>{let started_at=if COMPACT{r.ago(at)?}else{Tick(r.u64()?)};if started_at>at{return Err(SyncError::Malformed);}CombatFeedbackKind::WindupCancelled{started_at}},
-                2=>{let damage=r.value()?;let remaining=r.value()?;if !SHIELDED&&damage==0{return Err(SyncError::Malformed);}CombatFeedbackKind::Hit{damage,remaining}},
+                2=>{let damage=r.value()?;let remaining=r.value()?;if !SHIELDED&&damage==0{return Err(SyncError::Malformed);}if reflected{CombatFeedbackKind::ReflectedHit{damage,remaining}}else{CombatFeedbackKind::Hit{damage,remaining}}},
                 3=>CombatFeedbackKind::Ended(match r.byte()?{0=>CombatEndReason::AttackerDepleted,1=>CombatEndReason::TargetDepleted,2=>CombatEndReason::TargetGone,3=>CombatEndReason::HealthUnavailable,4=>CombatEndReason::CooldownOverflow,_=>return Err(SyncError::Malformed)}),
                 _=>return Err(SyncError::Malformed),
-            };self.event_scratch.push_back(CombatFeedback{tick:at,attacker,target,kind});
+            }};self.event_scratch.push_back(CombatFeedback{tick:at,attacker,target,kind});
         }
         if r.at!=bytes.len(){return Err(SyncError::Malformed);}
         if update_states{std::mem::swap(&mut self.states,&mut self.scratch);}

@@ -1,0 +1,12 @@
+//! Common cadence/resource-debit slice, excluding movement, windups and IO.
+use std::{num::NonZeroU32,time::Instant};
+use infinite_core::{ActionCadence,CadenceGrace,CadenceTiming,Tick};
+fn main(){
+ let path=std::env::args().nth(1).expect("binary fixture");let b=std::fs::read(path).unwrap();let mut at=0;let mut u=||{let v=u32::from_le_bytes(b[at..at+4].try_into().unwrap());at+=4;v};
+ let(count,q,warm,steps,windup,poor)=(u()as usize,u()as usize,u()as usize,u()as usize,u(),u()!=0);let rows:Vec<_>=(0..(warm+steps)*q).map(|_|[u(),u(),u(),u(),u(),u()]).collect();
+ let mut ledgers:Vec<_>=(0..count).map(|_|ActionCadence::new(CadenceGrace{maximum:80,divisor:NonZeroU32::new(10).unwrap()})).collect();let mut mp=vec![if poor{30}else{1000};count];let mut outcomes=vec![false;q];let mut hash=2166136261u32;let mut total=0u64;let mut samples=Vec::new();
+ let policies:[_;3]=std::array::from_fn(|i|CadenceTiming{cooldown:[200,400,1000][i],recovery:if windup>0||i==0{None}else{Some((0,300))}});
+ for tick in 0..warm+steps{let slice=&rows[tick*q..(tick+1)*q];let start=Instant::now();for(j,row)in slice.iter().enumerate(){let i=row[0]as usize;let skill=row[1]as usize;let ready=ledgers[i].readiness(skill as u16,policies[skill],Tick(tick as u64*50));let cost=if poor{10}else{skill as u32+1};let allow=ready.cooldown&&ready.recovery&&mp[i]>=cost;outcomes[j]=allow;if allow{ledgers[i].accept_authorized(skill as u16,policies[skill],Tick(tick as u64*50)).unwrap();mp[i]-=cost;}}
+  let ms=start.elapsed().as_secs_f64()*1000.;for(j,row)in slice.iter().enumerate(){let i=row[0]as usize;let skill=row[1]as u16;let ledger=&ledgers[i];let cd=ledger.cooldowns().iter().find(|d|d.key==skill).map_or(0,|d|d.ready.0 as u32/50);let recovery=if policies[skill as usize].recovery.is_some(){ledger.recoveries().iter().find(|d|d.key==0).map_or(0,|d|d.ready.0 as u32/50)}else{0};let actual=[row[0],row[1],u32::from(outcomes[j]),mp[i],cd,recovery];assert_eq!(actual,*row);if tick>=warm{for v in actual{hash=(hash^v).wrapping_mul(16777619);}total+=u64::from(outcomes[j]);}}if tick>=warm{samples.push(ms);}}
+ let mean=samples.iter().sum::<f64>()/samples.len()as f64;let mut sorted=samples.clone();sorted.sort_by(f64::total_cmp);let p99=sorted[(sorted.len()*99).div_ceil(100)-1];println!("{{\"engine\":\"new\",\"hash\":{hash},\"total\":{total},\"combined\":{{\"meanMs\":{mean},\"p99Ms\":{p99}}},\"samples\":{samples:?},\"verified\":true}}");
+}

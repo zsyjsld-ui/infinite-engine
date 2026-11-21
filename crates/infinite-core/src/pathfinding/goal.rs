@@ -1,22 +1,56 @@
 use super::*;
 use std::{collections::VecDeque, sync::{Arc,Mutex}};
 
-/// Retain two recent goal trees. Pending searches hold their own references,
-/// so eviction cannot restart them or invalidate an in-progress path trace.
+pub const SHARED_GOAL_CAPACITY: usize = 8;
+
+/// Retain up to `SHARED_GOAL_CAPACITY = 8` LRU reverse-Dijkstra goal trees bound
+/// to a `CollisionMap` `geometry_epoch`. Pending searches hold their own `Arc`
+/// references; dynamic terrain edits bump `geometry_epoch` and cleanly flush stale trees.
 #[derive(Default)]
 pub(crate) struct SharedGoals {
+    geometry_epoch: u64,
     fields: VecDeque<(u32, Arc<Mutex<GoalField>>)>,
 }
 impl SharedGoals {
-    pub fn contains(&self, goal:u32)->bool { self.fields.iter().any(|(g,_)|*g==goal) }
-    pub fn get(&mut self, goal:u32)->Arc<Mutex<GoalField>> {
-        if let Some((_,field))=self.fields.iter().find(|(g,_)|*g==goal){return Arc::clone(field);}
-        let mut field=GoalField { nodes:HashMap::default(),open:BinaryHeap::new(),limited:false };
-        field.nodes.insert(goal,Node{parent:None,cost:0,closed:false});
-        field.open.push(Reverse((0,goal)));
-        let field=Arc::new(Mutex::new(field));
-        if self.fields.len()==2{self.fields.pop_front();}
-        self.fields.push_back((goal,Arc::clone(&field)));field
+    pub fn sync_epoch(&mut self, epoch: u64) {
+        if self.geometry_epoch != epoch {
+            self.fields.clear();
+            self.geometry_epoch = epoch;
+        }
+    }
+    pub fn cached_goal_count(&self) -> usize {
+        self.fields.len()
+    }
+    pub fn contains(&self, goal: u32) -> bool {
+        self.fields.iter().any(|(g, _)| *g == goal)
+    }
+    pub fn get(&mut self, goal: u32) -> Arc<Mutex<GoalField>> {
+        if let Some(pos) = self.fields.iter().position(|(g, _)| *g == goal) {
+            let entry = self.fields.remove(pos).expect("located goal field");
+            let rc = Arc::clone(&entry.1);
+            self.fields.push_back(entry);
+            return rc;
+        }
+        let mut field = GoalField {
+            nodes: HashMap::default(),
+            open: BinaryHeap::new(),
+            limited: false,
+        };
+        field.nodes.insert(
+            goal,
+            Node {
+                parent: None,
+                cost: 0,
+                closed: false,
+            },
+        );
+        field.open.push(Reverse((0, goal)));
+        let field = Arc::new(Mutex::new(field));
+        if self.fields.len() == SHARED_GOAL_CAPACITY {
+            self.fields.pop_front();
+        }
+        self.fields.push_back((goal, Arc::clone(&field)));
+        field
     }
 }
 

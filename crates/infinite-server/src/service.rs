@@ -8,6 +8,7 @@ use tokio::{net::{TcpListener,TcpStream},sync::{mpsc,oneshot,watch,Semaphore},ti
 use tokio_tungstenite::{accept_hdr_async_with_config,tungstenite::{Message,protocol::WebSocketConfig,handshake::server::{Request,Response,ErrorResponse}}};
 use crate::{asset::MapAsset,wire::{self,ClientFrame}};
 use infinite_protocol::state_delta::StateEncoder;
+use crate::application::{application_channel,ApplicationInbox};
 
 const CONNECTIONS:usize=64;
 const INPUT_QUEUE:usize=32;
@@ -45,7 +46,7 @@ fn view_at(p:GridPosition)->ViewRect{ViewRect{min:GridPosition{x:p.x.saturating_
 #[derive(Default)]
 struct Counters { accepted:AtomicU64, rejected:AtomicU64, closed:AtomicU64, received_bytes:AtomicU64, sent_bytes:AtomicU64, sent_states:AtomicU64, acked_states:AtomicU64, delta_states:AtomicU64, state_encode_ns:AtomicU64, state_history_peak:AtomicU64 }
 #[derive(Default)]
-struct Metrics { ticks:u64, commands:u64, work:u64, moved:u64, rejected_inputs:u64, joins:u64, expired:u64, max_peers:usize, max_input_depth:usize, late:u64, reset_clock:u64, total_ns:u128, max_ns:u128, histogram:Vec<u64> }
+struct Metrics { ticks:u64, commands:u64, work:u64, moved:u64, rejected_inputs:u64, retired_inputs:u64, joins:u64, expired:u64, max_peers:usize, max_input_depth:usize, late:u64, reset_clock:u64, total_ns:u128, max_ns:u128, histogram:Vec<u64>,application_commands:u64,application_relocated:u64,application_rejected:u64,application_cancelled:u64,application_max_depth:usize,application_max_wait_us:u64 }
 impl Metrics {
     fn record(&mut self,elapsed:Duration){let ns=elapsed.as_nanos();self.total_ns+=ns;self.max_ns=self.max_ns.max(ns);self.histogram[(ns/50_000).min(4000)as usize]+=1;}
     fn percentile_us(&self,p:u64)->u64 {let target=(self.ticks*p+99)/100;let mut n=0;for(i,&v)in self.histogram.iter().enumerate(){n+=v;if n>=target{return(i as u64+1)*50;}}0}
@@ -53,10 +54,10 @@ impl Metrics {
         let read=|a:&AtomicU64|a.load(Ordering::Relaxed);
         let json=format!("{{\"ticks\":{},\"commands\":{},\"navigation_work\":{},\"moved\":{},\"rejected_inputs\":{},\"joins\":{},\"expired\":{},\"max_peers\":{},\"max_input_depth\":{},\"late_over_50ms\":{},\"clock_resets\":{},\"step_mean_us\":{},\"step_p50_us_upper\":{},\"step_p95_us_upper\":{},\"step_p99_us_upper\":{},\"step_max_us\":{},\"accepted\":{},\"rejected\":{},\"closed\":{},\"received_payload_bytes\":{},\"sent_payload_bytes\":{},\"sent_states\":{},\"acked_states\":{}}}\n",
             self.ticks,self.commands,self.work,self.moved,self.rejected_inputs,self.joins,self.expired,self.max_peers,self.max_input_depth,self.late,self.reset_clock,self.total_ns as f64/self.ticks.max(1)as f64/1000.0,self.percentile_us(50),self.percentile_us(95),self.percentile_us(99),self.max_ns as f64/1000.0,read(&n.accepted),read(&n.rejected),read(&n.closed),read(&n.received_bytes),read(&n.sent_bytes),read(&n.sent_states),read(&n.acked_states));
-        format!("{},\"delta_states\":{},\"state_encode_ns\":{},\"state_history_peak_bytes_per_connection\":{}}}\n",json.trim_end_matches("}\n"),read(&n.delta_states),read(&n.state_encode_ns),read(&n.state_history_peak))
+        format!("{},\"delta_states\":{},\"state_encode_ns\":{},\"state_history_peak_bytes_per_connection\":{},\"retired_inputs\":{},\"application_commands\":{},\"application_relocated\":{},\"application_rejected\":{},\"application_cancelled\":{},\"application_max_depth\":{},\"application_max_wait_us\":{}}}\n",json.trim_end_matches("}\n"),read(&n.delta_states),read(&n.state_encode_ns),read(&n.state_history_peak),self.retired_inputs,self.application_commands,self.application_relocated,self.application_rejected,self.application_cancelled,self.application_max_depth,self.application_max_wait_us)
     }
 }
-fn simulate(mut runtime:MovementRuntime,mut joins:mpsc::Receiver<Join>,stop:Arc<AtomicBool>,start:Instant,first_stream:u64)->Result<Metrics,String> {
+fn simulate(mut runtime:MovementRuntime,mut joins:mpsc::Receiver<Join>,stop:Arc<AtomicBool>,start:Instant,first_stream:u64,mut application:ApplicationInbox)->Result<Metrics,String> {
     let mut next=start+Duration::from_millis(50);
     let mut peers=BTreeMap::<u64,Peer>::new();let mut m=Metrics{histogram:vec![0;4001],..Metrics::default()};
     let mut visibility=crate::visibility::Visibility::new(first_stream,CONNECTIONS).map_err(|e|format!("visibility: {e:?}"))?;
@@ -81,7 +82,7 @@ fn simulate(mut runtime:MovementRuntime,mut joins:mpsc::Receiver<Join>,stop:Arc<
             m.max_input_depth=m.max_input_depth.max(p.inputs.len());
             let mut invalid=false;
             for _ in 0..INPUTS_PER_TICK {match p.inputs.try_recv(){
-                Ok(Inbound::Control(ClientFrame::Input{epoch,seq,input}))=>{if runtime.submit(ControlToken{id,epoch},seq,input).is_err(){m.rejected_inputs+=1;invalid=true;break;}},
+                Ok(Inbound::Control(ClientFrame::Input{epoch,seq,input,motion_revision}))=>{match runtime.submit_at_revision(ControlToken{id,epoch},motion_revision,seq,input){Ok(infinite_runtime::Admission::RetiredMotion)=>m.retired_inputs+=1,Ok(_)=>{},Err(_)=>{m.rejected_inputs+=1;invalid=true;break;}}},
                 Ok(Inbound::VisibilityAck(ack))=>{if visibility.acknowledge(p.visibility,&ack).is_err(){invalid=true;break;}},
                 Ok(_)=>{invalid=true;break;},
                 Err(mpsc::error::TryRecvError::Empty)=>break,
@@ -90,7 +91,13 @@ fn simulate(mut runtime:MovementRuntime,mut joins:mpsc::Receiver<Join>,stop:Arc<
             if invalid||p.states.is_closed(){runtime.revoke(p.token).map_err(|e|format!("revoke: {e:?}"))?;remove.push(id);}
         }
         for id in remove {if let Some(p)=peers.remove(&id){visibility.remove(p.visibility).map_err(|e|format!("visibility remove: {e:?}"))?;dormant.insert(id,runtime.view(id).map_err(|e|format!("retire view: {e:?}"))?.position);runtime.detach(id).map_err(|e|format!("retire: {e:?}"))?;}}
+        // Application discontinuities retire admitted player movement before it
+        // can execute. The same owner applies both, with a fixed cold-work cap.
+        let application_batch=application.drain(&mut runtime);
+        m.application_commands+=application_batch.dequeued;m.application_relocated+=application_batch.relocated;m.application_rejected+=application_batch.rejected;m.application_cancelled+=application_batch.cancelled;
+        m.application_max_depth=m.application_max_depth.max(application_batch.depth);m.application_max_wait_us=m.application_max_wait_us.max(application_batch.max_wait_us);
         let r=runtime.step().map_err(|e|format!("simulation halted: {e:?}"))?;
+        application_batch.finish(runtime.tick());
         m.ticks+=1;m.commands+=r.commands as u64;m.work+=u64::from(r.navigation_work);m.moved+=r.moved as u64;m.expired+=r.expired as u64;m.max_peers=m.max_peers.max(peers.len());
         let sample_us=start.elapsed().as_micros()as u64;
         // One admission budget for self authority and nearby state. The latest
@@ -194,6 +201,11 @@ async fn connection(stream:TcpStream,n:Arc<Network>)->Result<(),&'static str> {
 }
 
 pub async fn run(options:Options)->Result<(),String> {
+    let(handle,inbox)=application_channel();drop(handle);run_with_application(options,inbox).await
+}
+/// The inbox is an in-process trusted capability, never a socket route. The
+/// ordinary reference binary has no external relocation control endpoint.
+pub async fn run_with_application(options:Options,application:ApplicationInbox)->Result<(),String> {
     if options.instance==0||options.instance>u64::MAX-1_000_000||options.accounts.is_empty()||options.accounts.len()>256||!options.origin.starts_with("http://127.0.0.1:"){return Err("local host configuration".into());}
     let runtime=MovementRuntime::new(options.map.map,Config{max_controllers:256,commands_per_tick:256,navigation_work:65536,..Config::default()}).map_err(|e|format!("runtime: {e:?}"))?;
     let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,options.port)).await.map_err(|e|format!("bind: {e}"))?;
@@ -204,7 +216,7 @@ pub async fn run(options:Options)->Result<(),String> {
     // Write readiness before launching threads; failed IO cannot orphan a simulation.
     tokio::fs::write(&options.ready,format!("{{\"port\":{port},\"pid\":{},\"instance\":\"{}\"}}",std::process::id(),options.instance)).await.map_err(|e|format!("ready: {e}"))?;
     let flag=stop.clone();let simulation=std::thread::Builder::new().name("infinite-simulation".into()).spawn(move||{
-        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||simulate(runtime,rx,flag.clone(),start,options.instance))).unwrap_or_else(|_|Err("simulation panic".into()));flag.store(true,Ordering::Release);result
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||simulate(runtime,rx,flag.clone(),start,options.instance,application))).unwrap_or_else(|_|Err("simulation panic".into()));flag.store(true,Ordering::Release);result
     }).map_err(|e|e.to_string())?;
     let slots=Arc::new(Semaphore::new(CONNECTIONS));let mut tasks=tokio::task::JoinSet::new();let mut poll=tokio::time::interval(Duration::from_millis(250));
     let mut failure=None;

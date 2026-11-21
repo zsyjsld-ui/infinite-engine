@@ -150,6 +150,22 @@ impl<'a> CombatQueryContext<'a> {
         Ok(report)
     }
 
+    /// First eligible capsule hit, with the same full budget checks and stable
+    /// ordering as collect_segment. Avoid sorting candidates that cannot hit.
+    pub fn first_segment(&self,query:crate::CombatSegmentQuery,budget:&mut CombatQueryBudget,
+        mut accept:impl FnMut(CombatQueryHit)->bool)->Result<Option<crate::CombatSegmentHit>,CombatQueryError>{
+        let geometry=crate::segment::SegmentGeometry::new(query.sweep)?;
+        let filter=CombatQuery{area:CombatArea::Rect(geometry.bounds()),exclude:query.exclude,sight_origin:query.sight_origin};self.validate(filter)?;
+        let mut first:Option<crate::CombatSegmentHit>=None;let mut count=0;
+        self.frame.visit_combat_candidates(geometry.bounds(),budget,|motion,budget|{
+            if query.exclude==Some(motion.entity){return Ok(());}let Some((along,distance_scaled))=geometry.rank(motion.position)else{return Ok(());};let hit=CombatQueryHit{entity:motion.entity,position:motion.position};
+            if accept(hit)&&self.can_see(filter,hit,budget)?{
+                if count==MAX_COMBAT_QUERY_HITS{return Err(CombatQueryError::HitLimitExceeded);}count+=1;
+                let candidate=crate::CombatSegmentHit{hit,along,distance_scaled};
+                if first.is_none_or(|old|(along,distance_scaled,key(hit.entity))<(old.along,old.distance_scaled,key(old.hit.entity))){first=Some(candidate);}
+            }Ok(())
+        })?;Ok(first)
+    }
     // Projectile consumers need only a small ordered prefix, after policy
     // rejection. Keep the full query/budget checks but defer ordering to them.
     pub(crate) fn collect_segment_unsorted(&self,query:crate::CombatSegmentQuery,budget:&mut CombatQueryBudget,

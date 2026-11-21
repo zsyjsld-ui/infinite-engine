@@ -1,8 +1,9 @@
 use infinite_core::*;use std::num::NonZeroU32;
 fn n(v:u32)->NonZeroU32{NonZeroU32::new(v).unwrap()}
 fn view()->ViewRect{ViewRect{min:GridPosition{x:-100,y:-100},max:GridPosition{x:100,y:100}}}
-fn setup()->(World,[EntityId;2],CombatFrame,ComponentFrame,CombatConnections,ConnectionId){
- let mut w=World::default();let a=w.spawn(GridPosition::default()).unwrap();let b=w.spawn(GridPosition{x:16,y:0}).unwrap();for e in[a,b]{w.configure_health(e,100,n(100)).unwrap();}w.define_public_component(1,b"model").unwrap();let mut net=CombatConnections::with_window(10,NetworkConfig{connections:3,retry_ms:10,ack_timeout_ms:100,blocked_timeout_ms:100,combat:CombatSyncConfig{pending_events:64,events_per_packet:1},..NetworkConfig::default()},4).unwrap();let id=net.connect().unwrap();net.set_motion_view(id,view()).unwrap();net.set_component_view(id,Some(a),view()).unwrap();(w,[a,b],CombatFrame::new(n(32)),ComponentFrame::new(n(32)),net,id)
+fn setup()->(World,[EntityId;2],CombatFrame,ComponentFrame,CombatConnections,ConnectionId){setup_policy(false)}
+fn setup_policy(backoff:bool)->(World,[EntityId;2],CombatFrame,ComponentFrame,CombatConnections,ConnectionId){
+ let mut w=World::default();let a=w.spawn(GridPosition::default()).unwrap();let b=w.spawn(GridPosition{x:16,y:0}).unwrap();for e in[a,b]{w.configure_health(e,100,n(100)).unwrap();}w.define_public_component(1,b"model").unwrap();let mut net=CombatConnections::with_window(10,NetworkConfig{connections:3,retry_ms:10,retry_backoff:backoff,ack_timeout_ms:100,blocked_timeout_ms:100,combat:CombatSyncConfig{pending_events:64,events_per_packet:1},..NetworkConfig::default()},4).unwrap();let id=net.connect().unwrap();net.set_motion_view(id,view()).unwrap();net.set_component_view(id,Some(a),view()).unwrap();(w,[a,b],CombatFrame::new(n(32)),ComponentFrame::new(n(32)),net,id)
 }
 fn capture(w:&mut World,e:[EntityId;2],c:&mut CombatFrame,f:&mut ComponentFrame,net:&mut CombatConnections,id:ConnectionId){
  w.advance_tick().unwrap();w.set_position(e[0],GridPosition{x:w.tick().0 as i32,y:0}).unwrap();let health=w.apply_damage(e[1],1).unwrap().health;let mut fields=ComponentFields::from_words(&[1,w.tick().0 as u32]).unwrap();fields.set_reference(0,1).unwrap();w.set_component(e[0],ComponentRecord{key:ComponentKey{kind:ComponentKind::Appearance,instance:0},scope:ComponentScope::Nearby,fields}).unwrap();
@@ -43,4 +44,17 @@ fn blocked_connection_does_not_starve_other_component_subscriptions(){
  let(mut w,e,mut c,mut f,mut net,blocked)=setup();let healthy=net.connect().unwrap();net.set_component_view(healthy,Some(e[1]),view()).unwrap();capture(&mut w,e,&mut c,&mut f,&mut net,blocked);let mut bytes=Vec::new();let mut replica=ComponentReplica::new_with_definitions(11);let mut notices=Vec::new();let mut complete=false;
  for _ in 0..1000{let mut budget=NetworkBudget{work:1,bytes:7};let r=net.poll_with_components(0,&f,&mut budget,&mut notices,|id,p|if id==blocked{WriteProgress::WouldBlock}else{bytes.extend_from_slice(p);WriteProgress::Written(p.len())}).unwrap();assert!(notices.is_empty());assert_eq!(budget.work+r.visited,1);assert_eq!(budget.bytes+r.bytes,7);if bytes.len()>=4{let len=u32::from_le_bytes(bytes[..4].try_into().unwrap())as usize;if bytes.len()==len+4{let report=replica.apply(&bytes[4..]).unwrap();net.acknowledge(healthy,&report.acknowledgement()).unwrap();complete=true;break;}}}
  assert!(complete);assert_eq!(replica.definition_count(),1);assert!(net.status(blocked).unwrap().attached);
+}
+
+#[test]fn backoff_all_channels_replay_exactly_and_resume_latest_state_without_duplicate_events(){
+ let(mut w,e,mut c,mut f,mut net,id)=setup_policy(true);capture(&mut w,e,&mut c,&mut f,&mut net,id);let mut client=Client::new(10);let mut bytes=Vec::new();let mut original=Vec::new();let mut acks=Vec::new();
+ for now in [0,10,20,30,55]{let mut frames=Vec::new();for _ in 0..2000{frames.extend(poll(&mut net,&f,now,64,&mut bytes));}assert!(bytes.is_empty());
+  if now==20{assert!(frames.is_empty());continue;}
+  assert_eq!(frames.len(),3);frames.sort_by(|a,b|a[..2].cmp(&b[..2]));assert_eq!(frames.iter().map(|p|&p[..2]).collect::<Vec<_>>(),vec![b"IC".as_slice(),b"IP".as_slice(),b"IS".as_slice()]);
+  for p in &frames{let ack=client.apply(p);if now==0{acks.push(ack);}}
+  if now==0{original=frames;}else{assert_eq!(frames,original);}
+ }
+ assert_eq!(client.events.len(),1);for a in acks{net.acknowledge(id,&a).unwrap();}
+ capture(&mut w,e,&mut c,&mut f,&mut net,id);for _ in 0..2000{for p in poll(&mut net,&f,60,64,&mut bytes){let ack=client.apply(&p);net.acknowledge(id,&ack).unwrap();}if drained(&net,id,&f){break;}}
+ assert!(drained(&net,id,&f));assert!(bytes.is_empty());assert_eq!(client.events.len(),2);assert_eq!(client.combat.states().iter().find(|s|s.entity==e[1]).unwrap().health.unwrap().current,98);
 }

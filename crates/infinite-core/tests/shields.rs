@@ -23,7 +23,7 @@ fn integer_mana_credit_matches_aggregate_cost_and_extreme_inputs(){
   assert_eq!(w.apply_damage(b,damage).unwrap().absorbed,damage);assert_eq!(w.resource(a),w.resource(b));assert_eq!(w.shield(a).unwrap().unwrap().prepaid_units,w.shield(b).unwrap().unwrap().prepaid_units);
   let expected=(u64::from(damage)*u64::from(num)).div_ceil(u64::from(den))as u32;assert_eq!(w.resource(a).unwrap().current,10000-expected);
  }
- let mut w=World::default();let a=actor(&mut w,u32::MAX,u32::MAX);w.grant_shield(mana(a,65535,1,1)).unwrap();let r=w.apply_damage(a,u32::MAX).unwrap();assert_eq!(r.absorbed,u32::MAX/65535);assert_eq!(r.resource.unwrap().after.current,0);assert_eq!(r.health.after.current,r.absorbed);assert!(w.shield(a).unwrap().is_none());
+ let mut w=World::default();let a=actor(&mut w,u32::MAX,u32::MAX);w.grant_shield(mana(a,65535,1,1)).unwrap();let r=w.apply_damage(a,u32::MAX).unwrap();assert_eq!(r.absorbed,(u32::MAX-1)/65535);assert_eq!(r.resource.unwrap().after.current,65535);assert_eq!(r.health.after.current,r.absorbed);assert!(w.shield(a).unwrap().is_none());
  let b=actor(&mut w,u32::MAX,u32::MAX);w.grant_shield(mana(b,1,65535,1)).unwrap();let r=w.apply_damage(b,u32::MAX).unwrap();assert_eq!(r.absorbed,u32::MAX);assert_eq!(r.resource.unwrap().after.current,u32::MAX-65537);
 }
 
@@ -39,7 +39,22 @@ fn resource_spend_skill_and_derived_clamp_invalidate_before_regeneration(){
   }
   assert_eq!(w.shield(a).unwrap(),None);w.apply_resource(a,ResourceCommand::SetMaximum(300)).unwrap();w.apply_resource(a,ResourceCommand::Restore(300)).unwrap();assert_eq!(w.shield(a).unwrap(),None);
  }
- w.grant_shield(mana(a,41,40,100)).unwrap();let r=w.apply_damage(a,200).unwrap();assert_eq!(r.absorbed,200);assert!(w.resource(a).unwrap().current<100);w.apply_resource(a,ResourceCommand::Restore(300)).unwrap();assert_eq!(w.shield(a).unwrap(),None);
+ w.grant_shield(mana(a,41,40,100)).unwrap();let r=w.apply_damage(a,200).unwrap();assert_eq!(r.absorbed,195);assert_eq!(w.resource(a).unwrap().current,100);assert_eq!(w.shield(a).unwrap(),None);w.apply_resource(a,ResourceCommand::Restore(300)).unwrap();assert_eq!(w.shield(a).unwrap(),None);
+}
+
+#[test]
+fn mana_floor_120_survival_floor_one_hp_and_shield_refresh_contracts(){
+ let mut w=World::default();let a=actor(&mut w,50,200);
+ w.set_shield_break_survival_floor(a,true).unwrap();
+ w.grant_shield(mana(a,1,1,120)).unwrap();
+ let hit1=w.apply_damage(a,30).unwrap();assert_eq!(hit1.absorbed,30);assert_eq!(w.resource(a).unwrap().current,170);assert!(w.shield(a).unwrap().is_some());
+ let brk=w.apply_damage(a,500).unwrap();assert_eq!(brk.absorbed,50);assert_eq!(w.resource(a).unwrap().current,120);assert_eq!(w.health(a).unwrap().current,1);assert!(w.shield(a).unwrap().is_none());
+ let lethal=w.apply_damage(a,10).unwrap();assert!(lethal.health.depleted());
+ let b=actor(&mut w,100,100);w.grant_shield(absorb(b,b,20,Some(2))).unwrap();
+ let refreshed=w.grant_or_refresh_shield(absorb(b,b,15,Some(5))).unwrap();
+ assert_eq!(refreshed.profile,ShieldProfile::Absorb{capacity:n(20)});assert_eq!(refreshed.expires_at,Some(Tick(5)));
+ let upgraded=w.grant_or_refresh_shield(absorb(b,b,45,Some(3))).unwrap();
+ assert_eq!(upgraded.profile,ShieldProfile::Absorb{capacity:n(45)});assert_eq!(upgraded.expires_at,Some(Tick(5)));
 }
 
 #[test]

@@ -1,0 +1,67 @@
+[pack]
+id = "gem_td_maze"
+title = "宝石迷宫TD·闪电弹射"
+version = "1.0.0"
+archetype = "maze_td"
+cross_realm_mode = "fair_template"
+min_players = 1
+max_players = 4
+
+[map]
+width = 20
+height = 16
+cell_size = 128
+rpg_swarm_nav = true
+static_blocked_rects = [
+  [0, 0, 19, 0],
+  [0, 15, 19, 15]
+]
+player_spawns = [[3, 3], [3, 12]]
+shared_goals = [[10, 8], [17, 8]]
+
+[rules]
+vip_core_hp = 500
+vip_core_cell = [17, 8]
+starting_gold = 400
+allow_dynamic_maze_towers = true
+tower_footprint = 2
+fair_player_hp = 1200
+fair_player_attack = 45
+fair_player_defense = 10
+fair_player_speed = 3200
+
+[[lanes]]
+name = "serpentine_main"
+spawn_cell = [2, 8]
+waypoints = [[10, 8], [17, 8]]
+
+[[waves]]
+wave = 1
+count = 6
+spawn_interval_ticks = 2
+prep_ticks = 2
+hp = 80
+speed = 2400
+attack = 25
+bounty_gold = 30
+
+[[waves]]
+wave = 2
+count = 6
+spawn_interval_ticks = 2
+prep_ticks = 2
+hp = 100
+speed = 2400
+attack = 30
+bounty_gold = 40
+
+[[towers]]
+id = 1
+name = "完美紫晶闪电塔"
+cost_gold = 120
+range_units = 2048
+cooldown_ms = 200
+damage = 60
+priority = "most_progress"
+chain_bounces = 4
+chain_retention_bps = 9000

@@ -29,7 +29,7 @@ impl CollisionMap {
             (floor + u128::from(floor * floor != squared)) as u64
         };
         let edge_costs = [u64::from(cell_size), rounded_length(u128::from(cell_size / 2)), rounded_length(u128::from(cell_size / 2) * 3)];
-        Ok(Self { origin,width,height,cell_size,row_height:Some(row_height),connected_boundaries:false,blocked:vec![0;((cells+7)/8) as usize], edge_costs, navigation_edges:None,target_components:None })
+        Ok(Self { origin,width,height,cell_size,row_height:Some(row_height),connected_boundaries:false,blocked:vec![0;((cells+7)/8) as usize], edge_costs, navigation_edges:None,target_components:None,geometry_epoch:1 })
     }
 
     /// Open cells may share a boundary with solid cells. Crossing still needs

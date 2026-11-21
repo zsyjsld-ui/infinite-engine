@@ -1,0 +1,14 @@
+[pack]
+id = "review"
+title = "review"
+version = "1"
+archetype = "open_world_map"
+min_players = 1
+max_players = 128
+[map]
+width = 24
+height = 24
+cell_size = 128
+player_spawns = [[4,4]]
+[rules]
+persistent_map_id = 1

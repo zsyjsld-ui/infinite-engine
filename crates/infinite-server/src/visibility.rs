@@ -1,36 +1,498 @@
 //! Simulation-owned spatial capture and existing fair movement scheduler.
 //! The socket boundary is a bounded queue of complete messages, never World.
-use std::{collections::HashMap,num::NonZeroU32};
+use std::{borrow::Cow, collections::VecDeque, num::NonZeroU32};
 use infinite_core::{CombatConnections,ConnectionId,NetworkConfig,NetworkBudget,NetworkError,NetworkNotice,NetworkReport,SpatialFrame,ViewRect,World,WriteProgress,MAX_SYNC_PACKET_BYTES};
+use infinite_protocol::{
+ battle::{self, Owner},
+ bundle::{MAX_BUNDLE_SUBFRAMES, MAX_BUNDLE_TOTAL_BYTES, encode_coalesced_or_single_owned},
+};
 use tokio::sync::mpsc;
-struct Writer{tx:mpsc::Sender<Vec<u8>>,prefix:Vec<u8>,body:Vec<u8>,length:Option<usize>}
+
+const MAX_WRITER_RECYCLE_LEN: usize = 8;
+const MAX_WRITER_RECYCLE_CAP: usize = 16_384;
+const OVERSIZE_SINGLE_SPARE: usize = 512;
+const SAFE_BUNDLE_PAYLOAD_BYTES: usize = MAX_BUNDLE_TOTAL_BYTES - 1024;
+
+struct Writer{
+ tx:mpsc::Sender<Vec<u8>>,
+ prefix:Vec<u8>,
+ body:Vec<u8>,
+ length:Option<usize>,
+ dirty_queued:bool,
+ map_pending:bool,
+ faulted:bool,
+ staged:VecDeque<Vec<u8>>,
+ encode_batch:Vec<Vec<u8>>,
+ recycle:Vec<Vec<u8>>,
+ unsent_bundle:Option<Vec<u8>>,
+}
 impl Writer{
- fn write(&mut self,part:&[u8])->WriteProgress{
-  if self.tx.is_closed(){return WriteProgress::Disconnected;}
-  if self.length.is_none(){if self.prefix.len()+part.len()>4{return WriteProgress::Disconnected;}self.prefix.extend_from_slice(part);if self.prefix.len()==4{let len=u32::from_le_bytes(self.prefix.as_slice().try_into().unwrap())as usize;if len>MAX_SYNC_PACKET_BYTES||len<40{return WriteProgress::Disconnected;}self.length=Some(len);self.body.clear();}return WriteProgress::Written(part.len());}
-  let len=self.length.unwrap();if self.body.len()+part.len()>len{return WriteProgress::Disconnected;}
+ fn new(tx:mpsc::Sender<Vec<u8>>,coalesce:bool)->Self{
+  Self{
+   tx,
+   prefix:Vec::with_capacity(4),
+   body:Vec::new(),
+   length:None,
+   dirty_queued:false,
+   map_pending:false,
+   faulted:false,
+   staged:if coalesce{VecDeque::with_capacity(8)}else{VecDeque::new()},
+   encode_batch:if coalesce{Vec::with_capacity(6)}else{Vec::new()},
+   recycle:if coalesce{Vec::with_capacity(MAX_WRITER_RECYCLE_LEN)}else{Vec::new()},
+   unsent_bundle:None,
+  }
+ }
+ #[inline]
+ fn take_recycle_buf(&mut self)->Vec<u8>{
+  if let Some(mut b)=self.recycle.pop(){b.clear();b}else{Vec::new()}
+ }
+ #[inline]
+ fn return_recycle_buf(&mut self,mut buf:Vec<u8>){
+  if self.recycle.len()<MAX_WRITER_RECYCLE_LEN&&buf.capacity()>0&&buf.capacity()<=MAX_WRITER_RECYCLE_CAP{
+   buf.clear();
+   self.recycle.push(buf);
+  }
+ }
+ #[inline]
+ fn try_drain_unsent(&mut self)->WriteProgress{
+  if let Some(pkt)=self.unsent_bundle.take(){
+   match self.tx.try_send(pkt){
+    Ok(())=>WriteProgress::Written(0),
+    Err(mpsc::error::TrySendError::Full(pkt))=>{self.unsent_bundle=Some(pkt);WriteProgress::WouldBlock}
+    Err(mpsc::error::TrySendError::Closed(_))=>WriteProgress::Disconnected,
+   }
+  }else{
+   WriteProgress::Written(0)
+  }
+ }
+ /// Split `staged` into one or more `<= MAX_BUNDLE_TOTAL_BYTES` bundles in strict FIFO order.
+ /// Never calls `staged.clear()` to drop committed reliable stream frames on oversize bundles!
+ fn flush_staged(&mut self)->usize{
+  if self.faulted{
+   return 0;
+  }
+  let mut sent=usize::from(self.unsent_bundle.is_some());
+  if matches!(self.try_drain_unsent(),WriteProgress::WouldBlock|WriteProgress::Disconnected){
+   return 0;
+  }
+  while !self.staged.is_empty(){
+   let front_len=self.staged[0].len();
+   if front_len==0||front_len>MAX_BUNDLE_TOTAL_BYTES{
+    self.faulted=true;
+    self.staged.clear();
+    break;
+   }
+   self.encode_batch.clear();
+   let mut bundle_bytes=16usize;
+   while self.encode_batch.len()<MAX_BUNDLE_SUBFRAMES{
+    let Some(next)=self.staged.front()else{break;};
+    let next_cost=next.len()+5;
+    if !self.encode_batch.is_empty()&&bundle_bytes+next_cost>SAFE_BUNDLE_PAYLOAD_BYTES{
+     break;
+    }
+    bundle_bytes+=next_cost;
+    self.encode_batch.push(self.staged.pop_front().unwrap());
+   }
+   let Ok(out_pkt)=encode_coalesced_or_single_owned(
+    &mut self.encode_batch,
+    &mut self.recycle,
+    MAX_WRITER_RECYCLE_LEN,
+    MAX_WRITER_RECYCLE_CAP,
+   )else{
+    self.faulted=true;
+    self.staged.clear();
+    break;
+   };
+   match self.tx.try_send(out_pkt){
+    Ok(())=>sent+=1,
+    Err(mpsc::error::TrySendError::Full(pkt))=>{self.unsent_bundle=Some(pkt);break;}
+    Err(mpsc::error::TrySendError::Closed(_))=>{self.staged.clear();break;}
+   }
+  }
+  sent
+ }
+ fn has_pending(&self) -> bool {
+  self.unsent_bundle.is_some() || !self.staged.is_empty()
+ }
+ // An older bundle gets the next free channel slot before new direct traffic.
+ fn ready_for_direct(&mut self) -> bool {
+  if !self.dirty_queued { return true; }
+  self.flush_staged();
+  !self.has_pending()
+ }
+ #[inline]
+ fn can_stage(&mut self)->bool{
+  if self.tx.is_closed()||self.faulted{return false;}
+  if matches!(self.try_drain_unsent(),WriteProgress::WouldBlock|WriteProgress::Disconnected){return false;}
+  if self.staged.len()>=MAX_BUNDLE_SUBFRAMES{
+   let _=self.flush_staged();
+   if self.staged.len()>=MAX_BUNDLE_SUBFRAMES||self.unsent_bundle.is_some(){
+    return false;
+   }
+  }
+  self.tx.capacity()>0
+ }
+ #[inline]
+ fn can_fit(&mut self, len:usize)->bool {
+  if len==0||len>MAX_BUNDLE_TOTAL_BYTES { return false; }
+  if !self.can_stage() { return false; }
+  let total = self.staged.iter().fold(16 + len, |sum, pkt| sum + pkt.len() + 5);
+  if !self.staged.is_empty() && total > SAFE_BUNDLE_PAYLOAD_BYTES {
+   self.flush_staged();
+   return !self.tx.is_closed() && !self.faulted && self.staged.len() < MAX_BUNDLE_SUBFRAMES;
+  }
+  true
+ }
+ fn stage_frame(&mut self,frame:Cow<'_,[u8]>,idx:u32,dirty:&mut Vec<u32>)->bool{
+  if !self.can_fit(frame.len()){return false;}
+  self.staged.push_back(frame.into_owned());
+  if !self.dirty_queued{
+   self.dirty_queued=true;
+   dirty.push(idx);
+  }
+  true
+ }
+ #[inline]
+ fn retained_capacity(&self)->usize{
+  self.prefix.capacity()
+   +self.body.capacity()
+   +self.staged.iter().map(Vec::capacity).sum::<usize>()
+   +self.encode_batch.capacity()*std::mem::size_of::<Vec<u8>>()
+   +self.recycle.iter().map(Vec::capacity).sum::<usize>()
+   +self.unsent_bundle.as_ref().map_or(0,Vec::capacity)
+ }
+ fn write(&mut self,part:&[u8],idx:u32,dirty:&mut Vec<u32>,coalesce:bool)->WriteProgress{
+  if self.tx.is_closed()||self.faulted{return WriteProgress::Disconnected;}
+  if self.length.is_none(){
+   if self.prefix.len()+part.len()>4{return WriteProgress::Disconnected;}
+   self.prefix.extend_from_slice(part);
+   if self.prefix.len()==4{
+    let len=u32::from_le_bytes(self.prefix.as_slice().try_into().unwrap())as usize;
+    let max_frame=if coalesce{
+     MAX_BUNDLE_TOTAL_BYTES
+    }else{
+     MAX_SYNC_PACKET_BYTES.max(infinite_core::MAX_COMBAT_SYNC_PACKET_BYTES).max(infinite_core::MAX_COMPONENT_PACKET_BYTES)
+    };
+    if len>max_frame||len<infinite_core::MIN_SYNC_V3_PACKET_BYTES{
+     self.faulted=true;
+     return WriteProgress::Disconnected;
+    }
+    self.length=Some(len);
+    if coalesce&&!self.staged.is_empty()&&self.body.capacity()==0{
+     self.body=self.take_recycle_buf();
+    }else{
+     self.body.clear();
+    }
+    if self.body.capacity()<len{
+     self.body.reserve(len-self.body.capacity());
+    }
+   }
+   return WriteProgress::Written(part.len());
+  }
+  let len=self.length.unwrap();
+  if self.body.len()+part.len()>len{return WriteProgress::Disconnected;}
   if self.body.len()+part.len()==len{
-   // Reserve before accepting the final chunk: a full queue cannot falsely
-   // advance the scheduler, commit a packet or interleave the next frame.
-   let permit=match self.tx.try_reserve(){Ok(p)=>p,Err(mpsc::error::TrySendError::Full(_))=>return WriteProgress::WouldBlock,Err(_)=>return WriteProgress::Disconnected};
-   self.body.extend_from_slice(part);permit.send(std::mem::take(&mut self.body));self.prefix.clear();self.length=None;
+   if coalesce{
+    if self.tx.is_closed()||self.faulted{return WriteProgress::Disconnected;}
+    if !self.can_fit(len){
+     return if self.faulted||self.tx.is_closed(){WriteProgress::Disconnected}else{WriteProgress::WouldBlock};
+    }
+    self.body.extend_from_slice(part);
+    let finished=std::mem::take(&mut self.body);
+    self.staged.push_back(finished);
+    if !self.dirty_queued{
+     self.dirty_queued=true;
+     dirty.push(idx);
+    }
+    self.prefix.clear();
+    self.length=None;
+   }else{
+    // Reserve before accepting the final chunk: a full queue cannot falsely
+    // advance the scheduler, commit a packet or interleave the next frame.
+    if !self.ready_for_direct(){return WriteProgress::WouldBlock;}
+    let permit=match self.tx.try_reserve(){Ok(p)=>p,Err(mpsc::error::TrySendError::Full(_))=>return WriteProgress::WouldBlock,Err(_)=>return WriteProgress::Disconnected};
+    self.body.extend_from_slice(part);permit.send(std::mem::take(&mut self.body));self.prefix.clear();self.length=None;
+   }
   }else{self.body.extend_from_slice(part);}
   WriteProgress::Written(part.len())
  }
 }
-pub struct Visibility{frame:SpatialFrame,net:CombatConnections,writers:HashMap<ConnectionId,Writer>,notices:Vec<NetworkNotice>}
+
+struct BattleWriterSlot {
+ id: ConnectionId,
+ writer: Writer,
+ view: ViewRect,
+ owner: Option<infinite_core::EntityId>,
+}
+
+/// Explicit IC v9 + IS subscription. Capture once from a sealed battle world;
+/// a slow connection's failed observation is reported individually for recovery.
+pub struct BattleVisibility{
+ frame:Option<infinite_core::CombatFrame>,net:CombatConnections,
+ slots:Vec<Option<BattleWriterSlot>>,active_indices:Vec<u32>,dirty_staged:Vec<u32>,
+ notices:Vec<NetworkNotice>,
+ faults:Vec<(ConnectionId,NetworkError)>,components:Option<infinite_core::ComponentFrame>,
+ worker_coalesce:bool,
+}
+impl BattleVisibility{
+ /// Legacy fixed network limits. Hosts with admitted combat work should use
+ /// for_battle so a single legal batch cannot overflow an empty subscription.
+ pub fn new(first_stream:u64,connections:usize)->Result<Self,NetworkError>{Self::configured(first_stream,connections,infinite_core::CombatSyncConfig::default())}
+ pub fn for_battle(first_stream:u64,connections:usize,battle:&infinite_runtime::BattleRuntime)->Result<Self,NetworkError>{
+  Self::configured(first_stream,connections,infinite_core::CombatSyncConfig{pending_events:battle.feedback_capacity(),..infinite_core::CombatSyncConfig::default()})
+ }
+ fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
+  let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
+  Ok(Self{
+   frame:None,
+   net,
+   slots:Vec::new(),
+   active_indices:Vec::new(),
+   dirty_staged:Vec::new(),
+   notices:Vec::new(),
+   faults:Vec::new(),
+   components:None,
+   worker_coalesce:false,
+  })
+ }
+ #[inline]
+ fn slot_mut(&mut self,id:ConnectionId)->Option<&mut BattleWriterSlot>{
+  let s=self.slots.get_mut(id.index as usize)?.as_mut()?;
+  (s.id.generation==id.generation).then_some(s)
+ }
+ pub fn configure_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<infinite_core::MotionLodPolicy>){self.net.configure_motion_bandwidth_v2(compact_v3,lod);}
+ /// On disable, flush accepted frames and let subsequent polls retry full queues.
+ pub fn set_worker_coalesce(&mut self, enabled: bool) {
+  if self.worker_coalesce && !enabled { self.flush_coalesced(); }
+  self.worker_coalesce = enabled;
+ }
+ pub fn worker_coalesce(&self)->bool{self.worker_coalesce}
+ #[inline]
+ pub fn can_stage(&mut self,id:ConnectionId)->bool{
+  self.slot_mut(id).is_some_and(|s|s.writer.can_stage())
+ }
+ #[inline]
+ pub fn set_map_pending(&mut self,id:ConnectionId,pending:bool){
+  if let Some(slot)=self.slot_mut(id){slot.writer.map_pending=pending;}
+ }
+ pub fn stage_frame(&mut self, id: ConnectionId, frame: Vec<u8>) -> bool {
+  self.queue_frame(id, frame.into(), true)
+ }
+ pub(crate) fn send_frame<'a>(&mut self, id: ConnectionId, frame: impl Into<Cow<'a, [u8]>>) -> bool {
+  self.queue_frame(id, frame.into(), self.worker_coalesce)
+ }
+ fn queue_frame(&mut self, id: ConnectionId, frame: Cow<'_, [u8]>, coalesce: bool) -> bool {
+  let Some(slot) = self.slots.get_mut(id.index as usize).and_then(Option::as_mut) else { return false; };
+  if slot.id != id { return false; }
+  let writer = &mut slot.writer;
+  if coalesce { return writer.stage_frame(frame, id.index, &mut self.dirty_staged); }
+  if !writer.ready_for_direct() { return false; }
+  let Ok(permit) = writer.tx.try_reserve() else { return false; };
+  permit.send(frame.into_owned());
+  true
+ }
+ /// Single `O(1)` slot lookup fused helper: encodes `NB01\x83` into a worker-recycled buffer and stages it.
+ #[inline]
+ pub fn stage_owner_compact(&mut self,id:ConnectionId,meta:Owner,inner:&[u8])->bool{
+  let idx=id.index;
+  let Some(slot)=self.slots.get_mut(idx as usize).and_then(Option::as_mut)else{return false;};
+  if slot.id.generation!=id.generation||!slot.writer.can_fit(inner.len()+48){return false;}
+  let mut buf=slot.writer.take_recycle_buf();
+  if battle::owner_compact_into(meta,inner,&mut buf).is_err(){
+   slot.writer.return_recycle_buf(buf);
+   return false;
+  }
+  let _ = OVERSIZE_SINGLE_SPARE;
+  slot.writer.staged.push_back(buf);
+  if !slot.writer.dirty_queued{
+   slot.writer.dirty_queued=true;
+   self.dirty_staged.push(idx);
+  }
+  true
+ }
+ /// Flush connections with newly staged or previously blocked bundles.
+ pub fn flush_coalesced(&mut self)->usize{
+  let mut sent=0usize;
+  self.dirty_staged.retain(|&idx|{
+   let Some(slot)=self.slots[idx as usize].as_mut() else{return false;};
+   let writer=&mut slot.writer;
+   sent+=writer.flush_staged();
+   writer.dirty_queued=!writer.tx.is_closed()&&writer.has_pending();
+   writer.dirty_queued
+  });
+  sent
+ }
+ pub fn attach(&mut self,view:ViewRect,tx:mpsc::Sender<Vec<u8>>)->Result<(ConnectionId,u64),NetworkError>{
+  if view.min.x>view.max.x||view.min.y>view.max.y{return Err(NetworkError::InvalidConfig);}
+  self.frame.get_or_insert_with(||infinite_core::CombatFrame::new_milliseconds(NonZeroU32::new(4096).unwrap()));
+  let id=self.net.connect()?;
+  self.net.set_motion_view(id,view)?;
+  let stream=self.net.status(id)?.stream;
+  let idx=id.index as usize;
+  if idx>=self.slots.len(){self.slots.resize_with(idx+1,||None);}
+  self.slots[idx]=Some(BattleWriterSlot{id,writer:Writer::new(tx,self.worker_coalesce),view,owner:None});
+  if !self.active_indices.contains(&id.index){self.active_indices.push(id.index);}
+  Ok((id,stream))
+ }
+ pub fn attach_owner(&mut self,view:ViewRect,owner:infinite_core::EntityId,tx:mpsc::Sender<Vec<u8>>)->Result<(ConnectionId,u64),NetworkError>{
+  let (id,stream)=self.attach(view,tx)?;
+  self.net.set_component_view(id,Some(owner),view)?;
+  if let Some(s)=self.slot_mut(id){s.owner=Some(owner);}
+  self.components.get_or_insert_with(||infinite_core::ComponentFrame::new(NonZeroU32::new(4096).unwrap()));
+  Ok((id,stream))
+ }
+ /// Host explicitly owns undelivered events after removal. A fresh stream must
+ /// recover from current state rather than pretending these events were ACKed.
+ pub fn remove(&mut self,id:ConnectionId)->Result<infinite_core::RetainedCombatSender,NetworkError>{
+  let retained=self.net.remove(id)?;
+  if self.slot_mut(id).is_some_and(|slot|slot.writer.dirty_queued){
+   self.dirty_staged.retain(|&idx|idx!=id.index);
+  }
+  if let Some(slot)=self.slots.get_mut(id.index as usize){*slot=None;}
+  if let Some(pos)=self.active_indices.iter().position(|&x|x==id.index){self.active_indices.swap_remove(pos);}
+  Ok(retained)
+ }
+ pub fn view(&mut self,id:ConnectionId,view:ViewRect)->Result<(),NetworkError>{
+  let owner=self.slot_mut(id).ok_or(NetworkError::InvalidConnection)?.owner;
+  self.net.set_motion_view(id,view)?;
+  if let Some(owner)=owner{self.net.set_component_view(id,Some(owner),view)?;}
+  self.slot_mut(id).ok_or(NetworkError::InvalidConnection)?.view=view;
+  Ok(())
+ }
+ pub fn acknowledge(&mut self,id:ConnectionId,ack:&[u8])->Result<(),NetworkError>{self.net.acknowledge(id,ack).map(|_|())}
+ pub fn capture(&mut self,battle:&mut infinite_runtime::BattleRuntime)->Result<(),NetworkError>{
+  let combat_frame=self.frame.get_or_insert_with(||infinite_core::CombatFrame::new_milliseconds(NonZeroU32::new(4096).unwrap()));
+  battle.capture_combat(combat_frame).map_err(infinite_core::CombatSyncError::from)?;self.faults.clear();
+  if let Some(frame)=&mut self.components{battle.publish_components().map_err(|_|NetworkError::InvalidConfig)?;frame.capture_components_only(battle.movement().world())?;}
+  for &idx in &self.active_indices{
+   if let Some(s)=self.slots[idx as usize].as_ref(){
+    if let Err(error)=self.net.observe(s.id,combat_frame,s.view){self.faults.push((s.id,error));}
+   }
+  }
+  Ok(())
+ }
+ /// Remove/recover faulted connections before the next capture. Their error
+ /// cannot be treated as success or force other connections to stop simulating.
+ pub fn faults(&self)->&[(ConnectionId,NetworkError)]{&self.faults}
+ /// Payload capacity only. Complete socket-channel packets and owner-state
+ /// delta histories are separate; call off the per-packet encoding path.
+ pub fn retained_payload_capacity_bytes(&self)->usize{
+  self.components.as_ref().map_or(0,|f|f.retained_payload_capacity_bytes())
+   +self.net.component_retained_payload_capacity_bytes()
+   +self.frame.as_ref().map_or(0,|f|f.retained_payload_capacity_bytes())
+   +self.net.combat_retained_payload_capacity_bytes()
+   +self.net.motion_retained_payload_capacity_bytes()
+   +self.active_indices.iter().filter_map(|&i|self.slots[i as usize].as_ref()).map(|s|s.writer.retained_capacity()).sum::<usize>()
+ }
+ pub fn poll(&mut self,now_ms:u64,budget:&mut NetworkBudget)->Result<NetworkReport,NetworkError>{
+  let coalesce = self.worker_coalesce;
+  if !coalesce && !self.dirty_staged.is_empty() { self.flush_coalesced(); }
+  let combat_frame=self.frame.get_or_insert_with(||infinite_core::CombatFrame::new_milliseconds(NonZeroU32::new(4096).unwrap()));
+  let slots=&mut self.slots;
+  let dirty=&mut self.dirty_staged;
+  let write=|id:ConnectionId,part:&[u8]|{
+   let Some(s)=slots.get_mut(id.index as usize).and_then(Option::as_mut)else{return WriteProgress::Disconnected;};
+   if s.id.generation!=id.generation{return WriteProgress::Disconnected;}
+   if s.writer.map_pending{return WriteProgress::WouldBlock;}
+   s.writer.write(part,id.index,dirty,coalesce)
+  };
+  if let Some(frame)=&self.components{
+   self.net.poll_with_shared_spatial_components(now_ms,combat_frame.motion_frame(),frame,budget,&mut self.notices,write)
+  }else{
+   self.net.poll_with_motion(now_ms,combat_frame.motion_frame(),budget,&mut self.notices,write)
+  }
+ }
+ pub fn notices(&self)->&[NetworkNotice]{&self.notices}
+}
+
+struct MotionWriterSlot {
+ id: ConnectionId,
+ writer: Writer,
+}
+
+pub struct Visibility{
+ frame:SpatialFrame,net:CombatConnections,
+ slots:Vec<Option<MotionWriterSlot>>,active_indices:Vec<u32>,dirty_unused:Vec<u32>,
+ notices:Vec<NetworkNotice>,
+}
 impl Visibility{
- pub fn new(first_stream:u64,connections:usize)->Result<Self,NetworkError>{Ok(Self{frame:SpatialFrame::new(NonZeroU32::new(4096).unwrap()),net:CombatConnections::new(first_stream,NetworkConfig{connections,quantum_bytes:16384,..NetworkConfig::default()})?,writers:HashMap::new(),notices:Vec::new()})}
- pub fn attach(&mut self,view:ViewRect,tx:mpsc::Sender<Vec<u8>>)->Result<(ConnectionId,u64),NetworkError>{let id=self.net.connect()?;self.net.set_motion_view(id,view)?;let stream=self.net.status(id)?.stream;self.writers.insert(id,Writer{tx,prefix:Vec::with_capacity(4),body:Vec::new(),length:None});Ok((id,stream))}
- pub fn remove(&mut self,id:ConnectionId)->Result<(),NetworkError>{self.net.remove(id)?;self.writers.remove(&id);Ok(())}
+ pub fn new(first_stream:u64,connections:usize)->Result<Self,NetworkError>{
+  let net=CombatConnections::new(first_stream,NetworkConfig{connections,quantum_bytes:16384,..NetworkConfig::default()})?;
+  let mut slots=Vec::with_capacity(connections);
+  slots.resize_with(connections,||None);
+  Ok(Self{frame:SpatialFrame::new(NonZeroU32::new(4096).unwrap()),net,slots,active_indices:Vec::with_capacity(connections),dirty_unused:Vec::new(),notices:Vec::new()})
+ }
+ pub fn configure_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<infinite_core::MotionLodPolicy>){self.net.configure_motion_bandwidth_v2(compact_v3,lod);}
+ pub fn attach(&mut self,view:ViewRect,tx:mpsc::Sender<Vec<u8>>)->Result<(ConnectionId,u64),NetworkError>{
+  let id=self.net.connect()?;self.net.set_motion_view(id,view)?;let stream=self.net.status(id)?.stream;
+  let idx=id.index as usize;
+  if idx>=self.slots.len(){self.slots.resize_with(idx+1,||None);}
+  self.slots[idx]=Some(MotionWriterSlot{id,writer:Writer::new(tx,false)});
+  if !self.active_indices.contains(&id.index){self.active_indices.push(id.index);}
+  Ok((id,stream))
+ }
+ pub fn remove(&mut self,id:ConnectionId)->Result<(),NetworkError>{
+  self.net.remove(id)?;
+  if let Some(slot)=self.slots.get_mut(id.index as usize){*slot=None;}
+  if let Some(pos)=self.active_indices.iter().position(|&x|x==id.index){self.active_indices.swap_remove(pos);}
+  Ok(())
+ }
  pub fn view(&mut self,id:ConnectionId,view:ViewRect)->Result<(),NetworkError>{self.net.set_motion_view(id,view)}
  pub fn acknowledge(&mut self,id:ConnectionId,ack:&[u8])->Result<(),NetworkError>{self.net.acknowledge(id,ack).map(|_|())}
  pub fn capture(&mut self,world:&World)->Result<(),infinite_core::SyncError>{self.frame.capture(world)}
  pub fn poll(&mut self,now_ms:u64,budget:&mut NetworkBudget)->Result<NetworkReport,NetworkError>{
-  let writers=&mut self.writers;self.net.poll_with_motion(now_ms,&self.frame,budget,&mut self.notices,|id,part|writers.get_mut(&id).map_or(WriteProgress::Disconnected,|w|w.write(part)))
+  let slots=&mut self.slots;
+  let dirty=&mut self.dirty_unused;
+  self.net.poll_with_motion(now_ms,&self.frame,budget,&mut self.notices,|id,part|{
+   let Some(s)=slots.get_mut(id.index as usize).and_then(Option::as_mut)else{return WriteProgress::Disconnected;};
+   if s.id.generation!=id.generation{return WriteProgress::Disconnected;}
+   s.writer.write(part,id.index,dirty,false)
+  })
  }
  pub fn notices(&self)->&[NetworkNotice]{&self.notices}
  /// Spatial and sender cache capacity plus in-progress writer buffers. Queued
  /// complete packets, receiver replicas and allocator overhead are separate.
- pub fn retained_payload_capacity_bytes(&self)->usize{self.frame.retained_payload_capacity_bytes()+self.net.motion_retained_payload_capacity_bytes()+self.writers.values().map(|w|w.prefix.capacity()+w.body.capacity()).sum::<usize>()}
+ pub fn retained_payload_capacity_bytes(&self)->usize{
+  self.frame.retained_payload_capacity_bytes()
+   +self.net.motion_retained_payload_capacity_bytes()
+   +self.active_indices.iter().filter_map(|&i|self.slots[i as usize].as_ref()).map(|s|s.writer.retained_capacity()).sum::<usize>()
+ }
+}
+
+#[cfg(test)]
+mod split_tests {
+ use super::*;
+ use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
+
+ #[test]
+ fn oversize_multi_frame_staging_splits_into_multiple_bundles_without_dropping_frames() {
+  let (tx, mut rx) = mpsc::channel(8);
+  let mut w = Writer::new(tx, true);
+  let mut dirty = Vec::new();
+  let mut f1 = vec![0x11u8; 150 * 1024];
+  f1[..4].copy_from_slice(b"NA01");
+  let mut f2 = vec![0x22u8; 150 * 1024];
+  f2[..4].copy_from_slice(b"NA01");
+  let mut f3 = vec![0x33u8; 150 * 1024];
+  f3[..4].copy_from_slice(b"NA01");
+
+  assert!(w.stage_frame(Cow::Borrowed(&f1), 0, &mut dirty));
+  assert!(w.stage_frame(Cow::Borrowed(&f2), 0, &mut dirty));
+  assert!(w.stage_frame(Cow::Borrowed(&f3), 0, &mut dirty));
+  w.flush_staged();
+
+  let mut received = Vec::new();
+  while let Ok(pkt) = rx.try_recv() {
+   assert!(pkt.len() <= MAX_BUNDLE_TOTAL_BYTES);
+   visit_coalesced_subframes::<BundleError, _>(&pkt, |sub| {
+    received.push(sub.to_vec());
+    Ok(())
+   })
+   .unwrap();
+  }
+  assert_eq!(received.len(), 3, "all 3 frames (~450 KiB total) must arrive without silent drop");
+  assert_eq!(received[0], f1);
+  assert_eq!(received[1], f2);
+  assert_eq!(received[2], f3);
+ }
 }

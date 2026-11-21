@@ -285,6 +285,6 @@ fn empty_views_and_configuration_limits_are_explicit(){
         assert!(matches!(CombatSyncSender::new(17,config),Err(CombatSyncError::InvalidConfig)));
     }
     let mut w=World::default();let mut f=CombatFrame::new(n(512));let mut s=CombatSyncSender::new(17,CombatSyncConfig::default()).unwrap();let mut c=CombatReplica::new(17);
-    capture(&mut w,&mut f,&mut s);let(bytes,events)=deliver(&mut s,&mut c);assert_eq!(bytes.len(),40);assert!(events.is_empty());assert!(c.states().is_empty());assert_eq!(MAX_COMBAT_SYNC_PACKET_BYTES,268589);
+    capture(&mut w,&mut f,&mut s);let(bytes,events)=deliver(&mut s,&mut c);assert_eq!(bytes.len(),40);assert!(events.is_empty());assert!(c.states().is_empty());assert_eq!(MAX_COMBAT_SYNC_PACKET_BYTES,272173);
     capture(&mut w,&mut f,&mut s);assert!(s.prepare().unwrap().is_none());
 }

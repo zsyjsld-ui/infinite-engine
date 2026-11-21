@@ -83,7 +83,7 @@ fn client(address:SocketAddr,faults:bool)->Result<()>{
         if report.duplicate{duplicates+=1;assert!(events.is_empty());assert_eq!(bytes,first,"retry must preserve exact bytes");}
         for e in events{
             assert_eq!(e.attacker,EntityId{index:0,generation:0});assert_eq!(e.target,EntityId{index:1,generation:0});
-            let code=match e.kind{CombatFeedbackKind::WindupStarted{..}=>0,CombatFeedbackKind::WindupCancelled{..}=>1,CombatFeedbackKind::Hit{..}=>2,CombatFeedbackKind::Ended(_)=>3};
+            let code=match e.kind{CombatFeedbackKind::WindupStarted{..}=>0,CombatFeedbackKind::WindupCancelled{..}=>1,CombatFeedbackKind::Hit{..}=>2,CombatFeedbackKind::Ended(_)=>3,CombatFeedbackKind::ReflectedHit{..}=>4,CombatFeedbackKind::Treatment{..}|CombatFeedbackKind::ControlApplied{..}|CombatFeedbackKind::ControlEnded{..}=>unreachable!("legacy replica rejects extended events")};
             feedback.push((e.tick.0,code));println!("client event tick={} kind={code}",e.tick.0);
         }
         assert_eq!(replica.states().len(),2);assert!(replica.states().iter().all(|s|s.entity.index<2));

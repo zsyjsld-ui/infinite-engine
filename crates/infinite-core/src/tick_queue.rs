@@ -23,6 +23,12 @@ impl<T> TickQueue<T> {
     pub fn len(&self)->usize{self.heap.len()}
     pub fn is_empty(&self)->bool{self.heap.is_empty()}
     pub fn peek(&self)->Option<&TickTask<T>>{self.slots[self.heap.first()?.index as usize].task.as_ref()}
+    pub(crate) fn visit_due(&self,now:Tick,mut visit:impl FnMut(&TickTask<T>)){
+        fn walk<T>(queue:&TickQueue<T>,row:usize,now:Tick,visit:&mut impl FnMut(&TickTask<T>)){
+            if let Some(d)=queue.heap.get(row).filter(|d|d.due<=now){visit(queue.slots[d.index as usize].task.as_ref().unwrap());walk(queue,row*2+1,now,visit);walk(queue,row*2+2,now,visit);}
+        }
+        walk(self,0,now,&mut visit);
+    }
     pub fn get(&self,id:TickTaskId)->Option<&TickTask<T>>{self.row(id)?;self.slots[id.index as usize].task.as_ref()}
     pub fn check_schedule(&self)->Result<(),TickQueueError>{
         if self.heap.len()==self.capacity||(self.free.is_empty()&&self.slots.len()==self.capacity){return Err(TickQueueError::Full);}

@@ -1,61 +1,57 @@
 # 无限引擎 · Infinite Engine
 
-面向复古2.5D联网游戏的Rust引擎。MIT许可证，当前 **0.2.0-dev.1** 开发快照。
+面向复古 2.5D 联网游戏的 Rust 权威引擎与 WASM/WebGL2 客户端框架。MIT 许可证，当前 **0.2.0-dev.1** 开发快照。
 
-仓库包含服务端核心模块与合成示例。游戏业务、客户端、地图、美术、账号和部署配置由应用提供。
+仓库包含通用引擎核心 crate、协议编解码、持久化存储、集群调度与声明式玩法包加载器、加密传输守护层、多线程边缘宿主与 WASM/WebGL2 网页运行时。具体游戏业务、地图、美术素材、正式账号与部署配置由上层应用提供。
 
-|Crate|职责|
+| Crate | 职责 |
 |---|---|
-|infinite-core|整数实体、移动/交错网格碰撞、预算寻路、战斗/属性/效果/AI、空间查询、增量同步和公平发送预算|
-|infinite-runtime|单一权威World的移动调度、输入合并、控制纪元、租约、停止与路线检查点|
-|infinite-protocol|地图校验、NM02输入/权威状态、ACK差分与可见流握手|
-|infinite-server|直接调用Rust运行时的独立WebSocket移动参考服务|
-|infinite-store|有界日志、检查点、后台写入及恢复核心|
+| `infinite-core` | 整数实体、正方/交错网格碰撞、动态阻挡与共享流场寻路、移动、战斗/属性/效果/护盾/弹道/AI、L1 空间桶查询、增量同步（`IS\x03`）与发送预算 |
+| `infinite-runtime` | 单一权威 `World` 的移动调度（`MovementRuntime`）与完整战斗/施法/蓄力/组件/区域生命周期运行时（`BattleRuntime`） |
+| `infinite-protocol` | `IMAP` 地图校验、移动与战斗线缆（`NM02`/`NM04`/`NB01`/`NA01`/`IB01`/`ITB2`/`IACK`/`IM01`）、ACK 差分与集群票据（`NC01`/`NF01`/`IVPC`） |
+| `infinite-guard` | 边缘会话流加密（`ISG1`）、操作码置换、行为见证校验与蜜罐诱饵框架 |
+| `infinite-cluster` | 声明式 `.toml` 玩法包/RPG 地图清单解析与预检、二维 `(CPU, 带宽)` 互补调度、大世界地图拓扑控制与跨服公证单 |
+| `infinite-server` | 有界多核世界工作池（`MultiWorldWorkerPool`）、单端口 HTTP + WebSocket 多路复用边缘宿主（`UnifiedEdgeHost`）、空图休眠、`PackRegistry` 与持久主权账本 |
+| `infinite-store` | 二进制 WAL 事务日志、`GroupCommitCoordinator` 合并组提交、高水位自动后台检查点（`AutoCheckpointPolicy`）、租约锁与崩溃恢复 |
+| `infinite-client` | 共享 Rust 客户端预测/对账核心、WASM 导出（`wasm32-unknown-unknown`）与 `web/` 零拷贝 WebGL2 渲染、调色板 LUT、触摸/键鼠交互及 `WorldInteraction` 扩展接口 |
 
-**网络参考服务当前接通移动与基础可见同步。** 战斗和持久化库不等于已经接入该服务；正式业务认证、TLS部署、完整游戏及生产容量仍需应用集成验证。此快照不是稳定发行版。
+## 构建与测试
 
-## 构建
-
-需要Rust/Cargo **1.85或更高版本**（edition 2024）。
+需要 Rust / Cargo **1.85 或更高版本**（edition 2024）。
 
 ~~~sh
+# 检查全部 8 个工作区 crate 与示例
 cargo check --workspace --all-targets --locked
+
+# 运行各核心 crate 单元测试与集成测试
+cargo test --workspace --lib --locked
+cargo test -p infinite-core -p infinite-store -p infinite-runtime -p infinite-protocol -p infinite-guard -p infinite-cluster --locked
+
+# 检查浏览器 WASM 客户端构建（需安装 wasm32-unknown-unknown target）
+cargo check -p infinite-client --target wasm32-unknown-unknown --locked
+
+# 运行独立合成示例
 cargo run -p infinite-core --example movement
 cargo run -p infinite-core --example queued_navigation
-cargo test -p infinite-runtime -p infinite-protocol -p infinite-server --lib --tests --locked
 ~~~
 
-交互式queued_navigation支持 nav 角色 x y、tick 20、cancel 角色、stop 角色、status和quit。各crate的examples使用合成数据，部分会创建被Git忽略的.local目录。
+部分示例与集成测试会在本地创建被 Git 忽略的 `.local/` 临时目录，不写入仓库。
 
-## 启动独立服务
+## 启动独立合成参考服务
 
-Node.js 22+内置模块仅用于生成原创几何地图和随机合成凭据，不参与服务器模拟：
+Node.js 22+ 内置模块仅用于生成原创几何地图与随机合成凭据，不参与模拟：
 
 ~~~sh
 node tools/create-demo.mjs
 ~~~
 
-执行输出的cargo命令。服务只绑定127.0.0.1，端口0自动分配，就绪文件包含端口/PID。向输出的停止文件写入任意内容可正常退出并保存指标。
-
-可以用公开的Rust协议探针验证移动和停止：
-
-~~~sh
-cargo run -p infinite-server --example smoke -- ws://127.0.0.1:实际端口/ws .local/demo-实际目录/accounts.txt
-~~~
-
-这是协议服务，**不自行提供网页**。应用连接/ws，发送匹配Origin及生成的32字节token完成NM02握手。不要提交合成凭据、日志或正式存档。
+按输出命令启动 `infinite-server`；服务仅绑定 `127.0.0.1` 随机端口，写入输出提示的 `stop` 文件可优雅退出。
 
 ## 文档
 
-- [模块边界](docs/CORE.md)
-- [协议与地图格式](docs/PROTOCOL.md)
-- [持久化](docs/PERSISTENCE.md)
+- [模块与运行时边界](docs/CORE.md)
+- [网络协议与地图格式](docs/PROTOCOL.md)
+- [持久化与崩溃恢复](docs/PERSISTENCE.md)
 - [MIT 许可证](LICENSE)
 
-第三方依赖使用各自许可证。
-
-## 支持项目
-
-如果无限引擎对你有帮助，欢迎通过[爱发电](https://ifdian.net/a/infinite_engine)支持我的开发与维护工作。捐赠完全自愿，不影响你按 MIT 许可证使用本项目。
-
-也欢迎通过提交问题、改进文档或贡献代码参与项目。感谢每一份支持！
+第三方依赖遵循各自许可证，仓库未复制其源码。本快照为开源核心开发版本，正式游戏业务认证、TLS 部署、美术素材与线上容量须由应用层集成验证。

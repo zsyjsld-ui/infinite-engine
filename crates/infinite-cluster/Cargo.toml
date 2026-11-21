@@ -1,0 +1,14 @@
+[package]
+name = "infinite-cluster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Complementary 2D (CPU, Bandwidth) cluster scheduler, liquid gateway rebalancer, and War3 RPG workload coordinator for Infinite Engine"
+publish = false
+
+[dependencies]
+infinite-core = { path = "../infinite-core" }
+infinite-protocol = { path = "../infinite-protocol" }
+sha2 = "=0.10.9"

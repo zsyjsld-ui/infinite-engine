@@ -1,0 +1,1801 @@
+// Resource-driven 2.5D WebGL2 renderer with:
+// - 9-float vertex batching (`aPosition`, `aUv`, `aColor`, `aPalette`)
+// - Single-channel 8-bit indexed textures (`R8`) + `256×N` RGBA Palette LUT shader branch
+// - `actor-rgba` raw pixel texture upload support
+// - Built-in `1×1` pure-white pixel slot + untextured solid/ring modes (shadows, selection rings,
+//   3-color shield halos, HP/shield bars, projectiles all batch WITHOUT breaking sprite binds)
+// - Static ground tile geometry cache & pre-indexed decor descriptors
+// - World-space zero-DOM glyph/label & bar overlay layer (eliminating browser Layout thrash)
+
+import { combatFrame } from './battle-presentation.mjs';
+import {
+  drawWidth,
+  drawHeight,
+  inViewport,
+  occludesActor,
+  resolveClipSet,
+  resolvePaperdollLayers,
+} from './sprite-geometry.mjs';
+import {
+  CameraFollow,
+  HitFlashTracker,
+  boundedCamera,
+  mapCameraBounds,
+  normalizeStallDirection,
+  skillFxFrame,
+  DEFAULT_STALL_FRAME_GEOMETRY,
+} from './world-interaction.mjs';
+import { BoundedTextureCache } from './texture-cache.mjs';
+
+const VERTEX_FLOATS = 9; // x, y, u, v, r, g, b, a, paletteMode
+const QUAD_FLOATS = VERTEX_FLOATS * 6; // 54 floats per quad
+const MODE_RGBA = -1.0;
+const MODE_SOLID = -2.0;
+const MODE_RING = -3.0;
+
+// Compact 5x7 bitmap font for zero-DOM crisp combat numbers, ratios & ASCII tags in pure WebGL2.
+const GLYPH_5X7 = {
+  '0': [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+  '1': [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  '2': [0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f],
+  '3': [0x1f, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0e],
+  '4': [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+  '5': [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+  '6': [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+  '7': [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+  '8': [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+  '9': [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+  '+': [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+  '-': [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+  '−': [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+  '×': [0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x00],
+  '/': [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+  '.': [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+  ':': [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
+  '#': [0x0a, 0x1f, 0x0a, 0x0a, 0x1f, 0x0a, 0x00],
+  '%': [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+  '(': [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+  ')': [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+  '·': [0x00, 0x00, 0x00, 0x0c, 0x0c, 0x00, 0x00],
+  '!': [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+  's': [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
+  'S': [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+  'H': [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+  'P': [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+  'M': [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+  'L': [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+  'V': [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+  'G': [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+  '?': [0x0e, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+};
+
+function buildBakedGlyphAtlas() {
+  const width = 128;
+  const height = 64;
+  const pixels = new Uint8Array(width * height * 4);
+  // Slot (0,0) = pure white 2x2 pixel for solid safety
+  for (let y = 0; y < 2; y++) {
+    for (let x = 0; x < 2; x++) {
+      const o = (y * width + x) * 4;
+      pixels[o] = 255;
+      pixels[o + 1] = 255;
+      pixels[o + 2] = 255;
+      pixels[o + 3] = 255;
+    }
+  }
+  const map = new Map();
+  let col = 1;
+  let row = 0;
+  const cellW = 8;
+  const cellH = 10;
+  for (const [ch, rows] of Object.entries(GLYPH_5X7)) {
+    if ((col + 1) * cellW > width) {
+      col = 0;
+      row++;
+    }
+    const gx = col * cellW + 1;
+    const gy = row * cellH + 1;
+    // Soft dark outline for readability over bright tiles
+    for (let ry = 0; ry < 7; ry++) {
+      const bits = rows[ry];
+      for (let rx = 0; rx < 5; rx++) {
+        if ((bits & (1 << (4 - rx))) === 0) continue;
+        for (let oy = -1; oy <= 1; oy++) {
+          for (let ox = -1; ox <= 1; ox++) {
+            const px = gx + rx + ox;
+            const py = gy + ry + oy;
+            const pOff = (py * width + px) * 4;
+            if (ox === 0 && oy === 0) {
+              pixels[pOff] = 255;
+              pixels[pOff + 1] = 255;
+              pixels[pOff + 2] = 255;
+              pixels[pOff + 3] = 255;
+            } else if (pixels[pOff + 3] === 0) {
+              pixels[pOff] = 20;
+              pixels[pOff + 1] = 24;
+              pixels[pOff + 2] = 20;
+              pixels[pOff + 3] = 210;
+            }
+          }
+        }
+      }
+    }
+    map.set(ch, {
+      u0: (gx - 1) / width,
+      v0: (gy - 1) / height,
+      u1: (gx + 6) / width,
+      v1: (gy + 8) / height,
+      w: 7,
+      h: 9,
+      advance: 6,
+    });
+    col++;
+  }
+  return { width, height, pixels, map };
+}
+
+const BAKED_GLYPHS = buildBakedGlyphAtlas();
+
+export class MotionAnimation {
+  constructor() {
+    this.angle = 0;
+    this.distance = 0;
+    this.moving = false;
+    this.hasPrevious = false;
+    this.prevX = 0;
+    this.prevY = 0;
+    this.epoch = null;
+    this.started = 0;
+  }
+
+  update(position, now, motion, epoch) {
+    if (this.epoch !== epoch) {
+      this.hasPrevious = false;
+      this.moving = false;
+      this.epoch = epoch;
+      this.angle = 0;
+      this.distance = 0;
+    }
+    const moving = Boolean(motion?.moving);
+    if (moving) {
+      const dx = motion.to.x - motion.from.x;
+      const dy = motion.to.y - motion.from.y;
+      if (dx || dy) this.angle = Math.atan2(dy, dx);
+      if (this.hasPrevious) {
+        this.distance += Math.hypot(position.x - this.prevX, position.y - this.prevY);
+      }
+    }
+    if (moving !== this.moving) {
+      this.started = now;
+      if (moving) this.distance = 0;
+    }
+    this.moving = moving;
+    this.prevX = position.x;
+    this.prevY = position.y;
+    this.hasPrevious = true;
+  }
+
+  frame(scene, now, clipSet = null) {
+    const key = this.moving ? 'walk' : 'idle';
+    const clip = clipSet?.[key] ?? scene?.player?.[key] ?? null;
+    if (!clip?.directionAngles?.length || !clip?.frames?.length) return null;
+    const angles = clip.directionAngles;
+    let best = 0;
+    let bestCos = Math.cos(angles[0] - this.angle);
+    for (let i = 1; i < angles.length; i++) {
+      const c = Math.cos(angles[i] - this.angle);
+      if (c > bestCos) {
+        bestCos = c;
+        best = i;
+      }
+    }
+    const index = this.moving
+      ? Math.floor(this.distance / 8) % clip.framesPerDirection
+      : Math.floor((now - this.started) / clip.frameMs) % clip.framesPerDirection;
+    const raw = clip.frames[best * clip.framesPerDirection + index];
+    if (raw.texture === clip.texture) return raw;
+    if (raw.texture === undefined && Object.isExtensible(raw)) {
+      raw.texture = clip.texture;
+      return raw;
+    }
+    return { ...raw, texture: clip.texture };
+  }
+}
+
+function createCanvas2D(width, height) {
+  if (typeof OffscreenCanvas === 'function') {
+    try {
+      const c = new OffscreenCanvas(width, height);
+      const ctx = c.getContext('2d');
+      if (ctx && typeof ctx.getImageData === 'function') return { canvas: c, ctx };
+    } catch {
+      // Fall through to document canvas
+    }
+  }
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    try {
+      const c = document.createElement('canvas');
+      c.width = width;
+      c.height = height;
+      const ctx = c.getContext?.('2d');
+      if (ctx && typeof ctx.getImageData === 'function') return { canvas: c, ctx };
+    } catch {
+      // Headless mock DOM without 2D canvas
+    }
+  }
+  return null;
+}
+
+export class SpriteView {
+  constructor(canvas, scene, onUpload = null, cacheOptions = {}) {
+    this.onUpload = onUpload;
+    this.canvas = canvas;
+    this.scene = scene;
+    this.zoom = 1.25;
+    this.effectiveZoom = 1.25;
+    this.camera = { ...(scene.spawn ?? { x: 0, y: 0 }) };
+    this.cameraFollow = new CameraFollow();
+    this.cameraBounds = null;
+    this.lastDrawNow = null;
+    this.hitFlashes = new HitFlashTracker();
+    this.frame = 0;
+    this.drawCalls = 0;
+    this.drawnSprites = 0;
+    this.drawnLabels = 0;
+    this.drawnVfx = 0;
+    this.culledCount = 0;
+    this.direction = 0;
+    this.distance = 0;
+    this.remoteAnimation = new Map();
+    this.animation = new MotionAnimation();
+
+    const gl = (this.gl = canvas.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      preserveDrawingBuffer: false,
+    }));
+    if (!gl) throw new Error('浏览器未提供 WebGL2');
+
+    const shader = (type, text) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, text);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(s));
+      }
+      return s;
+    };
+    const program = (this.program = gl.createProgram());
+    gl.attachShader(
+      program,
+      shader(
+        gl.VERTEX_SHADER,
+        `#version 300 es
+in vec2 aPosition;
+in vec2 aUv;
+in vec4 aColor;
+in float aPalette;
+uniform vec4 uView;
+out vec2 vUv;
+out vec4 vColor;
+out float vPalette;
+void main() {
+  vec2 p = (aPosition - uView.xy) / uView.zw;
+  gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+  vUv = aUv;
+  vColor = aColor;
+  vPalette = aPalette;
+}`,
+      ),
+    );
+    gl.attachShader(
+      program,
+      shader(
+        gl.FRAGMENT_SHADER,
+        `#version 300 es
+precision mediump float;
+in vec2 vUv;
+in vec4 vColor;
+in float vPalette;
+uniform sampler2D uImage;
+uniform sampler2D uPalette;
+out vec4 color;
+void main() {
+  float flash = clamp(max(0.0, max(vColor.r, max(vColor.g, vColor.b)) - 1.0), 0.0, 1.0);
+  vec3 baseTint = min(vColor.rgb, vec3(1.0));
+  if (vPalette >= 2.0) {
+    // realm-assets indexed-v1 semantic GL_RGBA8: R=index, G=RLE alpha, B=kind(0|1|2|3)
+    vec4 px = texture(uImage, vUv);
+    float kind = floor(px.b * 255.0 + 0.5);
+    if (kind < 0.5) { discard; }
+    if (kind > 2.5) {
+      color = vec4(0.0, 0.0, 0.0, (128.0 / 255.0) * vColor.a);
+    } else {
+      float idx = floor(px.r * 255.0 + 0.5);
+      vec4 lut = texture(uPalette, vec2((idx + 0.5) / 256.0, vPalette - 2.0));
+      float outA = (kind > 1.5) ? px.g : lut.a;
+      color = vec4(mix(lut.rgb * baseTint, vec3(1.0), flash), outA * vColor.a);
+    }
+  } else if (vPalette >= 0.0) {
+    float idx = floor(texture(uImage, vUv).r * 255.0 + 0.5);
+    if (idx < 0.5) { discard; }
+    vec4 lut = texture(uPalette, vec2((idx + 0.5) / 256.0, vPalette));
+    color = vec4(mix(lut.rgb * baseTint, vec3(1.0), flash), lut.a * vColor.a);
+  } else if (vPalette > -1.5) {
+    vec4 t = texture(uImage, vUv);
+    color = vec4(mix(t.rgb * baseTint, vec3(1.0), flash), t.a * vColor.a);
+  } else if (vPalette > -2.5) {
+    color = vColor;
+  } else {
+    float d = length(vUv);
+    float ring = smoothstep(1.0, 0.86, d) * smoothstep(0.58, 0.72, d);
+    color = vec4(vColor.rgb, vColor.a * ring);
+  }
+}`,
+      ),
+    );
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program));
+    }
+    gl.useProgram(program);
+    this.viewUniform = gl.getUniformLocation(program, 'uView');
+    gl.uniform1i(gl.getUniformLocation(program, 'uImage'), 0);
+    const palLoc = gl.getUniformLocation(program, 'uPalette');
+    if (palLoc) gl.uniform1i(palLoc, 1);
+
+    this.buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    const strideBytes = VERTEX_FLOATS * 4;
+    for (const [name, size, offset] of [
+      ['aPosition', 2, 0],
+      ['aUv', 2, 8],
+      ['aColor', 4, 16],
+      ['aPalette', 1, 32],
+    ]) {
+      const at = gl.getAttribLocation(program, name);
+      gl.enableVertexAttribArray(at);
+      gl.vertexAttribPointer(at, size, gl.FLOAT, false, strideBytes, offset);
+    }
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+
+    // Single built-in 1x1 pure-white pixel slot + baked 5x7 crisp glyph sheet + default 256x1 LUT!
+    this.whiteTexture = this.upload(new Uint8Array([255, 255, 255, 255]), 1, 1, 'rgba');
+    this.glyphTexture = this.upload(BAKED_GLYPHS.pixels, BAKED_GLYPHS.width, BAKED_GLYPHS.height, 'rgba');
+
+    const identityLut = new Uint8Array(256 * 4);
+    for (let i = 1; i < 256; i++) {
+      identityLut[i * 4] = i;
+      identityLut[i * 4 + 1] = i;
+      identityLut[i * 4 + 2] = i;
+      identityLut[i * 4 + 3] = 255;
+    }
+    this.palettes = new Map();
+    this.defaultPalette = this.registerPaletteLut('default', identityLut, 1);
+    this.boundPalette = null;
+
+    // Color descriptors use MODE_SOLID + vertex `aColor` (zero extra textures, zero batch breaks!).
+    this.colors = new Map();
+    for (const [name, rgba] of [
+      ['blocked', [235, 70, 60, 90]],
+      ['goal', [255, 221, 133, 255]],
+      ['shadow', [0, 0, 0, 80]],
+      ['authority', [87, 205, 255, 230]],
+      ['gold', [255, 212, 74, 245]],
+      ['goldCore', [255, 248, 196, 255]],
+      ['loot', [126, 226, 255, 240]],
+      ['lootProtected', [255, 168, 92, 220]],
+      ['hpBack', [28, 20, 20, 205]],
+      ['hpFill', [109, 191, 110, 240]],
+      ['hpOwner', [92, 214, 128, 245]],
+      ['shieldAbsorb', [106, 217, 255, 215]],
+      ['shieldMana', [146, 132, 255, 215]],
+      ['shieldReflect', [255, 202, 88, 220]],
+      ['selectRing', [255, 240, 120, 225]],
+    ]) {
+      this.colors.set(name, {
+        solid: true,
+        texture: this.whiteTexture.texture,
+        width: 1,
+        height: 1,
+        r: rgba[0] / 255,
+        g: rgba[1] / 255,
+        b: rgba[2] / 255,
+        a: rgba[3] / 255,
+      });
+    }
+
+    this.cache = new BoundedTextureCache({
+      uploadTexture: (bitmap, w, h) => this.upload(bitmap, w, h, 'rgba'),
+      deleteTexture: tex => gl.deleteTexture(tex),
+      fetchBitmap: cacheOptions.fetchBitmap ?? null,
+      onUpload,
+      maxBytes: cacheOptions.maxBytes ?? scene.maxTextureBytes ?? 192 * 1024 * 1024,
+      targetBytes: cacheOptions.targetBytes ?? scene.targetTextureBytes ?? null,
+      maxUploadBytesPerFrame:
+        cacheOptions.maxUploadBytesPerFrame ?? scene.maxUploadBytesPerFrame ?? 8 * 1024 * 1024,
+      maxConcurrent: cacheOptions.maxConcurrent ?? 4,
+    });
+
+    this.vertices = new Float32Array(QUAD_FLOATS * 16384);
+    this.used = 0;
+    this.bound = this.whiteTexture;
+
+    this.drawPool = [];
+    this.groundCache = null;
+    this.preparedDecor = [];
+    this.labelSurface = createCanvas2D(512, 512);
+    this.labelEntries = new Map();
+    this.labelShelfX = 2;
+    this.labelShelfY = 2;
+    this.labelShelfH = 0;
+    this.labelTexture = this.labelSurface ? this.upload(new Uint8Array(512 * 512 * 4), 512, 512, 'rgba') : null;
+
+    this.#ingestSceneCatalogs(scene);
+    this.#prepareSceneDecor(scene);
+    this.#refreshCameraBounds(scene);
+
+    if (scene.mode === 'battle' && scene.player) {
+      for (const url of new Set(Object.values(scene.player).map(c => c?.texture).filter(Boolean))) {
+        this.texture(url, true);
+      }
+    }
+  }
+
+  switchScene(scene) {
+    this.scene = scene;
+    this.camera = { ...(scene.spawn ?? { x: 0, y: 0 }) };
+    this.cameraFollow.reset();
+    this.lastDrawNow = null;
+    this.hitFlashes.clear();
+    this.animation = new MotionAnimation();
+    this.remoteAnimation.clear();
+    this.groundCache = null;
+    this.cache.beginFrame(this.frame);
+    this.setTextureBudget(scene.maxTextureBytes ?? 192 * 1024 * 1024, scene.targetTextureBytes);
+    if (scene.maxUploadBytesPerFrame) {
+      this.cache.setUploadBudget(scene.maxUploadBytesPerFrame);
+    }
+    this.#ingestSceneCatalogs(scene);
+    this.#prepareSceneDecor(scene);
+    this.#refreshCameraBounds(scene);
+    for (const clip of Object.values(scene.player ?? {})) {
+      if (clip?.texture) this.texture(clip.texture, true);
+    }
+  }
+
+  #refreshCameraBounds(scene) {
+    if (scene?.clampCameraBounds === false) {
+      this.cameraBounds = null;
+      return;
+    }
+    const hasExplicit = Boolean(scene?.cameraBounds || scene?.clampCamera);
+    const hasTiles = scene?.tiles && Object.keys(scene.tiles).length > 0 && (scene?.tileIds?.length ?? 0) > 0;
+    const hasWholeMap = Array.isArray(scene?.decor) && scene.decor.some(d => d.tag === 'wholemap');
+    this.cameraBounds = hasExplicit || hasWholeMap || (hasTiles && scene?.clampCamera !== false)
+      ? mapCameraBounds(scene)
+      : null;
+  }
+
+  triggerHitFlash(actorId, nowMs = performance.now(), baseOpacity = 1) {
+    return this.hitFlashes.trigger(actorId, nowMs, baseOpacity);
+  }
+
+  #ingestSceneCatalogs(scene) {
+    if (scene?.palettes && typeof scene.palettes === 'object') {
+      for (const [id, spec] of Object.entries(scene.palettes)) {
+        const bytes = spec instanceof Uint8Array ? spec : spec?.bytes;
+        if (bytes instanceof Uint8Array) {
+          this.registerPaletteLut(id, bytes, spec?.rows ?? Math.max(1, Math.floor(bytes.length / 1024)));
+        }
+      }
+    }
+    if (scene?.rawTextures && typeof scene.rawTextures === 'object') {
+      for (const [key, spec] of Object.entries(scene.rawTextures)) {
+        if (spec?.bytes instanceof Uint8Array && spec.width > 0 && spec.height > 0) {
+          this.registerRawTexture(
+            key,
+            spec.bytes,
+            spec.width,
+            spec.height,
+            spec.format ?? 'actor-rgba',
+            Boolean(spec.pinned),
+          );
+        }
+      }
+    }
+  }
+
+  #prepareSceneDecor(scene) {
+    this.preparedDecor.length = 0;
+    const assets = scene?.decorAssets;
+    if (!assets) return;
+    for (const decor of scene.decor ?? []) {
+      const frames = assets[decor.asset];
+      if (!frames?.length) continue;
+      const isStatic = decor.frameIndex != null || !(decor.frameMs > 0 && frames.length > 1);
+      const first = frames[decor.frameIndex ?? 0];
+      this.preparedDecor.push({
+        decor,
+        frames,
+        isStatic,
+        staticFrame: isStatic ? first : null,
+        staticW: isStatic ? drawWidth(first) : 0,
+        staticH: isStatic ? drawHeight(first) : 0,
+      });
+    }
+  }
+
+  get textures() {
+    return this.cache.textures;
+  }
+
+  get textureBytes() {
+    return this.cache.textureBytes;
+  }
+
+  get loading() {
+    return this.cache.loading;
+  }
+
+  get queue() {
+    return this.cache.queue;
+  }
+
+  get failures() {
+    return this.cache.failures;
+  }
+
+  get evictions() {
+    return this.cache.evictions;
+  }
+
+  get evictedBytes() {
+    return this.cache.evictedBytes;
+  }
+
+  setTextureBudget(maxBytes, targetBytes = null) {
+    this.cache.setBudget(maxBytes, targetBytes);
+    this.cache.evictIfNeeded();
+  }
+
+  // Upload RGBA, `actor-rgba` raw pixel buffer, `indexed-v1` semantic RGBA8 (`R=idx,G=alpha,B=kind`), or 1B `indexed8` (`GL_R8`).
+  upload(image, width, height, format = 'rgba') {
+    const started = this.onUpload ? performance.now() : 0;
+    const gl = this.gl;
+    const indexedR8 = format === 'indexed8';
+    const indexedSemantic = format === 'indexed-v1' || format === 'indexed-rgba';
+    const indexed = indexedR8 || indexedSemantic;
+    const texture = gl.createTexture();
+    gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    let bytes;
+    if (indexedR8) {
+      if (!(image instanceof Uint8Array) || image.byteLength < width * height) {
+        throw Error('indexed8 texture requires width*height Uint8Array');
+      }
+      const unpackAlign = gl.UNPACK_ALIGNMENT ?? 0x0cf5;
+      const r8 = gl.R8 ?? 0x8229;
+      const red = gl.RED ?? 0x1903;
+      gl.pixelStorei(unpackAlign, 1);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        r8,
+        width,
+        height,
+        0,
+        red,
+        gl.UNSIGNED_BYTE,
+        image.subarray(0, width * height),
+      );
+      gl.pixelStorei(unpackAlign, 4);
+      bytes = width * height;
+    } else if (image instanceof Uint8Array) {
+      if (image.byteLength < width * height * 4) {
+        throw Error(`${format} texture requires width*height*4 Uint8Array`);
+      }
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        width,
+        height,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        image.subarray(0, width * height * 4),
+      );
+      bytes = width * height * 4;
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+      bytes = width * height * 4;
+    }
+
+    this.onUpload?.({
+      type: 'texture',
+      durationMs: performance.now() - started,
+      bytes,
+    });
+    return { texture, width, height, bytes, indexed, indexedSemantic };
+  }
+
+  // Register raw `actor-rgba` or `indexed8` sprite sheet directly without ImageBitmap decode overhead.
+  registerRawTexture(url, pixels, width, height, format = 'actor-rgba', pinned = true) {
+    const uploaded = this.upload(pixels, width, height, format);
+    return this.cache.registerUploaded(url, uploaded, pinned);
+  }
+
+  // Register a `256 × rows` RGBA Palette LUT (`1024 * rows` bytes) for 8-bit indexed sprites & 4-part dyeing.
+  registerPaletteLut(id, rgbaBytes, rows = 1) {
+    const h = Math.max(1, rows | 0);
+    if (!(rgbaBytes instanceof Uint8Array) || rgbaBytes.byteLength < 256 * h * 4) {
+      throw Error('Palette LUT requires 256*rows*4 RGBA Uint8Array');
+    }
+    const prev = this.palettes.get(id);
+    if (prev?.texture) {
+      this.gl.deleteTexture(prev.texture);
+    }
+    const uploaded = this.upload(rgbaBytes, 256, h, 'rgba');
+    const entry = { id, texture: uploaded.texture, width: 256, height: h, rows: h, bytes: uploaded.bytes };
+    this.palettes.set(id, entry);
+    return entry;
+  }
+
+  texture(url, highPriority = false) {
+    return this.cache.request(url, highPriority);
+  }
+
+  #ensureCapacity(extraFloats) {
+    if (this.used + extraFloats <= this.vertices.length) return;
+    this.flush();
+    if (extraFloats > this.vertices.length) {
+      this.vertices = new Float32Array(Math.max(this.vertices.length * 2, extraFloats));
+    }
+  }
+
+  #bindPaletteForFlush(paletteEntry) {
+    const pal = paletteEntry ?? this.defaultPalette;
+    if (!pal || this.boundPalette === pal) return;
+    const gl = this.gl;
+    if (typeof gl.activeTexture === 'function') {
+      gl.activeTexture((gl.TEXTURE0 ?? 0x84c0) + 1);
+      gl.bindTexture(gl.TEXTURE_2D, pal.texture);
+      gl.activeTexture(gl.TEXTURE0 ?? 0x84c0);
+    }
+    this.boundPalette = pal;
+  }
+
+  flush() {
+    if (!this.used) return;
+    const gl = this.gl;
+    const texHandle = (this.bound ?? this.whiteTexture).texture;
+    gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
+    gl.bindTexture(gl.TEXTURE_2D, texHandle);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    const uploadStart = this.onUpload ? performance.now() : 0;
+    gl.bufferData(gl.ARRAY_BUFFER, this.vertices.subarray(0, this.used), gl.DYNAMIC_DRAW);
+    this.onUpload?.({
+      type: 'geometry',
+      durationMs: performance.now() - uploadStart,
+      bytes: this.used * 4,
+    });
+    gl.drawArrays(gl.TRIANGLES, 0, this.used / VERTEX_FLOATS);
+    this.used = 0;
+    this.drawCalls++;
+  }
+
+  #emitQuad(x0, y0, x1, y1, u0, v0, u1, v1, r, g, b, a, mode) {
+    const arr = this.vertices;
+    let o = this.used;
+    // v0
+    arr[o] = x0; arr[o + 1] = y0; arr[o + 2] = u0; arr[o + 3] = v0;
+    arr[o + 4] = r; arr[o + 5] = g; arr[o + 6] = b; arr[o + 7] = a; arr[o + 8] = mode;
+    // v1
+    arr[o + 9] = x1; arr[o + 10] = y0; arr[o + 11] = u1; arr[o + 12] = v0;
+    arr[o + 13] = r; arr[o + 14] = g; arr[o + 15] = b; arr[o + 16] = a; arr[o + 17] = mode;
+    // v2
+    arr[o + 18] = x0; arr[o + 19] = y1; arr[o + 20] = u0; arr[o + 21] = v1;
+    arr[o + 22] = r; arr[o + 23] = g; arr[o + 24] = b; arr[o + 25] = a; arr[o + 26] = mode;
+    // v3
+    arr[o + 27] = x0; arr[o + 28] = y1; arr[o + 29] = u0; arr[o + 30] = v1;
+    arr[o + 31] = r; arr[o + 32] = g; arr[o + 33] = b; arr[o + 34] = a; arr[o + 35] = mode;
+    // v4
+    arr[o + 36] = x1; arr[o + 37] = y0; arr[o + 38] = u1; arr[o + 39] = v0;
+    arr[o + 40] = r; arr[o + 41] = g; arr[o + 42] = b; arr[o + 43] = a; arr[o + 44] = mode;
+    // v5
+    arr[o + 45] = x1; arr[o + 46] = y1; arr[o + 47] = u1; arr[o + 48] = v1;
+    arr[o + 49] = r; arr[o + 50] = g; arr[o + 51] = b; arr[o + 52] = a; arr[o + 53] = mode;
+    this.used = o + QUAD_FLOATS;
+  }
+
+  // Zero-texture-switch solid quad: stays on whatever atlas is currently bound!
+  quadSolid(x, y, w, h, r, g, b, a) {
+    if (!this.bound) this.bound = this.whiteTexture;
+    this.#ensureCapacity(QUAD_FLOATS);
+    this.#emitQuad(x, y, x + w, y + h, 0, 0, 1, 1, r, g, b, a, MODE_SOLID);
+  }
+
+  // Zero-texture-switch procedural anti-aliased ellipse ring/halo (selection ring, 3-color shield, blast)!
+  quadRing(cx, cy, rx, ry, r, g, b, a) {
+    if (!this.bound) this.bound = this.whiteTexture;
+    this.#ensureCapacity(QUAD_FLOATS);
+    this.#emitQuad(cx - rx, cy - ry, cx + rx, cy + ry, -1, -1, 1, 1, r, g, b, a, MODE_RING);
+  }
+
+  quad(
+    texture,
+    x,
+    y,
+    w,
+    h,
+    u0 = 0,
+    v0 = 0,
+    u1 = 1,
+    v1 = 1,
+    alpha = 1,
+    r = 1,
+    g = 1,
+    b = 1,
+    paletteEntry = null,
+    paletteRow = 0,
+  ) {
+    if (!texture) return;
+    if (texture.solid) {
+      this.quadSolid(x, y, w, h, texture.r * r, texture.g * g, texture.b * b, texture.a * alpha);
+      return;
+    }
+    const isIndexed = Boolean(texture.indexed);
+    const targetPal = isIndexed ? (paletteEntry ?? this.defaultPalette) : null;
+    if (
+      this.bound !== texture ||
+      (isIndexed && this.boundPalette !== targetPal) ||
+      this.used + QUAD_FLOATS > this.vertices.length
+    ) {
+      this.flush();
+      this.bound = texture;
+      if (isIndexed) this.#bindPaletteForFlush(targetPal);
+    }
+    const vRow = isIndexed
+      ? (Math.max(0, Math.min(targetPal.rows - 1, paletteRow | 0)) + 0.5) / targetPal.rows
+      : 0;
+    const mode = isIndexed ? (texture.indexedSemantic ? 2.0 + vRow : vRow) : MODE_RGBA;
+    this.#emitQuad(x, y, x + w, y + h, u0, v0, u1, v1, r, g, b, alpha, mode);
+  }
+
+  sprite(frame, x, y, alpha = 1, highPriority = false, paletteId = null, paletteRow = 0, tint = null) {
+    const t = this.texture(frame.texture, highPriority);
+    if (t) {
+      const palId = paletteId ?? frame.paletteId ?? null;
+      const pal = palId != null ? (this.palettes.get(palId) ?? this.defaultPalette) : this.defaultPalette;
+      const row = paletteId != null ? paletteRow : (frame.paletteRow ?? paletteRow);
+      this.quad(
+        t,
+        x,
+        y,
+        drawWidth(frame),
+        drawHeight(frame),
+        frame.x / t.width,
+        frame.y / t.height,
+        (frame.x + frame.w) / t.width,
+        (frame.y + frame.h) / t.height,
+        alpha,
+        tint ? tint[0] : 1,
+        tint ? tint[1] : 1,
+        tint ? tint[2] : 1,
+        pal,
+        row,
+      );
+      this.drawnSprites++;
+    }
+  }
+
+  #emitRotatedQuad(ox, oy, lx0, ly0, lx1, ly1, cosA, sinA, u0, v0, u1, v1, r, g, b, a, mode) {
+    const x00 = ox + lx0 * cosA - ly0 * sinA;
+    const y00 = oy + lx0 * sinA + ly0 * cosA;
+    const x10 = ox + lx1 * cosA - ly0 * sinA;
+    const y10 = oy + lx1 * sinA + ly0 * cosA;
+    const x01 = ox + lx0 * cosA - ly1 * sinA;
+    const y01 = oy + lx0 * sinA + ly1 * cosA;
+    const x11 = ox + lx1 * cosA - ly1 * sinA;
+    const y11 = oy + lx1 * sinA + ly1 * cosA;
+
+    const arr = this.vertices;
+    const o = this.used;
+    arr[o] = x00; arr[o + 1] = y00; arr[o + 2] = u0; arr[o + 3] = v0;
+    arr[o + 4] = r; arr[o + 5] = g; arr[o + 6] = b; arr[o + 7] = a; arr[o + 8] = mode;
+    arr[o + 9] = x10; arr[o + 10] = y10; arr[o + 11] = u1; arr[o + 12] = v0;
+    arr[o + 13] = r; arr[o + 14] = g; arr[o + 15] = b; arr[o + 16] = a; arr[o + 17] = mode;
+    arr[o + 18] = x01; arr[o + 19] = y01; arr[o + 20] = u0; arr[o + 21] = v1;
+    arr[o + 22] = r; arr[o + 23] = g; arr[o + 24] = b; arr[o + 25] = a; arr[o + 26] = mode;
+    arr[o + 27] = x01; arr[o + 28] = y01; arr[o + 29] = u0; arr[o + 30] = v1;
+    arr[o + 31] = r; arr[o + 32] = g; arr[o + 33] = b; arr[o + 34] = a; arr[o + 35] = mode;
+    arr[o + 36] = x10; arr[o + 37] = y10; arr[o + 38] = u1; arr[o + 39] = v0;
+    arr[o + 40] = r; arr[o + 41] = g; arr[o + 42] = b; arr[o + 43] = a; arr[o + 44] = mode;
+    arr[o + 45] = x11; arr[o + 46] = y11; arr[o + 47] = u1; arr[o + 48] = v1;
+    arr[o + 49] = r; arr[o + 50] = g; arr[o + 51] = b; arr[o + 52] = a; arr[o + 53] = mode;
+    this.used = o + QUAD_FLOATS;
+  }
+
+  spriteRotated(
+    frame,
+    originX,
+    originY,
+    rotation = 0,
+    scale = 1,
+    alpha = 1,
+    highPriority = true,
+    paletteId = null,
+    paletteRow = 0,
+    tint = null,
+  ) {
+    const t = this.texture(frame.texture, highPriority);
+    if (!t) return false;
+    const isIndexed = Boolean(t.indexed);
+    const palId = paletteId ?? frame.paletteId ?? null;
+    const targetPal = isIndexed ? (palId != null ? (this.palettes.get(palId) ?? this.defaultPalette) : this.defaultPalette) : null;
+    if (
+      this.bound !== t ||
+      (isIndexed && this.boundPalette !== targetPal) ||
+      this.used + QUAD_FLOATS > this.vertices.length
+    ) {
+      this.flush();
+      this.bound = t;
+      if (isIndexed) this.#bindPaletteForFlush(targetPal);
+    }
+    const row = paletteId != null ? paletteRow : (frame.paletteRow ?? paletteRow);
+    const vRow = isIndexed
+      ? (Math.max(0, Math.min(targetPal.rows - 1, row | 0)) + 0.5) / targetPal.rows
+      : 0;
+    const mode = isIndexed ? (t.indexedSemantic ? 2.0 + vRow : vRow) : MODE_RGBA;
+    const lx0 = (frame.offX ?? 0) * scale;
+    const ly0 = (frame.offY ?? 0) * scale;
+    const lx1 = lx0 + drawWidth(frame) * scale;
+    const ly1 = ly0 + drawHeight(frame) * scale;
+    const cosA = rotation ? Math.cos(rotation) : 1;
+    const sinA = rotation ? Math.sin(rotation) : 0;
+    this.#emitRotatedQuad(
+      originX,
+      originY,
+      lx0,
+      ly0,
+      lx1,
+      ly1,
+      cosA,
+      sinA,
+      frame.x / t.width,
+      frame.y / t.height,
+      (frame.x + frame.w) / t.width,
+      (frame.y + frame.h) / t.height,
+      tint ? tint[0] : 1,
+      tint ? tint[1] : 1,
+      tint ? tint[2] : 1,
+      alpha,
+      mode,
+    );
+    this.drawnSprites++;
+    return true;
+  }
+
+  worldPoint(x, y) {
+    const z = this.effectiveZoom || this.zoom;
+    return { x: this.left + x / z, y: this.top + y / z };
+  }
+
+  screenPoint(x, y) {
+    const z = this.effectiveZoom || this.zoom;
+    return { x: (x - this.left) * z, y: (y - this.top) * z };
+  }
+
+  drawGroundDrop(drop, now, serverNowMs = now) {
+    const customFrame =
+      this.scene.groundSprites?.[drop.definition] ??
+      (drop.definition === 0 ? this.scene.groundSprites?.gold : this.scene.groundSprites?.item);
+    this.quad(this.colors.get('shadow'), drop.x - 7, drop.y - 1, 14, 3);
+    if (customFrame) {
+      if (drop.exclusiveOwner != null && serverNowMs < drop.exclusiveUntilMs) {
+        this.quadRing(drop.x, drop.y, 11, 5, 1.0, 0.66, 0.36, 0.85);
+      }
+      const fw = drawWidth(customFrame);
+      const fh = drawHeight(customFrame);
+      this.sprite(
+        customFrame,
+        drop.x + (customFrame.offX ?? -fw / 2),
+        drop.y - drop.height + (customFrame.offY ?? -fh),
+        1,
+        true,
+      );
+      return;
+    }
+    const bob = Math.sin(now / 220 + (drop.dropId % 7)) * 1.5;
+    const cy = drop.y - drop.height - 6 + bob;
+    if (drop.exclusiveOwner != null && serverNowMs < drop.exclusiveUntilMs) {
+      this.quad(this.colors.get('lootProtected'), drop.x - 7, drop.y - 2, 14, 1.5);
+    }
+    if (drop.definition === 0) {
+      this.quad(this.colors.get('gold'), drop.x - 5, cy - 4, 10, 8);
+      this.quad(this.colors.get('goldCore'), drop.x - 2.5, cy - 2, 5, 4);
+    } else {
+      this.quad(this.colors.get('loot'), drop.x - 5.5, cy - 5.5, 11, 10);
+      this.quad(this.colors.get('goldCore'), drop.x - 3.5, cy - 1.5, 7, 2);
+    }
+    this.drawnSprites++;
+  }
+
+  #allocDrawItem(poolIdx) {
+    let item = this.drawPool[poolIdx];
+    if (!item) {
+      item = {
+        kind: 'sprite',
+        depth: 0,
+        order: 0,
+        frame: null,
+        x: 0,
+        y: 0,
+        alpha: 1,
+        foot: null,
+        priority: false,
+        paletteId: null,
+        paletteRow: 0,
+        tint: null,
+        drop: null,
+        shieldKind: -1,
+        selectedRing: false,
+      };
+      this.drawPool.push(item);
+    }
+    return item;
+  }
+
+  #drawGroundTilesCached(scene, cw, rh, right, bottom) {
+    const x0 = Math.max(0, Math.floor(this.left / cw) - 2);
+    const x1 = Math.min(scene.gridWidth, Math.ceil(right / cw) + 2);
+    const y0 = Math.max(0, Math.floor(this.top / rh) - 4);
+    const y1 = Math.min(scene.gridHeight, Math.ceil(bottom / rh) + 4);
+    const cacheKey = `${x0}:${y0}:${x1}:${y1}:${this.cache.readyRevision}`;
+
+    if (
+      this.groundCache &&
+      this.groundCache.key === cacheKey &&
+      this.groundCache.tex &&
+      this.cache.textures.get(this.groundCache.texUrl)?.texture === this.groundCache.tex.texture
+    ) {
+      // Pin the cached ground atlas for this frame and copy prebuilt vertices in O(1)!
+      this.cache.request(this.groundCache.texUrl, false);
+      const verts = this.groundCache.vertices;
+      if (verts.length > 0) {
+        if (this.bound !== this.groundCache.tex || this.used + verts.length > this.vertices.length) {
+          this.flush();
+          this.bound = this.groundCache.tex;
+        }
+        this.vertices.set(verts, this.used);
+        this.used += verts.length;
+        this.drawnSprites += this.groundCache.drawn;
+      }
+      this.culledCount += this.groundCache.culled;
+      return;
+    }
+
+    const startUsed = this.used;
+    const startFlushes = this.drawCalls;
+    const startDrawn = this.drawnSprites;
+    const startCulled = this.culledCount;
+    let singleTexUrl = null;
+    let multiTex = false;
+
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const f = scene.tiles?.[scene.tileIds[y * scene.gridWidth + x]];
+        if (!f) continue;
+        const fw = drawWidth(f);
+        const fh = drawHeight(f);
+        const tx = x * cw + (y % 2) * (cw / 2) - fw / 2;
+        const ty = y * rh - fh / 2;
+        if (!inViewport(tx, ty, fw, fh, this.left, this.top, right, bottom)) {
+          this.culledCount++;
+          continue;
+        }
+        if (singleTexUrl === null) singleTexUrl = f.texture;
+        else if (singleTexUrl !== f.texture) multiTex = true;
+        this.sprite(f, tx, ty, 1, false);
+      }
+    }
+
+    if (
+      !multiTex &&
+      singleTexUrl &&
+      this.drawCalls === startFlushes &&
+      this.bound?.texture
+    ) {
+      this.groundCache = {
+        key: cacheKey,
+        texUrl: singleTexUrl,
+        tex: this.bound,
+        vertices: this.vertices.slice(startUsed, this.used),
+        drawn: this.drawnSprites - startDrawn,
+        culled: this.culledCount - startCulled,
+      };
+    } else {
+      this.groundCache = null;
+    }
+  }
+
+  #getOrRasterizeCjkLabel(text) {
+    if (!this.labelSurface || !this.labelTexture) return null;
+    const cached = this.labelEntries.get(text);
+    if (cached) return cached;
+
+    const { ctx } = this.labelSurface;
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    const measuredW = Math.min(240, Math.max(8, Math.ceil(ctx.measureText(text).width) + 6));
+    const lineH = 18;
+    if (this.labelShelfX + measuredW + 2 > 512) {
+      this.labelShelfX = 2;
+      this.labelShelfY += this.labelShelfH + 2;
+      this.labelShelfH = 0;
+    }
+    if (this.labelShelfY + lineH + 2 > 512) {
+      // Flush any buffered vertices referencing old label atlas regions BEFORE resetting shelf!
+      if (this.used > 0) this.flush();
+      this.labelEntries.clear();
+      ctx.clearRect(0, 0, 512, 512);
+      this.labelShelfX = 2;
+      this.labelShelfY = 2;
+      this.labelShelfH = 0;
+    }
+    const x = this.labelShelfX;
+    const y = this.labelShelfY;
+    ctx.clearRect(x, y, measuredW, lineH);
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(10,16,12,0.92)';
+    ctx.fillStyle = '#ffffff';
+    ctx.textBaseline = 'middle';
+    ctx.strokeText(text, x + 3, y + lineH / 2);
+    ctx.fillText(text, x + 3, y + lineH / 2);
+
+    const img = ctx.getImageData(x, y, measuredW, lineH);
+    const gl = this.gl;
+    if (typeof gl.texSubImage2D === 'function') {
+      gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
+      gl.bindTexture(gl.TEXTURE_2D, this.labelTexture.texture);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, measuredW, lineH, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
+      if (this.bound) gl.bindTexture(gl.TEXTURE_2D, this.bound.texture);
+    }
+
+    const entry = {
+      u0: x / 512,
+      v0: y / 512,
+      u1: (x + measuredW) / 512,
+      v1: (y + lineH) / 512,
+      w: measuredW,
+      h: lineH,
+    };
+    this.labelShelfX += measuredW + 2;
+    this.labelShelfH = Math.max(this.labelShelfH, lineH);
+    this.labelEntries.set(text, entry);
+    return entry;
+  }
+
+  #drawBakedString(text, centerX, topY, scale, r, g, b, a) {
+    let totalW = 0;
+    for (let i = 0; i < text.length; i++) {
+      const gInfo = BAKED_GLYPHS.map.get(text[i]);
+      totalW += (gInfo ? gInfo.advance : 5) * scale;
+    }
+    let cursorX = centerX - totalW * 0.5;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === ' ') {
+        cursorX += 4 * scale;
+        continue;
+      }
+      const gInfo = BAKED_GLYPHS.map.get(ch) ?? BAKED_GLYPHS.map.get('?');
+      if (gInfo) {
+        this.quad(
+          this.glyphTexture,
+          cursorX,
+          topY,
+          gInfo.w * scale,
+          gInfo.h * scale,
+          gInfo.u0,
+          gInfo.v0,
+          gInfo.u1,
+          gInfo.v1,
+          a,
+          r,
+          g,
+          b,
+        );
+        cursorX += gInfo.advance * scale;
+      }
+    }
+  }
+
+  #drawSkillVfxItem(v, now, left, top, right, bottom) {
+    if (!v || !Number.isFinite(v.x) || !Number.isFinite(v.y)) return;
+    const scale = Number.isFinite(v.scale) ? v.scale : 1;
+    const alpha = Number.isFinite(v.alpha) ? v.alpha : 1;
+    const tint = v.tint ?? null;
+
+    // 1. Firework ascent 11-circle particle trail (`firework-flight`) or generic particle list
+    if (Array.isArray(v.circles) && v.circles.length > 0) {
+      for (const c of v.circles) {
+        const cx = v.x + (c.x ?? 0);
+        const cy = v.y + (c.y ?? 0);
+        const rPx = Math.max(1, c.radius ?? 2);
+        if (!inViewport(cx - rPx, cy - rPx, rPx * 2, rPx * 2, left, top, right, bottom)) continue;
+        const hex = Number.isInteger(c.color) ? c.color : 0xffd573;
+        this.quadSolid(
+          cx - rPx,
+          cy - rPx,
+          rPx * 2,
+          rPx * 2,
+          ((hex >> 16) & 255) / 255,
+          ((hex >> 8) & 255) / 255,
+          (hex & 255) / 255,
+          (c.alpha ?? 1) * alpha,
+        );
+      }
+      this.drawnVfx++;
+      if (!v.clip && !v.frame) return;
+    }
+
+    // 2. Explicit atlas frame or clip animation (`fireball`, `ice-wave`, `soul-arrow`, `star-heal`, `butterfly`, `medusa-petrify`, `firework-burst`)
+    const clipDef = typeof v.clip === 'string' ? this.scene.vfxClips?.[v.clip] : v.clip;
+    const frame = v.frame ?? (clipDef ? skillFxFrame(v, clipDef, now) : null);
+    if (frame) {
+      const boundR = Math.max(drawWidth(frame), drawHeight(frame)) * scale;
+      if (!inViewport(v.x - boundR, v.y - boundR, boundR * 2, boundR * 2, left, top, right, bottom)) {
+        this.culledCount++;
+        return;
+      }
+      if (this.spriteRotated(frame, v.x, v.y, v.rotation ?? 0, scale, alpha, true, v.paletteId ?? null, v.paletteRow ?? 0, tint)) {
+        this.drawnVfx++;
+        return;
+      }
+    }
+
+    // 3. Zero-texture-switch procedural VFX presets when clip sheets are optional or still streaming
+    const ageMs = Math.max(0, now - (v.startedAt ?? now));
+    const durationMs = v.durationMs ?? 600;
+    if (ageMs > durationMs) return;
+    const t = Math.min(1, ageMs / Math.max(1, durationMs));
+    const fade = (1 - t) * alpha;
+    if (!inViewport(v.x - 96, v.y - 96, 192, 192, left, top, right, bottom)) return;
+
+    const kind = v.kind ?? '';
+    if (kind === 'ice-wave') {
+      const rad = (18 + 64 * t) * scale;
+      this.quadRing(v.x, v.y, rad, rad * 0.55, 0.52, 0.92, 1.0, 0.88 * fade);
+    } else if (kind === 'fireball') {
+      this.quadRing(v.x, v.y - 14, 14 * scale, 14 * scale, 1.0, 0.48, 0.16, 0.92 * alpha);
+      this.quadSolid(v.x - 5 * scale, v.y - 19 * scale, 10 * scale, 10 * scale, 1.0, 0.86, 0.35, 0.95 * alpha);
+    } else if (kind === 'soul-arrow') {
+      const cosA = Math.cos(v.rotation ?? 0);
+      const sinA = Math.sin(v.rotation ?? 0);
+      this.#ensureCapacity(QUAD_FLOATS);
+      this.#emitRotatedQuad(v.x, v.y - 14, -14 * scale, -2.5 * scale, 14 * scale, 2.5 * scale, cosA, sinA, 0, 0, 1, 1, 0.58, 0.96, 1.0, 0.95 * alpha, MODE_SOLID);
+    } else if (kind === 'star-heal') {
+      this.quadRing(v.x, v.y - 18, (14 + 18 * t) * scale, (8 + 10 * t) * scale, 0.55, 1.0, 0.76, 0.85 * fade);
+      this.quadSolid(v.x - 3, v.y - 26 - 16 * t, 6, 6, 0.82, 1.0, 0.9, 0.9 * fade);
+    } else if (kind === 'butterfly') {
+      const flutter = Math.sin(now / 65) * 4;
+      this.quadRing(v.x + flutter, v.y - 24, 16 * scale, 12 * scale, 0.98, 0.62, 0.96, 0.85 * fade);
+    } else if (kind === 'medusa-petrify') {
+      this.quadRing(v.x, v.y - 20, (16 + 24 * t) * scale, (24 + 16 * t) * scale, 0.72, 0.76, 0.74, 0.9 * fade);
+    } else if (kind === 'firework-burst') {
+      const rad = (24 + 90 * t) * scale;
+      const cr = tint ? tint[0] : 1.0;
+      const cg = tint ? tint[1] : 0.78;
+      const cb = tint ? tint[2] : 0.36;
+      this.quadRing(v.x, v.y, rad, rad, cr, cg, cb, 0.9 * fade);
+      this.quadRing(v.x, v.y, rad * 0.55, rad * 0.55, 1.0, 0.96, 0.82, 0.8 * fade);
+    } else {
+      return;
+    }
+    this.drawnVfx++;
+  }
+
+  #drawWorldStall(stall) {
+    const dir = normalizeStallDirection(stall.direction ?? 0);
+    const frame = stall.frame ?? this.scene.stallClips?.[dir] ?? null;
+    this.quad(this.colors.get('shadow'), stall.x - 28, stall.y - 4, 56, 8);
+    if (frame?.texture) {
+      this.sprite(frame, stall.x + (frame.offX ?? -52), stall.y + (frame.offY ?? -28), 1, true);
+    } else {
+      const g = DEFAULT_STALL_FRAME_GEOMETRY[dir];
+      this.quadSolid(stall.x + g.offX * 0.5, stall.y + g.offY * 0.7, g.w * 0.5, g.h * 0.45, 0.62, 0.44, 0.24, 0.92);
+      this.quadSolid(stall.x - 24, stall.y - 28, 48, 8, 0.86, 0.28, 0.22, 0.92);
+      this.drawnSprites++;
+    }
+  }
+
+  #drawExpressionBubbles(expressions, actorPoints, left, top, right, bottom) {
+    if (!expressions?.length) return;
+    const invZoom = 1 / Math.max(0.25, this.effectiveZoom || this.zoom);
+    for (const exp of expressions) {
+      const anchor = exp.x != null && exp.y != null ? exp : actorPoints.get(exp.actorId ?? exp.playerId);
+      if (!anchor) continue;
+      // Exact PlayerExpressionView root offset `(12, -56)` from actor foot!
+      const bx = anchor.x + 12;
+      const by = anchor.y - 56;
+      if (!inViewport(bx - 24, by - 32, 48, 48, left, top, right, bottom)) continue;
+      const bg = exp.backgroundFrame ?? exp.bgFrame ?? null;
+      const fg = exp.foregroundFrame ?? exp.frame ?? null;
+      if (bg?.texture || fg?.texture) {
+        if (bg?.texture) {
+          this.sprite(bg, bx + (bg.offX ?? 0), by + (bg.offY ?? 0), exp.alpha ?? 1, true);
+        }
+        if (fg?.texture) {
+          const fx = bg?.texture ? bx + 1 : bx + (fg.offX ?? -8);
+          const fy = bg?.texture ? by - 15 : by + (fg.offY ?? -20);
+          this.sprite(fg, fx, fy, exp.alpha ?? 1, true);
+        }
+      } else {
+        this.quadSolid(bx - 12 * invZoom, by - 20 * invZoom, 24 * invZoom, 20 * invZoom, 1.0, 0.98, 0.9, 0.92);
+        const tag = exp.label ?? `#${exp.expressionId ?? 0}`;
+        this.#drawBakedString(tag, bx, by - 14 * invZoom, invZoom, 0.2, 0.25, 0.2, 1);
+      }
+      this.drawnVfx++;
+    }
+  }
+  #drawWorldOverlay(overlay, left, top, right, bottom, now = 0, actorPoints = null, autoLabels = null) {
+    if (!overlay && !autoLabels?.length) return;
+    const invZoom = 1 / Math.max(0.25, this.effectiveZoom || this.zoom);
+
+    // 0. Overhead skill VFX & expression bubbles
+    for (const v of overlay?.vfx ?? []) {
+      if ((v.layer ?? 'overhead') === 'overhead') {
+        this.#drawSkillVfxItem(v, now, left, top, right, bottom);
+      }
+    }
+    if (actorPoints && overlay?.expressions?.length) {
+      this.#drawExpressionBubbles(overlay.expressions, actorPoints, left, top, right, bottom);
+    }
+
+    // 1. Projectiles & AoE blast rings (solid/ring mode -> stays in current sprite batch!)
+    for (const f of overlay?.flights ?? []) {
+      if (!inViewport(f.x - f.radius, f.y - f.radius, f.radius * 2, f.radius * 2, left, top, right, bottom)) {
+        continue;
+      }
+      if (f.blast) {
+        this.quadRing(f.x, f.y, f.radius, f.radius, 1.0, 0.68, 0.22, 0.78);
+      } else {
+        const cr = f.variant === 1 ? 0.49 : f.variant === 2 ? 1.0 : 1.0;
+        const cg = f.variant === 1 ? 0.96 : f.variant === 2 ? 0.62 : 0.81;
+        const cb = f.variant === 1 ? 1.0 : f.variant === 2 ? 0.34 : 0.35;
+        this.quadSolid(f.x - 4, f.y - 12, 8, 5, cr, cg, cb, 0.95);
+      }
+    }
+
+    // 2. World HP & Shield bars (solid mode -> ZERO texture switches!)
+    for (const bar of overlay?.bars ?? []) {
+      const bw = (bar.widthPx ?? 42) * invZoom;
+      const bh = (bar.heightPx ?? 4) * invZoom;
+      const bx = bar.x - bw * 0.5;
+      const by = bar.y;
+      if (!inViewport(bx, by, bw, bh + 3, left, top, right, bottom)) continue;
+      this.quadSolid(bx - invZoom, by - invZoom, bw + 2 * invZoom, bh + 2 * invZoom, 0.11, 0.08, 0.08, 0.82);
+      const ratio = Math.max(0, Math.min(1, bar.ratio));
+      if (ratio > 0) {
+        this.quadSolid(
+          bx,
+          by,
+          bw * ratio,
+          bh,
+          bar.r ?? 0.43,
+          bar.g ?? 0.75,
+          bar.b ?? 0.43,
+          bar.a ?? 0.95,
+        );
+      }
+      if (bar.shieldRatio > 0) {
+        const sh = Math.max(1.5 * invZoom, bh * 0.55);
+        this.quadSolid(bx, by - sh - invZoom, bw * Math.min(1, bar.shieldRatio), sh, 0.42, 0.85, 1.0, 0.92);
+      }
+    }
+
+    // 3. World text labels, drop nameplates, stall signboards & floating damage/heal numbers (1 glyph/label atlas pass!)
+    const combinedLabels = autoLabels?.length
+      ? [...(overlay?.labels ?? []), ...autoLabels]
+      : (overlay?.labels ?? []);
+    for (const lbl of combinedLabels) {
+      if (!lbl.text) continue;
+      if (!inViewport(lbl.x - 60, lbl.y - 24, 120, 36, left, top, right, bottom)) continue;
+      const alpha = lbl.alpha ?? 1;
+      const r = lbl.r ?? 1;
+      const g = lbl.g ?? 0.96;
+      const b = lbl.b ?? 0.79;
+      const scale = (lbl.scale ?? 1) * invZoom;
+
+      if (lbl.pill) {
+        const approxW = Math.min(120, Math.max(24, lbl.text.length * 7 + 8)) * invZoom;
+        const approxH = 13 * invZoom;
+        this.quadSolid(lbl.x - approxW * 0.5, lbl.y - approxH * 0.5, approxW, approxH, 0.06, 0.11, 0.08, 0.72 * alpha);
+      }
+
+      let asciiOnly = true;
+      for (let i = 0; i < lbl.text.length; i++) {
+        const ch = lbl.text[i];
+        if (ch !== ' ' && !BAKED_GLYPHS.map.has(ch)) {
+          asciiOnly = false;
+          break;
+        }
+      }
+
+      if (!asciiOnly && this.labelTexture && typeof this.gl.texSubImage2D === 'function') {
+        const lines = lbl.text.split('\n');
+        let lineY = lbl.y - ((lines.length - 1) * 14 * invZoom) * 0.5;
+        for (const line of lines) {
+          const entry = this.#getOrRasterizeCjkLabel(line);
+          if (entry) {
+            const w = entry.w * invZoom * (lbl.scale ?? 1);
+            const h = entry.h * invZoom * (lbl.scale ?? 1);
+            this.quad(
+              this.labelTexture,
+              lbl.x - w * 0.5,
+              lineY - h * 0.5,
+              w,
+              h,
+              entry.u0,
+              entry.v0,
+              entry.u1,
+              entry.v1,
+              alpha,
+              r,
+              g,
+              b,
+            );
+          }
+          lineY += 14 * invZoom;
+        }
+      } else {
+        // Pure baked 5x7 crisp bitmap path (works in headless WebGL2 & fast path for `-28`, `+15`, `72/100`)
+        let compact = '';
+        for (let i = 0; i < lbl.text.length; i++) {
+          const ch = lbl.text[i];
+          if (ch === ' ' || BAKED_GLYPHS.map.has(ch)) compact += ch;
+        }
+        if (!compact) compact = '#';
+        this.#drawBakedString(compact, lbl.x, lbl.y - 4.5 * scale, scale, r, g, b, alpha);
+      }
+      this.drawnLabels++;
+    }
+  }
+
+  draw(position, now, options = {}) {
+    const scene = this.scene;
+    const gl = this.gl;
+    this.frame++;
+    this.drawCalls = 0;
+    this.drawnSprites = 0;
+    this.drawnLabels = 0;
+    this.drawnVfx = 0;
+    this.culledCount = 0;
+    this.cache.beginFrame(this.frame);
+    if (!this.bound) this.bound = this.whiteTexture;
+
+    this.width = this.canvas.clientWidth;
+    this.height = this.canvas.clientHeight;
+    if (this.canvas.width !== this.width || this.canvas.height !== this.height) {
+      this.canvas.width = this.width;
+      this.canvas.height = this.height;
+    }
+
+    const dtSeconds =
+      this.lastDrawNow !== null && Number.isFinite(now)
+        ? Math.max(0, (now - this.lastDrawNow) / 1000)
+        : 0;
+    this.lastDrawNow = now;
+    if (options.epoch !== undefined && this.lastCameraEpoch !== options.epoch) {
+      this.lastCameraEpoch = options.epoch;
+      this.cameraFollow.reset();
+    }
+    const smoothed = this.cameraFollow.update(position, dtSeconds);
+    const bottomInset =
+      options.bottomInsetPx ??
+      options.bottomInset ??
+      scene.cameraBottomInsetPx ??
+      scene.bottomInset ??
+      0;
+    if (this.cameraBounds && this.width > 0 && this.height > 0) {
+      const bounded = boundedCamera(
+        smoothed,
+        this.cameraBounds,
+        this.width,
+        this.height,
+        this.zoom,
+        bottomInset,
+      );
+      this.camera.x = bounded.point.x;
+      this.camera.y = bounded.point.y;
+      this.effectiveZoom = bounded.scale;
+    } else {
+      this.camera.x = smoothed.x;
+      this.camera.y = smoothed.y;
+      this.effectiveZoom = this.zoom;
+    }
+
+    const viewW = this.width / this.effectiveZoom;
+    const viewH = this.height / this.effectiveZoom;
+    this.left = this.camera.x - viewW / 2;
+    this.top = this.camera.y - viewH / 2;
+    const right = this.left + viewW;
+    const bottom = this.top + viewH;
+
+    gl.viewport(0, 0, this.width, this.height);
+    gl.clearColor(0.08, 0.13, 0.1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform4f(this.viewUniform, this.left, this.top, viewW, viewH);
+
+    this.animation.update(position, now, options.motion, options.epoch);
+
+    const ownerApp = options.appearances?.get?.(options.owner) ?? null;
+    const ownerActors = options.actors ?? null;
+    const ownerInfo = ownerActors?.get?.(options.owner) ?? null;
+    const ownerClipSet = resolveClipSet(scene, ownerInfo, ownerApp);
+    for (const clip of Object.values(ownerClipSet ?? {})) {
+      if (clip?.texture) this.cache.pin(clip.texture);
+    }
+
+    const cw = scene.navigation.columnWidth;
+    const rh = scene.navigation.rowHeight;
+    this.#drawGroundTilesCached(scene, cw, rh, right, bottom);
+
+    if (options.blocked) {
+      for (
+        let y = Math.max(0, Math.floor(this.top / rh) - 1);
+        y < Math.min(scene.gridHeight, Math.ceil(bottom / rh) + 1);
+        y++
+      ) {
+        for (
+          let x = Math.max(0, Math.floor(this.left / cw) - 1);
+          x < Math.min(scene.gridWidth, Math.ceil(right / cw) + 1);
+          x++
+        ) {
+          if (scene.navigation.blocked[y * scene.gridWidth + x]) {
+            this.quad(
+              this.colors.get('blocked'),
+              x * cw + (y % 2) * (cw / 2) - cw / 2,
+              y * rh - rh / 2,
+              cw - 1,
+              rh - 1,
+            );
+          }
+        }
+      }
+    }
+
+    if (options.goal) {
+      const { x, y } = options.goal;
+      const t = this.colors.get('goal');
+      this.quad(t, x - 9, y - 1, 18, 2);
+      this.quad(t, x - 1, y - 5, 2, 10);
+    }
+    if (options.authority) {
+      const { x, y } = options.authority;
+      this.quad(this.colors.get('authority'), x - 2, y - 2, 4, 4);
+    }
+
+    const overlay = options.worldOverlay ?? null;
+    const shieldByEntity = overlay?.shields ?? null;
+    const selectedId = overlay?.selectedTargetId ?? null;
+    const allVfx = [...(options.vfx ?? []), ...(overlay?.vfx ?? [])];
+    const allStalls = [];
+    const seenStallIds = new Set();
+    const seenStallRefs = new Set();
+    for (const s of [...(options.stalls ?? []), ...(overlay?.stalls ?? []), ...(scene.stalls ?? [])]) {
+      if (!s || seenStallRefs.has(s)) continue;
+      const sid = s.id ?? s.ownerPlayerId ?? null;
+      if (sid != null) {
+        if (seenStallIds.has(sid)) continue;
+        seenStallIds.add(sid);
+      }
+      seenStallRefs.add(s);
+      allStalls.push(s);
+    }
+    this.hitFlashes.prune(now);
+
+    // Ground-underlay VFX (e.g. `ice-wave`, `medusa-petrify` stone circle) draw beneath actors!
+    for (const v of allVfx) {
+      if (v?.layer === 'ground') {
+        this.#drawSkillVfxItem(v, now, this.left, this.top, right, bottom);
+      }
+    }
+
+    let poolCount = 0;
+    let orderSeq = 0;
+
+    for (let i = 0; i < this.preparedDecor.length; i++) {
+      const entry = this.preparedDecor[i];
+      const decor = entry.decor;
+      const f = entry.isStatic
+        ? entry.staticFrame
+        : entry.frames[Math.floor(now / decor.frameMs) % entry.frames.length];
+      const fw = entry.isStatic ? entry.staticW : drawWidth(f);
+      const fh = entry.isStatic ? entry.staticH : drawHeight(f);
+      const x = decor.x + (f.offX ?? 0);
+      const y = decor.y + (f.offY ?? 0);
+      if (!inViewport(x, y, fw, fh, this.left, this.top, right, bottom)) {
+        this.culledCount++;
+        continue;
+      }
+      const covers = occludesActor(decor.depth, x, y, fw, fh, position);
+      const item = this.#allocDrawItem(poolCount++);
+      item.kind = 'sprite';
+      item.depth = decor.depth;
+      item.order = orderSeq++;
+      item.frame = f;
+      item.x = x;
+      item.y = y;
+      item.alpha = covers ? 0.55 : 1;
+      item.foot = null;
+      item.priority = false;
+      item.paletteId = decor.paletteId ?? null;
+      item.paletteRow = decor.paletteRow ?? 0;
+      item.tint = null;
+      item.shieldKind = -1;
+      item.selectedRing = false;
+    }
+
+    for (const drop of options.groundDrops ?? []) {
+      if (!inViewport(drop.x - 16, drop.y - 24, 32, 32, this.left, this.top, right, bottom)) {
+        this.culledCount++;
+        continue;
+      }
+      const item = this.#allocDrawItem(poolCount++);
+      item.kind = 'drop';
+      item.depth = drop.y;
+      item.order = orderSeq++;
+      item.drop = drop;
+    }
+
+    for (const stall of allStalls) {
+      if (!Number.isFinite(stall?.x) || !Number.isFinite(stall?.y)) continue;
+      if (!inViewport(stall.x - 64, stall.y - 60, 128, 76, this.left, this.top, right, bottom)) {
+        this.culledCount++;
+        continue;
+      }
+      const item = this.#allocDrawItem(poolCount++);
+      item.kind = 'stall';
+      item.depth = stall.y;
+      item.order = orderSeq++;
+      item.drop = stall;
+    }
+
+    for (const v of allVfx) {
+      if (v?.layer === 'sorted') {
+        const item = this.#allocDrawItem(poolCount++);
+        item.kind = 'vfx';
+        item.depth = v.depth ?? v.y;
+        item.order = orderSeq++;
+        item.drop = v;
+      }
+    }
+
+    const poses = options.combat;
+    const points = new Map((options.remotes ?? []).map(a => [a.id, a]));
+    if (options.owner) points.set(options.owner, position);
+
+    const poseFrame = (id, anim, pos, clipSet) => {
+      const pose = poses?.pose(id, now);
+      const aim = points.get(pose?.target);
+      if (pose?.action === 'attack' && aim && (aim.x !== pos.x || aim.y !== pos.y)) {
+        anim.angle = Math.atan2(aim.y - pos.y, aim.x - pos.x);
+      }
+      return combatFrame(scene, anim, pose, now, clipSet);
+    };
+
+    const resolveActorTintAndAlpha = (entityId, baseAlpha, layerTint = null, explicitFlash = 0) => {
+      const sampled = entityId ? this.hitFlashes.sample(entityId, now) : null;
+      const flash = Math.max(explicitFlash || 0, sampled?.flash ?? 0);
+      const effAlpha = sampled && baseAlpha >= 0.99 ? sampled.opacity : baseAlpha;
+      if (flash <= 0 && !layerTint) return { alpha: effAlpha, tint: null };
+      const r = (layerTint ? layerTint[0] : 1) + flash;
+      const g = (layerTint ? layerTint[1] : 1) + flash;
+      const b = (layerTint ? layerTint[2] : 1) + flash;
+      return { alpha: effAlpha, tint: [r, g, b] };
+    };
+
+    const pushActorLayers = (entityId, anim, pos, info, app, alpha, isSelected, explicitFlash = 0) => {
+      const shieldKind = shieldByEntity?.get?.(entityId) ?? -1;
+      const paperdoll = resolvePaperdollLayers(scene, info, app);
+      if (paperdoll) {
+        let emittedAny = false;
+        for (let li = 0; li < paperdoll.length; li++) {
+          const layer = paperdoll[li];
+          const lf = poseFrame(entityId, anim, pos, layer.clipSet);
+          if (!lf) continue;
+          const style = resolveActorTintAndAlpha(entityId, alpha, layer.tint, explicitFlash);
+          const item = this.#allocDrawItem(poolCount++);
+          item.kind = 'sprite';
+          item.depth = pos.y;
+          item.order = orderSeq++;
+          item.frame = lf;
+          item.x = pos.x + (lf.offX ?? 0);
+          item.y = pos.y + (lf.offY ?? 0);
+          item.alpha = style.alpha;
+          item.foot = !emittedAny ? pos : null;
+          item.priority = true;
+          item.paletteId = layer.paletteId;
+          item.paletteRow = layer.paletteRow;
+          item.tint = style.tint;
+          item.shieldKind = li === paperdoll.length - 1 ? shieldKind : -1;
+          item.selectedRing = !emittedAny && isSelected;
+          emittedAny = true;
+        }
+        if (emittedAny) return;
+      }
+      const clipSet = entityId === options.owner ? ownerClipSet : resolveClipSet(scene, info, app);
+      const f = poseFrame(entityId, anim, pos, clipSet);
+      if (!f) {
+        if (
+          entityId !== options.owner &&
+          !inViewport(pos.x - 16, pos.y - 40, 32, 48, this.left, this.top, right, bottom)
+        ) {
+          this.culledCount++;
+          return;
+        }
+        const item = this.#allocDrawItem(poolCount++);
+        item.kind = 'actorFallback';
+        item.depth = pos.y;
+        item.order = orderSeq++;
+        item.x = pos.x;
+        item.y = pos.y;
+        item.alpha = alpha;
+        item.foot = pos;
+        item.shieldKind = shieldKind;
+        item.selectedRing = isSelected;
+        item.isOwner = entityId === options.owner;
+        return;
+      }
+      const ax = pos.x + (f.offX ?? 0);
+      const ay = pos.y + (f.offY ?? 0);
+      if (
+        entityId !== options.owner &&
+        !inViewport(ax, ay, drawWidth(f), drawHeight(f), this.left, this.top, right, bottom)
+      ) {
+        this.culledCount++;
+        return;
+      }
+      const style = resolveActorTintAndAlpha(entityId, alpha, null, explicitFlash);
+      const item = this.#allocDrawItem(poolCount++);
+      item.kind = 'sprite';
+      item.depth = pos.y;
+      item.order = orderSeq++;
+      item.frame = f;
+      item.x = ax;
+      item.y = ay;
+      item.alpha = style.alpha;
+      item.foot = pos;
+      item.priority = true;
+      item.paletteId = app?.paletteId ?? null;
+      item.paletteRow = app?.palette ?? 0;
+      item.tint = style.tint;
+      item.shieldKind = shieldKind;
+      item.selectedRing = isSelected;
+    };
+
+    pushActorLayers(options.owner, this.animation, position, ownerInfo, ownerApp, 1, false, options.ownerHitFlash ?? 0);
+
+    const visibleIds = new Set();
+    for (const actor of options.remotes ?? []) {
+      visibleIds.add(actor.id);
+      let anim = this.remoteAnimation.get(actor.id);
+      if (!anim) {
+        anim = new MotionAnimation();
+        this.remoteAnimation.set(actor.id, anim);
+      }
+      anim.update(actor, now, actor.motion, options.epoch);
+      const app = options.appearances?.get?.(actor.id) ?? actor.appearance ?? null;
+      const info = ownerActors?.get?.(actor.id) ?? actor.actorInfo ?? null;
+      const alpha = Number.isFinite(actor.opacity) ? Math.max(0, Math.min(1, actor.opacity)) : 1;
+      pushActorLayers(actor.id, anim, actor, info, app, alpha, selectedId === actor.id, actor.hitFlash ?? 0);
+    }
+    for (const id of this.remoteAnimation.keys()) {
+      if (!visibleIds.has(id)) this.remoteAnimation.delete(id);
+    }
+
+    const activeSlice = this.drawPool.slice(0, poolCount);
+    activeSlice.sort((a, b) => a.depth - b.depth || a.order - b.order);
+
+    const serverNowMs = options.serverNowMs ?? now;
+    for (let i = 0; i < activeSlice.length; i++) {
+      const item = activeSlice[i];
+      if (item.kind === 'drop') {
+        this.drawGroundDrop(item.drop, now, serverNowMs);
+      } else if (item.kind === 'stall') {
+        this.#drawWorldStall(item.drop);
+      } else if (item.kind === 'vfx') {
+        this.#drawSkillVfxItem(item.drop, now, this.left, this.top, right, bottom);
+      } else if (item.kind === 'actorFallback') {
+        this.quad(this.colors.get('shadow'), item.x - 10, item.y, 20, 3);
+        if (item.selectedRing) {
+          this.quadRing(item.x, item.y + 1, 16, 7, 1.0, 0.94, 0.47, 0.92);
+        }
+        const cr = item.isOwner ? 0.36 : 0.88;
+        const cg = item.isOwner ? 0.84 : 0.48;
+        const cb = item.isOwner ? 0.56 : 0.38;
+        this.quadSolid(item.x - 7, item.y - 30, 14, 30, cr, cg, cb, 0.9 * item.alpha);
+        this.drawnSprites++;
+        if (item.shieldKind >= 0) {
+          const sr = item.shieldKind === 0 ? 0.42 : item.shieldKind === 1 ? 0.58 : 1.0;
+          const sg = item.shieldKind === 0 ? 0.85 : item.shieldKind === 1 ? 0.52 : 0.79;
+          const sb = item.shieldKind === 0 ? 1.0 : item.shieldKind === 1 ? 1.0 : 0.35;
+          this.quadRing(item.x, item.y - 24, 21, 30, sr, sg, sb, 0.78);
+        }
+      } else {
+        if (item.foot) {
+          this.quad(this.colors.get('shadow'), item.foot.x - 10, item.foot.y, 20, 3);
+          if (item.selectedRing) {
+            this.quadRing(item.foot.x, item.foot.y + 1, 16, 7, 1.0, 0.94, 0.47, 0.92);
+          }
+        }
+        this.sprite(
+          item.frame,
+          item.x,
+          item.y,
+          item.alpha,
+          item.priority,
+          item.paletteId,
+          item.paletteRow,
+          item.tint,
+        );
+        if (item.shieldKind >= 0 && item.foot) {
+          // 3-color shield aura (`0` = cyan absorb, `1` = violet-blue mana shield, `2` = gold reflect)
+          const sr = item.shieldKind === 0 ? 0.42 : item.shieldKind === 1 ? 0.58 : 1.0;
+          const sg = item.shieldKind === 0 ? 0.85 : item.shieldKind === 1 ? 0.52 : 0.79;
+          const sb = item.shieldKind === 0 ? 1.0 : item.shieldKind === 1 ? 1.0 : 0.35;
+          this.quadRing(item.foot.x, item.foot.y - 24, 21, 30, sr, sg, sb, 0.78);
+        }
+      }
+    }
+
+    for (const v of options.vfx ?? []) {
+      if ((v?.layer ?? 'overhead') === 'overhead') {
+        this.#drawSkillVfxItem(v, now, this.left, this.top, right, bottom);
+      }
+    }
+    if (options.expressions?.length) {
+      this.#drawExpressionBubbles(options.expressions, points, this.left, this.top, right, bottom);
+    }
+    let autoStallLabels = null;
+    if (allStalls.length) {
+      const existingSignIds = new Set();
+      for (const lbl of overlay?.labels ?? []) {
+        if (lbl?.kind === 'stall-sign' && lbl.stallId != null) existingSignIds.add(lbl.stallId);
+      }
+      for (const stall of allStalls) {
+        if (!stall?.title || !Number.isFinite(stall.x) || !Number.isFinite(stall.y)) continue;
+        const sid = stall.id ?? stall.ownerPlayerId ?? null;
+        if (sid != null && existingSignIds.has(sid)) continue;
+        if (sid != null) existingSignIds.add(sid);
+        if (!autoStallLabels) autoStallLabels = [];
+        autoStallLabels.push({
+          kind: 'stall-sign',
+          stallId: sid,
+          text: stall.title,
+          x: stall.x,
+          y: stall.y + (stall.signOffsetY ?? -52),
+          r: 1.0,
+          g: 0.94,
+          b: 0.72,
+          alpha: 1,
+          scale: 0.95,
+          pill: true,
+        });
+      }
+    }
+    this.#drawWorldOverlay(overlay, this.left, this.top, right, bottom, now, points, autoStallLabels);
+    this.flush();
+    this.cache.evictIfNeeded();
+  }
+}

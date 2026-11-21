@@ -1,0 +1,2926 @@
+//! Production-grade Single-Port Multi-Room & Liquid-Gateway Edge Daemon (`MultiRoomEdgeServer`, `G13`).
+//!
+//! Unifies G8 + G9 + G10 + G11 + G12 behind a single real TCP/WebSocket listener port:
+//! - Multiplexes multiple stateful declarative `.toml` War3 RPG rooms (`PackRegistry`, G12 + G10),
+//!   persistent Open-World dedicated map channels, and live-migratable liquid gateway slices on ONE port;
+//! - Steps all active rooms in parallel on a bounded `MultiWorldWorkerPool` (G11) while streaming
+//!   G9 `Bandwidth 2.0` (`ITB2` coalescing + `IS\x03` 24-bit steps + `NB01\x83`/`NM04\x85` + `IACK`);
+//! - Admits both local/cluster players (`NC01` `ClientTicketHelloWire` / `ClientRedirectResumeWire`)
+//!   and cross-operator federation guests (`NF01` `RealmPassportWire`);
+//! - Pushes live `NC01` `GatewayRedirectWire` / `MapCutoverRedirectWire` over active WebSockets for
+//!   zero-drop client socket migration, signs post-match `NF01` `FederatedAttestationWire` receipts,
+//!   and emits real-time `46B` `EdgeHeartbeatWire` telemetry.
+
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    num::NonZeroUsize,
+    path::Path,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use futures_util::{SinkExt, StreamExt};
+use infinite_cluster::{
+    ChannelId, ClusterPlacementTicket, FederationPeerRegistry, LeaseId, MapEntryRoute, MapId,
+    MatchSettlementReceipt, NodeCapacity, NodeId, NodeLifecycle, PlayerSettlementReward,
+    StatClampEnvelope, NormalizedGuestStats,
+};
+use infinite_core::{
+    GridPosition, MAX_COMBAT_SYNC_PACKET_BYTES, MAX_COMPONENT_PACKET_BYTES,
+};
+use infinite_protocol::{
+    bundle::{MAX_BUNDLE_SUBFRAMES, encode_coalesced_or_single},
+    cluster::{
+        ClientRedirectResumeWire, ClusterWireFrame, DrainDirectiveWire, EdgeHeartbeatWire, MapCutoverRedirectWire,
+        WorkloadLeaseWire, decode_cluster_frame,
+    },
+    federation::{FEDERATION_MAGIC, FederatedAttestationWire, RealmPassportWire},
+    vpc_trunk::{
+        VPC_TRUNK_HEADER_BYTES, VpcTrunkFrame, decode_header as decode_vpc_header,
+        offer_guest_tunnels, offered_guest_tunnels, sign_negotiated_accept, sign_trunk_hello, verify_negotiated_accept, verify_trunk_hello,
+    },
+};
+use infinite_runtime::ControlToken;
+use tokio::{
+    net::{
+        TcpListener, TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_tungstenite::{
+    accept_hdr_async_with_config,
+    tungstenite::{
+        Message,
+        handshake::server::{ErrorResponse, Request, Response},
+        protocol::{CloseFrame, WebSocketConfig},
+    },
+};
+
+use crate::{
+    cluster_edge::{EdgeAdmissionError, HostedWorldMapShard, HybridEdgeNode},
+    guard_session::{InboundFrameOutcome, ServerGuardConfig, SessionGuardContext},
+    pack_loader::{PackInstanceHandle, PackLoaderError, PackMatchOutcome, PackMatchSnapshot, PackRegistry},
+    world_worker_pool::{
+        BattleWorldShard, DEFAULT_SHARD_VIEW_HALF_HEIGHT, DEFAULT_SHARD_VIEW_HALF_WIDTH,
+        MultiWorldWorkerPool,
+    },
+};
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const OWNER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const SAFE_EDGE_BUNDLE_BYTES: usize = infinite_protocol::bundle::MAX_BUNDLE_TOTAL_BYTES - 1024;
+const MAX_CONSUMED_HANDSHAKES: usize = 65_536;
+
+#[derive(Default)]
+struct ConsumedHandshakeRegistry {
+    by_tag: BTreeMap<[u8; 32], u64>,
+    by_expiry: std::collections::BTreeSet<(u64, [u8; 32])>,
+}
+
+impl ConsumedHandshakeRegistry {
+    fn is_replayed(&mut self, tag: &[u8; 32], now_unix_ms: u64) -> bool {
+        self.prune(now_unix_ms);
+        self.by_tag.get(tag).is_some_and(|&exp| exp > now_unix_ms)
+    }
+
+    fn consume(&mut self, tag: [u8; 32], expire_unix_ms: u64, now_unix_ms: u64) -> bool {
+        self.prune(now_unix_ms);
+        if self.by_tag.get(&tag).is_some_and(|&exp| exp > now_unix_ms) {
+            return false;
+        }
+        if self.by_tag.len() >= MAX_CONSUMED_HANDSHAKES {
+            if let Some(&(exp, oldest)) = self.by_expiry.first() {
+                self.by_expiry.remove(&(exp, oldest));
+                self.by_tag.remove(&oldest);
+            }
+        }
+        let exp = expire_unix_ms.max(now_unix_ms.saturating_add(1));
+        self.by_tag.insert(tag, exp);
+        self.by_expiry.insert((exp, tag));
+        true
+    }
+
+    fn prune(&mut self, now_unix_ms: u64) {
+        while let Some(&(exp, tag)) = self.by_expiry.first() {
+            if exp > now_unix_ms {
+                break;
+            }
+            self.by_expiry.pop_first();
+            self.by_tag.remove(&tag);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VpcTelemetrySnapshot {
+    pub vpc_bytes_sent: u64,
+    pub vpc_bytes_rcvd: u64,
+    pub active_relayed_sessions: u64,
+    pub opened_trunks: u64,
+    pub edge_transform_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboundRateLimitConfig {
+    pub burst_packets: u32,
+    pub packets_per_sec: u32,
+    pub burst_bytes: u32,
+    pub bytes_per_sec: u32,
+}
+
+impl Default for InboundRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            burst_packets: 128,
+            packets_per_sec: 96,
+            burst_bytes: 65_536,
+            bytes_per_sec: 49_152,
+        }
+    }
+}
+
+struct TokenBucketLimiter {
+    cfg: InboundRateLimitConfig,
+    pkt_milli: u64,
+    byte_milli: u64,
+    last_refill: Instant,
+}
+
+impl TokenBucketLimiter {
+    fn new(cfg: InboundRateLimitConfig, now: Instant) -> Self {
+        Self {
+            cfg,
+            pkt_milli: u64::from(cfg.burst_packets.max(1)) * 1_000,
+            byte_milli: u64::from(cfg.burst_bytes.max(64)) * 1_000,
+            last_refill: now,
+        }
+    }
+
+    fn allow(&mut self, packet_bytes: usize, now: Instant) -> bool {
+        let elapsed_us = now.saturating_duration_since(self.last_refill).as_micros() as u64;
+        if elapsed_us > 0 {
+            self.last_refill = now;
+            let max_pkt = u64::from(self.cfg.burst_packets.max(1)) * 1_000;
+            let max_byte = u64::from(self.cfg.burst_bytes.max(64)) * 1_000;
+            let add_pkt = (elapsed_us.saturating_mul(u64::from(self.cfg.packets_per_sec))) / 1_000;
+            let add_byte = (elapsed_us.saturating_mul(u64::from(self.cfg.bytes_per_sec))) / 1_000;
+            self.pkt_milli = self.pkt_milli.saturating_add(add_pkt).min(max_pkt);
+            self.byte_milli = self.byte_milli.saturating_add(add_byte).min(max_byte);
+        }
+        let need_byte = (packet_bytes as u64).saturating_mul(1_000);
+        if self.pkt_milli < 1_000 || self.byte_milli < need_byte {
+            return false;
+        }
+        self.pkt_milli -= 1_000;
+        self.byte_milli -= need_byte;
+        true
+    }
+}
+
+#[derive(Clone)]
+pub struct MultiRoomEdgeConfig {
+    pub node_id: NodeId,
+    pub bind_addr: SocketAddr,
+    /// Optional internal Gigabit VPC TCP listener (`Authority Node` side) accepting multiplexed
+    /// `IVPC\x01` overflow trunks from sibling Relay Edge Nodes (`G18`).
+    pub vpc_bind_addr: Option<SocketAddr>,
+    pub capacity: NodeCapacity,
+    pub cluster_secret: [u8; 32],
+    pub worker_threads: NonZeroUsize,
+    pub tick_interval_ms: u64,
+    pub max_connections: usize,
+    pub base_memory_mib: u32,
+    pub view_half_width: i32,
+    pub view_half_height: i32,
+    /// Optional WebSocket `Origin` header allowlist (when `Some`, rejects missing/unlisted origins with HTTP 403).
+    pub allowed_origins: Option<Vec<String>>,
+    /// Optional per-connection inbound token-bucket rate limiter (`Some(InboundRateLimitConfig::default())` by default).
+    pub inbound_rate_limit: Option<InboundRateLimitConfig>,
+    /// Optional native anti-cheat & `ISG1` stream cipher gateway (`G18`). When enabled on a Relay
+    /// Edge Node, 100% of `ISG1` encryption, `EntityId` Feistel scrambling, `HoneypotDecoy` trapping,
+    /// and `SimulationWitness` checks are offloaded onto the Relay Node!
+    pub guard_config: Option<Arc<ServerGuardConfig>>,
+    /// Optional single-port HTTP/1.1 handler multiplexed alongside WebSocket upgrades (`peek`-based).
+    pub http_handler: Option<Arc<dyn crate::edge_http::EdgeHttpHandler>>,
+    /// Maximum allowed HTTP request body size in bytes (default `8 MiB`).
+    pub http_max_body_bytes: usize,
+}
+
+/// One-step session admission bundle returned by `UnifiedEdgeHost::issue_direct_map_entry_session`
+/// for `/session`, binding single-use `NC01` direct map-entry credentials + optional `112B` `ISG1`
+/// bootstrap keys directly onto `(map_id, channel_id)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectMapSessionGrant {
+    pub account_id: u64,
+    pub map_id: MapId,
+    pub channel_id: ChannelId,
+    pub map_epoch: u64,
+    pub transfer_lease_id: u64,
+    pub ws_endpoint: String,
+    /// 79-byte `NC01` `ClientRedirectResumeWire` accepted directly by `BattleClient.hello(token)`.
+    pub token_bytes: Vec<u8>,
+    /// Optional 112-byte `ISG1` account bootstrap key material (`Some([u8; 112])` when `guard_config` is enabled).
+    pub bootstrap_keys: Option<[u8; 112]>,
+}
+
+pub type UnifiedEdgeConfig = MultiRoomEdgeConfig;
+pub type UnifiedEdgeHost = MultiRoomEdgeServer;
+
+impl std::fmt::Debug for MultiRoomEdgeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiRoomEdgeConfig")
+            .field("node_id", &self.node_id)
+            .field("bind_addr", &self.bind_addr)
+            .field("vpc_bind_addr", &self.vpc_bind_addr)
+            .field("capacity", &self.capacity)
+            .field("worker_threads", &self.worker_threads)
+            .field("tick_interval_ms", &self.tick_interval_ms)
+            .field("max_connections", &self.max_connections)
+            .field("view_half_width", &self.view_half_width)
+            .field("view_half_height", &self.view_half_height)
+            .field("guard_enabled", &self.guard_config.is_some())
+            .field("http_enabled", &self.http_handler.is_some())
+            .finish()
+    }
+}
+
+impl MultiRoomEdgeConfig {
+    pub fn loopback_2c_5m(node_id: NodeId, cluster_secret: [u8; 32]) -> Self {
+        Self {
+            node_id,
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            vpc_bind_addr: None,
+            capacity: NodeCapacity::standard_2c_5m(),
+            cluster_secret,
+            worker_threads: NonZeroUsize::new(2).unwrap(),
+            tick_interval_ms: 50,
+            max_connections: 512,
+            base_memory_mib: 128,
+            view_half_width: DEFAULT_SHARD_VIEW_HALF_WIDTH,
+            view_half_height: DEFAULT_SHARD_VIEW_HALF_HEIGHT,
+            allowed_origins: None,
+            inbound_rate_limit: Some(InboundRateLimitConfig::default()),
+            guard_config: None,
+            http_handler: None,
+            http_max_body_bytes: crate::edge_http::DEFAULT_MAX_HTTP_BODY_BYTES,
+        }
+    }
+}
+
+use crate::world_worker_pool::ShardAccount;
+
+struct LiveClientLink {
+    guest_stats: Option<NormalizedGuestStats>,
+    local_shard: Option<(u64, u64, u64)>,
+    order: u64,
+    _lifetime: oneshot::Sender<()>,
+    _cutover_hold: Option<oneshot::Sender<()>>,
+    pkt_tx: mpsc::Sender<Vec<u8>>,
+}
+
+struct ShardJoinInfo {
+    guest_stats: Option<NormalizedGuestStats>,
+    transport_closed: oneshot::Receiver<()>,
+    internal_account_id: u64,
+    welcome: Vec<u8>,
+    session_epoch: u64,
+    map_hash: [u8; 32],
+    owner_pos: GridPosition,
+    inbound_tx: mpsc::Sender<Vec<u8>>,
+}
+
+struct RelayRoute {
+    packets: mpsc::Sender<Vec<u8>>,
+    // Dropping this sender wakes the WebSocket even if its output queue is full.
+    _lifetime: oneshot::Sender<()>,
+}
+
+fn deliver_relay_packet(routes: &mut BTreeMap<u64, RelayRoute>, tunnel: u64, packet: Vec<u8>) {
+    if routes.get(&tunnel).is_some_and(|route| route.packets.try_send(packet).is_err()) {
+        routes.remove(&tunnel);
+    }
+}
+
+struct RelayTunnelPending {
+    ready_tx: oneshot::Sender<Result<(u64, [u8; 32], GridPosition, Vec<u8>), u8>>,
+    route: RelayRoute,
+}
+
+#[derive(Clone)]
+struct VpcTrunkClientHandle {
+    supports_guests: bool,
+    next_tunnel_id: Arc<AtomicU64>,
+    out_tx: mpsc::Sender<VpcTrunkFrame>,
+    pending: Arc<Mutex<BTreeMap<u64, RelayTunnelPending>>>,
+    active_routes: Arc<Mutex<BTreeMap<u64, RelayRoute>>>,
+}
+
+impl VpcTrunkClientHandle {
+    fn is_alive(&self) -> bool {
+        !self.out_tx.is_closed()
+    }
+
+    async fn open_player_tunnel(
+        &self,
+        identity: ShardAccount,
+        resume: ClientRedirectResumeWire,
+        route: RelayRoute,
+    ) -> Result<(u64, u64, [u8; 32], GridPosition, Vec<u8>), &'static str> {
+        if identity.home_realm().is_some() && !self.supports_guests { return Err("vpc peer does not support guest identities"); }
+        let tunnel_id = self.next_tunnel_id.fetch_add(1, Ordering::Relaxed);
+        let account_id = identity.account_id();
+        let frame = match identity.home_realm() {
+            None => VpcTrunkFrame::OpenPlayerTunnel { tunnel_id, account_id, map_id: resume.aux_u32, channel_id: resume.channel_id, map_epoch: resume.epoch },
+            Some(home_realm) => VpcTrunkFrame::OpenProfiledGuest { tunnel_id, home_realm, resume },
+        };
+        let (ready_tx, ready_rx) = oneshot::channel();
+        {
+            let mut pend = self.pending.lock().map_err(|_| "vpc pending lock")?;
+            pend.insert(tunnel_id, RelayTunnelPending { ready_tx, route });
+        }
+        if self
+            .out_tx
+            .send(frame)
+            .await
+            .is_err()
+        {
+            if let Ok(mut pend) = self.pending.lock() {
+                pend.remove(&tunnel_id);
+            }
+            return Err("vpc trunk closed");
+        }
+        let response = match timeout(WS_HANDSHAKE_TIMEOUT, ready_rx).await {
+            Ok(response) => response,
+            Err(_) => {
+                if let Ok(mut pending) = self.pending.lock() { pending.remove(&tunnel_id); }
+                self.close_player_tunnel(tunnel_id, account_id).await;
+                return Err("vpc tunnel timeout");
+            }
+        };
+        let res = response
+            .map_err(|_| "vpc tunnel dropped")?
+            .map_err(|_| "vpc tunnel rejected")?;
+        Ok((tunnel_id, res.0, res.1, res.2, res.3))
+    }
+
+    fn send_client_to_authority(&self, tunnel_id: u64, payload: Vec<u8>) -> bool {
+        self.out_tx
+            .try_send(VpcTrunkFrame::ClientToAuthority { tunnel_id, payload })
+            .is_ok()
+    }
+
+    async fn close_player_tunnel(&self, tunnel_id: u64, account_id: u64) {
+        if let Ok(mut routes) = self.active_routes.lock() {
+            routes.remove(&tunnel_id);
+        }
+        let _ = self
+            .out_tx
+            .send(VpcTrunkFrame::ClosePlayerTunnel {
+                tunnel_id,
+                account_id,
+            }).await;
+    }
+}
+
+struct HostedPackRoom {
+    epoch: u64,
+    shard_id: u64,
+    handle: PackInstanceHandle,
+}
+
+struct EdgeDaemonShared {
+    node_id: NodeId,
+    instance_id: u64,
+    ws_endpoint: String,
+    cluster_secret: [u8; 32],
+    guard_config: Option<Arc<ServerGuardConfig>>,
+    start_instant: Instant,
+    start_unix_ms: u64,
+    stopping: watch::Sender<bool>,
+    reconnect_grace: Duration,
+    view_half_width: i32,
+    view_half_height: i32,
+    allowed_origins: Option<Vec<String>>,
+    inbound_rate_limit: Option<InboundRateLimitConfig>,
+    http_handler: RwLock<Option<Arc<dyn crate::edge_http::EdgeHttpHandler>>>,
+    http_max_body_bytes: usize,
+    next_shard_id: AtomicU64,
+    next_session_epoch: AtomicU64,
+    next_attestation_id: AtomicU64,
+    last_redirect_expires_ms: AtomicU64,
+    consumed_handshakes: Mutex<ConsumedHandshakeRegistry>,
+    bytes_sent_delta: AtomicU64,
+    bytes_rcvd_delta: AtomicU64,
+    sim_busy_us_delta: AtomicU64,
+    vpc_bytes_sent: AtomicU64,
+    vpc_bytes_rcvd: AtomicU64,
+    active_relayed_sessions: AtomicU64,
+    opened_trunks: AtomicU64,
+    edge_transform_ns: AtomicU64,
+    edge: Mutex<HybridEdgeNode>,
+    packs: RwLock<PackRegistry>,
+    federation: RwLock<Option<(FederationPeerRegistry, StatClampEnvelope)>>,
+    pool: Mutex<MultiWorldWorkerPool>,
+    topology: Mutex<()>,
+    migration_pending:AtomicBool,
+    gateway_controls:Mutex<BTreeMap<u64,tokio::sync::watch::Sender<Option<Vec<u8>>>>>,
+    room_handles: Mutex<BTreeMap<u64, HostedPackRoom>>,
+    gateway_backing_shards: Mutex<BTreeMap<u64, u64>>,
+    world_map_backing_shards: Mutex<BTreeMap<(MapId, ChannelId), u64>>,
+    account_last_local_shard: Mutex<BTreeMap<ShardAccount, u64>>,
+    live_clients: Mutex<BTreeMap<ShardAccount, LiveClientLink>>,
+    vpc_peer_addrs: RwLock<BTreeMap<NodeId, SocketAddr>>,
+    vpc_trunks: AsyncMutex<BTreeMap<NodeId, VpcTrunkClientHandle>>,
+}
+
+async fn wait_shutdown(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
+
+async fn until_shutdown<F: std::future::Future>(stop: &mut watch::Receiver<bool>, work: F) -> Result<F::Output, &'static str> {
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(stop) => Err("edge shutting down"),
+        result = work => Ok(result),
+    }
+}
+
+impl EdgeDaemonShared {
+    /// Register before spawning so shutdown can also wait for tasks not yet polled.
+    fn spawn_transport(&self, task: impl std::future::Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        let lifetime = self.stopping.subscribe();
+        tokio::spawn(async move {
+            task.await;
+            drop(lifetime);
+        })
+    }
+
+    fn allocate_shard_id(&self) -> Result<u64, String> {
+        self.next_shard_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| "local shard ids exhausted".to_owned())
+    }
+
+    fn prepare_pack_shard(&self, pack_id: &str, label: String)
+        -> Result<(u64, Box<BattleWorldShard>, PackInstanceHandle), String>
+    {
+        let id = self.allocate_shard_id()?;
+        let registry = self.packs.read().map_err(|_| "packs lock")?;
+        let (mut shard, handle) = registry.instantiate_battle_shard(pack_id, id, label)
+            .map_err(|e| format!("instantiate pack '{pack_id}': {e:?}"))?;
+        shard.set_worker_coalesce(true);
+        shard.set_reconnect_grace(self.reconnect_grace);
+        shard.set_view_half_extents(self.view_half_width, self.view_half_height);
+        Ok((id, shard, handle))
+    }
+
+    fn room_shard_id(&self, lease_id: u64) -> Result<u64, EdgeAdmissionError> {
+        self.room_handles.lock().map_err(|_| EdgeAdmissionError::UnknownLease)?
+            .get(&lease_id).map(|room| room.shard_id).ok_or(EdgeAdmissionError::UnknownLease)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    fn prepare_outbound(&self, guard: &mut SessionGuardContext, packet: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+        if matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
+        let start = Instant::now();
+        let result = guard.prepare_edge_outbound(packet, self.now_ms());
+        self.edge_transform_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        result
+    }
+
+    fn flush_telemetry_deltas(&self, now_ms: u64) {
+        let tx = self.bytes_sent_delta.swap(0, Ordering::Relaxed) as usize;
+        let rx = self.bytes_rcvd_delta.swap(0, Ordering::Relaxed) as usize;
+        let cpu_us = self.sim_busy_us_delta.swap(0, Ordering::Relaxed);
+        if tx > 0 || rx > 0 || cpu_us > 0 {
+            if let Ok(mut edge) = self.edge.lock() {
+                edge.record_step_metrics(now_ms, cpu_us, tx, rx);
+            }
+        }
+    }
+
+    fn retire_migrations(&self){
+        if !self.migration_pending.load(Ordering::Acquire){return;}
+        let _change=self.topology.lock().expect("topology lock");
+        let mut edge=self.edge.lock().expect("edge lock");
+        let retired=edge.finish_gateway_migrations(self.now_ms());
+        self.migration_pending.store(edge.has_migrations(),Ordering::Release);
+        for (lease,expired) in retired{
+            let mut controls=self.gateway_controls.lock().expect("gateway controls");
+            for id in expired{controls.remove(&id);}
+            if let Some(shard)=self.gateway_backing_shards.lock().expect("gateway backing").remove(&lease.0){
+                self.pool.lock().expect("pool lock").remove_shard(shard);
+            }
+        }
+    }
+    fn register_live(&self, identity: ShardAccount, link: LiveClientLink) {
+        if let Ok(mut live) = self.live_clients.lock() {
+            if live.get(&identity).is_none_or(|old| old.order < link.order) {
+                live.insert(identity, link);
+            }
+        }
+    }
+
+    fn attach_to_shard(
+        &self,
+        shard_id: u64,
+        identity: ShardAccount,
+        guest: Option<infinite_cluster::NormalizedGuestStats>,
+        pkt_tx: mpsc::Sender<Vec<u8>>,
+    ) -> Result<ShardJoinInfo, String> {
+        if identity.home_realm().is_some() != guest.is_some() { return Err("guest profile required for guest attachment".into()); }
+        let epoch = self.next_session_epoch.fetch_add(1, Ordering::Relaxed);
+
+        let prev_shard = self
+            .account_last_local_shard
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&identity).copied());
+
+        let pool = self.pool.lock().map_err(|_| "pool mutex poisoned".to_string())?;
+        let joined = pool
+            .with_shard_mut(shard_id, |s| {
+                let bs = s
+                    .as_any_mut()
+                    .downcast_mut::<BattleWorldShard>()
+                    .ok_or_else(|| "shard is not BattleWorldShard".to_string())?;
+                let internal_account_id = bs.account_handle(identity);
+                let token = ControlToken { id: internal_account_id, epoch };
+                bs.attach_default_player(internal_account_id, token, guest, pkt_tx)?;
+                let welcome = match bs.build_welcome_frame(internal_account_id, self.instance_id) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        bs.detach_session(token)?;
+                        return Err(error);
+                    }
+                };
+                let map_hash = bs.map_hash();
+                let owner_pos = bs
+                    .runtime()
+                    .movement()
+                    .view(token.id)
+                    .map(|v| v.position)
+                    .unwrap_or(GridPosition { x: 512, y: 512 });
+                let inbound_tx = bs
+                    .peer_inbound_sender(internal_account_id)
+                    .ok_or_else(|| "missing peer inbound queue".to_string())?;
+                Ok::<_, String>(ShardJoinInfo {
+                    guest_stats: guest,
+                    transport_closed: bs.watch_session_closed(internal_account_id)?,
+                    internal_account_id,
+                    welcome,
+                    session_epoch: epoch,
+                    map_hash,
+                    owner_pos,
+                    inbound_tx,
+                })
+            })
+            .ok_or_else(|| format!("unknown shard_id {shard_id}"))??;
+
+        // If the player switched directly onto a DIFFERENT local shard (e.g. via `/session`
+        // tab refresh / cross-map direct resume within `reconnect_grace`), atomically retire
+        // their entity at `0s` on `prev_id` under the SAME `pool` lock so dual-live characters
+        // across two maps are impossible and `prev_id` immediately returns to dormant sleep!
+        if let Some(prev_id) = prev_shard.filter(|&p| p != shard_id) {
+            let _ = pool.with_shard_mut(prev_id, |s| {
+                if let Some(bs) = s.as_any_mut().downcast_mut::<BattleWorldShard>() {
+                    let prev_acc = bs.account_handle(identity);
+                    let _ = bs.retire_player_for_cutover(prev_acc);
+                }
+            });
+        }
+        drop(pool);
+
+        if let Ok(mut last) = self.account_last_local_shard.lock() {
+            last.insert(identity, shard_id);
+        }
+        Ok(joined)
+    }
+
+    fn detach_from_shard(&self, shard_id: u64, internal_account_id: u64, epoch: u64) {
+        if let Ok(pool) = self.pool.lock() {
+            let _ = pool.with_shard_mut(shard_id, |s| {
+                if let Some(bs) = s.as_any_mut().downcast_mut::<BattleWorldShard>() {
+                    let _ = bs.detach_session(ControlToken { id: internal_account_id, epoch });
+                }
+            });
+        }
+    }
+}
+
+/// Live single-port multi-room & liquid-gateway edge sub-server handle.
+pub struct MultiRoomEdgeServer {
+    local_addr: SocketAddr,
+    vpc_addr: Option<SocketAddr>,
+    shared: Arc<EdgeDaemonShared>,
+    accept_task: Option<JoinHandle<()>>,
+    vpc_accept_task: Option<JoinHandle<()>>,
+    tick_task: Option<JoinHandle<()>>,
+}
+
+impl MultiRoomEdgeServer {
+    /// Bind a single TCP/WebSocket port (plus optional internal Gigabit VPC trunk port) and start
+    /// the asynchronous edge accept loop + `MultiWorldWorkerPool` tick loop.
+    pub async fn start(config: MultiRoomEdgeConfig) -> Result<Self, String> {
+        Self::start_with_reconnect_grace(config, crate::world_worker_pool::DEFAULT_RECONNECT_GRACE).await
+    }
+
+    /// Configure how long disconnected players retain their live entity on hosted shards.
+    pub async fn start_with_reconnect_grace(config: MultiRoomEdgeConfig, reconnect_grace: Duration) -> Result<Self, String> {
+        let listener = TcpListener::bind(config.bind_addr)
+            .await
+            .map_err(|e| format!("bind {}: {e}", config.bind_addr))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?;
+        let ws_endpoint = format!("ws://{local_addr}/ws");
+
+        let opt_vpc_listener = if let Some(vaddr) = config.vpc_bind_addr {
+            let vl = TcpListener::bind(vaddr)
+                .await
+                .map_err(|e| format!("vpc bind {vaddr}: {e}"))?;
+            let actual = vl.local_addr().map_err(|e| format!("vpc local_addr: {e}"))?;
+            Some((vl, actual))
+        } else {
+            None
+        };
+        let vpc_addr = opt_vpc_listener.as_ref().map(|(_, a)| *a);
+
+        let edge = HybridEdgeNode::new(
+            config.node_id,
+            config.capacity,
+            config.cluster_secret,
+            config.base_memory_mib,
+        );
+        let pool = MultiWorldWorkerPool::new(config.worker_threads);
+
+        let shared = Arc::new(EdgeDaemonShared {
+            node_id: config.node_id,
+            instance_id: u64::from(config.node_id.0.max(1)) * 1_000 + u64::from(local_addr.port()),
+            ws_endpoint,
+            cluster_secret: config.cluster_secret,
+            guard_config: config.guard_config,
+            start_instant: Instant::now(),
+            start_unix_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "system clock before Unix epoch")?.as_millis() as u64,
+            stopping: watch::channel(false).0,
+            reconnect_grace,
+            view_half_width: config.view_half_width,
+            view_half_height: config.view_half_height,
+            allowed_origins: config.allowed_origins,
+            inbound_rate_limit: config.inbound_rate_limit,
+            http_handler: RwLock::new(config.http_handler),
+            http_max_body_bytes: config.http_max_body_bytes.max(1024),
+            next_shard_id: AtomicU64::new(1),
+            next_session_epoch: AtomicU64::new(1),
+            next_attestation_id: AtomicU64::new(u64::from(config.node_id.0.max(1)) * 1_000_000),
+            last_redirect_expires_ms: AtomicU64::new(0),
+            consumed_handshakes: Mutex::new(ConsumedHandshakeRegistry::default()),
+            bytes_sent_delta: AtomicU64::new(0),
+            bytes_rcvd_delta: AtomicU64::new(0),
+            sim_busy_us_delta: AtomicU64::new(0),
+            vpc_bytes_sent: AtomicU64::new(0),
+            vpc_bytes_rcvd: AtomicU64::new(0),
+            active_relayed_sessions: AtomicU64::new(0),
+            opened_trunks: AtomicU64::new(0),
+            edge_transform_ns: AtomicU64::new(0),
+            edge: Mutex::new(edge),
+            packs: RwLock::new(PackRegistry::new()),
+            federation: RwLock::new(None),
+            pool: Mutex::new(pool),
+            topology: Mutex::new(()),
+            migration_pending:AtomicBool::new(false),
+            gateway_controls:Mutex::new(BTreeMap::new()),
+            room_handles: Mutex::new(BTreeMap::new()),
+            gateway_backing_shards: Mutex::new(BTreeMap::new()),
+            world_map_backing_shards: Mutex::new(BTreeMap::new()),
+            account_last_local_shard: Mutex::new(BTreeMap::new()),
+            live_clients: Mutex::new(BTreeMap::new()),
+            vpc_peer_addrs: RwLock::new(BTreeMap::new()),
+            vpc_trunks: AsyncMutex::new(BTreeMap::new()),
+        });
+
+        let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(8)));
+        let accept_shared = Arc::clone(&shared);
+        let accept_task = tokio::spawn(async move {
+            let mut stop = accept_shared.stopping.subscribe();
+            while let Ok(res) = until_shutdown(&mut stop, listener.accept()).await {
+                let Ok((stream, peer_addr)) = res else {
+                    continue;
+                };
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let c_shared = Arc::clone(&accept_shared);
+                accept_shared.spawn_transport(async move {
+                    let _permit = permit;
+                    let _ = handle_edge_tcp_connection(stream, peer_addr, c_shared).await;
+                });
+            }
+        });
+
+        let vpc_accept_task = opt_vpc_listener.map(|(vpc_listener, _)| {
+            let v_shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let mut stop = v_shared.stopping.subscribe();
+                while let Ok(res) = until_shutdown(&mut stop, vpc_listener.accept()).await {
+                    let Ok((stream, _peer)) = res else {
+                        continue;
+                    };
+                    let t_shared = Arc::clone(&v_shared);
+                    v_shared.spawn_transport(async move {
+                        let _ = handle_authority_vpc_trunk(stream, t_shared).await;
+                    });
+                }
+            })
+        });
+
+        let tick_ms = config.tick_interval_ms.max(10);
+        let tick_shared = Arc::clone(&shared);
+        let tick_task = tokio::spawn(async move {
+            let mut step_num = 0u64;
+            let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut stop = tick_shared.stopping.subscribe();
+            while until_shutdown(&mut stop, interval.tick()).await.is_ok() {
+                tick_shared.retire_migrations();
+                step_num += 1;
+                let now_ms = step_num * tick_ms;
+                let busy_us = {
+                    let Ok(mut pool) = tick_shared.pool.lock() else {
+                        break;
+                    };
+                    match pool.step_all_once(now_ms) {
+                        Ok(rep) => (rep.wall_elapsed_ns + 999) / 1000,
+                        Err(_) => 0,
+                    }
+                };
+                if busy_us > 0 {
+                    tick_shared
+                        .sim_busy_us_delta
+                        .fetch_add(busy_us, Ordering::Relaxed);
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            vpc_addr,
+            shared,
+            accept_task: Some(accept_task),
+            vpc_accept_task,
+            tick_task: Some(tick_task),
+        })
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.shared.node_id
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn vpc_addr(&self) -> Option<SocketAddr> {
+        self.vpc_addr
+    }
+
+    /// Register the internal Gigabit VPC trunk address of an Authority Node on this Relay Edge Node.
+    pub fn register_vpc_peer(&self, authority_node: NodeId, vpc_addr: SocketAddr) {
+        if let Ok(mut peers) = self.shared.vpc_peer_addrs.write() {
+            peers.insert(authority_node, vpc_addr);
+        }
+    }
+
+    pub fn vpc_telemetry(&self) -> VpcTelemetrySnapshot {
+        VpcTelemetrySnapshot {
+            vpc_bytes_sent: self.shared.vpc_bytes_sent.load(Ordering::Relaxed),
+            vpc_bytes_rcvd: self.shared.vpc_bytes_rcvd.load(Ordering::Relaxed),
+            active_relayed_sessions: self.shared.active_relayed_sessions.load(Ordering::Relaxed),
+            opened_trunks: self.shared.opened_trunks.load(Ordering::Relaxed),
+            edge_transform_ns: self.shared.edge_transform_ns.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn ws_endpoint(&self) -> &str {
+        &self.shared.ws_endpoint
+    }
+
+    pub fn http_endpoint(&self) -> String {
+        format!("http://{}", self.local_addr)
+    }
+
+    /// Install or replace the single-port HTTP/1.1 handler multiplexed alongside WebSocket upgrades.
+    /// Can be called after `UnifiedEdgeHost::start` so `/session` handlers can capture `Arc<UnifiedEdgeHost>`.
+    pub fn set_http_handler(&self, handler: Option<Arc<dyn crate::edge_http::EdgeHttpHandler>>) {
+        if let Ok(mut slot) = self.shared.http_handler.write() {
+            *slot = handler;
+        }
+    }
+
+    /// Issue a single-use `NC01` direct map-entry session bundle (`token_bytes` + optional `112B` `ISG1`
+    /// `bootstrap_keys`) admitting `account_id` directly onto `(map_id, channel_id)` on WebSocket connect!
+    pub fn issue_direct_map_entry_session(
+        &self,
+        account_id: u64,
+        transfer_lease_id: u64,
+        map_id: MapId,
+        channel_id: ChannelId,
+        ttl_ms: u64,
+    ) -> Result<DirectMapSessionGrant, String> {
+        let now_ms = self.now_ms();
+        let base_now_unix = self.shared.start_unix_ms.saturating_add(now_ms);
+        let desired_exp = base_now_unix.saturating_add(ttl_ms.max(1));
+        let unique_exp = self
+            .shared
+            .last_redirect_expires_ms
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                Some(desired_exp.max(prev.saturating_add(1)))
+            })
+            .map(|prev| desired_exp.max(prev.saturating_add(1)))
+            .unwrap_or(desired_exp);
+        let effective_ttl = unique_exp.saturating_sub(base_now_unix);
+
+        let map_epoch = {
+            let edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
+            edge.world_map_epoch(map_id, channel_id)
+                .ok_or_else(|| format!("unmounted world map shard ({}, {})", map_id.0, channel_id.0))?
+        };
+        let route = MapEntryRoute {
+            map_id,
+            channel_id,
+            map_epoch,
+            authority_node: self.shared.node_id,
+            ingress_gateway_node: self.shared.node_id,
+            ws_endpoint: self.shared.ws_endpoint.clone(),
+            via_vpc_overflow_relay: false,
+        };
+        let redirect_wire = {
+            let edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
+            edge.issue_map_cutover_redirect(
+                account_id,
+                transfer_lease_id,
+                &route,
+                base_now_unix,
+                effective_ttl,
+            )
+        };
+        let resume = ClientRedirectResumeWire {
+            is_map_cutover: true,
+            channel_id: channel_id.0,
+            account_id,
+            lease_id: transfer_lease_id,
+            epoch: map_epoch,
+            target_node_id: self.shared.node_id.0,
+            authority_node_id: self.shared.node_id.0,
+            aux_u32: map_id.0,
+            resume_ticket_mac: redirect_wire.resume_ticket_mac,
+            guest_stats: None,
+        };
+        let bootstrap_keys = self
+            .shared
+            .guard_config
+            .as_ref()
+            .map(|g| g.derive_cluster_base_keys(account_id).to_bootstrap_bytes());
+        Ok(DirectMapSessionGrant {
+            account_id,
+            map_id,
+            channel_id,
+            map_epoch,
+            transfer_lease_id,
+            ws_endpoint: self.shared.ws_endpoint.clone(),
+            token_bytes: resume.encode().to_vec(),
+            bootstrap_keys,
+        })
+    }
+
+    /// Convenience same-node portal cutover helper: immediately retires `account_id` at `0s` on the
+    /// source map shard and pushes a signed `NC01` `MapCutoverRedirectWire` to `(target_map, target_channel)`.
+    pub fn push_local_map_cutover(
+        &self,
+        account_id: u64,
+        transfer_lease_id: u64,
+        target_map: MapId,
+        target_channel: ChannelId,
+        ttl_ms: u64,
+    ) -> Option<MapCutoverRedirectWire> {
+        let map_epoch = self
+            .shared
+            .edge
+            .lock()
+            .ok()?
+            .world_map_epoch(target_map, target_channel)?;
+        let route = MapEntryRoute {
+            map_id: target_map,
+            channel_id: target_channel,
+            map_epoch,
+            authority_node: self.shared.node_id,
+            ingress_gateway_node: self.shared.node_id,
+            ws_endpoint: self.shared.ws_endpoint.clone(),
+            via_vpc_overflow_relay: false,
+        };
+        self.push_map_cutover_redirect(account_id, transfer_lease_id, &route, self.now_ms(), ttl_ms)
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.shared.now_ms()
+    }
+
+    /// Configure cross-operator federation peers & stat firewall on this edge node.
+    pub fn configure_federation(
+        &self,
+        peer_registry: FederationPeerRegistry,
+        clamp_envelope: StatClampEnvelope,
+    ) {
+        if let Ok(mut fed) = self.shared.federation.write() {
+            *fed = Some((peer_registry, clamp_envelope));
+        }
+    }
+
+    /// Register a declarative `.toml` pack string into this edge server's `PackRegistry`.
+    pub fn register_pack_toml(
+        &self,
+        source_name: &str,
+        toml_text: &str,
+    ) -> Result<String, PackLoaderError> {
+        let mut reg = self
+            .shared
+            .packs
+            .write()
+            .map_err(|_| PackLoaderError::RuntimeInit("packs rwlock".into()))?;
+        reg.register_toml_str(source_name, toml_text)
+            .map(|m| m.pack_id.clone())
+    }
+
+    /// Load all `.toml` packs from a directory on disk.
+    pub fn load_pack_directory(&self, dir: &Path) -> Result<usize, PackLoaderError> {
+        let mut reg = self
+            .shared
+            .packs
+            .write()
+            .map_err(|_| PackLoaderError::RuntimeInit("packs rwlock".into()))?;
+        reg.load_directory(dir)
+    }
+
+    /// Install a `WorkloadLeaseWire` and dynamically instantiate its `.toml` RPG match room onto
+    /// the bounded `MultiWorldWorkerPool`!
+    pub fn install_pack_room_lease(
+        &self,
+        lease_wire: WorkloadLeaseWire,
+        pack_id: &str,
+        now_ms: u64,
+    ) -> Result<PackInstanceHandle, String> {
+        if lease_wire.migratable {
+            return Err("stateful RPG room lease must have migratable=false".into());
+        }
+        let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
+        let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
+        let mut rooms = self.shared.room_handles.lock().map_err(|_| "room handles lock")?;
+        let id = lease_wire.lease_id;
+        if edge.lease_is_replay(lease_wire, Some(pack_id))? {
+            return rooms.get(&id).map(|room| room.handle.clone()).ok_or_else(|| "missing room handle".into());
+        }
+        let (shard_id, shard, handle) = self.shared.prepare_pack_shard(pack_id, format!("room-{pack_id}-{id}"))?;
+        let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+        pool.insert_shard(shard, 262_144)?;
+        edge.install_prepared_lease(lease_wire, Some(pack_id), now_ms);
+        if let Some(old) = rooms.insert(id, HostedPackRoom { epoch: lease_wire.lease_epoch, shard_id, handle: handle.clone() }) {
+            pool.remove_shard(old.shard_id);
+        }
+        Ok(handle)
+    }
+
+    /// Install a liquid Open-World gateway slice (`migratable = true`), optionally backed by a
+    /// `.toml` world shard (`backing_pack_id`) so connected clients receive full `NB01 + IS\x03` simulation!
+    pub fn install_gateway_lease(
+        &self,
+        lease_wire: WorkloadLeaseWire,
+        backing_pack_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if !lease_wire.migratable {
+            return Err("gateway lease must have migratable=true".into());
+        }
+        let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
+        let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
+        if edge.lease_is_replay(lease_wire, backing_pack_id)? { return Ok(()); }
+        let id = lease_wire.lease_id;
+        let prepared = backing_pack_id.map(|pack_id| {
+            self.shared.prepare_pack_shard(pack_id, format!("gw-{pack_id}-{id}"))
+        }).transpose()?;
+        let mut backing = self.shared.gateway_backing_shards.lock().map_err(|_| "gateway backing lock")?;
+        let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+        let old = if let Some((shard_id, shard, _)) = prepared {
+            pool.insert_shard(shard, 131_072)?;
+            backing.insert(id, shard_id)
+        } else {
+            backing.remove(&id)
+        };
+        if let Some(shard_id) = old {
+            pool.remove_shard(shard_id);
+        }
+        let old_sessions = edge.gateway_session_ids(LeaseId(id));
+        edge.install_prepared_lease(lease_wire, backing_pack_id, now_ms);
+        let mut controls = self.shared.gateway_controls.lock().expect("gateway controls");
+        for session in old_sessions {
+            controls.remove(&session);
+        }
+        Ok(())
+    }
+
+    /// Mount an isolated persistent Open-World dedicated map/channel shard from a `.toml` pack!
+    pub fn mount_open_world_pack_shard(
+        &self,
+        shard_meta: HostedWorldMapShard,
+        pack_id: &str,
+    ) -> Result<PackInstanceHandle, String> {
+        let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
+        let (shard_id, shard, handle) = self.shared.prepare_pack_shard(
+            pack_id, format!("world-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0),
+        )?;
+        let key = (shard_meta.map_id, shard_meta.channel_id);
+        let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
+        let mut backing = self.shared.world_map_backing_shards.lock().map_err(|_| "map backing lock")?;
+        let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+        pool.insert_shard(shard, 262_144)?;
+        if !edge.mount_world_map_shard(shard_meta) {
+            pool.remove_shard(shard_id);
+            return Err("edge rejected world map shard mount".into());
+        }
+        if let Some(old) = backing.insert(key, shard_id) {
+            pool.remove_shard(old);
+        }
+        Ok(handle)
+    }
+
+    /// Mount a custom production `BattleApplication` open-world map shard (such as staggered
+    /// isometric `IMAP v1.3` + `RealmBusinessService` + natural population/autonomy) onto `UnifiedEdgeHost`!
+    pub fn mount_application_world_shard(
+        &self,
+        shard_meta: HostedWorldMapShard,
+        spec: crate::world_worker_pool::WorldShardSpec,
+        application: Box<dyn crate::battle_application::BattleApplication>,
+    ) -> Result<u64, String> {
+        let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
+        let shard_id = self.shared.allocate_shard_id()?;
+        let label = format!("app-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0);
+        let mut shard = BattleWorldShard::from_spec(shard_id, label, spec, application)?;
+        shard.set_worker_coalesce(true);
+        let key = (shard_meta.map_id, shard_meta.channel_id);
+        let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
+        let mut backing = self.shared.world_map_backing_shards.lock().map_err(|_| "map backing lock")?;
+        let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+        pool.insert_shard(Box::new(shard), 262_144)?;
+        if !edge.mount_world_map_shard(shard_meta) {
+            pool.remove_shard(shard_id);
+            return Err("edge rejected world map shard mount".into());
+        }
+        if let Some(old) = backing.insert(key, shard_id) {
+            pool.remove_shard(old);
+        }
+        Ok(shard_id)
+    }
+
+    /// Batch-mount 1..N resident Open-World map shards (e.g. all 300 `IMAP v1.3` maps) in a single
+    /// topology transaction! Constructs all `BattleWorldShard`s prior to acquiring pool/edge locks
+    /// and rolls back cleanly if any `(MapId, ChannelId, map_epoch)` entry is invalid.
+    pub fn mount_resident_world_shards<I>(&self, entries: I) -> Result<Vec<u64>, String>
+    where
+        I: IntoIterator<
+            Item = (
+                HostedWorldMapShard,
+                crate::world_worker_pool::WorldShardSpec,
+                Box<dyn crate::battle_application::BattleApplication>,
+            ),
+        >,
+    {
+        let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
+        let raw_items: Vec<_> = entries.into_iter().collect();
+        let mut prepared = Vec::with_capacity(raw_items.len());
+        let mut seen_keys = std::collections::BTreeSet::new();
+        for (meta, spec, app) in raw_items {
+            let key = (meta.map_id, meta.channel_id);
+            if !seen_keys.insert(key) {
+                return Err(format!(
+                    "duplicate world map shard ({}, {}) in batch",
+                    meta.map_id.0, meta.channel_id.0
+                ));
+            }
+            let shard_id = self.shared.allocate_shard_id()?;
+            let label = format!("app-map-{}-ch-{}", meta.map_id.0, meta.channel_id.0);
+            let mut shard = BattleWorldShard::from_spec(shard_id, label, spec, app)?;
+            shard.set_worker_coalesce(true);
+            prepared.push((meta, shard_id, shard));
+        }
+
+        let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
+        let mut backing = self
+            .shared
+            .world_map_backing_shards
+            .lock()
+            .map_err(|_| "map backing lock")?;
+        let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+
+        let mut mounted_ids = Vec::with_capacity(prepared.len());
+        let mut mounted_metas: Vec<((MapId, ChannelId), u64, u64)> =
+            Vec::with_capacity(prepared.len());
+        for (meta, shard_id, shard) in prepared {
+            let key = (meta.map_id, meta.channel_id);
+            let epoch = meta.map_epoch;
+            if !edge.mount_world_map_shard(meta) {
+                for (m_key, m_epoch, m_id) in mounted_metas {
+                    let _ = edge.unmount_world_map_shard(m_key.0, m_key.1, m_epoch);
+                    backing.remove(&m_key);
+                    pool.remove_shard(m_id);
+                }
+                return Err(format!(
+                    "edge rejected world map shard ({}, {})",
+                    key.0.0, key.1.0
+                ));
+            }
+            pool.insert_shard(Box::new(shard), 262_144)?;
+            if let Some(old) = backing.insert(key, shard_id) {
+                pool.remove_shard(old);
+            }
+            mounted_ids.push(shard_id);
+            mounted_metas.push((key, epoch, shard_id));
+        }
+        Ok(mounted_ids)
+    }
+
+    pub fn mounted_world_map_count(&self) -> usize {
+        self.shared
+            .edge
+            .lock()
+            .map_or(0, |e| e.mounted_world_map_count())
+    }
+
+    pub fn world_map_shard_id(&self, map_id: MapId, channel_id: ChannelId) -> Option<u64> {
+        self.shared
+            .world_map_backing_shards
+            .lock()
+            .ok()?
+            .get(&(map_id, channel_id))
+            .copied()
+    }
+
+    pub fn with_world_map_shard_mut<R>(
+        &self,
+        map_id: MapId,
+        channel_id: ChannelId,
+        f: impl FnOnce(&mut BattleWorldShard) -> R,
+    ) -> Option<R> {
+        let shard_id = self.world_map_shard_id(map_id, channel_id)?;
+        let pool = self.shared.pool.lock().ok()?;
+        pool.with_shard_mut(shard_id, |s| {
+            let bs = s.as_any_mut().downcast_mut::<BattleWorldShard>()?;
+            Some(f(bs))
+        })
+        .flatten()
+    }
+
+    /// Return `(total_shards, dormant_shards, retained_memory_bytes_estimate)` across `MultiWorldWorkerPool`.
+    pub fn pool_memory_and_dormancy_stats(&self) -> (usize, usize, usize) {
+        let Ok(pool) = self.shared.pool.lock() else {
+            return (0, 0, 0);
+        };
+        (
+            pool.shard_count(),
+            pool.dormant_shard_count(),
+            pool.total_retained_memory_bytes_estimate(),
+        )
+    }
+
+    /// Install a liquid gateway lease backed by a custom production `WorldShardSpec` + `BattleApplication`!
+    pub fn install_application_gateway_lease(
+        &self,
+        lease_wire: WorkloadLeaseWire,
+        spec: crate::world_worker_pool::WorldShardSpec,
+        application: Box<dyn crate::battle_application::BattleApplication>,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        const CUSTOM_APP_GATEWAY_TAG: &str = "__custom_application__";
+        if !lease_wire.migratable {
+            return Err("gateway lease must have migratable=true".into());
+        }
+        let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
+        let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
+        let id = lease_wire.lease_id;
+        if edge.lease_is_replay(lease_wire, Some(CUSTOM_APP_GATEWAY_TAG))? {
+            return self
+                .shared
+                .gateway_backing_shards
+                .lock()
+                .map_err(|_| "gateway backing lock")?
+                .get(&id)
+                .copied()
+                .ok_or_else(|| "missing application gateway shard".into());
+        }
+        let shard_id = self.shared.allocate_shard_id()?;
+        let mut shard = BattleWorldShard::from_spec(
+            shard_id,
+            format!("app-gw-{id}"),
+            spec,
+            application,
+        )?;
+        shard.set_worker_coalesce(true);
+        let mut backing = self.shared.gateway_backing_shards.lock().map_err(|_| "gateway backing lock")?;
+        let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+        pool.insert_shard(Box::new(shard), 262_144)?;
+        if let Some(old) = backing.insert(id, shard_id) {
+            pool.remove_shard(old);
+        }
+        let old_sessions = edge.gateway_session_ids(LeaseId(id));
+        edge.install_prepared_lease(lease_wire, Some(CUSTOM_APP_GATEWAY_TAG), now_ms);
+        let mut controls = self.shared.gateway_controls.lock().expect("gateway controls");
+        for session in old_sessions {
+            controls.remove(&session);
+        }
+        Ok(shard_id)
+    }
+
+    /// Retire only the specified map generation, even if an earlier handover retries late.
+    pub fn unmount_open_world_pack_shard(&self, map: MapId, channel: ChannelId, epoch: u64) -> bool {
+        let _change = self.shared.topology.lock().expect("topology lock");
+        let mut edge = self.shared.edge.lock().expect("edge lock");
+        let mut backing = self.shared.world_map_backing_shards.lock().expect("map backing lock");
+        let Some(&id) = backing.get(&(map, channel)) else { return false };
+        if edge.unmount_world_map_shard(map, channel, epoch).is_none() { return false; }
+        backing.remove(&(map, channel));
+        self.shared.pool.lock().expect("pool lock").remove_shard(id);
+        true
+    }
+
+    pub fn room_snapshot(&self, lease_id: u64) -> Option<PackMatchSnapshot> {
+        self.shared
+            .room_handles
+            .lock()
+            .ok()?
+            .get(&lease_id)
+            .map(|room| room.handle.snapshot())
+    }
+
+    /// Live-migrate a liquid gateway slice (`lease_id`) to `target_node` (`target_ws_endpoint`),
+    /// pushing signed `NC01` `GatewayRedirectWire` frames directly over all affected clients' active WebSockets!
+    pub fn migrate_gateway_lease(
+        &self,
+        lease_id: LeaseId,
+        target_node: NodeId,
+        new_lease_epoch: u64,
+        target_ws_endpoint: &str,
+        grace_deadline_ms: u32,
+        now_ms: u64,
+    ) -> usize {
+        let _change=self.shared.topology.lock().expect("topology lock");
+        let directives = {
+            let Ok(mut edge) = self.shared.edge.lock() else {
+                return 0;
+            };
+            edge.migrate_out_gateway_lease(
+                lease_id,
+                target_node,
+                new_lease_epoch,
+                target_ws_endpoint,
+                grace_deadline_ms,
+                now_ms,
+            )
+        };
+        self.shared.migration_pending.store(true,Ordering::Release);
+        let controls=self.shared.gateway_controls.lock().expect("gateway controls");
+        let mut pushed=0;
+        for dir in directives{
+            if let Some(tx)=controls.get(&dir.session_id){
+                if let Ok(raw)=dir.wire.encode(){if tx.send(Some(raw)).is_ok(){pushed+=1;}}
+            }
+        }
+        pushed
+    }
+
+    /// Push a signed `NC01` `MapCutoverRedirectWire` (either direct dedicated map cutover or
+    /// sibling VPC Overflow Relay bandwidth borrowing) over a connected player's live WebSocket!
+    pub fn push_map_cutover_redirect(
+        &self,
+        account_id: u64,
+        transfer_lease_id: u64,
+        route: &MapEntryRoute,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Option<MapCutoverRedirectWire> {
+        self.push_scoped_map_cutover(ShardAccount::Local(account_id), transfer_lease_id, route, now_ms, ttl_ms)
+    }
+
+    pub fn push_scoped_map_cutover(&self, identity: ShardAccount, transfer_lease_id: u64,
+        route: &MapEntryRoute, now_ms: u64, ttl_ms: u64) -> Option<MapCutoverRedirectWire> {
+        let base_now_unix = self.shared.start_unix_ms.saturating_add(now_ms);
+        let desired_exp = base_now_unix.saturating_add(ttl_ms);
+        let unique_exp = self
+            .shared
+            .last_redirect_expires_ms
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                Some(desired_exp.max(prev.saturating_add(1)))
+            })
+            .map(|prev| desired_exp.max(prev.saturating_add(1)))
+            .unwrap_or(desired_exp);
+        let effective_ttl = unique_exp.saturating_sub(base_now_unix);
+
+        let edge = self.shared.edge.lock().ok()?;
+        let (pkt_tx, guest, local_shard) = {
+            let mut clients = self.shared.live_clients.lock().ok()?;
+            let link = clients.get_mut(&identity)?;
+            let g = match identity {
+                ShardAccount::Local(_) => None,
+                ShardAccount::Guest(id) => Some((id.home_realm.0, link.guest_stats?)),
+            };
+            (link.pkt_tx.clone(), g, link.local_shard.take())
+        };
+        let wire = edge.issue_scoped_map_redirect(
+            identity.account_id(),
+            guest,
+            transfer_lease_id,
+            route,
+            base_now_unix,
+            effective_ttl,
+        );
+        drop(edge);
+
+        // Decision #3: Immediately retire the player's entity on the source shard (`0s`, bypassing
+        // `reconnect_grace`) when cutting over to a DIFFERENT map/channel/authority shard so
+        // cross-map dual-live characters are impossible, while preserving same-shard `retained_players`
+        // when re-routing ingress to an `IVPC` overflow relay for the exact same authoritative shard!
+        // Keep `transport_lifetime` held in `LiveClientLink._cutover_hold` until the client closes or
+        // supersedes the session so Winsock never sends TCP RST (`10054`) over the in-flight redirect.
+        let target_local_shard = (route.authority_node == self.shared.node_id)
+            .then(|| {
+                self.shared
+                    .world_map_backing_shards
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&(route.map_id, route.channel_id)).copied())
+            })
+            .flatten();
+
+        let mut deferred_close = None;
+        if let Some((shard_id, internal_acc_id, epoch)) = local_shard {
+            if target_local_shard == Some(shard_id) {
+                if let Ok(mut clients) = self.shared.live_clients.lock() {
+                    if let Some(link) = clients.get_mut(&identity) {
+                        if link.pkt_tx.same_channel(&pkt_tx) {
+                            link.local_shard = Some((shard_id, internal_acc_id, epoch));
+                        }
+                    }
+                }
+            } else if let Ok(pool) = self.shared.pool.lock() {
+                let _ = pool.with_shard_mut(shard_id, |s| {
+                    if let Some(bs) = s.as_any_mut().downcast_mut::<BattleWorldShard>() {
+                        if let Ok(lifetime) = bs.retire_player_for_cutover(internal_acc_id) {
+                            deferred_close = lifetime;
+                        }
+                    }
+                });
+            }
+        }
+
+        let raw = wire.encode().ok()?;
+        pkt_tx.try_send(raw).ok()?;
+        if let Some(hold) = deferred_close {
+            if let Ok(mut clients) = self.shared.live_clients.lock() {
+                if let Some(link) = clients.get_mut(&identity) {
+                    if link.pkt_tx.same_channel(&pkt_tx) {
+                        link._cutover_hold = Some(hold);
+                    }
+                }
+            }
+        }
+        Some(wire)
+    }
+
+    /// Apply a smooth scale-in `DrainDirectiveWire`.
+    pub fn apply_drain_directive(&self, directive: DrainDirectiveWire) -> bool {
+        self.shared
+            .edge
+            .lock()
+            .map_or(false, |mut e| e.apply_drain_directive(directive))
+    }
+
+    pub fn lifecycle(&self) -> NodeLifecycle {
+        self.shared
+            .edge
+            .lock()
+            .map_or(NodeLifecycle::ReadyToTerminate, |e| e.lifecycle())
+    }
+
+    /// Complete a cross-operator RPG room (`lease_id`), automatically deriving objective honor & MMR
+    /// from its live `PackMatchSnapshot`, signing `NF01` `FederatedAttestationWire`s, and retiring
+    /// the finished room shard from `MultiWorldWorkerPool`!
+    pub fn complete_federated_room(
+        &self,
+        lease_id: LeaseId,
+        expected_epoch: u64,
+        now_ms: u64,
+    ) -> Option<Vec<FederatedAttestationWire>> {
+        let _change=self.shared.topology.lock().ok()?;
+        let fed_guard=self.shared.federation.read().ok()?;
+        let (peer_reg,_)=fed_guard.as_ref()?;
+        let mut edge=self.shared.edge.lock().ok()?;
+        let mut pool=self.shared.pool.lock().ok()?;
+        let mut handles=self.shared.room_handles.lock().ok()?;
+        let snap = handles.get(&lease_id.0).filter(|room| room.epoch == expected_epoch).map(|room| room.handle.snapshot());
+        if snap.is_none() && !edge.has_settlement(lease_id, expected_epoch){return None;}
+
+        let (placement_rank, cleared, raw_honor, mmr_delta) = match snap {
+            Some(ref s) if s.outcome == PackMatchOutcome::Victory => (
+                1u16,
+                s.current_wave.max(1),
+                150u32.saturating_add(s.creeps_slain * 5),
+                25i16,
+            ),
+            Some(ref s) => (
+                2u16,
+                s.current_wave,
+                40u32.saturating_add(s.creeps_slain * 2),
+                -10i16,
+            ),
+            None => (1u16, 1u16, 100u32, 15i16),
+        };
+
+        let count=edge.federated_guest_count(lease_id, expected_epoch).unwrap_or(0) as u64;
+        let first_id=self.shared.next_attestation_id.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(count)).ok()?;
+        let result=edge.complete_federated_match_attestations(peer_reg,lease_id,expected_epoch,first_id,now_ms,|_|{
+            (placement_rank,cleared,raw_honor,mmr_delta)
+        });
+        if snap.is_some() && edge.has_settlement(lease_id, expected_epoch) {
+            if let Some(room) = handles.remove(&lease_id.0) {
+                pool.remove_shard(room.shard_id);
+            }
+        }
+        result
+    }
+
+    pub fn acknowledge_federated_settlement(&self,lease_id:LeaseId,epoch:u64)->bool{
+        self.shared.edge.lock().is_ok_and(|mut edge|edge.acknowledge_federated_settlement(lease_id,epoch))
+    }
+
+    /// Complete a local/cluster RPG room (`lease_id`), retiring its worker-pool shard and signing
+    /// an idempotent `MatchSettlementReceipt`.
+    pub fn complete_local_room(
+        &self,
+        lease_id: LeaseId,
+        expected_epoch: u64,
+        now_ms: u64,
+        rewards: Vec<PlayerSettlementReward>,
+    ) -> Option<MatchSettlementReceipt> {
+        let _change=self.shared.topology.lock().ok()?;
+        let mut edge = self.shared.edge.lock().ok()?;
+        let mut rooms = self.shared.room_handles.lock().ok()?;
+        let mut pool = self.shared.pool.lock().ok()?;
+        let receipt = edge.complete_match_room(lease_id, expected_epoch, now_ms, rewards)?;
+        if rooms.get(&lease_id.0).is_some_and(|room| room.epoch == expected_epoch) {
+            let room = rooms.remove(&lease_id.0).expect("matched room generation");
+            pool.remove_shard(room.shard_id);
+        }
+        Some(receipt)
+    }
+
+    pub fn acknowledge_local_settlement(&self, lease_id: LeaseId, epoch: u64) -> bool {
+        self.shared.edge.lock().is_ok_and(|mut edge| edge.acknowledge_local_settlement(lease_id, epoch))
+    }
+
+    /// Build a live 46-byte `NC01` `EdgeHeartbeatWire` incorporating real socket traffic + worker pool CPU!
+    pub fn sample_heartbeat(&self, now_ms: u64) -> EdgeHeartbeatWire {
+        self.shared.flush_telemetry_deltas(now_ms);
+        self.shared
+            .edge
+            .lock()
+            .expect("edge lock")
+            .build_heartbeat(now_ms)
+    }
+
+    /// Gracefully shut down the TCP listener, connection coroutines, and `MultiWorldWorkerPool`.
+    pub async fn shutdown(mut self) {
+        self.shared.stopping.send_replace(true);
+        if let Some(t) = self.accept_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.vpc_accept_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.tick_task.take() {
+            let _ = t.await;
+        }
+        self.shared.stopping.closed().await;
+        if let Ok(mut pool) = self.shared.pool.lock() {
+            pool.stop_workers();
+        }
+    }
+}
+
+impl Drop for MultiRoomEdgeServer {
+    fn drop(&mut self) {
+        self.shared.stopping.send_replace(true);
+        if let Ok(mut pool) = self.shared.pool.lock() {
+            pool.stop_workers();
+        }
+    }
+}
+
+enum AdmittedEdgeSession {
+    ShardPlayer {
+        identity: ShardAccount,
+        shard_id: u64,
+        join: ShardJoinInfo,
+        handshake_nonce: [u8; 16],
+    },
+    VpcRelayCandidate {
+        identity: ShardAccount,
+        resume: ClientRedirectResumeWire,
+        handshake_nonce: [u8; 16],
+    },
+    PureGatewayTunnel {
+        identity: ShardAccount,
+        guest_stats: Option<NormalizedGuestStats>,
+        handshake_nonce: [u8; 16],
+    },
+}
+
+enum InboundRoute {
+    LocalShard {
+        shard_id: u64,
+        token: ControlToken,
+        inbound_tx: mpsc::Sender<Vec<u8>>,
+    },
+    VpcTrunk {
+        trunk: VpcTrunkClientHandle,
+        tunnel_id: u64,
+    },
+    None,
+}
+
+async fn handle_edge_tcp_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    shared: Arc<EdgeDaemonShared>,
+) -> Result<(), &'static str> {
+    let opt_http = shared
+        .http_handler
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(handler) = opt_http {
+        let mut stop = shared.stopping.subscribe();
+        let is_ws = crate::edge_http::peek_is_websocket_upgrade(&stream, &mut stop).await?;
+        if !is_ws {
+            let (rx, tx) = crate::edge_http::serve_http_connection(
+                stream,
+                peer_addr,
+                handler,
+                shared.http_max_body_bytes,
+                stop,
+            )
+            .await;
+            shared.bytes_rcvd_delta.fetch_add(rx, Ordering::Relaxed);
+            shared.bytes_sent_delta.fetch_add(tx, Ordering::Relaxed);
+            return Ok(());
+        }
+    }
+    handle_edge_ws_connection(stream, shared).await
+}
+
+async fn handle_edge_ws_connection(
+    stream: TcpStream,
+    shared: Arc<EdgeDaemonShared>,
+) -> Result<(), &'static str> {
+    let _ = stream.set_nodelay(true);
+    let allowed_origins = shared.allowed_origins.clone();
+    let verify = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        let path = req.uri().path();
+        if path != "/"
+            && path != "/ws"
+            && path != "/edge"
+            && path != "/session"
+            && path != "/game"
+            && !path.starts_with("/ws/")
+        {
+            return Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(404)
+                .body(Some("unknown edge path".into()))
+                .unwrap());
+        }
+        if let Some(origins) = allowed_origins.as_ref() {
+            let supplied = req.headers().get("origin").and_then(|h| h.to_str().ok());
+            if !supplied.is_some_and(|o| origins.iter().any(|allowed| allowed == o)) {
+                return Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(403)
+                    .body(Some("origin denied".into()))
+                    .unwrap());
+            }
+        }
+        Ok(resp)
+    };
+    let ws_cfg = WebSocketConfig::default()
+        .read_buffer_size(4096)
+        .write_buffer_size(0)
+        .max_write_buffer_size(MAX_COMBAT_SYNC_PACKET_BYTES.max(MAX_COMPONENT_PACKET_BYTES) * 2)
+        .max_message_size(Some(2048))
+        .max_frame_size(Some(2048));
+
+    let mut stop = shared.stopping.subscribe();
+    let mut ws = until_shutdown(&mut stop, timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        accept_hdr_async_with_config(stream, verify, Some(ws_cfg)),
+    )).await?
+    .map_err(|_| "handshake timeout")?
+    .map_err(|_| "handshake failed")?;
+
+    let Message::Binary(hello_bytes) = until_shutdown(&mut stop, timeout(WS_HANDSHAKE_TIMEOUT, ws.next())).await?
+        .map_err(|_| "hello timeout")?
+        .ok_or("hello closed")?
+        .map_err(|_| "hello io")?
+    else {
+        return Err("expected binary admission frame");
+    };
+    shared
+        .bytes_rcvd_delta
+        .fetch_add(hello_bytes.len() as u64, Ordering::Relaxed);
+
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(128);
+    let now_ms = shared.now_ms();
+
+    let ingress_order = shared.next_session_epoch.fetch_add(1, Ordering::Relaxed);
+    let (control_tx,mut control_rx)=tokio::sync::watch::channel(None);
+    let mut gateway = GatewayConnection {shared: &shared, slot: None, seat: None, control:Some(control_tx)};
+    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone()) {
+        Ok(s) => s,
+        Err(_err) => {
+            drop(gateway);
+            let _ = timeout(
+                WS_SEND_TIMEOUT,
+                ws.send(Message::Close(Some(CloseFrame {
+                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                    reason: "edge admission denied".into(),
+                }))),
+            )
+            .await;
+            return Err("admission denied");
+        }
+    };
+
+    let (route_lifetime, mut route_closed) = oneshot::channel();
+    let (pub_acc, guest_stats, mut session_guard, inbound_route) = match admitted {
+        AdmittedEdgeSession::ShardPlayer {
+            identity,
+            shard_id,
+            join,
+            handshake_nonce,
+        } => {
+            route_closed = join.transport_closed;
+            let internal_account_id = join.internal_account_id;
+            let mut guard = match SessionGuardContext::from_shard_handshake(
+                shared.guard_config.as_ref(),
+                identity,
+                &handshake_nonce,
+            ) {
+                Ok(g) => g,
+                Err(_) => {
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    return Err("guard admission rejected");
+                }
+            };
+            let sealed_welcome = match guard.prepare_welcome(
+                join.session_epoch,
+                join.map_hash,
+                join.owner_pos,
+                join.welcome,
+                now_ms,
+            ) {
+                Ok(w) => w,
+                Err(_) => {
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    return Err("welcome guard seal");
+                }
+            };
+            let w_len = sealed_welcome.len() as u64;
+            if !matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed_welcome.into()))).await, Ok(Ok(())))
+            {
+                shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                return Err("welcome send io");
+            }
+            if let Some(seat) = gateway.seat.take() {
+                let active = shared.edge.lock().expect("edge lock").finish_seat(seat, true);
+                if !active {
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    return Err("room retired during admission");
+                }
+            }
+            shared
+                .bytes_sent_delta
+                .fetch_add(w_len, Ordering::Relaxed);
+            (
+                identity,
+                join.guest_stats,
+                guard,
+                InboundRoute::LocalShard {
+                    shard_id,
+                    token: ControlToken { id: internal_account_id, epoch: join.session_epoch },
+                    inbound_tx: join.inbound_tx,
+                },
+            )
+        }
+        AdmittedEdgeSession::VpcRelayCandidate {
+            identity,
+            resume,
+            handshake_nonce,
+        } => {
+            let mut guard = SessionGuardContext::from_shard_handshake(
+                shared.guard_config.as_ref(),
+                identity,
+                &handshake_nonce,
+            )?;
+            let trunk = until_shutdown(&mut stop, get_or_connect_vpc_trunk(&shared, NodeId(resume.authority_node_id))).await??;
+            let (tunnel_id, session_epoch, map_hash, owner_pos, raw_welcome) = until_shutdown(&mut stop, trunk.open_player_tunnel(
+                    identity,
+                    resume,
+                    RelayRoute { packets: pkt_tx.clone(), _lifetime: route_lifetime },
+                )).await??;
+            let sealed_welcome = match guard.prepare_welcome(
+                session_epoch,
+                map_hash,
+                owner_pos,
+                raw_welcome,
+                shared.now_ms(),
+            ) {
+                Ok(w) => w,
+                Err(_) => {
+                    trunk.close_player_tunnel(tunnel_id, identity.account_id()).await;
+                    return Err("relay welcome guard seal");
+                }
+            };
+            let w_len = sealed_welcome.len() as u64;
+            if !matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed_welcome.into()))).await, Ok(Ok(())))
+            {
+                trunk.close_player_tunnel(tunnel_id, identity.account_id()).await;
+                return Err("relay welcome send io");
+            }
+            shared
+                .bytes_sent_delta
+                .fetch_add(w_len, Ordering::Relaxed);
+            shared
+                .active_relayed_sessions
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                identity,
+                resume.guest_stats,
+                guard,
+                InboundRoute::VpcTrunk { trunk, tunnel_id },
+            )
+        }
+        AdmittedEdgeSession::PureGatewayTunnel {
+            identity,
+            guest_stats,
+            handshake_nonce,
+        } => {
+            let guard = SessionGuardContext::from_shard_handshake(
+                shared.guard_config.as_ref(),
+                identity,
+                &handshake_nonce,
+            )?;
+            (identity, guest_stats, guard, InboundRoute::None)
+        }
+    };
+
+    let (lifetime, mut superseded) = oneshot::channel();
+    let (order, local_shard) = match &inbound_route {
+        InboundRoute::LocalShard {
+            shard_id, token, ..
+        } => (token.epoch, Some((*shard_id, token.id, token.epoch))),
+        _ => (ingress_order, None),
+    };
+    shared.register_live(pub_acc, LiveClientLink {
+        order,
+        local_shard,
+        guest_stats,
+        pkt_tx: pkt_tx.clone(),
+        _lifetime: lifetime,
+        _cutover_hold: None,
+    });
+
+    let owner_ack_deadline = tokio::time::Instant::now() + OWNER_ACK_TIMEOUT;
+    let mut rate_limiter = shared
+        .inbound_rate_limit
+        .map(|cfg| TokenBucketLimiter::new(cfg, Instant::now()));
+    let mut coalesce_buf: Vec<Vec<u8>> = Vec::new();
+    let mut deferred_out: Option<Vec<u8>> = None;
+
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        if let Some(first) = deferred_out.take() {
+            let wire_pkt = if first.starts_with(b"NC01")
+                || infinite_protocol::bundle::is_coalesced_bundle(&first)
+            {
+                first
+            } else {
+                coalesce_buf.clear();
+                let mut cur_bytes = 16usize + first.len() + 5;
+                coalesce_buf.push(first);
+                while coalesce_buf.len() < MAX_BUNDLE_SUBFRAMES {
+                    match pkt_rx.try_recv() {
+                        Ok(more)
+                            if more.starts_with(b"NC01")
+                                || infinite_protocol::bundle::is_coalesced_bundle(&more)
+                                || cur_bytes + more.len() + 5 > SAFE_EDGE_BUNDLE_BYTES =>
+                        {
+                            deferred_out = Some(more);
+                            break;
+                        }
+                        Ok(more) => {
+                            cur_bytes += more.len() + 5;
+                            coalesce_buf.push(more);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if coalesce_buf.len() == 1
+                    && !infinite_protocol::bundle::has_compressible_stream_header(&coalesce_buf[0])
+                {
+                    coalesce_buf.pop().unwrap()
+                } else {
+                    match encode_coalesced_or_single(&coalesce_buf) {
+                        Ok(b) => b,
+                        Err(_) => break,
+                    }
+                }
+            };
+            let Ok(sealed_pkt) = shared.prepare_outbound(&mut session_guard, wire_pkt)
+            else {
+                break;
+            };
+            let out_len = sealed_pkt.len() as u64;
+            if !matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed_pkt.into()))).await, Ok(Ok(())))
+            {
+                break;
+            }
+            shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+            continue;
+        }
+
+        tokio::select! {
+            _ = wait_shutdown(&mut stop) => break,
+            _ = tokio::time::sleep_until(owner_ack_deadline),
+                if !matches!(&inbound_route, InboundRoute::None) && session_guard.requires_owner_ack() =>
+            {
+                session_guard.emit_owner_ack_timeout(shared.now_ms());
+                let _ = timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
+                break;
+            }
+            changed = control_rx.changed(), if gateway.slot.is_some() => {
+                if changed.is_err(){break;}
+                let Some(raw)=control_rx.borrow_and_update().clone() else {break;};
+                let Ok(packet)=shared.prepare_outbound(&mut session_guard,raw) else {break;};
+                let len=packet.len() as u64;
+                if !matches!(timeout(WS_SEND_TIMEOUT,ws.send(Message::Binary(packet.into()))).await,Ok(Ok(()))){break;}
+                shared.bytes_sent_delta.fetch_add(len,Ordering::Relaxed);
+            }
+            _ = &mut superseded => break,
+            _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
+                while let Ok(pending_pkt) = pkt_rx.try_recv() {
+                    if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
+                        let out_len = sealed.len() as u64;
+                        if matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed.into()))).await, Ok(Ok(()))) {
+                            shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let _ = timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
+                break;
+            }
+            maybe_out = pkt_rx.recv() => {
+                let Some(first) = maybe_out else { break };
+                let wire_pkt = if first.starts_with(b"NC01")
+                    || infinite_protocol::bundle::is_coalesced_bundle(&first)
+                {
+                    first
+                } else {
+                    coalesce_buf.clear();
+                    let mut cur_bytes = 16usize + first.len() + 5;
+                    coalesce_buf.push(first);
+                    while coalesce_buf.len() < MAX_BUNDLE_SUBFRAMES {
+                        match pkt_rx.try_recv() {
+                            Ok(more)
+                                if more.starts_with(b"NC01")
+                                    || infinite_protocol::bundle::is_coalesced_bundle(&more)
+                                    || cur_bytes + more.len() + 5 > SAFE_EDGE_BUNDLE_BYTES =>
+                            {
+                                deferred_out = Some(more);
+                                break;
+                            }
+                            Ok(more) => {
+                                cur_bytes += more.len() + 5;
+                                coalesce_buf.push(more);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if coalesce_buf.len() == 1
+                        && !infinite_protocol::bundle::has_compressible_stream_header(&coalesce_buf[0])
+                    {
+                        coalesce_buf.pop().unwrap()
+                    } else {
+                        match encode_coalesced_or_single(&coalesce_buf) {
+                            Ok(b) => b,
+                            Err(_) => break,
+                        }
+                    }
+                };
+                let Ok(sealed_pkt) = shared.prepare_outbound(&mut session_guard, wire_pkt)
+                else {
+                    break;
+                };
+                let out_len = sealed_pkt.len() as u64;
+                if !matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed_pkt.into()))).await, Ok(Ok(())))
+                {
+                    break;
+                }
+                shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+            }
+            maybe_in = ws.next() => {
+                match maybe_in {
+                    Some(Ok(Message::Binary(bin))) => {
+                        shared.bytes_rcvd_delta.fetch_add(bin.len() as u64, Ordering::Relaxed);
+                        if let Some(limiter) = rate_limiter.as_mut() {
+                            if !limiter.allow(bin.len(), Instant::now()) {
+                                let _ = timeout(
+                                    WS_SEND_TIMEOUT,
+                                    ws.send(Message::Close(Some(CloseFrame {
+                                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                        reason: "inbound rate limit exceeded".into(),
+                                    }))),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                        match session_guard.open_inbound(&bin, shared.now_ms()) {
+                            Ok(InboundFrameOutcome::Forward(plain)) => {
+                                // Microsecond-direct I/O `NM04::Ping -> Pong` fastpath: eliminates
+                                // 50ms simulation-tick queueing jitter and `IVPC` trunk roundtrips!
+                                if plain.starts_with(b"NM04") {
+                                    if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =
+                                        infinite_protocol::wire::decode(&plain)
+                                    {
+                                        let now_us = shared.start_instant.elapsed().as_micros() as u64;
+                                        let raw_pong = infinite_protocol::wire::pong(sent_us, now_us);
+                                        let Ok(pong) = session_guard.prepare_pong(raw_pong) else {
+                                            break;
+                                        };
+                                        let out_len = pong.len() as u64;
+                                        if !matches!(
+                                            timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(pong.into()))).await,
+                                            Ok(Ok(()))
+                                        ) {
+                                            break;
+                                        }
+                                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                }
+                                match &inbound_route {
+                                    InboundRoute::LocalShard {
+                                        inbound_tx,
+                                        ..
+                                    } => {
+                                        if inbound_tx.try_send(plain).is_err() { break; }
+                                    }
+                                    InboundRoute::VpcTrunk { trunk, tunnel_id } => {
+                                        if !trunk.send_client_to_authority(*tunnel_id, plain) { break; }
+                                    }
+                                    InboundRoute::None => {}
+                                }
+                            }
+                            Ok(InboundFrameOutcome::DroppedDecoyTrap) => {
+                                // Phantom HoneypotDecoy aimbot trap triggered: dropped at the edge!
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = timeout(WS_SEND_TIMEOUT, ws.send(Message::Pong(p))).await;
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if *stop.borrow() {
+        let _ = timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
+    }
+    if let Ok(mut live) = shared.live_clients.lock() {
+        if live
+            .get(&pub_acc)
+            .is_some_and(|l| l.pkt_tx.same_channel(&pkt_tx))
+        {
+            live.remove(&pub_acc);
+        }
+    }
+    match inbound_route {
+        InboundRoute::LocalShard {
+            shard_id,
+            token,
+            ..
+        } => {
+            shared.detach_from_shard(shard_id, token.id, token.epoch);
+        }
+        InboundRoute::VpcTrunk { trunk, tunnel_id } => {
+            shared
+                .active_relayed_sessions
+                .fetch_sub(1, Ordering::Relaxed);
+            trunk.close_player_tunnel(tunnel_id, pub_acc.account_id()).await;
+        }
+        InboundRoute::None => {}
+    }
+    Ok(())
+}
+
+struct GatewayConnection<'a> {
+    shared: &'a EdgeDaemonShared,
+    slot: Option<u64>,
+    seat: Option<crate::cluster_edge::SeatClaim>,
+    control: Option<tokio::sync::watch::Sender<Option<Vec<u8>>>>,
+}
+impl GatewayConnection<'_> {
+    fn track(&mut self, admission: crate::cluster_edge::EdgeAdmission) {
+        if let crate::cluster_edge::EdgeAdmission::Gateway(id) = admission {
+            self.shared.gateway_controls.lock().expect("gateway controls").insert(id,self.control.take().expect("one admission"));
+            self.slot=Some(id);
+        }
+    }
+}
+impl Drop for GatewayConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(seat) = self.seat.take() {
+            self.shared.edge.lock().expect("edge lock").finish_seat(seat, false);
+        }
+        if let Some(id)=self.slot {
+            if let Ok(mut edge)=self.shared.edge.lock(){
+                edge.close_gateway_session(id);
+                self.shared.gateway_controls.lock().expect("gateway controls").remove(&id);
+            }
+        }
+    }
+}
+fn admit_handshake(
+    gateway: &mut GatewayConnection<'_>,
+    shared: &EdgeDaemonShared,
+    hello: &[u8],
+    now_ms: u64,
+    pkt_tx: mpsc::Sender<Vec<u8>>,
+) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
+    let _topology=shared.topology.lock().map_err(|_|EdgeAdmissionError::UnknownLease)?;
+    // Branch 1: Cross-Operator Federation Passport (`NF01`)!
+    if hello.starts_with(&FEDERATION_MAGIC) {
+        let passport =
+            RealmPassportWire::decode(hello).map_err(|_| EdgeAdmissionError::UnknownLease)?;
+        {
+            let mut reg = shared
+                .consumed_handshakes
+                .lock()
+                .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+            if reg.is_replayed(&passport.home_to_host_mac, now_ms) {
+                return Err(EdgeAdmissionError::Ticket(
+                    infinite_cluster::TicketVerifyError::Expired,
+                ));
+            }
+        }
+        let stats = {
+            let fed_guard = shared
+                .federation
+                .read()
+                .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+            let (peer_reg, clamp) = fed_guard
+                .as_ref()
+                .ok_or(EdgeAdmissionError::UnknownLease)?;
+            let mut edge = shared
+                .edge
+                .lock()
+                .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+            let (stats, seat) = edge.prepare_federated_passport(peer_reg, clamp, &passport, now_ms)?;
+            gateway.seat = seat;
+            stats
+        };
+        let shard_id = shared.room_shard_id(passport.target_lease_id)?;
+        let identity = ShardAccount::Guest(passport.player);
+        let handshake_nonce: [u8; 16] = passport.home_to_host_mac[0..16].try_into().unwrap();
+        let join = shared
+            .attach_to_shard(
+                shard_id,
+                identity,
+                Some(stats),
+                pkt_tx,
+            )
+            .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+        if let Ok(mut reg) = shared.consumed_handshakes.lock() {
+            reg.consume(
+                passport.home_to_host_mac,
+                passport.expires_ms.max(now_ms.saturating_add(60_000)),
+                now_ms,
+            );
+        }
+        return Ok(AdmittedEdgeSession::ShardPlayer {
+            identity,
+            shard_id,
+            join,
+            handshake_nonce,
+        });
+    }
+
+    // Branch 2 & 3: Cluster Ticket Hello (`NC01` kind=6) or Seamless Redirect Resume (`NC01` kind=7)!
+    let frame = decode_cluster_frame(hello).map_err(|_| EdgeAdmissionError::UnknownLease)?;
+    let home_realm = match &frame {
+        ClusterWireFrame::GuestRedirectResume { home_realm, .. } => Some(*home_realm),
+        _ => None,
+    };
+    match frame {
+        ClusterWireFrame::ClientTicketHello(tw) => {
+            {
+                let mut reg = shared
+                    .consumed_handshakes
+                    .lock()
+                    .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+                if reg.is_replayed(&tw.signature, now_ms) {
+                    return Err(EdgeAdmissionError::Ticket(
+                        infinite_cluster::TicketVerifyError::Expired,
+                    ));
+                }
+            }
+            let handshake_nonce: [u8; 16] = tw.signature[0..16].try_into().unwrap();
+            let ticket = ClusterPlacementTicket::from_wire(tw);
+            let is_gateway = {
+                let mut edge = shared
+                    .edge
+                    .lock()
+                    .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+                let (admission, seat) = edge.prepare_player_ticket(&ticket, now_ms)?;
+                gateway.seat = seat;
+                gateway.track(admission);
+                matches!(admission, crate::cluster_edge::EdgeAdmission::Gateway(_))
+            };
+            let consume_ticket = || {
+                if let Ok(mut reg) = shared.consumed_handshakes.lock() {
+                    reg.consume(
+                        tw.signature,
+                        tw.expires_ms.max(now_ms.saturating_add(1)),
+                        now_ms,
+                    );
+                }
+            };
+            if is_gateway {
+                let opt_backing = shared
+                    .gateway_backing_shards
+                    .lock()
+                    .unwrap()
+                    .get(&ticket.lease_id)
+                    .copied();
+                if let Some(shard_id) = opt_backing {
+                    let join = shared
+                        .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx)
+                        .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+                    consume_ticket();
+                    return Ok(AdmittedEdgeSession::ShardPlayer {
+                        identity: ShardAccount::Local(ticket.account_id),
+                        shard_id,
+                        join,
+                        handshake_nonce,
+                    });
+                }
+                consume_ticket();
+                return Ok(AdmittedEdgeSession::PureGatewayTunnel {
+                    guest_stats: None,
+                    identity: ShardAccount::Local(ticket.account_id),
+                    handshake_nonce,
+                });
+            }
+
+            let shard_id = shared.room_shard_id(ticket.lease_id)?;
+            let join = shared
+                .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx)
+                .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+            consume_ticket();
+            Ok(AdmittedEdgeSession::ShardPlayer {
+                identity: ShardAccount::Local(ticket.account_id),
+                shard_id,
+                join,
+                handshake_nonce,
+            })
+        }
+        ClusterWireFrame::ClientRedirectResume(rw) | ClusterWireFrame::GuestRedirectResume { resume: rw, .. } => {
+            {
+                let mut reg = shared
+                    .consumed_handshakes
+                    .lock()
+                    .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+                if reg.is_replayed(&rw.resume_ticket_mac, now_ms) {
+                    return Err(EdgeAdmissionError::Ticket(
+                        infinite_cluster::TicketVerifyError::Expired,
+                    ));
+                }
+            }
+            let identity = ShardAccount::from_parts(rw.account_id, home_realm);
+            let handshake_nonce: [u8; 16] = rw.resume_ticket_mac[0..16].try_into().unwrap();
+            {
+                let mut edge = shared
+                    .edge
+                    .lock()
+                    .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+                gateway.track(edge.admit_scoped_identity(&rw, home_realm)?);
+            }
+            let consume_resume = || {
+                let utc_exp = u64::from_le_bytes(rw.resume_ticket_mac[24..32].try_into().unwrap());
+                let cur_utc = shared.start_unix_ms.saturating_add(now_ms);
+                let rem = utc_exp.saturating_sub(cur_utc).clamp(1, 300_000);
+                if let Ok(mut reg) = shared.consumed_handshakes.lock() {
+                    reg.consume(rw.resume_ticket_mac, now_ms.saturating_add(rem), now_ms);
+                }
+            };
+            if rw.is_map_cutover {
+                if rw.authority_node_id == shared.node_id.0 {
+                    let key = (MapId(rw.aux_u32), ChannelId(rw.channel_id));
+                    if let Some(shard_id) = shared
+                        .world_map_backing_shards
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .copied()
+                    {
+                        let join = shared
+                            .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx)
+                            .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+                        consume_resume();
+                        return Ok(AdmittedEdgeSession::ShardPlayer {
+                            identity,
+                            shard_id,
+                            join,
+                            handshake_nonce,
+                        });
+                    }
+                } else {
+                    let auth_node = NodeId(rw.authority_node_id);
+                    let has_vpc_peer = shared
+                        .vpc_peer_addrs
+                        .read()
+                        .map_or(false, |m| m.contains_key(&auth_node));
+                    if has_vpc_peer {
+                        consume_resume();
+                        return Ok(AdmittedEdgeSession::VpcRelayCandidate {
+                            identity,
+                            resume: rw,
+                            handshake_nonce,
+                        });
+                    }
+                }
+                return Err(EdgeAdmissionError::UnknownLease);
+            }
+            if let Some(shard_id) = shared
+                .gateway_backing_shards
+                .lock()
+                .unwrap()
+                .get(&rw.lease_id)
+                .copied()
+            {
+                let join = shared
+                    .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx)
+                    .map_err(|_| EdgeAdmissionError::UnknownLease)?;
+                consume_resume();
+                return Ok(AdmittedEdgeSession::ShardPlayer {
+                    identity,
+                    shard_id,
+                    join,
+                    handshake_nonce,
+                });
+            }
+            consume_resume();
+            Ok(AdmittedEdgeSession::PureGatewayTunnel {
+                guest_stats: rw.guest_stats,
+                identity,
+                handshake_nonce,
+            })
+        }
+        _ => Err(EdgeAdmissionError::UnknownLease),
+    }
+}
+
+// ============================================================================
+// `IVPC\x01` Internal Gigabit VPC Multiplexed TCP Relay Trunk I/O (`G18`)
+// ============================================================================
+
+async fn tcp_read_exact(rx: &OwnedReadHalf, buf: &mut [u8]) -> Result<(), &'static str> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        rx.readable().await.map_err(|_| "vpc read wait")?;
+        match rx.try_read(&mut buf[off..]) {
+            Ok(0) => return Err("vpc eof"),
+            Ok(n) => off += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return Err("vpc read io"),
+        }
+    }
+    Ok(())
+}
+
+async fn tcp_write_all(tx: &OwnedWriteHalf, buf: &[u8]) -> Result<(), &'static str> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        tx.writable().await.map_err(|_| "vpc write wait")?;
+        match tx.try_write(&buf[off..]) {
+            Ok(0) => return Err("vpc write zero"),
+            Ok(n) => off += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return Err("vpc write io"),
+        }
+    }
+    Ok(())
+}
+
+async fn read_vpc_frame(
+    rx: &OwnedReadHalf,
+    body_buf: &mut Vec<u8>,
+    rcvd_counter: &AtomicU64,
+) -> Result<VpcTrunkFrame, &'static str> {
+    let mut hdr = [0u8; VPC_TRUNK_HEADER_BYTES];
+    tcp_read_exact(rx, &mut hdr).await?;
+    let (kind, body_len) = decode_vpc_header(&hdr).map_err(|_| "vpc bad header")?;
+    body_buf.resize(body_len, 0);
+    if body_len > 0 {
+        tcp_read_exact(rx, body_buf).await?;
+    }
+    rcvd_counter.fetch_add((VPC_TRUNK_HEADER_BYTES + body_len) as u64, Ordering::Relaxed);
+    VpcTrunkFrame::decode_body(kind, body_buf).map_err(|_| "vpc bad body")
+}
+
+async fn run_vpc_trunk_writer(
+    writer: OwnedWriteHalf,
+    mut out_rx: mpsc::Receiver<VpcTrunkFrame>,
+    sent_counter: Arc<EdgeDaemonShared>,
+) {
+    let mut frame_scratch = Vec::with_capacity(512);
+    let mut batch_buf = Vec::with_capacity(8192);
+    let mut stop = sent_counter.stopping.subscribe();
+    while let Ok(Some(first)) = until_shutdown(&mut stop, out_rx.recv()).await {
+        batch_buf.clear();
+        if first.encode_into(&mut frame_scratch).is_err() { return; }
+        batch_buf.extend_from_slice(&frame_scratch);
+        for _ in 0..63 {
+            let Ok(more) = out_rx.try_recv() else { break };
+            if more.encode_into(&mut frame_scratch).is_err() { return; }
+            batch_buf.extend_from_slice(&frame_scratch);
+        }
+        if !batch_buf.is_empty() {
+            if !matches!(timeout(WS_SEND_TIMEOUT, tcp_write_all(&writer, &batch_buf)).await, Ok(Ok(()))) { break; }
+            sent_counter.vpc_bytes_sent.fetch_add(batch_buf.len() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn get_or_connect_vpc_trunk(
+    shared: &Arc<EdgeDaemonShared>,
+    authority_node: NodeId,
+) -> Result<VpcTrunkClientHandle, &'static str> {
+    let mut trunks = shared.vpc_trunks.lock().await;
+    if let Some(existing) = trunks.get(&authority_node) {
+        if existing.is_alive() {
+            return Ok(existing.clone());
+        }
+    }
+
+    let vpc_addr = shared
+        .vpc_peer_addrs
+        .read()
+        .ok()
+        .and_then(|m| m.get(&authority_node).copied())
+        .ok_or("unknown authority vpc peer")?;
+
+    let stream = timeout(WS_HANDSHAKE_TIMEOUT, TcpStream::connect(vpc_addr))
+        .await
+        .map_err(|_| "vpc dial timeout")?
+        .map_err(|_| "vpc dial io")?;
+    let _ = stream.set_nodelay(true);
+    let (reader, writer) = stream.into_split();
+
+    let mut nonce = [0u8; 16];
+    offer_guest_tunnels(&mut nonce, shared.node_id.0);
+    let now_ns = shared.start_instant.elapsed().as_nanos() as u64;
+    nonce[8..16].copy_from_slice(&now_ns.to_le_bytes());
+
+    let hello_mac = sign_trunk_hello(
+        &shared.cluster_secret,
+        shared.node_id.0,
+        authority_node.0,
+        &nonce,
+    );
+    let hello_bytes = VpcTrunkFrame::TrunkHello {
+        relay_node_id: shared.node_id.0,
+        authority_node_id: authority_node.0,
+        nonce,
+        mac: hello_mac,
+    }
+    .encode()
+    .map_err(|_| "vpc hello encode")?;
+
+    shared
+        .vpc_bytes_sent
+        .fetch_add(hello_bytes.len() as u64, Ordering::Relaxed);
+    timeout(WS_HANDSHAKE_TIMEOUT, tcp_write_all(&writer, &hello_bytes))
+        .await
+        .map_err(|_| "vpc hello send timeout")??;
+
+    let mut body_buf = Vec::with_capacity(256);
+    let accept_frame = timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        read_vpc_frame(&reader, &mut body_buf, &shared.vpc_bytes_rcvd),
+    ).await
+    .map_err(|_| "vpc accept timeout")??;
+    let VpcTrunkFrame::TrunkAccept {
+        authority_node_id: ack_auth,
+        mac: accept_mac,
+    } = accept_frame
+    else {
+        return Err("expected vpc TrunkAccept");
+    };
+    let supports_guests = verify_negotiated_accept(
+        &shared.cluster_secret,
+        shared.node_id.0,
+        authority_node.0,
+        ack_auth,
+        &nonce,
+        &accept_mac,
+    )
+    .map_err(|_| "vpc mutual auth failed")?;
+
+    let (out_tx, out_rx) = mpsc::channel::<VpcTrunkFrame>(2048);
+    let pending: Arc<Mutex<BTreeMap<u64, RelayTunnelPending>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let active_routes: Arc<Mutex<BTreeMap<u64, RelayRoute>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+
+    let mut trunk_writer = shared.spawn_transport(run_vpc_trunk_writer(writer, out_rx, Arc::clone(shared)));
+
+    let r_pending = Arc::clone(&pending);
+    let r_routes = Arc::clone(&active_routes);
+    let r_shared = Arc::clone(shared);
+    shared.spawn_transport(async move {
+        let mut stop = r_shared.stopping.subscribe();
+        let mut r_buf = Vec::with_capacity(4096);
+        loop {
+            let Ok(frame) = (tokio::select! { _ = wait_shutdown(&mut stop) => break, result = read_vpc_frame(&reader, &mut r_buf, &r_shared.vpc_bytes_rcvd) => result, _ = &mut trunk_writer => break })
+            else {
+                break;
+            };
+            match frame {
+                VpcTrunkFrame::PlayerTunnelReady {
+                    tunnel_id,
+                    session_epoch,
+                    map_hash,
+                    owner_pos,
+                    welcome,
+                } => {
+                    let maybe_pend = r_pending.lock().ok().and_then(|mut m| m.remove(&tunnel_id));
+                    if let Some(pend) = maybe_pend {
+                        if let Ok(mut routes) = r_routes.lock() {
+                            routes.insert(tunnel_id, pend.route);
+                        }
+                        if pend.ready_tx.send(Ok((session_epoch, map_hash, owner_pos, welcome))).is_err() {
+                            if let Ok(mut routes) = r_routes.lock() {
+                                routes.remove(&tunnel_id);
+                            }
+                        }
+                    }
+                }
+                VpcTrunkFrame::PlayerTunnelRejected { tunnel_id, reason } => {
+                    let maybe_pend = r_pending.lock().ok().and_then(|mut m| m.remove(&tunnel_id));
+                    if let Some(pend) = maybe_pend {
+                        let _ = pend.ready_tx.send(Err(reason));
+                    }
+                }
+                VpcTrunkFrame::AuthorityToClient { tunnel_id, payload } => {
+                    if let Ok(mut routes) = r_routes.lock() {
+                        deliver_relay_packet(&mut routes, tunnel_id, payload);
+                    }
+                }
+                VpcTrunkFrame::ClosePlayerTunnel { tunnel_id, .. } => {
+                    if let Ok(mut routes) = r_routes.lock() {
+                        routes.remove(&tunnel_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        trunk_writer.abort();
+        if let Ok(mut routes) = r_routes.lock() {
+            routes.clear();
+        }
+        if let Ok(mut pend) = r_pending.lock() {
+            pend.clear();
+        }
+    });
+
+    shared.opened_trunks.fetch_add(1, Ordering::Relaxed);
+    let handle = VpcTrunkClientHandle {
+        supports_guests,
+        next_tunnel_id: Arc::new(AtomicU64::new(1)),
+        out_tx,
+        pending,
+        active_routes,
+    };
+    trunks.insert(authority_node, handle.clone());
+    Ok(handle)
+}
+
+struct AuthorityTunnelEntry {
+    token: ControlToken,
+    shard_id: u64,
+    identity: ShardAccount,
+    player_out_tx: mpsc::Sender<Vec<u8>>,
+    inbound_tx: mpsc::Sender<Vec<u8>>,
+    pump_task: JoinHandle<()>,
+}
+
+async fn handle_authority_vpc_trunk(
+    stream: TcpStream,
+    shared: Arc<EdgeDaemonShared>,
+) -> Result<(), &'static str> {
+    let _ = stream.set_nodelay(true);
+    let (reader, writer) = stream.into_split();
+
+    let mut body_buf = Vec::with_capacity(4096);
+    let mut stop = shared.stopping.subscribe();
+    let hello = until_shutdown(&mut stop, timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        read_vpc_frame(&reader, &mut body_buf, &shared.vpc_bytes_rcvd),
+    )).await?
+    .map_err(|_| "vpc server hello timeout")??;
+    let VpcTrunkFrame::TrunkHello {
+        relay_node_id,
+        authority_node_id,
+        nonce,
+        mac,
+    } = hello
+    else {
+        return Err("expected vpc TrunkHello");
+    };
+    verify_trunk_hello(
+        &shared.cluster_secret,
+        shared.node_id.0,
+        relay_node_id,
+        authority_node_id,
+        &nonce,
+        &mac,
+    )
+    .map_err(|_| "vpc server hello auth")?;
+
+    let profiled_guests = offered_guest_tunnels(&nonce, relay_node_id);
+    let accept_mac = sign_negotiated_accept(
+        &shared.cluster_secret,
+        relay_node_id,
+        shared.node_id.0,
+        &nonce,
+    );
+    let accept_bytes = VpcTrunkFrame::TrunkAccept {
+        authority_node_id: shared.node_id.0,
+        mac: accept_mac,
+    }
+    .encode()
+    .map_err(|_| "vpc accept encode")?;
+    shared
+        .vpc_bytes_sent
+        .fetch_add(accept_bytes.len() as u64, Ordering::Relaxed);
+    timeout(WS_HANDSHAKE_TIMEOUT, tcp_write_all(&writer, &accept_bytes))
+        .await
+        .map_err(|_| "vpc accept send timeout")??;
+
+    let (out_tx, out_rx) = mpsc::channel::<VpcTrunkFrame>(2048);
+    let mut writer_task = shared.spawn_transport(run_vpc_trunk_writer(
+        writer,
+        out_rx,
+        Arc::clone(&shared),
+    ));
+
+    let mut tunnels: BTreeMap<u64, AuthorityTunnelEntry> = BTreeMap::new();
+
+    loop {
+        let Ok(frame) = (tokio::select! { _ = wait_shutdown(&mut stop) => break, result = read_vpc_frame(&reader, &mut body_buf, &shared.vpc_bytes_rcvd) => result, _ = &mut writer_task => break }) else {
+            break;
+        };
+        let opening = match &frame {
+            VpcTrunkFrame::OpenPlayerTunnel { tunnel_id, account_id, map_id, channel_id, map_epoch } =>
+                Some((*tunnel_id, ShardAccount::Local(*account_id), None, *map_id, *channel_id, *map_epoch)),
+            VpcTrunkFrame::OpenProfiledGuest { tunnel_id, home_realm, resume } => {
+                let valid = profiled_guests && resume.is_map_cutover && resume.authority_node_id == shared.node_id.0
+                    && resume.guest_stats.is_some()
+                    && infinite_cluster::ClusterPlacementTicket::verify_scoped_redirect_at(
+                        &shared.cluster_secret, NodeId(relay_node_id), resume, Some(*home_realm),
+                        shared.start_unix_ms.saturating_add(shared.now_ms())).is_ok();
+                if !valid {
+                    let _ = out_tx.send(VpcTrunkFrame::PlayerTunnelRejected { tunnel_id: *tunnel_id, reason: 1 }).await;
+                    continue;
+                }
+                Some((*tunnel_id, ShardAccount::from_parts(resume.account_id, Some(*home_realm)),
+                    resume.guest_stats, resume.aux_u32, resume.channel_id, resume.epoch))
+            }
+            VpcTrunkFrame::OpenGuestTunnel { tunnel_id, .. } => {
+                let _ = out_tx.send(VpcTrunkFrame::PlayerTunnelRejected { tunnel_id: *tunnel_id, reason: 1 }).await;
+                continue;
+            }
+            _ => None,
+        };
+        if let Some((tunnel_id, identity, guest_stats, map_id, channel_id, map_epoch)) = opening {
+            let account_id = identity.account_id();
+            let (player_out_tx, mut player_out_rx) = mpsc::channel::<Vec<u8>>(128);
+            let joined = {
+                let _change = shared.topology.lock().expect("topology lock");
+                let key = (MapId(map_id), ChannelId(channel_id));
+                let valid = shared.edge.lock().expect("edge lock").world_map_shard(key.0, key.1)
+                    .is_some_and(|shard| shard.map_epoch == map_epoch);
+                let backing = shared.world_map_backing_shards.lock().expect("map backing lock");
+                backing.get(&key).copied().filter(|_| valid).ok_or(1).and_then(|shard_id| {
+                    shared.attach_to_shard(shard_id, identity, guest_stats, player_out_tx.clone())
+                        .map(|join| (shard_id, join)).map_err(|_| 2)
+                })
+            };
+            match joined {
+                Ok((shard_id, join)) => {
+                    let (lifetime, mut superseded) = oneshot::channel();
+                    shared.register_live(identity, LiveClientLink {
+                        guest_stats: join.guest_stats,
+                        local_shard: Some((shard_id, join.internal_account_id, join.session_epoch)),
+                        order: join.session_epoch,
+                        pkt_tx: player_out_tx.clone(),
+                        _lifetime: lifetime,
+                        _cutover_hold: None,
+                    });
+                    let _ = out_tx
+                        .send(VpcTrunkFrame::PlayerTunnelReady {
+                            tunnel_id,
+                            session_epoch: join.session_epoch,
+                            map_hash: join.map_hash,
+                            owner_pos: join.owner_pos,
+                            welcome: join.welcome,
+                        })
+                        .await;
+                    let pump_tx = out_tx.clone();
+                    let mut session_closed = join.transport_closed;
+                    let pump_task = shared.spawn_transport(async move {
+                        loop {
+                            let payload = tokio::select! {
+                                _ = &mut session_closed => {
+                                    let _ = pump_tx.send(VpcTrunkFrame::ClosePlayerTunnel { tunnel_id, account_id }).await;
+                                    break;
+                                }
+                                _ = &mut superseded => {
+                                    let _ = pump_tx.send(VpcTrunkFrame::ClosePlayerTunnel { tunnel_id, account_id }).await;
+                                    break;
+                                }
+                                next = player_out_rx.recv() => match next { Some(p) => p, None => break },
+                            };
+                            if pump_tx
+                                .send(VpcTrunkFrame::AuthorityToClient { tunnel_id, payload })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    if let Some(old) = tunnels.insert(
+                        tunnel_id,
+                        AuthorityTunnelEntry {
+                            token: ControlToken { id: join.internal_account_id, epoch: join.session_epoch },
+                            shard_id,
+                            identity,
+                            player_out_tx,
+                            inbound_tx: join.inbound_tx,
+                            pump_task,
+                        },
+                    ) {
+                        old.pump_task.abort();
+                        shared.detach_from_shard(old.shard_id, old.token.id, old.token.epoch);
+                    }
+                }
+                Err(reason) => {
+                    let _ = out_tx.try_send(VpcTrunkFrame::PlayerTunnelRejected {
+                        tunnel_id,
+                        reason,
+                    });
+                }
+            }
+            continue;
+        }
+        match frame {
+            VpcTrunkFrame::ClientToAuthority { tunnel_id, payload } => {
+                if let Some(entry) = tunnels.get(&tunnel_id) {
+                    if entry.inbound_tx.try_send(payload).is_err() {
+                        let _ = out_tx.send(VpcTrunkFrame::ClosePlayerTunnel { tunnel_id, account_id: entry.identity.account_id() }).await;
+                    }
+                }
+            }
+            VpcTrunkFrame::ClosePlayerTunnel { tunnel_id, .. } => {
+                if let Some(entry) = tunnels.remove(&tunnel_id) {
+                    entry.pump_task.abort();
+                    if let Ok(mut live) = shared.live_clients.lock() {
+                        if live
+                            .get(&entry.identity)
+                            .is_some_and(|l| l.pkt_tx.same_channel(&entry.player_out_tx))
+                        {
+                            live.remove(&entry.identity);
+                        }
+                    }
+                    shared.detach_from_shard(entry.shard_id, entry.token.id, entry.token.epoch);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    writer_task.abort();
+    for (_, entry) in tunnels {
+        entry.pump_task.abort();
+        if let Ok(mut live) = shared.live_clients.lock() {
+            if live
+                .get(&entry.identity)
+                .is_some_and(|l| l.pkt_tx.same_channel(&entry.player_out_tx))
+            {
+                live.remove(&entry.identity);
+            }
+        }
+        shared.detach_from_shard(entry.shard_id, entry.token.id, entry.token.epoch);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod relay_delivery_tests {
+    use super::*;
+    #[test]
+    fn full_route_closes_only_the_lagging_client() {
+        let mut routes = BTreeMap::new();
+        let mut receivers = Vec::new();
+        for id in [1,2] {
+            let (tx, rx) = mpsc::channel(1);
+            let (lifetime, closed) = oneshot::channel();
+            routes.insert(id, RelayRoute { packets: tx, _lifetime: lifetime });
+            receivers.push((rx, closed));
+        }
+        deliver_relay_packet(&mut routes, 1, vec![1]);
+        deliver_relay_packet(&mut routes, 1, vec![2]);
+        deliver_relay_packet(&mut routes, 2, vec![3]);
+        assert_eq!(receivers[0].1.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(receivers[1].1.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(receivers[1].0.try_recv().unwrap(), [3]);
+    }
+}
+
+#[cfg(test)]
+mod migration_pressure_tests {
+    use super::*;
+    use infinite_cluster::{ClusterPlacementTicket,GameArchetype};
+    #[tokio::test]
+    async fn sleeping_pack_room_can_replay_its_final_settlement() {
+        let mut config = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), [6; 32]);
+        config.tick_interval_ms = 10;
+        let srv = MultiRoomEdgeServer::start(config).await.unwrap();
+        let manifest = include_str!("../tests/fixtures/gem_td.toml").replace("vip_core_hp = 500", "vip_core_hp = 1");
+        srv.register_pack_toml("gem", &manifest).unwrap();
+        let handle = srv.install_pack_room_lease(WorkloadLeaseWire { lease_id: 19, target_node_id: 1,
+            archetype_code: GameArchetype::HeroDefense.to_code(), expected_players: 1, cpu_millicores: 1,
+            egress_kbps: 1, memory_mib: 1, migratable: false, lease_epoch: 2 }, "gem_td_maze", 0).unwrap();
+        let shard = srv.shared.room_shard_id(19).unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if srv.shared.pool.lock().unwrap().with_shard_mut(shard, |s| s.is_dormant()) == Some(true) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let end = handle.snapshot();
+        assert_eq!(end.outcome, PackMatchOutcome::DefeatVipDestroyed);
+        let first = srv.complete_local_room(LeaseId(19), 2, srv.now_ms(), vec![]).unwrap();
+        assert_eq!(srv.complete_local_room(LeaseId(19), 2, srv.now_ms(), vec![]), Some(first));
+        assert!(srv.acknowledge_local_settlement(LeaseId(19), 2));
+        assert_eq!(handle.snapshot(), end);
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_room_attachment_releases_only_a_new_participant() {
+        let secret = [9; 32];
+        let srv = MultiRoomEdgeServer::start(MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), secret)).await.unwrap();
+        srv.register_pack_toml("review", include_str!("../tests/fixtures/lifecycle_map.toml")).unwrap();
+        let kind = GameArchetype::HeroDefense;
+        srv.install_pack_room_lease(WorkloadLeaseWire { lease_id: 9, target_node_id: 1,
+            archetype_code: kind.to_code(), expected_players: 1, cpu_millicores: 1, egress_kbps: 1,
+            memory_mib: 1, migratable: false, lease_epoch: 1 }, "review", 0).unwrap();
+        let shard_id = srv.shared.room_shard_id(9).unwrap();
+        let route = |id| srv.shared.room_handles.lock().unwrap().get_mut(&9).unwrap().shard_id = id;
+        let join = |account| {
+            let server = &srv;
+            async move {
+                let tcp = TcpStream::connect(server.local_addr()).await.unwrap();
+                let (mut ws, _) = tokio_tungstenite::client_async(server.ws_endpoint(), tcp).await.unwrap();
+                let ticket = ClusterPlacementTicket::issue(&secret, 9, NodeId(1), account, kind, 1, 0, 60_000);
+                ws.send(Message::Binary(ticket.to_wire().encode().to_vec().into())).await.unwrap();
+                let reply = timeout(Duration::from_secs(2), ws.next()).await.unwrap().unwrap().unwrap();
+                (ws, reply)
+            }
+        };
+        route(u64::MAX);
+        assert!(matches!(join(7).await.1, Message::Close(_)));
+        route(shard_id);
+        let (_admitted, welcome) = join(8).await;
+        assert!(matches!(welcome, Message::Binary(_)));
+        route(u64::MAX);
+        assert!(matches!(join(8).await.1, Message::Close(_)));
+        route(shard_id);
+        assert!(matches!(join(7).await.1, Message::Close(_)));
+        assert!(matches!(join(8).await.1, Message::Binary(_)));
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn migration_survives_a_full_data_queue_and_retires_at_deadline(){
+        let secret=[6;32];
+        let srv=MultiRoomEdgeServer::start(MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1),secret)).await.unwrap();
+        srv.register_pack_toml("review", include_str!("../tests/fixtures/lifecycle_map.toml")).unwrap();
+        let kind=GameArchetype::OpenWorldGatewayShard;
+        srv.install_gateway_lease(WorkloadLeaseWire{lease_id:9,target_node_id:1,archetype_code:kind.to_code(),expected_players:1,cpu_millicores:1,egress_kbps:1,memory_mib:1,migratable:true,lease_epoch:1},Some("review"),0).unwrap();
+        let tcp=TcpStream::connect(srv.local_addr()).await.unwrap();
+        let (mut ws,_)=tokio_tungstenite::client_async(srv.ws_endpoint(),tcp).await.unwrap();
+        let ticket=ClusterPlacementTicket::issue(&secret,9,NodeId(1),3,kind,1,0,60_000);
+        ws.send(Message::Binary(ticket.to_wire().encode().to_vec().into())).await.unwrap();
+        ws.send(Message::Ping(vec![1].into())).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !matches!(ws.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+        }).await.unwrap();
+        {
+            let clients=srv.shared.live_clients.lock().unwrap();
+            let tx=&clients[&ShardAccount::Local(3)].pkt_tx;
+            while tx.capacity() > 0 {tx.try_send(infinite_protocol::wire::pong(1,2)).unwrap();}
+            assert_eq!(tx.capacity(),0);
+        }
+        assert!(srv.apply_drain_directive(DrainDirectiveWire{target_node_id:1,drain_epoch:1,hard_deadline_ms:10_000}));
+        assert_eq!(srv.migrate_gateway_lease(LeaseId(9),NodeId(2),2,"ws://127.0.0.1:1/ws",500,srv.now_ms()),1);
+        assert_eq!(srv.lifecycle(),NodeLifecycle::Draining);
+        assert_eq!(srv.shared.pool.lock().unwrap().shard_count(), 1);
+        assert_eq!(srv.sample_heartbeat(srv.now_ms()).reserved_cpu_millicores, 1);
+        timeout(Duration::from_secs(2),async{
+            loop{if let Message::Binary(b)=ws.next().await.unwrap().unwrap(){
+                if matches!(decode_cluster_frame(&b),Ok(ClusterWireFrame::GatewayRedirect(_))){break;}
+            }}
+        }).await.unwrap();
+        timeout(Duration::from_secs(2),async{
+            while srv.lifecycle()!=NodeLifecycle::ReadyToTerminate{tokio::time::sleep(Duration::from_millis(5)).await;}
+        }).await.unwrap();
+        assert_eq!(srv.sample_heartbeat(srv.now_ms()).active_gateway_conns,0);
+        assert_eq!(srv.shared.pool.lock().unwrap().shard_count(), 0);
+        assert_eq!(srv.sample_heartbeat(srv.now_ms()).reserved_cpu_millicores, 0);
+        srv.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_releases_idle_trunks_from_either_end() {
+        for stop_relay_first in [true, false] {
+            let key = [4; 32];
+            let mut cfg = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), key);
+            cfg.vpc_bind_addr = Some("127.0.0.1:0".parse().unwrap());
+            let authority = MultiRoomEdgeServer::start(cfg).await.unwrap();
+            let relay = MultiRoomEdgeServer::start(MultiRoomEdgeConfig::loopback_2c_5m(NodeId(2), key)).await.unwrap();
+            relay.register_vpc_peer(NodeId(1), authority.vpc_addr().unwrap());
+            let trunk = get_or_connect_vpc_trunk(&relay.shared, NodeId(1)).await.unwrap();
+            assert!(trunk.is_alive());
+            let (first, second) = if stop_relay_first { (relay, authority) } else { (authority, relay) };
+            let weak = Arc::downgrade(&first.shared);
+            timeout(Duration::from_secs(1), first.shutdown()).await.unwrap();
+            assert!(weak.upgrade().is_none(), "transport tasks retained the stopped node");
+            timeout(Duration::from_secs(1), trunk.out_tx.closed()).await.unwrap();
+            timeout(Duration::from_secs(1), second.shutdown()).await.unwrap();
+        }
+    }
+}

@@ -1,11 +1,18 @@
 //! Standalone persistence primitives. This crate never opens a game's existing
 //! saves implicitly and does not publish changes into a live simulation.
+#![forbid(unsafe_code)]
 mod codec;
+mod group_commit;
 mod journal;
 mod service;
 pub use codec::{Change, DecodedFrame, FrameKind, JournalMark, Limits, RecordKey,
-    StoreError, decode_frame, encode_checkpoint, encode_transaction};
-pub use journal::{CheckpointJob,PreparedCheckpoint,CommitReceipt,Durability,Journal,JournalError,JournalOptions,Records,Recovered,recover};
-pub use service::{JournalService,ServiceOptions,ServiceError,SubmitError,RejectedCommit,Ticket,Completion,CompletionKind,Shutdown};
+    StoreError, TRANSACTION_ENVELOPE_BYTES, decode_frame, encode_checkpoint,
+    encode_transaction, encoded_change_bytes, encoded_transaction_bytes};
+pub use group_commit::{
+    GroupCommitCoordinator, LogicalCommitOutcome, LogicalTxId, SharedJournalHub, SharedStoreClient,
+    StageError,
+};
+pub use journal::{CheckpointJob,PreparedCheckpoint,CommitReceipt,Durability,Journal,JournalError,JournalOptions,Records,Recovered,WriterLockLease,inspect_writer_lock,recover};
+pub use service::{AutoCheckpointPolicy,JournalService,JournalTelemetrySnapshot,ServiceOptions,ServiceError,SubmitError,RejectedCommit,Ticket,Completion,CompletionKind,Shutdown};
 #[cfg(feature="fault-injection")]
 pub use journal::{FaultHook,IoPoint,IoStage};

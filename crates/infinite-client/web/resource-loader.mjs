@@ -1,0 +1,156 @@
+// Bounded staged resource loader with retry/backoff for required boot artifacts
+// and non-blocking graceful degradation for optional presentation assets.
+
+export class StagedResourceLoader {
+  constructor({
+    fetcher = globalThis.fetch?.bind(globalThis),
+    sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    maxRetries = 2,
+    baseBackoffMs = 250,
+    concurrency = 4,
+    onProgress = null,
+  } = {}) {
+    if (typeof fetcher !== 'function') {
+      throw Error('StagedResourceLoader requires a fetch implementation');
+    }
+    this.fetcher = fetcher;
+    this.sleep = sleep;
+    this.maxRetries = Math.max(0, maxRetries | 0);
+    this.baseBackoffMs = Math.max(0, baseBackoffMs | 0);
+    this.concurrency = Math.max(1, concurrency | 0);
+    this.onProgress = onProgress;
+
+    this.phase = 'idle';
+    this.loadedBytes = 0;
+    this.retries = 0;
+    this.degradedOptional = [];
+    this.completedItems = 0;
+    this.totalItems = 0;
+  }
+
+  #report(detail = {}) {
+    this.onProgress?.({
+      phase: this.phase,
+      completedItems: this.completedItems,
+      totalItems: this.totalItems,
+      loadedBytes: this.loadedBytes,
+      retries: this.retries,
+      degradedCount: this.degradedOptional.length,
+      ...detail,
+    });
+  }
+
+  async fetchWithRetry(url, responseKind = 'arrayBuffer', required = true, allowMissing = false) {
+    let attempt = 0;
+    while (true) {
+      try {
+        const res = await this.fetcher(url, { cache: 'no-store' });
+        if (!res.ok) throw Object.assign(Error(`${url} HTTP ${res.status}`), {status:res.status});
+        if (responseKind === 'json') {
+          const text = await res.text();
+          this.loadedBytes += text.length;
+          return JSON.parse(text);
+        }
+        const buf = await res.arrayBuffer();
+        this.loadedBytes += buf.byteLength;
+        return buf;
+      } catch (err) {
+        if (allowMissing && err.status === 404) return null;
+        if (attempt < this.maxRetries) {
+          attempt++;
+          this.retries++;
+          this.#report({ retryingUrl: url, attempt });
+          if (this.baseBackoffMs > 0) {
+            await this.sleep(this.baseBackoffMs * 2 ** (attempt - 1));
+          }
+          continue;
+        }
+        if (!required) {
+          this.degradedOptional.push({ url, message: err?.message ?? String(err) });
+          this.#report({ degradedUrl: url });
+          return null;
+        }
+        this.phase = 'failed';
+        this.#report({ failedUrl: url, error: err?.message ?? String(err) });
+        throw err;
+      }
+    }
+  }
+
+  async loadBootBundle({
+    sceneUrl = '/scene.json',
+    mapUrl = '/map.bin',
+    wasmUrl = '/client.wasm',
+  } = {}) {
+    this.phase = 'boot';
+    this.completedItems = 0;
+    this.totalItems = 3;
+    this.#report();
+
+    const scene = await this.fetchWithRetry(sceneUrl, 'json', true);
+    this.completedItems++;
+    this.#report({ step: 'scene' });
+
+    const [mapBuffer, wasmBuffer] = await Promise.all([
+      this.fetchWithRetry(mapUrl, 'arrayBuffer', true).then(v => {
+        this.completedItems++;
+        this.#report({ step: 'map' });
+        return v;
+      }),
+      this.fetchWithRetry(wasmUrl, 'arrayBuffer', true).then(v => {
+        this.completedItems++;
+        this.#report({ step: 'wasm' });
+        return v;
+      }),
+    ]);
+
+    this.phase = 'ready';
+    this.#report();
+    return { scene, mapBuffer, wasmBuffer };
+  }
+
+  async loadMapBundle(mapId, allowLegacyScene = false) {
+    if (!Number.isInteger(mapId) || mapId < 0 || mapId > 0xffffffff) throw Error('无效的地图编号');
+    const base = '/maps/' + mapId;
+    const scene = await this.fetchWithRetry(base + '/scene.json', 'json', true, allowLegacyScene);
+    if (scene === null && allowLegacyScene) return null;
+    if (scene.mapId != null && scene.mapId !== mapId) throw Error('目标场景地图编号不符');
+    const mapBuffer = await this.fetchWithRetry(base + '/map.bin');
+    return {scene, mapBuffer};
+  }
+
+  async preloadOptionalUrls(urls = []) {
+    const unique = [...new Set(urls.filter(Boolean))];
+    if (!unique.length) return [];
+    this.phase = 'preload';
+    this.completedItems = 0;
+    this.totalItems = unique.length;
+    this.#report();
+
+    const results = new Array(unique.length).fill(null);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < unique.length) {
+        const index = cursor++;
+        results[index] = await this.fetchWithRetry(unique[index], 'arrayBuffer', false);
+        this.completedItems++;
+        this.#report();
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(this.concurrency, unique.length) }, () => worker()),
+    );
+    this.phase = 'ready';
+    this.#report();
+    return results;
+  }
+
+  snapshot() {
+    return {
+      phase: this.phase,
+      loadedBytes: this.loadedBytes,
+      retries: this.retries,
+      degradedOptional: [...this.degradedOptional],
+    };
+  }
+}

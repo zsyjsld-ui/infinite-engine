@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use infinite_protocol::{state_delta::{StateEncoder,StateHistory,HISTORY},wire::STATE_HEADER};
-fn state(tick:u64,len:usize)->Arc<[u8]>{let mut b=vec![0;len];b[..8].copy_from_slice(b"NM02\x81\0\0\0");b[8..16].copy_from_slice(&19u64.to_le_bytes());b[16..24].copy_from_slice(&tick.to_le_bytes());b[48..52].copy_from_slice(&(tick as u32*11).to_le_bytes());b.into()}
+fn state(tick:u64,len:usize)->Arc<[u8]>{let mut b=vec![0;len];b[..8].copy_from_slice(b"NM04\x81\0\0\0");b[8..16].copy_from_slice(&19u64.to_le_bytes());b[16..24].copy_from_slice(&tick.to_le_bytes());b[48..52].copy_from_slice(&(tick as u32*11).to_le_bytes());b.into()}
 #[test]
 fn delayed_ack_coalesced_ticks_and_route_size_changes_are_lossless(){
  let mut sender=StateEncoder::default();let mut receiver=StateHistory::default();let mut delayed=None;let mut delta=0;

@@ -9,6 +9,9 @@ fn monster(w:&mut World,pos:GridPosition)->EntityId{let id=entity(w,pos);w.regis
 fn player(w:&mut World,pos:GridPosition)->EntityId{let id=entity(w,pos);w.register_ai_target(id,true).unwrap();id}
 fn resolve(w:&mut World,ai:&mut AiSystem)->Vec<AiEvent>{let mut events=Vec::new();let r=ai.resolve(w,4096,&mut CombatQueryBudget::new(1000000),&mut events).unwrap();assert_eq!(r.remaining,0);assert!(r.deferred.is_none());events}
 fn next(w:&mut World,ai:&mut AiSystem)->Vec<AiEvent>{w.advance_tick().unwrap();resolve(w,ai)}
+#[test]fn initial_target_cannot_be_reseeded_after_idle_actor_is_woken(){
+ let mut w=World::default();let m=entity(&mut w,p(0,0));let target=player(&mut w,p(1000,0));w.register_ai_decision_actor(m,AiSenses{aggro_radius:100,leash_radius:300,bonus_radius:100,attack_range:10,attack_break_range:30}).unwrap();let mut ai=AiSystem::new(n(32));resolve(&mut w,&mut ai);assert_eq!(w.ai_state(m).unwrap(),AiState::default());w.set_ai_control_until(m,Tick(1)).unwrap();assert_eq!(w.seed_ai_initial_target(m,target,true),Err(AiError::NotFresh));
+}
 fn phase(w:&mut World)->(CombatReport,Vec<CombatEvent>){let health=HealthState{current:1,maximum:n(1)};let dummy=EntityId{index:u32::MAX,generation:0};let mut events=vec![CombatEvent{attacker:dummy,target:dummy,kind:CombatEventKind::Ended(CombatEndReason::TargetGone)};w.active_combatants()];let mut changes=vec![HealthChange{entity:dummy,before:health,after:health};events.len()];let r=w.resolve_combat(&mut events,&mut changes).unwrap();events.truncate(r.events_written);(r,events)}
 
 #[test]
@@ -32,8 +35,47 @@ fn new_damage_target_resets_old_leash_before_validation_and_bonus_expires(){
 }
 
 #[test]
-fn chase_loss_falls_back_far_but_attack_loss_idles_and_eligibility_is_live(){
- for distance in [5,50]{let mut w=World::default();let m=monster(&mut w,p(0,0));let a=player(&mut w,p(distance,0));let b=player(&mut w,p(1000,0));let mut ai=AiSystem::new(n(32));resolve(&mut w,&mut ai);assert_eq!(w.ai_state(m).unwrap().target,Some(a));w.set_ai_target_eligible(a,false).unwrap();next(&mut w,&mut ai);assert_eq!(w.ai_state(m).unwrap().target,if distance==5{None}else{Some(b)});if distance==5{assert_eq!(w.active_combatants(),0);}else{assert!(!w.ai_state(m).unwrap().entered_aggro);}}
+fn chase_loss_falls_back_within_aggro_radius_but_ignores_whole_map_and_attack_loss_idles(){
+ for distance in [5,50]{
+  let mut w=World::default();let m=monster(&mut w,p(0,0));let a=player(&mut w,p(distance,0));let near=player(&mut w,p(80,0));let far=player(&mut w,p(1000,0));
+  let mut ai=AiSystem::new(n(32));resolve(&mut w,&mut ai);assert_eq!(w.ai_state(m).unwrap().target,Some(a));
+  w.set_ai_target_eligible(a,false).unwrap();next(&mut w,&mut ai);
+  assert_eq!(w.ai_state(m).unwrap().target,if distance==5{None}else{Some(near)});
+  if distance==5{assert_eq!(w.active_combatants(),0);}else{assert!(w.ai_state(m).unwrap().entered_aggro);w.set_ai_target_eligible(near,false).unwrap();next(&mut w,&mut ai);assert_eq!(w.ai_state(m).unwrap().target,None);assert_ne!(w.ai_state(m).unwrap().target,Some(far));}
+ }
+}
+
+#[test]
+fn park_actor_swap_remove_from_nonzero_cursor_never_skips_active_neighbor(){
+ let mut w=World::default();
+ let m0=monster(&mut w,p(0,0));
+ let m1=monster(&mut w,p(500,0));
+ let m2=monster(&mut w,p(1000,0));
+ let t0=player(&mut w,p(20,0));
+ let t2=player(&mut w,p(1020,0));
+ let mut ai=AiSystem::new(n(32));
+ let mut events=Vec::new();
+ // Advance cursor to 1 by resolving exactly 1 actor (m0 stays active chasing t0).
+ let r1=ai.resolve(&mut w,1,&mut CombatQueryBudget::new(1000),&mut events).unwrap();
+ assert_eq!(r1.processed,1);
+ assert_eq!(w.ai_state(m0).unwrap().target,Some(t0));
+ // Now cursor == 1 (m1, which has no target and parks via swap_remove(1), moving m2 into index 1).
+ let r2=ai.resolve(&mut w,2,&mut CombatQueryBudget::new(1000),&mut events).unwrap();
+ assert_eq!(r2.remaining,0);
+ assert_eq!(w.ai_state(m2).unwrap().target,Some(t2),"m2 swapped into parked slot must not be skipped");
+ let _=m1;
+}
+
+#[test]
+fn filtered_resolution_and_damage_reaction_ignore_disallowed_targets_and_reset_target(){
+ let mut w=World::default();let m=entity(&mut w,p(0,0));w.register_ai_decision_actor(m,AiSenses{aggro_radius:100,leash_radius:300,bonus_radius:200,attack_range:10,attack_break_range:30}).unwrap();let safe_p=player(&mut w,p(10,0));let allowed_p=player(&mut w,p(60,0));
+ let mut ai=AiSystem::new(n(32));let mut events=Vec::new();
+ ai.resolve_filtered(&mut w,16,&mut CombatQueryBudget::new(1000),&mut events,|_,_,target|target!=safe_p).unwrap();
+ assert_eq!(w.ai_state(m).unwrap().target,Some(allowed_p));
+ w.reset_ai_actor_target(m).unwrap();
+ assert_eq!(w.ai_state(m).unwrap(),AiState::default());
+ assert_eq!(w.react_ai_damage_filtered(m,safe_p,25,Tick(0),|_,_,target|target!=safe_p).unwrap(),None);
+ assert_eq!(w.ai_threats(m).unwrap().len(),0);
 }
 
 #[test]

@@ -103,8 +103,13 @@ impl HealthColumns {
     pub(crate) fn despawn(&mut self, row: usize) {
         self.current.swap_remove(row); self.maximum.swap_remove(row); self.changed_rows.swap_remove(row);
     }
+    pub(crate) fn row_capacity_bytes(&self) -> usize {
+        (self.current.capacity() + self.maximum.capacity()) * std::mem::size_of::<u32>()
+            + self.changed_rows.capacity() * std::mem::size_of::<Option<NonZeroU16>>()
+    }
     pub(crate) fn read(&self, row: usize) -> Result<HealthState, HealthError> {
-        Ok(HealthState { current: self.current[row], maximum: NonZeroU32::new(self.maximum[row]).ok_or(HealthError::Unconfigured)? })
+        let max = self.maximum.get(row).copied().unwrap_or(0);
+        Ok(HealthState { current: self.current.get(row).copied().unwrap_or(0), maximum: NonZeroU32::new(max).ok_or(HealthError::Unconfigured)? })
     }
     /// The damage phase already read and validated this row. No callbacks or
     /// membership changes occur between shield settlement and this commit.
@@ -142,6 +147,7 @@ impl World {
     /// This bootstrap operation is not included in subsequent batch changes.
     pub fn configure_health(&mut self, entity: EntityId, current: u32, maximum: NonZeroU32) -> Result<(), HealthError> {
         let row = self.dense_index(entity).map_err(|_| HealthError::InvalidEntity)?;
+        self.ensure_domain_columns();
         if self.health.maximum[row] != 0 { return Err(HealthError::AlreadyConfigured); }
         if current > maximum.get() { return Err(HealthError::AboveMaximum); }
         self.health.current[row] = current; self.health.maximum[row] = maximum.get();
@@ -150,6 +156,43 @@ impl World {
     pub fn health(&self, entity: EntityId) -> Result<HealthState, HealthError> {
         let row = self.dense_index(entity).map_err(|_| HealthError::InvalidEntity)?;
         self.health.read(row)
+    }
+
+    /// Bounded same-settlement restoration. There is no resurrection, secondary
+    /// damage or queued work; absent resource components are simply ineligible.
+    /// Returns actual gains after capping, not the application's requested gain.
+    pub fn recover_living(&mut self, entity: EntityId, requested: crate::HitRecovery) -> Result<crate::HitRecovery, HealthError> {
+        let row = self.dense_index(entity).map_err(|_| HealthError::InvalidEntity)?;
+        let before = self.health.read(row)?;
+        if before.is_depleted() { return Ok(crate::HitRecovery::default()); }
+        let health = if requested.health != 0 {
+            let result = self.health.apply(row, HealthCommand::Heal { entity, amount: requested.health })?;
+            result.after.current - result.before.current
+        } else { 0 };
+        let resource = if requested.resource != 0 && self.resource.read(row).is_ok() {
+            let result = self.resource.apply(row, crate::ResourceCommand::Restore(requested.resource)).expect("configured resource");
+            result.after.current - result.before.current
+        } else { 0 };
+        Ok(crate::HitRecovery { health, resource })
+    }
+
+    /// Bounded same-settlement resource drain (mana/stamina burn) on a living target.
+    /// Absent or empty resource components drain 0 without failing; mana shields are notified.
+    pub fn burn_resource_living(&mut self, entity: EntityId, requested: u32) -> Result<u32, HealthError> {
+        let row = self.dense_index(entity).map_err(|_| HealthError::InvalidEntity)?;
+        let before = self.health.read(row)?;
+        if before.is_depleted() || requested == 0 {
+            return Ok(0);
+        }
+        let Ok(res) = self.resource.read(row) else {
+            return Ok(0);
+        };
+        let burn = requested.min(res.current);
+        if burn == 0 {
+            return Ok(0);
+        }
+        let outcome = self.resource_at(row, crate::ResourceCommand::Spend(burn)).expect("bounded resource burn");
+        Ok(outcome.before.current - outcome.after.current)
     }
 
     /// Resolve in input order into caller-owned reusable buffers. Validate all

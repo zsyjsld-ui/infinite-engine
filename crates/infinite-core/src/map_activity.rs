@@ -19,7 +19,10 @@ impl World {
         let continuous=self.moving_count()>0||self.pending_navigation_count()>0||self.active_combatants()>0||active_ai;
         let pending=app.pending||pending_ai||self.pending_attribute_updates()>0||life.awaiting_placement>0||life.unscheduled>0||population.blocked>0||self.has_navigation_feedback();
         let population_due=population.next_due.map(|due|due.max(app.spawn_not_before.unwrap_or(due)));
-        let mut next_due=[self.skills.next_due(),self.effects.next_due(),self.shields.next_due(),life.next_due,population_due,app.next_due].into_iter().flatten().min();
+        let tick_ms=u64::from(self.tick_ms().get());
+        // Millisecond queues wake at the containing interval boundary. They
+        // must never be mistaken for simulation ticks when a map is dormant.
+        let mut next_due=[self.skills.next_due(),self.effects.simulation_due(tick_ms),self.shields.simulation_due(tick_ms),life.next_due,population_due,app.next_due].into_iter().flatten().min();
         if pending{next_due=Some(next_due.map_or(self.tick(),|at|at.min(self.tick())));}
         MapActivity{continuous,pending,next_due}
     }

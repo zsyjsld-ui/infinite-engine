@@ -91,8 +91,17 @@ impl AttributeColumns {
         self.dirty_rows[row] = NonZeroU16::new(self.dirty.len() as u16);
         Ok(())
     }
+    pub(crate) fn row_capacity_bytes(&self) -> usize {
+        (self.base.capacity() + self.derived.capacity()) * std::mem::size_of::<Option<CombatAttributes>>()
+            + (self.modifiers.capacity() + self.effects.capacity()) * std::mem::size_of::<AttributeModifiers>()
+            + self.dirty_rows.capacity() * std::mem::size_of::<Option<NonZeroU16>>()
+    }
+    pub(crate) fn check_effect(&self,row:usize)->Result<(),AttributeError>{
+        self.base.get(row).and_then(|v| *v).ok_or(AttributeError::Unconfigured)?;
+        if self.dirty_rows[row].is_none()&&self.dirty.len()==MAX_DIRTY_ATTRIBUTES{return Err(AttributeError::CapacityExhausted);}Ok(())
+    }
     pub(crate) fn prepare_effect(&mut self,row:usize,entity:EntityId)->Result<(),AttributeError>{
-        self.base[row].ok_or(AttributeError::Unconfigured)?;self.mark(row,entity)
+        self.base.get(row).and_then(|v| *v).ok_or(AttributeError::Unconfigured)?;self.mark(row,entity)
     }
     pub(crate) fn adjust_effect(&mut self,row:usize,flat:[i32;ATTRIBUTE_COUNT],rate:[i32;ATTRIBUTE_COUNT],sign:i64){
         // Effect admission caps each entity at 64 sources with i32 contributions.
@@ -129,28 +138,34 @@ impl World {
     /// one dirty row; readers reject pending values until resolve_attributes.
     pub fn configure_attributes(&mut self, entity: EntityId, base: CombatAttributes) -> Result<(),AttributeError> {
         let row = self.dense_index(entity).map_err(|_|AttributeError::InvalidEntity)?;
-        if self.attributes.base[row].is_some() { return Err(AttributeError::AlreadyConfigured); }
         self.health.read(row).map_err(AttributeError::Health)?;
+        self.ensure_domain_columns();
+        if self.attributes.base[row].is_some() { return Err(AttributeError::AlreadyConfigured); }
         self.attributes.mark(row,entity)?;
         self.attributes.base[row] = Some(base);
         Ok(())
     }
     pub fn set_base_attributes(&mut self, entity: EntityId, base: CombatAttributes) -> Result<bool,AttributeError> {
         let row = self.dense_index(entity).map_err(|_|AttributeError::InvalidEntity)?;
-        let old = self.attributes.base[row].ok_or(AttributeError::Unconfigured)?;
+        let old = self.attributes.base.get(row).and_then(|v| *v).ok_or(AttributeError::Unconfigured)?;
         if old == base { return Ok(false); }
         self.attributes.mark(row,entity)?; self.attributes.base[row] = Some(base); Ok(true)
     }
     pub fn set_attribute_modifiers(&mut self, entity: EntityId, modifiers: AttributeModifiers) -> Result<bool,AttributeError> {
         let row = self.dense_index(entity).map_err(|_|AttributeError::InvalidEntity)?;
-        self.attributes.base[row].ok_or(AttributeError::Unconfigured)?;
+        self.attributes.base.get(row).and_then(|v| *v).ok_or(AttributeError::Unconfigured)?;
         if self.attributes.modifiers[row] == modifiers { return Ok(false); }
         self.attributes.mark(row,entity)?; self.attributes.modifiers[row] = modifiers; Ok(true)
     }
     pub fn combat_attributes(&self, entity: EntityId) -> Result<CombatAttributes,AttributeError> {
         let row = self.dense_index(entity).map_err(|_|AttributeError::InvalidEntity)?;
-        if self.attributes.dirty_rows[row].is_some() { return Err(AttributeError::Dirty); }
-        self.attributes.derived[row].ok_or(AttributeError::Unconfigured)
+        if self.attributes.dirty_rows.get(row).is_some_and(|v| v.is_some()) { return Err(AttributeError::Dirty); }
+        self.attributes.derived.get(row).and_then(|v| *v).ok_or(AttributeError::Unconfigured)
+    }
+    pub fn base_attributes_and_modifiers(&self, entity: EntityId) -> Result<Option<(CombatAttributes, AttributeModifiers)>, AttributeError> {
+        let row = self.dense_index(entity).map_err(|_| AttributeError::InvalidEntity)?;
+        let Some(base) = self.attributes.base.get(row).and_then(|v| *v) else { return Ok(None); };
+        Ok(Some((base, self.attributes.modifiers[row])))
     }
     pub fn pending_attribute_updates(&self) -> usize { self.attributes.dirty.len() }
 
@@ -212,4 +227,179 @@ pub fn physical_damage(raw: u32, defense: u32, break_power: u32, level: NonZeroU
         let numerator = u128::from(raw)*u128::from(scale);
         Ok(((numerator+u128::from(denominator/2))/u128::from(denominator)).max(1) as u32)
     }
+}
+
+/// Multi-channel damage components (physical + 3 elemental + poison + unmitigated true damage).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DamageBreakdown {
+    pub physical: u32,
+    pub fire: u32,
+    pub ice: u32,
+    pub lightning: u32,
+    pub poison: u32,
+    pub true_damage: u32,
+}
+impl DamageBreakdown {
+    pub const fn physical_only(physical: u32) -> Self {
+        Self { physical, fire: 0, ice: 0, lightning: 0, poison: 0, true_damage: 0 }
+    }
+    pub const fn elemental_total(self) -> u32 {
+        self.fire.saturating_add(self.ice).saturating_add(self.lightning)
+    }
+    pub const fn total(self) -> u32 {
+        self.physical
+            .saturating_add(self.fire)
+            .saturating_add(self.ice)
+            .saturating_add(self.lightning)
+            .saturating_add(self.poison)
+            .saturating_add(self.true_damage)
+    }
+    pub const fn non_zero_total(self) -> Option<NonZeroU32> {
+        NonZeroU32::new(self.total())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ElementalResistances {
+    pub fire: u32,
+    pub ice: u32,
+    pub lightning: u32,
+    pub poison: u32,
+}
+
+/// Data-driven linear-with-cap elemental resistance curve (in basis points).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElementalCurve {
+    pub reduction_per_point_bps: u16,
+    pub max_reduction_bps: u16,
+}
+
+pub fn elemental_damage(raw: u32, resistance: u32, curve: ElementalCurve) -> Result<u32, AttributeError> {
+    if curve.max_reduction_bps > 10_000 {
+        return Err(AttributeError::InvalidIgnoreRate);
+    }
+    if raw == 0 {
+        return Ok(0);
+    }
+    let resist_bps = (u64::from(resistance) * u64::from(curve.reduction_per_point_bps))
+        .min(u64::from(curve.max_reduction_bps));
+    let kept_bps = 10_000 - resist_bps;
+    if kept_bps == 0 {
+        return Ok(0);
+    }
+    Ok(((u64::from(raw) * kept_bps + 5_000) / 10_000).max(1) as u32)
+}
+
+/// Data-driven logarithmic poison defense curve (`1 / (1 + ln(1 + remaining_def / log_scale)) * multiplier_bps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoisonCurve {
+    pub log_scale: NonZeroU32,
+    pub multiplier_bps: u16,
+}
+
+const LN_SCALE: u128 = 1_000_000_000;
+const LN2_BILLIONTHS: u128 = 693_147_181;
+
+/// Deterministic pure-integer `round(10^9 * ln(1 + num / den))` with zero floating-point operations.
+fn ln1p_billionths(num: u128, den: u128) -> u128 {
+    if num == 0 || den == 0 {
+        return 0;
+    }
+    // Normalize `p / q = (den + num) / den >= 1` into `p / (q * 2^k) in [1, 2)`.
+    let p = den + num;
+    let mut q = den;
+    let mut shifts = 0u32;
+    while q <= p / 2 {
+        q <<= 1;
+        shifts += 1;
+    }
+    // Now `1 <= p / q < 2`, so `z = (p - q) / (p + q) in [0, 1/3)` and `ln(p/q) = 2 * sum_{j>=0} z^(2j+1)/(2j+1)`.
+    let z_num = p - q;
+    let z_den = p + q;
+    let z_scaled = (z_num * LN_SCALE + z_den / 2) / z_den;
+    let z_sq = (z_scaled * z_scaled + LN_SCALE / 2) / LN_SCALE;
+    let mut term = z_scaled;
+    let mut series = term;
+    let mut k = 3u128;
+    while k <= 25 {
+        term = (term * z_sq + LN_SCALE / 2) / LN_SCALE;
+        let add = (term + k / 2) / k;
+        if add == 0 {
+            break;
+        }
+        series += add;
+        k += 2;
+    }
+    u128::from(shifts) * LN2_BILLIONTHS + 2 * series
+}
+
+pub fn poison_damage(
+    raw: u32,
+    defense: u32,
+    break_power: u32,
+    ignore_defense_bps: u16,
+    curve: PoisonCurve,
+) -> Result<u32, AttributeError> {
+    if ignore_defense_bps > 10_000 {
+        return Err(AttributeError::InvalidIgnoreRate);
+    }
+    if raw == 0 || curve.multiplier_bps == 0 {
+        return Ok(0);
+    }
+    let remaining_bps = (u128::from(defense) * u128::from(10_000 - ignore_defense_bps))
+        .saturating_sub(u128::from(break_power) * 10_000);
+    let den_bps = u128::from(curve.log_scale.get()) * 10_000;
+    let ln_val = ln1p_billionths(remaining_bps, den_bps);
+    let denom = (LN_SCALE + ln_val) * 10_000;
+    let numer = u128::from(raw) * LN_SCALE * u128::from(curve.multiplier_bps);
+    Ok(((numer + denom / 2) / denom).max(1).min(u128::from(u32::MAX)) as u32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompositeMitigation {
+    pub physical_curve: ArmorCurve,
+    pub elemental_curve: ElementalCurve,
+    pub poison_curve: PoisonCurve,
+    pub ignore_defense_bps: u16,
+}
+
+pub fn composite_damage(
+    raw: DamageBreakdown,
+    defense: u32,
+    break_power: u32,
+    level: NonZeroU16,
+    resistances: ElementalResistances,
+    mitigation: CompositeMitigation,
+) -> Result<DamageBreakdown, AttributeError> {
+    let physical = physical_damage(
+        raw.physical,
+        defense,
+        break_power,
+        level,
+        mitigation.ignore_defense_bps,
+        mitigation.physical_curve,
+    )?;
+    let fire = elemental_damage(raw.fire, resistances.fire, mitigation.elemental_curve)?;
+    let ice = elemental_damage(raw.ice, resistances.ice, mitigation.elemental_curve)?;
+    let lightning = elemental_damage(raw.lightning, resistances.lightning, mitigation.elemental_curve)?;
+    let poison_after_def = poison_damage(
+        raw.poison,
+        defense,
+        break_power,
+        mitigation.ignore_defense_bps,
+        mitigation.poison_curve,
+    )?;
+    let poison = if resistances.poison > 0 && poison_after_def > 0 {
+        elemental_damage(poison_after_def, resistances.poison, mitigation.elemental_curve)?
+    } else {
+        poison_after_def
+    };
+    Ok(DamageBreakdown {
+        physical,
+        fire,
+        ice,
+        lightning,
+        poison,
+        true_damage: raw.true_damage,
+    })
 }

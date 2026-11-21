@@ -123,13 +123,16 @@ impl AiColumns {
         }
     }
     pub(crate) fn position_changed(&mut self, row: usize, position: GridPosition) {
-        if let Some(index) = self.actor_rows[row] {
+        if self.actors.is_empty() && self.targets.is_empty() {
+            return;
+        }
+        if let Some(index) = self.actor_rows.get(row).and_then(|v| *v) {
             let index = (index.get()-1) as usize;
             if self.actors[index].position != position {
                 self.actors[index].position = position; self.wake_actor(index);
             }
         }
-        if let Some(index) = self.target_rows[row] {
+        if let Some(index) = self.target_rows.get(row).and_then(|v| *v) {
             let index = usize::from(index.get()-1);
             if self.targets[index].position != position {
                 self.targets[index].position = position; self.mark_target_dirty(index);
@@ -184,5 +187,12 @@ impl AiColumns {
             if report.deferred.is_some() { self.activation.pending = Some(cursor); break; }
             self.remove_dirty(cursor.target); report.wake_jobs += 1;
         }
+    }
+}
+impl Activation {
+    pub(super) fn retained_payload_bytes(&self)->usize{
+        self.active.capacity()*std::mem::size_of::<usize>()+self.dirty.capacity()*std::mem::size_of::<usize>()
+            +self.buckets.capacity()*std::mem::size_of::<(Cell,Bucket)>()
+            +self.buckets.values().map(|b|b.actors.capacity()*std::mem::size_of::<usize>()).sum::<usize>()
     }
 }

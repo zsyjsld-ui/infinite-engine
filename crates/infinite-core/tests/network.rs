@@ -71,3 +71,16 @@ fn premature_ack_stream_exhaustion_and_invalid_configuration_do_not_commit(){
  for config in [NetworkConfig{connections:0,..NetworkConfig::default()},NetworkConfig{quantum_bytes:0,..NetworkConfig::default()},NetworkConfig{retry_ms:0,..NetworkConfig::default()}]{assert!(matches!(CombatConnections::new(1,config),Err(NetworkError::InvalidConfig)));}
  let mut budget=NetworkBudget{work:MAX_NETWORK_WORK+1,bytes:100};assert_eq!(net.poll(1,&mut budget,&mut Vec::new(),|_,_|panic!()),Err(NetworkError::InvalidBudget));assert_eq!(budget.bytes,100);
 }
+
+#[test]
+fn retry_backoff_preserves_bytes_and_absolute_ack_timeout(){
+ let(_,_,_,_,mut net,id)=setup(NetworkConfig{retry_backoff:true,..NetworkConfig::default()});let mut packets=Vec::new();let mut notices=Vec::new();
+ for now in (0..=5000).step_by(50){let mut bytes=Vec::new();for _ in 0..8{net.poll(now,&mut NetworkBudget{work:32,bytes:4096},&mut notices,|_,p|{bytes.extend_from_slice(p);WriteProgress::Written(p.len())}).unwrap();if !notices.is_empty(){break;}}
+  if !bytes.is_empty(){packets.push((now,bytes));}
+ }
+ assert_eq!(packets.iter().map(|p|p.0).collect::<Vec<_>>(),vec![0,200,600,1400,2650,3900]);assert!(packets.iter().all(|p|p.1==packets[0].1));assert_eq!(notices.len(),1);assert_eq!(notices[0].kind,NetworkNoticeKind::AckTimeout);assert!(!net.status(id).unwrap().attached);assert!(net.remove(id).unwrap().pending_packet().is_some());
+}
+#[test]
+fn retry_backoff_ack_starts_next_packet_at_original_retry_interval(){
+ let(mut w,a,b,mut f,mut net,id)=setup(NetworkConfig{retry_backoff:true,..NetworkConfig::default()});let first=send(&mut net,id,0);assert_eq!(send(&mut net,id,200),first);assert_eq!(send(&mut net,id,600),first);let mut client=CombatReplica::new(100);let ack=apply(&mut client,&first);net.acknowledge(id,&ack).unwrap();capture_event(&mut w,a,b,&mut f);net.observe(id,&f,view()).unwrap();let next=send(&mut net,id,650);assert_ne!(next,first);assert_eq!(send(&mut net,id,850),next);let applied=client.apply(&next[4..]).unwrap();assert_eq!(client.drain_feedback().count(),1);net.acknowledge(id,&applied.acknowledgement()).unwrap();
+}

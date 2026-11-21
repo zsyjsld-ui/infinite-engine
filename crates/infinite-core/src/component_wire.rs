@@ -19,7 +19,7 @@ fn write_fields(out: &mut Vec<u8>, scope: ComponentScope, fields: ComponentField
     for i in 0..COMPONENT_FIELDS { if set & (1 << i) != 0 { var(out, fields.words[i]); } }
 }
 pub struct ComponentSender {
-    stream: u64, sequence: u64, tick: Tick, observed_tick: Tick, source: Option<Arc<()>>,
+    stream: u64, issued: u64, confirmed: u64, tick: Tick, observed_tick: Tick, source: Option<Arc<()>>,
     selector: ComponentSelector, baseline: Vec<VisibleComponent>, staged: Vec<VisibleComponent>,
     packet: Vec<u8>, pending: Option<SyncHeader>, full: bool,
     version:u8,baseline_definitions:BTreeMap<u32,u32>,staged_definitions:BTreeMap<u32,u32>,
@@ -27,23 +27,39 @@ pub struct ComponentSender {
 }
 impl ComponentSender {
     pub fn new(stream: u64, owner: Option<EntityId>) -> Self {
-        Self { stream, sequence: 0, tick: Tick(0), observed_tick: Tick(0), source: None, selector: ComponentSelector::new(owner),
+        Self { stream, issued: 0, confirmed: 0, tick: Tick(0), observed_tick: Tick(0), source: None, selector: ComponentSelector::new(owner),
             baseline: Vec::new(), staged: Vec::new(), packet: Vec::new(), pending: None, full: true,
             version:1,baseline_definitions:BTreeMap::new(),staged_definitions:BTreeMap::new(), selection_valid: false, catalog_revision: 0 }
     }
     pub fn new_with_definitions(stream:u64,owner:Option<EntityId>)->Self{let mut sender=Self::new(stream,owner);sender.version=2;sender}
+    pub fn retained_payload_capacity_bytes(&self)->usize{self.selector.retained_payload_capacity_bytes()+(self.baseline.capacity()+self.staged.capacity())*std::mem::size_of::<VisibleComponent>()+self.packet.capacity()}
     pub fn wire_version(&self)->u8{self.version}
     pub fn pending_packet(&self) -> Option<&[u8]> { self.pending.map(|_| self.packet.as_slice()) }
     pub fn pending_header(&self) -> Option<SyncHeader> { self.pending }
-    pub fn request_full(&mut self) { self.full = true; }
+    /// Keep sequence monotonic so an old delayed packet cannot undo a resync.
+    /// Clears any unacknowledged pending packet so the next `prepare` emits a full reset.
+    pub fn request_full(&mut self) {
+        self.pending = None;
+        self.packet.clear();
+        self.staged.clear();
+        self.staged_definitions.clear();
+        self.baseline.clear();
+        self.baseline_definitions.clear();
+        self.confirmed = 0;
+        self.selection_valid = false;
+        self.full = true;
+    }
     pub fn prepare(&mut self, frame: &ComponentFrame, view: ViewRect) -> Result<Option<&[u8]>, ComponentError> {
+        self.prepare_with_spatial(frame, frame.motion_frame(), view)
+    }
+    pub fn prepare_with_spatial(&mut self, frame: &ComponentFrame, spatial: &SpatialFrame, view: ViewRect) -> Result<Option<&[u8]>, ComponentError> {
         if self.pending.is_some() { return Err(error(SyncError::WaitingForAck)); }
         let tick = frame.tick().ok_or(error(SyncError::NoFrame))?;
         if tick < self.observed_tick { return Err(error(SyncError::StaleTick)); }
         let source = frame.source().ok_or(error(SyncError::NoFrame))?;
         if self.source.as_ref().is_some_and(|s| !Arc::ptr_eq(s, source)) { return Err(ComponentError::WrongWorld); }
         let valid = self.selection_valid; self.selection_valid = false;
-        let (selected, reused) = self.selector.select_cached(frame, view)?;
+        let (selected, reused) = self.selector.select_cached_with_spatial(frame, spatial, view)?;
         if valid && reused && !self.full && self.catalog_revision == frame.catalog_revision() {
             self.selection_valid = true; self.observed_tick = tick; return Ok(None);
         }
@@ -56,7 +72,7 @@ impl ComponentSender {
                 entry.insert(definition.revision);
             }
         }}
-        let sequence = self.sequence.checked_add(1).ok_or(error(SyncError::LimitExceeded))?;
+        let sequence = self.issued.checked_add(1).ok_or(error(SyncError::LimitExceeded))?;
         self.staged.clear(); self.staged.extend_from_slice(selected);
         let old = if self.full { &[][..] } else { self.baseline.as_slice() };
         self.packet.clear(); self.packet.resize(HEADER, 0);
@@ -89,21 +105,21 @@ impl ComponentSender {
         self.observed_tick = tick;
         self.selection_valid = true; self.catalog_revision = frame.catalog_revision();
         if count == 0 && definition_count==0 && !self.full { self.packet.clear(); return Ok(None); }
-        let h = SyncHeader { stream: self.stream, sequence, base: if self.full { 0 } else { self.sequence }, tick, reset: self.full };
+        let h = SyncHeader { stream: self.stream, sequence, base: if self.full { 0 } else { self.confirmed }, tick, reset: self.full };
         self.packet[..4].copy_from_slice(&[b'I', b'P', self.version, u8::from(h.reset)]);
         for (offset, n) in [(4,h.stream),(12,h.sequence),(20,h.base),(28,h.tick.0)] { self.packet[offset..offset+8].copy_from_slice(&n.to_le_bytes()); }
         self.packet[36..38].copy_from_slice(&count.to_le_bytes());
         self.packet[38..40].copy_from_slice(&definition_count.to_le_bytes());
-        self.pending = Some(h); self.full = false; Ok(Some(&self.packet))
+        self.issued = sequence; self.pending = Some(h); self.full = false; Ok(Some(&self.packet))
     }
     pub fn acknowledge(&mut self, stream: u64, sequence: u64) -> Result<(), ComponentError> {
         if stream != self.stream { return Err(error(SyncError::WrongStream)); }
-        if sequence != 0 && sequence == self.sequence { return Ok(()); }
+        if sequence != 0 && sequence == self.confirmed { return Ok(()); }
         let h = self.pending.ok_or(error(SyncError::OutOfOrder))?;
         if sequence != h.sequence { return Err(error(SyncError::OutOfOrder)); }
         std::mem::swap(&mut self.baseline, &mut self.staged); self.staged.clear();
         std::mem::swap(&mut self.baseline_definitions,&mut self.staged_definitions);self.staged_definitions.clear();
-        self.sequence = h.sequence; self.tick = h.tick; self.pending = None; self.packet.clear(); Ok(())
+        self.confirmed = h.sequence; self.tick = h.tick; self.pending = None; self.packet.clear(); Ok(())
     }
     pub fn acknowledge_packet(&mut self, bytes: &[u8]) -> Result<(), ComponentError> {
         let (version,stream, sequence) = decode_component_ack(bytes)?;if version!=self.version{return Err(error(SyncError::Malformed));}self.acknowledge(stream, sequence)
@@ -151,6 +167,7 @@ impl ComponentReplica {
     pub fn new_with_definitions(stream:u64)->Self{let mut replica=Self::new(stream);replica.version=2;replica}
     pub fn definition(&self,id:u32)->Option<&StaticDefinition>{self.definitions.get(&id)}
     pub fn definition_count(&self)->usize{self.definitions.len()}
+    pub fn retained_payload_capacity_bytes(&self)->usize{(self.states.capacity()+self.scratch.capacity())*std::mem::size_of::<VisibleComponent>()+self.last_packet.capacity()}
     pub fn states(&self) -> &[VisibleComponent] { &self.states }
     pub fn sequence(&self) -> u64 { self.sequence }
     pub fn apply(&mut self, bytes: &[u8]) -> Result<ComponentApplyReport,ComponentError> {
@@ -187,7 +204,7 @@ impl ComponentReplica {
         for _ in 0..count {
             let entity = EntityId { index: r.var()?, generation: r.var()? };
             let kind = match r.byte()? { 1=>ComponentKind::Appearance,2=>ComponentKind::Effect,3=>ComponentKind::Skill,
-                4=>ComponentKind::GroundItem,5=>ComponentKind::Attributes,6=>ComponentKind::GroundMembers,_=>return Err(error(SyncError::Malformed)) };
+                4=>ComponentKind::GroundItem,5=>ComponentKind::Attributes,6=>ComponentKind::GroundMembers,7=>ComponentKind::Shield,8=>ComponentKind::Projectile,9=>ComponentKind::Actor,10=>ComponentKind::Application,_=>return Err(error(SyncError::Malformed)) };
             let key = ComponentKey { kind, instance: r.var()? }; let order = (crate::sync::key(entity),key);
             if previous.is_some_and(|p| p >= order) { return Err(error(SyncError::DuplicateEntity)); } previous = Some(order);
             while cursor < old.len() && old[cursor].order() < order { self.scratch.push(old[cursor]); cursor += 1; }

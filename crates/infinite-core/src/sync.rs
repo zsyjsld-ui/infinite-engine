@@ -13,6 +13,7 @@ pub struct MotionState {
     pub entity: EntityId,
     pub position: GridPosition,
     pub movement: MovementStatus,
+    pub motion_revision: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewRect { pub min: GridPosition, pub max: GridPosition }
@@ -59,6 +60,11 @@ pub(crate) struct VisibleRows {
     candidates:Vec<(EntityId,usize)>,complete:bool,
     entering:Vec<(EntityId,usize)>,
 }
+impl VisibleRows{
+    pub(crate) fn retained_payload_capacity_bytes(&self)->usize{
+        (self.rows.capacity()+self.candidates.capacity()+self.entering.capacity())*std::mem::size_of::<(EntityId,usize)>()+self.cell_revisions.capacity()*std::mem::size_of::<CellRevision>()
+    }
+}
 
 /// Capture once after all commands/movement for the tick; share this immutable
 /// frame across recipients. Dense rows mirror the world's iteration order.
@@ -73,6 +79,10 @@ pub struct SpatialFrame {
     geometry_source:Arc<()>,geometry_revision:u64,
     crossing_base:u64,layout_changed:bool,in_cell_moved:bool,
     crossings:Vec<CellCrossing>,crossing_blocks:Vec<CrossingBlock>,
+    world_source:Option<Arc<()>>,
+    structural_revision:u64,
+    motion_cursor:u64,
+    dirty_rows:Vec<usize>,
 }
 impl SpatialFrame {
     pub fn tick(&self)->Option<Tick>{self.tick}
@@ -86,8 +96,8 @@ impl SpatialFrame {
     }
     // Only for immutable retained frames. Two mutable forks must never share
     // geometry identity/revision, so SpatialFrame deliberately does not Clone.
-    pub(crate) fn frozen_copy(&self)->Self{Self{cell_size:self.cell_size,tick:self.tick,entries:self.entries.clone(),buckets:self.buckets.clone(),geometry_source:self.geometry_source.clone(),geometry_revision:self.geometry_revision,crossing_base:self.crossing_base,layout_changed:self.layout_changed,in_cell_moved:self.in_cell_moved,crossings:self.crossings.clone(),crossing_blocks:self.crossing_blocks.clone()}}
-    pub fn new(cell_size: NonZeroU32) -> Self { Self { cell_size, tick: None, entries: Vec::new(), buckets: HashMap::new(),geometry_source:Arc::new(()),geometry_revision:0,crossing_base:0,layout_changed:false,in_cell_moved:false,crossings:Vec::new(),crossing_blocks:Vec::new() } }
+    pub(crate) fn frozen_copy(&self)->Self{Self{cell_size:self.cell_size,tick:self.tick,entries:self.entries.clone(),buckets:self.buckets.clone(),geometry_source:self.geometry_source.clone(),geometry_revision:self.geometry_revision,crossing_base:self.crossing_base,layout_changed:self.layout_changed,in_cell_moved:self.in_cell_moved,crossings:self.crossings.clone(),crossing_blocks:self.crossing_blocks.clone(),world_source:self.world_source.clone(),structural_revision:self.structural_revision,motion_cursor:self.motion_cursor,dirty_rows:Vec::new()}}
+    pub fn new(cell_size: NonZeroU32) -> Self { Self { cell_size, tick: None, entries: Vec::new(), buckets: HashMap::new(),geometry_source:Arc::new(()),geometry_revision:0,crossing_base:0,layout_changed:false,in_cell_moved:false,crossings:Vec::new(),crossing_blocks:Vec::new(),world_source:None,structural_revision:0,motion_cursor:0,dirty_rows:Vec::new() } }
     pub fn capture(&mut self, world: &World) -> Result<(),SyncError> {
         if world.len() > MAX_SYNC_ENTITIES { return Err(SyncError::LimitExceeded); }
         self.crossing_base=self.geometry_revision;self.layout_changed=false;self.in_cell_moved=false;
@@ -148,7 +158,87 @@ impl SpatialFrame {
         if !self.layout_changed{self.prepare_crossings();}
         else{self.crossings.clear();}
         self.tick = Some(world.tick());
+        self.world_source = Some(world.world_identity.clone());
+        self.structural_revision = world.structural_revision;
+        self.motion_cursor = world.motion_journal_revision;
         Ok(())
+    }
+
+    /// Incrementally synchronize only entities whose positions/statuses changed since the
+    /// previous capture (`O(k)` over active movers, `O(1)` when stationary), avoiding
+    /// repeated full-world `motion_states()` scans across sub-frame AoE/projectile cuts.
+    pub fn capture_incremental(&mut self, world: &World) -> Result<usize, SyncError> {
+        if world.len() > MAX_SYNC_ENTITIES { return Err(SyncError::LimitExceeded); }
+        let same_world = self.world_source.as_ref().is_some_and(|s| Arc::ptr_eq(s, &world.world_identity));
+        let journal_intact = world.motion_journal.front().is_none_or(|&(rev, _)| self.motion_cursor >= rev - 1);
+        if !same_world
+            || self.structural_revision != world.structural_revision
+            || self.entries.len() != world.len()
+            || !journal_intact
+        {
+            self.capture(world)?;
+            return Ok(world.len());
+        }
+        if self.motion_cursor == world.motion_journal_revision {
+            self.tick = Some(world.tick());
+            return Ok(0);
+        }
+        self.crossing_base = self.geometry_revision;
+        self.layout_changed = false;
+        self.in_cell_moved = false;
+        self.crossings.clear();
+        self.crossing_blocks.clear();
+        self.dirty_rows.clear();
+        for &(rev, entity) in world.motion_journal.iter().rev() {
+            if rev <= self.motion_cursor { break; }
+            if let Ok(row) = world.dense_index(entity) {
+                self.dirty_rows.push(row);
+            }
+        }
+        self.dirty_rows.sort_unstable();
+        self.dirty_rows.dedup();
+        let size = i64::from(self.cell_size.get());
+        let next_revision = self.geometry_revision.checked_add(1).unwrap_or(1);
+        let mut geometry_changed = false;
+        for idx in 0..self.dirty_rows.len() {
+            let row = self.dirty_rows[idx];
+            let state = world.motion_state_at(row);
+            let old = self.entries[row];
+            if old.state == state { continue; }
+            geometry_changed |= old.state.entity != state.entity || old.state.position != state.position;
+            let identity_changed = old.state.entity != state.entity;
+            self.layout_changed |= identity_changed;
+            let mut relinked = false;
+            if old.state.position != state.position {
+                let cell = (i64::from(state.position.x).div_euclid(size), i64::from(state.position.y).div_euclid(size));
+                if old.cell != cell {
+                    self.crossings.push(CellCrossing { row, old: old.cell, new: cell, old_position: old.state.position });
+                    self.unlink(row, next_revision);
+                    self.entries[row].cell = cell;
+                    self.link(row, next_revision);
+                    relinked = true;
+                } else {
+                    self.in_cell_moved = true;
+                }
+            }
+            if !relinked && (identity_changed || self.entries[row].state.position != state.position) {
+                let bucket = self.buckets.get_mut(&self.entries[row].cell).expect("indexed bucket");
+                bucket.revision.geometry = next_revision;
+                if identity_changed { bucket.revision.membership = next_revision; }
+            }
+            self.entries[row].state = state;
+        }
+        if geometry_changed {
+            if self.geometry_revision == u64::MAX {
+                self.geometry_source = Arc::new(());
+                for bucket in self.buckets.values_mut() { bucket.revision = CellRevision { geometry: 1, membership: 1 }; }
+            }
+            self.geometry_revision = next_revision;
+        }
+        if !self.layout_changed { self.prepare_crossings(); } else { self.crossings.clear(); }
+        self.tick = Some(world.tick());
+        self.motion_cursor = world.motion_journal_revision;
+        Ok(self.dirty_rows.len())
     }
     /// Sort at most once per capture, shared by all recipients. Ordered dense
     /// layouts need no sort. Blocks let recipients skip wholly internal/remote moves.
@@ -420,13 +510,57 @@ impl AxisChange {
 pub enum SyncChange {
     Enter(MotionState),
     Leave(EntityId),
-    Update { entity: EntityId, x: Option<AxisChange>, y: Option<AxisChange>, movement: Option<MovementStatus> },
+    Update { entity: EntityId, x: Option<AxisChange>, y: Option<AxisChange>, movement: Option<MovementStatus>, motion_revision: Option<u32> },
 }
 impl SyncChange {
     pub fn entity(self) -> EntityId { match self {Self::Enter(s)=>s.entity,Self::Leave(e)=>e,Self::Update{entity,..}=>entity} }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncHeader { pub stream: u64, pub sequence: u64, pub base: u64, pub tick: Tick, pub reset: bool }
+
+/// Distance-tiered two-ring motion frequency policy (`内圈满频 20Hz + 外圈降频预加载`):
+/// - Entities inside the inner combat screen (`±inner_half_width`, `±inner_half_height` around `view` center)
+///   replicate every tick (`20 Hz`);
+/// - Entities in the outer preload ring skip pure coordinate-only micro-updates until at least
+///   `outer_stride_ticks` simulation ticks have elapsed since the connection's last outer-ring update
+///   (e.g. `4` = `5 Hz`), while `Enter`, `Leave`, `MovementStatus`
+///   transitions, and `motion_revision` teleports ALWAYS replicate immediately with zero delay and zero drift!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionLodPolicy {
+    pub inner_half_width: i32,
+    pub inner_half_height: i32,
+    pub outer_stride_ticks: u8,
+}
+
+impl Default for MotionLodPolicy {
+    fn default() -> Self {
+        Self {
+            inner_half_width: 16_384,  // ±1024 px inner combat viewport
+            inner_half_height: 10_240, // ±640 px inner combat viewport
+            outer_stride_ticks: 4,     // 5 Hz outer radar/preload ring
+        }
+    }
+}
+
+impl MotionLodPolicy {
+    #[inline]
+    fn inner_rect(self, view: ViewRect) -> ViewRect {
+        let cx = ((i64::from(view.min.x) + i64::from(view.max.x)) / 2) as i32;
+        let cy = ((i64::from(view.min.y) + i64::from(view.max.y)) / 2) as i32;
+        let hw = self.inner_half_width.max(0);
+        let hh = self.inner_half_height.max(0);
+        ViewRect {
+            min: GridPosition {
+                x: cx.saturating_sub(hw).max(view.min.x),
+                y: cy.saturating_sub(hh).max(view.min.y),
+            },
+            max: GridPosition {
+                x: cx.saturating_add(hw).min(view.max.x),
+                y: cy.saturating_add(hh).min(view.max.y),
+            },
+        }
+    }
+}
 
 /// One sender per recipient/world subscription. stream must identify that
 /// subscription uniquely. Acknowledgements come from the bound recipient only.
@@ -436,6 +570,10 @@ pub struct SyncSender {
     baseline: Vec<MotionState>, staged: Vec<MotionState>,
     changes: Vec<SyncChange>, packet: Vec<u8>, pending: Option<SyncHeader>,
     visible:VisibleRows,
+    compact_v3: bool,
+    lod: Option<MotionLodPolicy>,
+    last_outer_tick: Option<Tick>,
+    pending_outer_tick: Option<Tick>,
 }
 impl SyncSender {
     /// Sender baselines, change buffers and spatial membership cache payload.
@@ -449,8 +587,25 @@ impl SyncSender {
     }
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
-            baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default() }
+            baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default(),
+            compact_v3:false,lod:None,last_outer_tick:None,pending_outer_tick:None }
     }
+    pub fn new_compact_v3(stream: u64, lod: Option<MotionLodPolicy>) -> Self {
+        let mut s = Self::new(stream);
+        s.compact_v3 = true;
+        s.lod = lod;
+        s
+    }
+    pub fn configure_bandwidth_v2(&mut self, compact_v3: bool, lod: Option<MotionLodPolicy>) {
+        if self.lod != lod {
+            self.last_outer_tick = None;
+            self.pending_outer_tick = None;
+        }
+        self.compact_v3 = compact_v3;
+        self.lod = lod;
+    }
+    pub fn is_compact_v3(&self) -> bool { self.compact_v3 }
+    pub fn lod_policy(&self) -> Option<MotionLodPolicy> { self.lod }
     pub fn prepare(&mut self, frame: &SpatialFrame, view: ViewRect) -> Result<Option<&[u8]>,SyncError> {
         if self.pending.is_some() { return Err(SyncError::WaitingForAck); }
         let tick = frame.tick.ok_or(SyncError::NoFrame)?;
@@ -458,16 +613,38 @@ impl SyncSender {
         let sequence = self.issued.checked_add(1).ok_or(SyncError::LimitExceeded)?;
         frame.collect_cached(view,&mut self.visible,&mut self.staged)?;
         self.changes.clear();
+        let allow_outer = self.lod.is_none_or(|lod| {
+            let stride = u64::from(lod.outer_stride_ticks);
+            !self.initialized
+                || stride < 2
+                || self.last_outer_tick.is_none_or(|last| tick.0.saturating_sub(last.0) >= stride)
+        });
+        let lod_skip_outer = self.lod.filter(|_| !allow_outer).map(|lod| lod.inner_rect(view));
         let mut old = 0; let mut new = 0;
         while old < self.baseline.len() || new < self.staged.len() {
             let a = self.baseline.get(old); let b = self.staged.get(new);
             match (a,b) {
                 (Some(a),Some(b)) if key(a.entity) == key(b.entity) => {
+                    if let Some(inner) = lod_skip_outer {
+                        if a.movement == b.movement
+                            && a.motion_revision == b.motion_revision
+                            && !inner.contains(a.position)
+                            && !inner.contains(b.position)
+                        {
+                            // Defer outer-ring coordinate micro-step until `stride` ticks have elapsed;
+                            // preserve client's known position in `staged` so baseline never drifts!
+                            self.staged[new].position = a.position;
+                            old += 1;
+                            new += 1;
+                            continue;
+                        }
+                    }
                     let x = AxisChange::between(a.position.x,b.position.x);
                     let y = AxisChange::between(a.position.y,b.position.y);
                     let movement = (a.movement != b.movement).then_some(b.movement);
-                    if x.is_some() || y.is_some() || movement.is_some() {
-                        self.changes.push(SyncChange::Update {entity:b.entity,x,y,movement});
+                    let motion_revision = (a.motion_revision != b.motion_revision).then_some(b.motion_revision);
+                    if x.is_some() || y.is_some() || movement.is_some() || motion_revision.is_some() {
+                        self.changes.push(SyncChange::Update {entity:b.entity,x,y,movement,motion_revision});
                     }
                     old+=1;new+=1;
                 },
@@ -477,10 +654,21 @@ impl SyncSender {
                 _ => unreachable!(),
             }
         }
-        if self.initialized && self.changes.is_empty() { self.last_tick=tick; return Ok(None); }
+        if self.initialized && self.changes.is_empty() {
+            self.last_tick = tick;
+            if allow_outer {
+                self.last_outer_tick = Some(tick);
+            }
+            return Ok(None);
+        }
         let header = SyncHeader {stream:self.stream,sequence,base:if self.initialized {self.confirmed}else{0},tick,reset:!self.initialized};
-        crate::sync_wire::encode(header,&self.changes,&mut self.packet);
+        if self.compact_v3 {
+            crate::sync_wire::encode_v3(header,&self.baseline,&self.changes,&mut self.packet);
+        } else {
+            crate::sync_wire::encode(header,&self.changes,&mut self.packet);
+        }
         self.issued=sequence;self.last_tick=tick;self.pending=Some(header);
+        self.pending_outer_tick = allow_outer.then_some(tick);
         Ok(Some(&self.packet))
     }
     pub fn pending_packet(&self) -> Option<&[u8]> { self.pending.map(|_| self.packet.as_slice()) }
@@ -488,7 +676,13 @@ impl SyncSender {
     pub fn pending_changes(&self) -> &[SyncChange] { if self.pending.is_some() { &self.changes } else { &[] } }
     /// Re-encode the pending logical message for transports with their own buffer.
     pub fn encode_pending_into(&self, out: &mut Vec<u8>) -> Result<(),SyncError> {
-        let header=self.pending.ok_or(SyncError::NoFrame)?;crate::sync_wire::encode(header,&self.changes,out);Ok(())
+        let header=self.pending.ok_or(SyncError::NoFrame)?;
+        if self.compact_v3 {
+            crate::sync_wire::encode_v3(header,&self.baseline,&self.changes,out);
+        } else {
+            crate::sync_wire::encode(header,&self.changes,out);
+        }
+        Ok(())
     }
     pub fn acknowledge(&mut self, stream:u64, sequence:u64) -> Result<(),SyncError> {
         if stream!=self.stream {return Err(SyncError::WrongStream);}
@@ -496,6 +690,9 @@ impl SyncSender {
         let pending=self.pending.ok_or(SyncError::OutOfOrder)?;
         if sequence!=pending.sequence {return Err(SyncError::OutOfOrder);}
         std::mem::swap(&mut self.baseline,&mut self.staged);
+        if let Some(outer_tick) = self.pending_outer_tick.take() {
+            self.last_outer_tick = Some(outer_tick);
+        }
         self.confirmed=sequence;self.initialized=true;self.pending=None;Ok(())
     }
     pub fn acknowledge_packet(&mut self, bytes:&[u8]) -> Result<(),SyncError> {
@@ -504,7 +701,7 @@ impl SyncSender {
     /// Keep sequence monotonic so an old delayed packet cannot undo a resync.
     /// If an ACK is missing, this can replace the outstanding delta with a reset.
     pub fn request_full(&mut self) {
-        self.pending=None;self.initialized=false;self.confirmed=0;self.baseline.clear();
+        self.pending=None;self.pending_outer_tick=None;self.last_outer_tick=None;self.initialized=false;self.confirmed=0;self.baseline.clear();
     }
 }
 

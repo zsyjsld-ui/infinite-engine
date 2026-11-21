@@ -246,6 +246,7 @@ fn command_error(error: WorldError) -> &'static str {
         WorldError::Navigation(error) => path_error(error),
         WorldError::EntityCapacityExhausted => "实体容量已满",
         WorldError::TickExhausted => "逻辑时钟已达到上限",
+        WorldError::MotionRevisionExhausted => "重定位版本已达到上限",
     }
 }
 

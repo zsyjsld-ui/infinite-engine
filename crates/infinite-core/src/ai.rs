@@ -36,7 +36,7 @@ impl Default for AiState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiError {
     InvalidEntity, UnregisteredActor, UnregisteredTarget, AlreadyRegistered,
-    InvalidProfile, ActorCapacity, TargetCapacity, ThreatCapacity, SequenceExhausted,
+    InvalidProfile, ActorCapacity, TargetCapacity, ThreatCapacity, SequenceExhausted, NotFresh,
     SelfTarget, Health(HealthError), InvalidWorkLimit, Spatial(SyncError),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +59,8 @@ pub struct AiReport {
     pub wake_jobs: usize, pub woken: usize, pub pending_wakes: usize, pub sleeping: usize,
 }
 struct Actor {
-    entity: EntityId, row: usize, profile: AiProfile, state: AiState,
+    initial_target:Option<(EntityId,bool)>,initial_allowed:bool,
+    external_execution:bool,next_change:Tick,entity: EntityId, row: usize, profile: AiProfile, state: AiState,
     threats: Vec<AiThreat>, damage_wake: bool, control_until: Tick, last_tick: Option<Tick>, last_targets: u64,
     position: GridPosition, active: Option<NonZeroU32>, sleeper: Option<SleepSlot>,
 }
@@ -113,8 +114,14 @@ impl AiColumns {
         if let Some(Some(index)) = self.actor_rows.get(row) { self.actors[(index.get()-1) as usize].row = row; }
         if let Some(Some(index)) = self.target_rows.get(row) { self.targets[usize::from(index.get()-1)].row = row; }
     }
+    pub(crate) fn row_capacity_bytes(&self) -> usize {
+        self.actor_rows.capacity() * std::mem::size_of::<Option<NonZeroU32>>()
+            + self.target_rows.capacity() * std::mem::size_of::<Option<NonZeroU16>>()
+            + self.actors.capacity() * std::mem::size_of::<Actor>()
+            + self.targets.capacity() * std::mem::size_of::<Target>()
+    }
     fn actor_index(&self, row: usize) -> Result<usize, AiError> {
-        self.actor_rows[row].map(|i| (i.get()-1) as usize).ok_or(AiError::UnregisteredActor)
+        self.actor_rows.get(row).and_then(|v| *v).map(|i| (i.get()-1) as usize).ok_or(AiError::UnregisteredActor)
     }
 }
 fn key(entity: EntityId) -> (u32,u32) { (entity.index,entity.generation) }
@@ -134,7 +141,7 @@ impl World {
         if profile.leash_radius < profile.aggro_radius || profile.attack_break_range < profile.attack.range { return Err(AiError::InvalidProfile); }
         if self.ai.actor_rows[row].is_some() { return Err(AiError::AlreadyRegistered); }
         if self.ai.actors.len() == MAX_AI_ACTORS { return Err(AiError::ActorCapacity); }
-        self.ai.actors.push(Actor { entity,row,profile,state:AiState::default(),threats:Vec::new(),damage_wake:false,control_until:Tick(0),last_tick:None,last_targets:0,
+        self.ai.actors.push(Actor { initial_target:None,initial_allowed:true,external_execution:false,next_change:Tick(0),entity,row,profile,state:AiState::default(),threats:Vec::new(),damage_wake:false,control_until:Tick(0),last_tick:None,last_targets:0,
             position:self.position_at(row),active:None,sleeper:None });
         self.ai.actor_rows[row] = NonZeroU32::new(self.ai.actors.len() as u32); self.ai.wake_actor(self.ai.actors.len()-1); Ok(())
     }
@@ -142,7 +149,8 @@ impl World {
     /// applying manual combat control. Returned windup belongs to cancellation feedback.
     pub fn unregister_ai_actor(&mut self, entity: EntityId) -> Result<Option<AttackWindup>,AiError> {
         let row = self.dense_index(entity).map_err(|_|AiError::InvalidEntity)?; self.ai.actor_index(row)?;
-        let windup = self.attack_state(entity).unwrap().windup; self.stop_attack(entity).unwrap(); self.ai.remove_actor(row); Ok(windup)
+        let external=self.ai.actors[self.ai.actor_index(row)?].external_execution;
+        let windup=if external{None}else{let old=self.attack_state(entity).unwrap().windup;self.stop_attack(entity).unwrap();old};self.ai.remove_actor(row);Ok(windup)
     }
     /// One World is one map. App eligibility covers ghost/loading/faction/etc.;
     /// current HP and generation are always revalidated by the core.
@@ -156,12 +164,12 @@ impl World {
     }
     pub fn set_ai_target_eligible(&mut self, entity: EntityId, eligible: bool) -> Result<(),AiError> {
         let row = self.dense_index(entity).map_err(|_|AiError::InvalidEntity)?;
-        let index = self.ai.target_rows[row].ok_or(AiError::UnregisteredTarget)?;
+        let index = self.ai.target_rows.get(row).and_then(|v| *v).ok_or(AiError::UnregisteredTarget)?;
         let index=usize::from(index.get()-1);let target=&mut self.ai.targets[index];if target.eligible!=eligible{target.eligible=eligible;self.ai.mark_target_dirty(index);}Ok(())
     }
     pub fn unregister_ai_target(&mut self, entity: EntityId) -> Result<(),AiError> {
         let row = self.dense_index(entity).map_err(|_|AiError::InvalidEntity)?;
-        self.ai.target_rows[row].ok_or(AiError::UnregisteredTarget)?; self.ai.remove_target(row); Ok(())
+        self.ai.target_rows.get(row).and_then(|v| *v).ok_or(AiError::UnregisteredTarget)?; self.ai.remove_target(row); Ok(())
     }
     pub fn ai_state(&self, entity: EntityId) -> Result<AiState,AiError> {
         let row = self.dense_index(entity).map_err(|_|AiError::InvalidEntity)?; Ok(self.ai.actors[self.ai.actor_index(row)?].state)
@@ -170,10 +178,73 @@ impl World {
         let row = self.dense_index(entity).map_err(|_|AiError::InvalidEntity)?; let index = self.ai.actor_index(row)?;
         self.ai.actors[index].control_until = until; self.ai.wake_actor(index); Ok(())
     }
+    /// Clear an autonomous actor's current target back to `AiMode::Idle` and wake it for
+    /// next-tick re-evaluation (e.g. when external execution rejects or clears a target).
+    pub fn reset_ai_actor_target(&mut self, entity: EntityId) -> Result<(), AiError> {
+        let row = self.dense_index(entity).map_err(|_| AiError::InvalidEntity)?;
+        let index = self.ai.actor_index(row)?;
+        let controlled = self.ai.actors[index].control_until > self.tick();
+        self.ai.actors[index].state = AiState {
+            mode: AiMode::Idle,
+            target: None,
+            entered_aggro: false,
+            controlled,
+        };
+        self.ai.actors[index].initial_target = None;
+        self.ai.actors[index].damage_wake = false;
+        self.ai.wake_actor(index);
+        Ok(())
+    }
+    /// Trusted initial intent for a freshly registered decision-only actor.
+    /// It creates no damage/bonus threat and is evaluated by the ordinary next
+    /// decision (including current eligibility, death, control and leash rules).
+    /// A removed target identity is allowed: normal chasing fallback handles it.
+    /// Queueing instead of editing the published state preserves the first
+    /// AiEvent even when the seeded target remains unchanged after evaluation.
+    pub fn seed_ai_initial_target(&mut self,entity:EntityId,target:EntityId,entered_aggro:bool)->Result<(),AiError>{
+        if entity==target{return Err(AiError::SelfTarget);}
+        let row=self.dense_index(entity).map_err(|_|AiError::InvalidEntity)?;let index=self.ai.actor_index(row)?;
+        let actor=&mut self.ai.actors[index];
+        if !actor.external_execution||!actor.initial_allowed||actor.state!=AiState::default()||!actor.threats.is_empty(){return Err(AiError::NotFresh);}
+        actor.initial_target=Some((target,entered_aggro));actor.initial_allowed=false;self.ai.wake_actor(index);Ok(())
+    }
     /// Pass actual HP loss, not attempted or shield-absorbed damage. The caller
     /// retains authoritative hit feedback if this bounded admission is rejected.
     pub fn add_ai_damage_threat(&mut self, actor: EntityId, target: EntityId, damage: u32) -> Result<(),AiError> {
         self.edit_ai_threat(actor,target,damage,None)
+    }
+    /// Synchronous injury reaction for an external action owner. Scans only the
+    /// bounded threat ledger, without a spatial capture or a second combat tick.
+    /// `at` is the event's rule tick (not the already advanced interval end).
+    pub fn react_ai_damage(&mut self,actor:EntityId,source:EntityId,damage:u32,at:Tick)->Result<Option<AiEvent>,AiError>{
+        self.react_ai_damage_filtered(actor,source,damage,at,|_,_,_|true)
+    }
+    pub fn react_ai_damage_filtered<F>(&mut self,actor:EntityId,source:EntityId,damage:u32,at:Tick,mut allow_target:F)->Result<Option<AiEvent>,AiError>
+    where
+        F:FnMut(&World,EntityId,EntityId)->bool,
+    {
+        let row=self.dense_index(actor).map_err(|_|AiError::InvalidEntity)?;
+        let index=self.ai.actor_index(row)?;
+        if !self.ai.actors[index].external_execution{return Err(AiError::InvalidProfile);}
+        if damage==0||self.health.read(row).map_err(AiError::Health)?.is_depleted(){return Ok(None);}
+        if !allow_target(self,actor,source){return Ok(None);}
+        self.edit_ai_threat(actor,source,damage,None)?;
+        let before=self.ai.actors[index].state;
+        let mut best:Option<(u64,u64,EntityId)>=None;
+        let threat_len=self.ai.actors[index].threats.len();
+        for ti in 0..threat_len{
+            let entry=self.ai.actors[index].threats[ti];
+            let Some(target)=self.ai_target(entry.target)else{continue;};
+            if !allow_target(self,actor,target.entity){continue;}
+            let amount=entry.damage.saturating_add(if entry.bonus_until>at{entry.bonus}else{0});
+            if amount==0{continue;}
+            if best.is_none_or(|(old,order,entity)|amount>old||(amount==old&&(Some(target.entity)==before.target||(Some(entity)!=before.target&&target.order<order)))){best=Some((amount,target.order,target.entity));}
+        }
+        let agent=&mut self.ai.actors[index];agent.damage_wake=false;
+        let Some((_,_,target))=best else{return Ok(None);};
+        if before.target==Some(target){return Ok(None);}
+        agent.state=AiState{target:Some(target),mode:AiMode::Chasing,entered_aggro:false,controlled:agent.control_until>at};
+        Ok(Some(AiEvent{actor,before,after:agent.state,reason:if before.target.is_none(){AiReason::Acquired}else{AiReason::Switched},cancelled_windup:None}))
     }
     /// Replace an application's already accumulated aura contribution. Querying
     /// does not increase it. An expired/zero contribution never extends acquisition.
@@ -219,49 +290,162 @@ impl World {
     }
 }
 
+const AI_TARGET_GRID_DIM: usize = 16;
+const AI_TARGET_GRID_CELLS: usize = AI_TARGET_GRID_DIM * AI_TARGET_GRID_DIM;
+
+#[derive(Default)]
+struct TargetBucketGrid {
+    epoch: u32,
+    stamp: Vec<u32>,
+    head: Vec<u16>,
+    next: Vec<u16>,
+    min_x: i32,
+    min_y: i32,
+    step: u64,
+}
+
+impl TargetBucketGrid {
+    fn rebuild(&mut self, bounds: ViewRect, base_cell: u32, targets: &[PreparedTarget]) {
+        if self.stamp.is_empty() {
+            self.stamp.resize(AI_TARGET_GRID_CELLS, 0);
+            self.head.resize(AI_TARGET_GRID_CELLS, u16::MAX);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+        let span_x = (i64::from(bounds.max.x) - i64::from(bounds.min.x)).max(0) as u64;
+        let span_y = (i64::from(bounds.max.y) - i64::from(bounds.min.y)).max(0) as u64;
+        let step = u64::from(base_cell)
+            .max((span_x / (AI_TARGET_GRID_DIM as u64)) + 1)
+            .max((span_y / (AI_TARGET_GRID_DIM as u64)) + 1);
+        self.min_x = bounds.min.x;
+        self.min_y = bounds.min.y;
+        self.step = step;
+        self.next.clear();
+        self.next.resize(targets.len(), u16::MAX);
+
+        for (idx, t) in targets.iter().enumerate() {
+            let cx = (((i64::from(t.position.x) - i64::from(self.min_x)) as u64) / step) as usize;
+            let cy = (((i64::from(t.position.y) - i64::from(self.min_y)) as u64) / step) as usize;
+            let cell = cy * AI_TARGET_GRID_DIM + cx;
+            if self.stamp[cell] == self.epoch {
+                self.next[idx] = self.head[cell];
+            } else {
+                self.stamp[cell] = self.epoch;
+                self.next[idx] = u16::MAX;
+            }
+            self.head[cell] = idx as u16;
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.stamp.capacity() * std::mem::size_of::<u32>()
+            + self.head.capacity() * std::mem::size_of::<u16>()
+            + self.next.capacity() * std::mem::size_of::<u16>()
+    }
+}
+
 /// Own one reusable spatial capture. Decisions use live health/eligibility and
 /// immutable positions for this call; no app callbacks run during a decision.
 #[derive(Clone,Copy)]
 struct PreparedTarget { entity: EntityId, position: GridPosition, order: u64 }
-pub struct AiSystem { frame: SpatialFrame, cell_size: NonZeroU32, target_bounds: Option<ViewRect>, targets:Vec<PreparedTarget>, target_rows:Vec<Option<NonZeroU16>> }
+pub struct AiSystem { frame: SpatialFrame, target_grid: TargetBucketGrid, cell_size: NonZeroU32, target_bounds: Option<ViewRect>, targets:Vec<PreparedTarget>, target_rows:Vec<Option<NonZeroU16>>, eager_capture: bool }
 impl AiSystem {
-    pub fn new(cell_size:NonZeroU32)->Self { Self { frame:SpatialFrame::new(cell_size), cell_size, target_bounds:None,targets:Vec::new(),target_rows:Vec::new() } }
+    pub fn new(cell_size:NonZeroU32)->Self { Self { frame:SpatialFrame::new(cell_size), target_grid:TargetBucketGrid::default(), cell_size, target_bounds:None,targets:Vec::new(),target_rows:Vec::new(), eager_capture:false } }
+    /// Toggle legacy full-world `SpatialFrame` capture (`true`) vs target-only L1 generation grid (`false`, default).
+    /// Both modes produce identical AI target selections, `AiState` transitions, and `AiEvent`s.
+    pub fn set_eager_spatial_capture(&mut self, eager: bool) { self.eager_capture = eager; }
     fn target(&self,world:&World,entity:EntityId)->Option<PreparedTarget>{
         let row=world.dense_index(entity).ok()?;let registered=world.ai.target_rows[row]?;
         let prepared=self.target_rows[usize::from(registered.get()-1)]?;Some(self.targets[usize::from(prepared.get()-1)])
     }
-    fn nearest(&self, world:&World, actor:EntityId, origin:GridPosition, radius:Option<u32>, budget:&mut CombatQueryBudget)->Result<Option<EntityId>,CombatQueryError> {
+    fn nearest<F>(&self, world:&World, actor:EntityId, origin:GridPosition, radius:Option<u32>, budget:&mut CombatQueryBudget, allow_target:&mut F, filtered_out:&mut bool)->Result<Option<EntityId>,CombatQueryError>
+    where
+        F:FnMut(&World,EntityId,EntityId)->bool,
+    {
         let Some(target_bounds)=self.target_bounds else{return Ok(None);};
         if let Some(radius)=radius{let area=bounds(origin,radius);if area.max.x<target_bounds.min.x||area.min.x>target_bounds.max.x||area.max.y<target_bounds.min.y||area.min.y>target_bounds.max.y{return Ok(None);}}
         let mut best:Option<(u128,u64,EntityId)>=None;
         let mut consider=|target:PreparedTarget| {
             if target.entity==actor{return;}
             let d=distance(origin,target.position);if radius.is_some_and(|r|d>u128::from(r)*u128::from(r)){return;}
+            if !allow_target(world,actor,target.entity){*filtered_out=true;return;}
             if best.is_none_or(|(old,order,_)|(d,target.order)<(old,order)){best=Some((d,target.order,target.entity));}
         };
-        let wide=radius.is_some_and(|r|{let width=u128::from(r)*2/u128::from(self.cell_size.get())+2;width*width>self.targets.len()as u128});
-        if self.targets.len()<8||radius.is_none()||wide{
+        if self.targets.len()<8||radius.is_none(){
             for &target in &self.targets {budget.candidate()?;consider(target);}
+        }else if self.eager_capture {
+            let wide=radius.is_some_and(|r|{let width=u128::from(r)*2/u128::from(self.cell_size.get())+2;width*width>self.targets.len()as u128});
+            if wide {
+                for &target in &self.targets {budget.candidate()?;consider(target);}
+            } else {
+                self.frame.visit_combat_candidates(bounds(origin,radius.unwrap()),budget,|motion,_|{
+                    if let Some(target)=self.target(world,motion.entity){consider(target);}Ok(())
+                })?;
+            }
         }else{
-            self.frame.visit_combat_candidates(bounds(origin,radius.unwrap()),budget,|motion,_|{
-                if let Some(target)=self.target(world,motion.entity){consider(target);}Ok(())
-            })?;
+            let area=bounds(origin,radius.unwrap());
+            let qx0=area.min.x.max(target_bounds.min.x);
+            let qx1=area.max.x.min(target_bounds.max.x);
+            let qy0=area.min.y.max(target_bounds.min.y);
+            let qy1=area.max.y.min(target_bounds.max.y);
+            let step=self.target_grid.step;
+            let cx0=(((i64::from(qx0)-i64::from(self.target_grid.min_x))as u64)/step)as usize;
+            let cx1=(((i64::from(qx1)-i64::from(self.target_grid.min_x))as u64)/step)as usize;
+            let cy0=(((i64::from(qy0)-i64::from(self.target_grid.min_y))as u64)/step)as usize;
+            let cy1=(((i64::from(qy1)-i64::from(self.target_grid.min_y))as u64)/step)as usize;
+            if (cx1-cx0+1)*(cy1-cy0+1)>self.targets.len() {
+                for &target in &self.targets {budget.candidate()?;consider(target);}
+            } else {
+                let epoch=self.target_grid.epoch;
+                for cy in cy0..=cy1 {
+                    let row_off=cy*AI_TARGET_GRID_DIM;
+                    for cx in cx0..=cx1 {
+                        budget.cell()?;
+                        let cell=row_off+cx;
+                        if self.target_grid.stamp[cell]==epoch {
+                            let mut cur=self.target_grid.head[cell];
+                            while cur!=u16::MAX {
+                                budget.candidate()?;
+                                consider(self.targets[usize::from(cur)]);
+                                cur=self.target_grid.next[usize::from(cur)];
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(best.map(|(_,_,entity)|entity))
     }
-    fn threat_target(&self,world:&World,index:usize,origin:GridPosition,budget:&mut CombatQueryBudget)->Result<Option<EntityId>,CombatQueryError>{
-        let actor=&world.ai.actors[index];let mut best:Option<(u64,u64,EntityId)>=None;
-        for entry in &actor.threats {
+    fn threat_target<F>(&self,world:&World,index:usize,origin:GridPosition,budget:&mut CombatQueryBudget,allow_target:&mut F,filtered_out:&mut bool)->Result<Option<EntityId>,CombatQueryError>
+    where
+        F:FnMut(&World,EntityId,EntityId)->bool,
+    {
+        let actor_entity=world.ai.actors[index].entity;
+        let damage_wake=world.ai.actors[index].damage_wake;
+        let profile=world.ai.actors[index].profile;
+        let current_target=world.ai.actors[index].state.target;
+        let mut best:Option<(u64,u64,EntityId)>=None;
+        for entry in &world.ai.actors[index].threats {
             budget.candidate()?;let Some(target)=self.target(world,entry.target)else{continue;};
             let bonus=if entry.bonus_until>world.tick(){entry.bonus}else{0};let total=entry.damage.saturating_add(bonus);if total==0{continue;}
             let position=target.position;
-            if !actor.damage_wake&&!within_attack_range(origin,position,actor.profile.aggro_radius)&&!(bonus>0&&within_attack_range(origin,position,actor.profile.bonus_radius)){continue;}
+            if !damage_wake&&!within_attack_range(origin,position,profile.aggro_radius)&&!(bonus>0&&within_attack_range(origin,position,profile.bonus_radius)){continue;}
+            if !allow_target(world,actor_entity,target.entity){*filtered_out=true;continue;}
             let replace=best.is_none_or(|(amount,order,entity)|total>amount||(total==amount&&
-                (Some(target.entity)==actor.state.target||(Some(entity)!=actor.state.target&&target.order<order))));
+                (Some(target.entity)==current_target||(Some(entity)!=current_target&&target.order<order))));
             if replace{best=Some((total,target.order,target.entity));}
         }Ok(best.map(|(_,_,entity)|entity))
     }
     pub fn resolve(&mut self,world:&mut World,limit:usize,budget:&mut CombatQueryBudget,events:&mut Vec<AiEvent>)->Result<AiReport,AiError>{
+        self.resolve_filtered(world,limit,budget,events,|_,_,_|true)
+    }
+    pub fn resolve_filtered<F>(&mut self,world:&mut World,limit:usize,budget:&mut CombatQueryBudget,events:&mut Vec<AiEvent>,mut allow_target:F)->Result<AiReport,AiError>
+    where
+        F:FnMut(&World,EntityId,EntityId)->bool,
+    {
         if limit>MAX_AI_WORK{return Err(AiError::InvalidWorkLimit);}events.clear();events.reserve(limit);
         let tick=world.tick();if world.ai.tick!=Some(tick)||world.ai.resolved_targets!=world.ai.target_revision{world.ai.tick=Some(tick);world.ai.resolved_targets=world.ai.target_revision;world.ai.remaining=world.ai.activation.active.len();}
         let old_work=budget.work();let mut report=AiReport{tick,visited:0,processed:0,remaining:world.ai.remaining,rejected:0,deferred:None,work:CombatQueryWork::default(),wake_jobs:0,woken:0,pending_wakes:0,sleeping:0};
@@ -271,7 +455,37 @@ impl AiSystem {
         // wake work. A slow wake queue must not postpone a stale windup cancel.
         if world.ai.remaining==0{world.ai.wake_targets(&world.health,limit-report.visited,budget,&mut report);}
         if report.deferred.is_some()||report.visited+report.wake_jobs==limit||world.ai.remaining==0{break;}
+        let mut skipped_settled=0usize;
+        while report.visited+report.wake_jobs<limit&&world.ai.remaining>0&&!world.ai.activation.active.is_empty(){
+            let active_len=world.ai.activation.active.len();
+            world.ai.cursor%=active_len;let index=world.ai.activation.active[world.ai.cursor];
+            let already_settled=world.ai.actors[index].last_tick==Some(tick)&&world.ai.actors[index].last_targets==world.ai.target_revision;
+            if already_settled{
+                world.ai.cursor+=1;
+                skipped_settled+=1;
+                if skipped_settled>=active_len{world.ai.remaining=0;break;}
+                continue;
+            }
+            skipped_settled=0;
+            let (actor_entity,actor_state,actor_external,actor_last_tick,actor_next_change,actor_last_targets)=(
+                world.ai.actors[index].entity,
+                world.ai.actors[index].state,
+                world.ai.actors[index].external_execution,
+                world.ai.actors[index].last_tick,
+                world.ai.actors[index].next_change,
+                world.ai.actors[index].last_targets,
+            );
+            // A transition to idle still owes the ordinary next-tick search.
+            // Only that search can reacquire a nearby target or park the actor.
+            let idle_search=actor_state.mode==AiMode::Idle&&actor_state.target.is_none()&&!actor_state.controlled;
+            let current_permitted=actor_state.target.is_none_or(|t|allow_target(world,actor_entity,t));
+            let cached=actor_external&&!idle_search&&current_permitted&&actor_last_tick.is_some()&&tick<actor_next_change;
+            if cached&&actor_last_targets==world.ai.target_revision{
+                world.ai.actors[index].last_tick=Some(tick);
+                world.ai.cursor+=1;world.ai.remaining-=1;report.visited+=1;continue;
+            }
         if !prepared {
+        if world.len() > crate::MAX_SYNC_ENTITIES { return Err(AiError::Spatial(SyncError::LimitExceeded)); }
         self.target_bounds=None;self.targets.clear();self.target_rows.clear();self.target_rows.resize(world.ai.targets.len(),None);
         for (index,target) in world.ai.targets.iter().enumerate(){if target.eligible&&world.health.read(target.row).is_ok_and(|h|!h.is_depleted()){
             let point=world.position_at(target.row);
@@ -284,22 +498,35 @@ impl AiSystem {
                 },
             });
         }}
-        self.frame.capture(world).map_err(AiError::Spatial)?;
+        if self.eager_capture {
+            self.frame.capture(world).map_err(AiError::Spatial)?;
+        } else if self.targets.len() >= 8 {
+            if let Some(bounds) = self.target_bounds {
+                self.target_grid.rebuild(bounds, self.cell_size.get(), &self.targets);
+            }
+        }
         prepared=true;
         }
-        while report.visited+report.wake_jobs<limit&&world.ai.remaining>0&&!world.ai.activation.active.is_empty(){
-            world.ai.cursor%=world.ai.activation.active.len();let index=world.ai.activation.active[world.ai.cursor];
-            if world.ai.actors[index].last_tick==Some(tick)&&world.ai.actors[index].last_targets==world.ai.target_revision{world.ai.cursor+=1;world.ai.remaining-=1;report.visited+=1;continue;}
             let previous=world.ai.actors[index].state;let mut can_sleep=previous.mode==AiMode::Idle&&previous.target.is_none();
-            match self.resolve_actor(world,index,budget){
-                Ok(event)=>{if let Some(event)=event{if matches!(event.reason,AiReason::AttackRejected(_)){report.rejected+=1;can_sleep=false;}events.push(event);}},
+            match self.resolve_actor(world,index,budget,&mut allow_target){
+                Ok((event,filtered_out))=>{
+                    if filtered_out{can_sleep=false;}
+                    if let Some(event)=event{if matches!(event.reason,AiReason::AttackRejected(_)){report.rejected+=1;can_sleep=false;}events.push(event);}
+                },
                 Err(error)=>{
                     // Stop unsafe old intent even if replacement acquisition
                     // cannot finish within this query budget. Keep its cursor.
-                    let actor=&world.ai.actors[index];let entity=actor.entity;let before=actor.state;let mut after=before;
-                    let controlled=actor.control_until>tick;let lost=before.target.is_some_and(|target|world.ai_target(target).is_none());
+                    let (entity,before,control_until,external)=(
+                        world.ai.actors[index].entity,
+                        world.ai.actors[index].state,
+                        world.ai.actors[index].control_until,
+                        world.ai.actors[index].external_execution,
+                    );
+                    let mut after=before;
+                    let controlled=control_until>tick;
+                    let lost=before.target.is_some_and(|target|world.ai_target(target).is_none()||!allow_target(world,entity,target));
                     if controlled||lost{
-                        let windup=world.attack_state(entity).unwrap().windup;world.stop_attack(entity).unwrap();after.controlled=controlled;
+                        let windup=if external{None}else{let old=world.attack_state(entity).unwrap().windup;world.stop_attack(entity).unwrap();old};after.controlled=controlled;
                         if lost{after.target=None;after.entered_aggro=false;}
                         world.ai.actors[index].state=after;
                         if before!=after||windup.is_some(){events.push(AiEvent{actor:entity,before,after,reason:if controlled{AiReason::Control}else{AiReason::TargetLost},cancelled_windup:windup});}
@@ -317,31 +544,43 @@ impl AiSystem {
         }
         finish_report(&world.ai,budget,old_work,&mut report);Ok(report)
     }
-    fn resolve_actor(&self,world:&mut World,index:usize,budget:&mut CombatQueryBudget)->Result<Option<AiEvent>,CombatQueryError>{
+    fn resolve_actor<F>(&self,world:&mut World,index:usize,budget:&mut CombatQueryBudget,allow_target:&mut F)->Result<(Option<AiEvent>,bool),CombatQueryError>
+    where
+        F:FnMut(&World,EntityId,EntityId)->bool,
+    {
         let actor=&world.ai.actors[index];let (entity,row,profile,before,control_until,damage_wake)=(actor.entity,actor.row,actor.profile,actor.state,actor.control_until,actor.damage_wake);
-        let origin=world.position_at(row);let mut after=before;let mut reason=AiReason::Mode;let mut finish=false;
+        let origin=world.position_at(row);let mut after=actor.initial_target.map_or(before,|(target,entered_aggro)|AiState{mode:AiMode::Chasing,target:Some(target),entered_aggro,controlled:false});let mut reason=if actor.initial_target.is_some(){AiReason::Acquired}else{AiReason::Mode};let mut finish=false;
+        let mut filtered_out=false;
+        world.ai.actors[index].initial_allowed=false;
         if !world.health.read(row).is_ok_and(|h|!h.is_depleted()) {after=AiState{mode:AiMode::Dead,..AiState::default()};reason=AiReason::Dead;finish=true;}
         else {
             if after.mode==AiMode::Dead {after=AiState::default();}
             // A damage wake selects before the ordinary tick leash, matching
             // the legacy synchronous injury hook, including while controlled.
-            if damage_wake {if let Some(target)=self.threat_target(world,index,origin,budget)?{
+            if damage_wake {if let Some(target)=self.threat_target(world,index,origin,budget,allow_target,&mut filtered_out)?{
                 if Some(target)!=after.target{after.target=Some(target);after.mode=AiMode::Chasing;after.entered_aggro=false;reason=if before.target.is_none(){AiReason::Acquired}else{AiReason::Switched};}
             }}
-            if let Some(target)=after.target.and_then(|id|self.target(world,id)) {
+            if let Some(target)=after.target.and_then(|id|{
+                let t=self.target(world,id)?;
+                if !allow_target(world,entity,id){filtered_out=true;return None;}
+                Some(t)
+            }) {
                 let position=target.position;after.entered_aggro|=within_attack_range(origin,position,profile.aggro_radius);
                 if after.entered_aggro&&!within_attack_range(origin,position,profile.leash_radius){after=AiState::default();reason=AiReason::Leash;finish=true;}
             }
             if !finish&&control_until>world.tick(){after.controlled=true;reason=AiReason::Control;finish=true;}else{after.controlled=false;}
         }
         if !finish {
-            if let Some(target)=if damage_wake{None}else{self.threat_target(world,index,origin,budget)?} {
+            if let Some(target)=if damage_wake{None}else{self.threat_target(world,index,origin,budget,allow_target,&mut filtered_out)?} {
                 if Some(target)!=after.target{after.target=Some(target);after.mode=AiMode::Chasing;after.entered_aggro=false;reason=if before.target.is_none(){AiReason::Acquired}else{AiReason::Switched};}
             }
-            let target_valid=after.target.and_then(|id|self.target(world,id)).is_some();
+            let target_valid=after.target.and_then(|id|{
+                let t=self.target(world,id)?;
+                if !allow_target(world,entity,id){filtered_out=true;return None;}
+                Some(t)
+            }).is_some();
             if !target_valid {
-                let fallback=if after.mode==AiMode::Chasing{self.nearest(world,entity,origin,None,budget)?}
-                    else if after.mode==AiMode::Idle{self.nearest(world,entity,origin,Some(profile.aggro_radius),budget)?}else{None};
+                let fallback=if matches!(after.mode,AiMode::Chasing|AiMode::Idle){self.nearest(world,entity,origin,Some(profile.aggro_radius),budget,allow_target,&mut filtered_out)?}else{None};
                 after.target=fallback;after.entered_aggro=false;
                 if fallback.is_some(){after.mode=AiMode::Chasing;reason=if before.target.is_none(){AiReason::Acquired}else{AiReason::Switched};}
                 else{after.mode=AiMode::Idle;if before.target.is_some(){reason=AiReason::TargetLost;}}
@@ -351,6 +590,14 @@ impl AiSystem {
                 if after.mode==AiMode::Chasing&&within_attack_range(origin,position,profile.attack.range){after.mode=AiMode::Attacking;}
                 else if after.mode==AiMode::Attacking&&!within_attack_range(origin,position,profile.attack_break_range){after.mode=AiMode::Chasing;}
             }
+        }
+        if world.ai.actors[index].external_execution {
+            let now=world.tick();
+            let actor=&mut world.ai.actors[index];actor.state=after;actor.damage_wake=false;actor.initial_target=None;
+            actor.next_change=actor.threats.iter().filter(|t|t.bonus>0&&t.bonus_until>now).map(|t|t.bonus_until)
+                .chain((actor.control_until>now).then_some(actor.control_until)).min().unwrap_or(Tick(u64::MAX));
+            if after.mode==AiMode::Dead{world.ai.threat_count-=actor.threats.len();actor.threats.clear();}
+            return Ok(((before!=after).then_some(AiEvent{actor:entity,before,after,reason,cancelled_windup:None}),filtered_out));
         }
         let old_attack=world.attack_state(entity).expect("registered live handle");
         let result=if after.controlled||after.target.is_none()||after.mode==AiMode::Dead{if old_attack.intent.is_none(){Ok(())}else{world.stop_attack(entity).map(|_|())}}
@@ -363,14 +610,59 @@ impl AiSystem {
             }else{let desired=AttackIntent{target:after.target.unwrap(),profile:profile.attack};
                 if old_attack.intent==Some(desired)&&old_attack.chase.is_some_and(|c|c.config==profile.chase&&c.status!=ChaseStatus::Interrupted){Ok(())}
                 else{world.start_chase_attack(entity,desired.target,desired.profile,profile.chase)}};
-        if let Err(error)=result{return Ok(Some(AiEvent{actor:entity,before,after:before,reason:AiReason::AttackRejected(error),cancelled_windup:None}));}
+        if let Err(error)=result{return Ok((Some(AiEvent{actor:entity,before,after:before,reason:AiReason::AttackRejected(error),cancelled_windup:None}),filtered_out));}
         let cancelled_windup=old_attack.windup.filter(|old|world.attack_state(entity).unwrap().windup!=Some(*old));
-        let actor=&mut world.ai.actors[index];actor.state=after;actor.damage_wake=false;
+        let actor=&mut world.ai.actors[index];actor.state=after;actor.damage_wake=false;actor.initial_target=None;
         if after.mode==AiMode::Dead{world.ai.threat_count-=actor.threats.len();actor.threats.clear();}
-        Ok((before!=after||cancelled_windup.is_some()).then_some(AiEvent{actor:entity,before,after,reason,cancelled_windup}))
+        Ok(((before!=after||cancelled_windup.is_some()).then_some(AiEvent{actor:entity,before,after,reason,cancelled_windup}),filtered_out))
     }
 }
 fn finish_report(ai:&AiColumns,budget:&CombatQueryBudget,old:CombatQueryWork,report:&mut AiReport){
     let work=budget.work();report.work=CombatQueryWork{cells:work.cells-old.cells,candidates:work.candidates-old.candidates,sight_steps:work.sight_steps-old.sight_steps};
     report.pending_wakes=ai.activation.dirty.len();report.sleeping=ai.activation.sleeping;report.remaining=ai.remaining+report.pending_wakes;
+}
+
+/// Perception and target-state policy, without a second attack timing owner.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct AiSenses {
+    pub aggro_radius:u32,
+    pub leash_radius:u32,
+    pub bonus_radius:u32,
+    pub attack_range:u32,
+    pub attack_break_range:u32,
+}
+impl AiSenses{
+    pub(crate) fn profile(self)->AiProfile{AiProfile{
+        aggro_radius:self.aggro_radius,leash_radius:self.leash_radius,bonus_radius:self.bonus_radius,
+        attack:AttackProfile{range:self.attack_range,damage:NonZeroU32::new(1).unwrap(),cooldown_ticks:NonZeroU16::new(1).unwrap(),windup_ticks:0},
+        attack_break_range:self.attack_break_range,chase:ChaseConfig::default(),
+    }}
+}
+impl World {
+    /// Decisions update AI state and produce AiEvent only. Movement, windups,
+    /// cooldown and damage remain entirely with the external runtime.
+    pub fn register_ai_decision_actor(&mut self,entity:EntityId,senses:AiSenses)->Result<(),AiError>{
+        self.register_ai_actor(entity,senses.profile())?;self.mark_ai_external(entity);Ok(())
+    }
+    pub(crate) fn mark_ai_external(&mut self,entity:EntityId){
+        let row=self.dense_index(entity).expect("registered AI handle");
+        let index=self.ai.actor_index(row).expect("registered AI");self.ai.actors[index].external_execution=true;
+    }
+}
+impl AiSystem {
+    /// Retained element capacity, excluding allocator/table control metadata.
+    pub fn retained_payload_bytes(&self)->usize{
+        self.frame.retained_payload_capacity_bytes()
+            + self.target_grid.retained_bytes()
+            + self.targets.capacity()*std::mem::size_of::<PreparedTarget>()
+            + self.target_rows.capacity()*std::mem::size_of::<Option<NonZeroU16>>()
+    }
+}
+impl World {
+    pub fn ai_retained_payload_bytes(&self)->usize{
+        let ai=&self.ai;ai.actors.capacity()*std::mem::size_of::<Actor>()
+            +ai.actor_rows.capacity()*std::mem::size_of::<Option<NonZeroU32>>()
+            +ai.targets.capacity()*std::mem::size_of::<Target>()+ai.target_rows.capacity()*std::mem::size_of::<Option<NonZeroU16>>()
+            +ai.actors.iter().map(|a|a.threats.capacity()*std::mem::size_of::<AiThreat>()).sum::<usize>()+ai.activation.retained_payload_bytes()
+    }
 }

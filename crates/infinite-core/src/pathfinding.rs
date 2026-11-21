@@ -7,6 +7,7 @@ use crate::collision::{SegmentScan, NAV_STEPS};
 use crate::{CollisionMap, GridPosition, NavigationBudget};
 mod goal;
 pub(crate) use goal::SharedGoals;
+pub use goal::SHARED_GOAL_CAPACITY;
 
 pub const MAX_PATH_SEARCH_NODES: usize = 8192;
 pub const MAX_PATH_WAYPOINTS: usize = 1024;

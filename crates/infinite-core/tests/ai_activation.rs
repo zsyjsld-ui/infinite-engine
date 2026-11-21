@@ -75,9 +75,10 @@ fn tiny_wake_budget_resumes_bucket_after_despawn_reuse_and_new_member(){
 #[test]
 fn pending_target_motion_and_dense_target_swap_restart_without_stale_wakes(){
  let mut w=World::default();let a=monster(&mut w,p(0,0),30);let b=monster(&mut w,p(1000,0),30);let mut ai=AiSystem::new(n(32));drain(&mut w,&mut ai,4096,10000);
- let gone=player(&mut w,p(10,0));let moved=player(&mut w,p(20,0));assert_eq!(run(&mut w,&mut ai,1,1).pending_wakes,2);
- w.despawn(gone).unwrap();w.set_position(moved,p(1010,0)).unwrap();let reused=player(&mut w,p(2000,0));drain(&mut w,&mut ai,1,3);assert_eq!(w.ai_state(a).unwrap().target,None);assert_eq!(w.ai_state(b).unwrap().target,Some(moved));assert_ne!(gone,reused);
+ let gone=player(&mut w,p(10,0));let moved=player(&mut w,p(20,0));let far=player(&mut w,p(2000,0));assert_eq!(run(&mut w,&mut ai,1,1).pending_wakes,3);
+ w.despawn(gone).unwrap();w.set_position(moved,p(1010,0)).unwrap();let reused=player(&mut w,p(1020,0));drain(&mut w,&mut ai,1,3);assert_eq!(w.ai_state(a).unwrap().target,None);assert_eq!(w.ai_state(b).unwrap().target,Some(moved));assert_ne!(gone,reused);
  w.despawn(moved).unwrap();drain(&mut w,&mut ai,4096,10000);assert_eq!(w.ai_state(b).unwrap().target,Some(reused));
+ w.despawn(reused).unwrap();drain(&mut w,&mut ai,4096,10000);assert_eq!(w.ai_state(b).unwrap().target,None);let _=far;
 }
 
 #[test]

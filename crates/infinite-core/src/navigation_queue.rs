@@ -3,8 +3,10 @@ use std::num::{NonZeroU16, NonZeroU32};
 use crate::pathfinding::PathSearch;
 use crate::{DEFAULT_NAVIGATION_WORK_LIMIT, EntityId, GridPosition, MAX_PATH_WAYPOINTS, PathError, Tick};
 
-/// Bounds retained searches as well as queue length, not just admission per call.
-pub const MAX_PENDING_NAVIGATIONS: usize = 32;
+/// Default per-world queued search capacity (`NavigationConfig::default()`).
+pub const DEFAULT_PENDING_NAVIGATIONS: usize = 32;
+/// Maximum configurable queued search capacity for dense War3 RPG / TD swarm waves.
+pub const MAX_PENDING_NAVIGATIONS: usize = 1024;
 pub const NAVIGATION_WORK_SLICE: u32 = 8192;
 pub const DEFAULT_QUEUED_WORK_RESERVE: u32 = 32768;
 /// Must cover the largest atomic route conversion, including its starting point.
@@ -28,6 +30,20 @@ impl Default for NavigationConfig {
             work_per_tick: DEFAULT_NAVIGATION_WORK_LIMIT,
             work_per_slice: NAVIGATION_WORK_SLICE,
             queued_work_reserve: DEFAULT_QUEUED_WORK_RESERVE,
+            queue_capacity: DEFAULT_PENDING_NAVIGATIONS,
+            max_wait_ticks: None,
+        }
+    }
+}
+
+impl NavigationConfig {
+    /// High-throughput navigation preset for dense War3 RPG / Tower Defense / Siege waves
+    /// (`queue_capacity = 1024`, `work_per_tick = 262_144`).
+    pub fn rpg_swarm() -> Self {
+        Self {
+            work_per_tick: 262_144,
+            work_per_slice: 16_384,
+            queued_work_reserve: 65_536,
             queue_capacity: MAX_PENDING_NAVIGATIONS,
             max_wait_ticks: None,
         }

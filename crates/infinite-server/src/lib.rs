@@ -2,4 +2,25 @@
 pub mod asset;
 pub mod wire;
 pub mod service;
+pub mod battle_service;
 pub mod visibility;
+pub mod application;
+pub mod battle_application;
+pub mod guard_session;
+pub mod world_host;
+pub mod cluster_edge;
+pub mod sovereign_store;
+pub mod world_worker_pool;
+pub mod pack_loader;
+pub mod edge_http;
+pub mod multi_room_daemon;
+mod application_requests;
+
+pub use edge_http::{
+    EdgeHttpBody, EdgeHttpHandler, EdgeHttpRequest, EdgeHttpResponse, async_http_handler,
+    guess_mime_type, sync_http_handler,
+};
+pub use multi_room_daemon::{
+    DirectMapSessionGrant, InboundRateLimitConfig, UnifiedEdgeConfig, UnifiedEdgeHost,
+};
+pub use world_worker_pool::WorldShardSpec;

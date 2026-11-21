@@ -1,5 +1,5 @@
 use super::*;
-// One bounded stack buffer per encode call. Every record has at most 52 bytes;
+// One bounded stack buffer per encode call. Every record has at most 55 bytes;
 // keeping 64 bytes free also covers a ten-byte varint's checked scratch window.
 struct Buffer { bytes:[u8;2048],len:usize }
 impl Buffer {
@@ -27,13 +27,29 @@ impl Buffer {
 }
 /// Packet-local reuse only: no hidden/off-screen state is retained by the peer.
 pub(crate) fn encode_compact(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
-    encode_format::<false>(h,changes,baseline,latest,events,out);
+    encode_format::<false,1,false,false,false,false>(h,changes,baseline,latest,events,out);
 }
 pub(crate) fn encode_batched(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
-    encode_format::<true>(h,changes,baseline,latest,events,out);
+    encode_format::<true,1,false,false,false,false>(h,changes,baseline,latest,events,out);
 }
-fn encode_format<const BATCHED:bool>(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
+pub(crate) fn encode_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
+    encode_time::<false,false,false>(h,changes,baseline,latest,events,out);
+}
+pub(crate) fn encode_reactions_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
+    encode_time::<true,false,false>(h,changes,baseline,latest,events,out);
+}
+pub(crate) fn encode_controls_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){encode_time::<true,true,false>(h,changes,baseline,latest,events,out);}
+pub(crate) fn encode_treatments_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){encode_time::<true,true,true>(h,changes,baseline,latest,events,out);}
+fn encode_time<const REACTIONS:bool,const CONTROLS:bool,const TREATMENTS:bool>(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
+    // Packet-local lossless unit. Header stays absolute milliseconds. Mixed or
+    // fractional-tick deadlines retain scale 1; no rounding or shared cache.
+    let aligned=h.tick.0%50==0&&changes.iter().all(|c|c.resolve(baseline,latest).2.and_then(|s|s.windup).is_none_or(|w|w.started_at.0%50==0&&w.hit_at.0%50==0))
+        &&events.iter().all(|e|e.tick.0%50==0&&match e.kind{CombatFeedbackKind::WindupStarted{started_at,hit_at}=>started_at.0%50==0&&hit_at.0%50==0,CombatFeedbackKind::WindupCancelled{started_at}=>started_at.0%50==0,CombatFeedbackKind::ControlApplied{expires_at,..}=>expires_at.0%50==0,_=>true});
+    if aligned{encode_format::<true,50,true,REACTIONS,CONTROLS,TREATMENTS>(h,changes,baseline,latest,events,out);}else{encode_format::<true,1,true,REACTIONS,CONTROLS,TREATMENTS>(h,changes,baseline,latest,events,out);}
+}
+fn encode_format<const BATCHED:bool,const SCALE:u64,const MILLISECONDS:bool,const REACTIONS:bool,const CONTROLS:bool,const TREATMENTS:bool>(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
     out.clear();out.extend_from_slice(if BATCHED{b"IC\x03"}else{b"IC\x02"});out.push(u8::from(h.reset));
+    if MILLISECONDS{out[2]=if TREATMENTS{9}else if CONTROLS{8}else if REACTIONS{7}else{6};if SCALE==50{out[3]|=2;}}
     for n in [h.stream,h.sequence,h.base,h.tick.0]{out.extend_from_slice(&n.to_le_bytes());}
     out.extend_from_slice(&(changes.len()as u16).to_le_bytes());out.extend_from_slice(&(events.len()as u16).to_le_bytes());
     // Stop at the first available health component; searching for a changed
@@ -65,26 +81,29 @@ fn encode_format<const BATCHED:bool>(h:SyncHeader,changes:&[VitalChange],baselin
             buffer.var(code);
         }
         if mask&MAX!=0{buffer.var(u64::from(after.health.unwrap().maximum.get()));}
-        if mask&WINDUP!=0{buffer.byte(u8::from(after.windup.is_some()));if let Some(w)=after.windup{buffer.entity(w.target);buffer.var(h.tick.0-w.started_at.0);buffer.var(w.hit_at.0-w.started_at.0);}}
+        if mask&WINDUP!=0{buffer.byte(u8::from(after.windup.is_some()));if let Some(w)=after.windup{buffer.entity(w.target);buffer.var((h.tick.0-w.started_at.0)/SCALE);buffer.var((w.hit_at.0-w.started_at.0)/SCALE);}}
     }
     let mut previous_event:Option<&CombatFeedback>=None;
     for e in events{
         buffer.room(out);
-        let mut tag=match e.kind{CombatFeedbackKind::WindupStarted{..}=>0,CombatFeedbackKind::WindupCancelled{..}=>1,CombatFeedbackKind::Hit{..}=>2,CombatFeedbackKind::Ended(_)=>3};
+        let mut tag=match e.kind{CombatFeedbackKind::WindupStarted{..}=>0,CombatFeedbackKind::WindupCancelled{..}=>1,CombatFeedbackKind::Hit{..}=>2,CombatFeedbackKind::ReflectedHit{..}=>{assert!(REACTIONS);34},CombatFeedbackKind::Ended(_)=>3,CombatFeedbackKind::ControlApplied{..}=>{assert!(CONTROLS);64},CombatFeedbackKind::ControlEnded{..}=>{assert!(CONTROLS);65},CombatFeedbackKind::Treatment{..}=>{assert!(TREATMENTS);66}};
         if BATCHED{if let Some(p)=previous_event{
             if p.tick==e.tick{tag|=4;}
             if p.attacker==e.attacker{tag|=8;}
             if p.target==e.target{tag|=16;}
         }}
         buffer.byte(tag);
-        if tag&4==0{buffer.var(h.tick.0-e.tick.0);}
+        if tag&4==0{buffer.var((h.tick.0-e.tick.0)/SCALE);}
         if tag&8==0{buffer.entity(e.attacker);}
         if tag&16==0{buffer.entity(e.target);}
         match e.kind{
-            CombatFeedbackKind::WindupStarted{started_at,hit_at}=>buffer.var(hit_at.0-started_at.0),
-            CombatFeedbackKind::WindupCancelled{started_at}=>buffer.var(e.tick.0-started_at.0),
-            CombatFeedbackKind::Hit{damage,remaining}=>{buffer.var(u64::from(damage));buffer.var(u64::from(remaining));},
+            CombatFeedbackKind::WindupStarted{started_at,hit_at}=>buffer.var((hit_at.0-started_at.0)/SCALE),
+            CombatFeedbackKind::WindupCancelled{started_at}=>buffer.var((e.tick.0-started_at.0)/SCALE),
+            CombatFeedbackKind::Hit{damage,remaining}|CombatFeedbackKind::ReflectedHit{damage,remaining}=>{buffer.var(u64::from(damage));buffer.var(u64::from(remaining));},
             CombatFeedbackKind::Ended(reason)=>buffer.byte(reason_code(reason)),
+            CombatFeedbackKind::ControlApplied{effect,kind,move_bps,expires_at}=>{buffer.var(u64::from(effect.0.index));buffer.var(u64::from(effect.0.generation));buffer.byte(kind as u8);buffer.var(u64::from(move_bps));buffer.var((expires_at.0-e.tick.0)/SCALE);},
+            CombatFeedbackKind::ControlEnded{effect,kind,reason}=>{buffer.var(u64::from(effect.0.index));buffer.var(u64::from(effect.0.generation));buffer.byte(kind as u8);buffer.byte(effect_end_code(reason));},
+            CombatFeedbackKind::Treatment{skill,amount,remaining}=>{buffer.var(u64::from(skill));buffer.var(u64::from(amount));buffer.var(u64::from(remaining));},
         }
         previous_event=Some(e);
     }

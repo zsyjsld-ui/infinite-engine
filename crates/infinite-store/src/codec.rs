@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 
 const HEADER: usize = 64;
 const DIGEST: usize = 32;
+pub const TRANSACTION_ENVELOPE_BYTES: usize = HEADER + DIGEST;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RecordKey { pub table: u16, pub id: u64 }
 /// None deletes a record. An empty value is an existing zero-length record.
@@ -79,6 +80,22 @@ impl DecodedFrame {
 }
 fn var(out:&mut Vec<u8>,mut value:u64) { while value>=128 { out.push(value as u8|128);value>>=7; }out.push(value as u8); }
 fn var_len(mut value:u64)->usize { let mut len=1;while value>=128 { len+=1;value>>=7; }len }
+#[inline]
+pub fn encoded_change_bytes(change:&Change)->Option<usize> {
+    let base=1usize+var_len(u64::from(change.key.table))+var_len(change.key.id);
+    match &change.value {
+        Some(value)=>base.checked_add(var_len(value.len()as u64))?.checked_add(value.len()),
+        None=>Some(base),
+    }
+}
+#[inline]
+pub fn encoded_transaction_bytes(changes:&[Change])->Option<usize> {
+    let mut size=TRANSACTION_ENVELOPE_BYTES;
+    for change in changes {
+        size=size.checked_add(encoded_change_bytes(change)?)?;
+    }
+    Some(size)
+}
 fn encode(kind:FrameKind,mark:JournalMark,changes:&[Change],limits:Limits)->Result<(Vec<u8>,[u8;32]),StoreError> {
     let limits=limits.validate()?;
     if mark.history==[0;16] { return Err(StoreError::InvalidHistory); }

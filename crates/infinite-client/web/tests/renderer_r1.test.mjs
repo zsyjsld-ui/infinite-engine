@@ -1,0 +1,315 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  drawWidth,
+  drawHeight,
+  normalizeFrame,
+  inViewport,
+  occludesActor,
+  resolveClipSet,
+  decodeAppearances,
+  decodeGroundDrops,
+  pickGroundDrop,
+} from '../sprite-geometry.mjs';
+import { BoundedTextureCache } from '../texture-cache.mjs';
+import { SpriteView } from '../renderer.mjs';
+
+function makeMockCanvas(clientWidth = 800, clientHeight = 600) {
+  const deleted = [];
+  let nextTexId = 1;
+  const drawLog = [];
+  let boundTexture = null;
+  let lastVerts = null;
+
+  const gl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892,
+    FLOAT: 0x1406,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9240,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    NEAREST: 0x2600,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    CLAMP_TO_EDGE: 0x812f,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    DYNAMIC_DRAW: 0x88e8,
+    TRIANGLES: 0x0004,
+    COLOR_BUFFER_BIT: 0x4000,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => '',
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => '',
+    useProgram: () => {},
+    getUniformLocation: (_p, name) => ({ name }),
+    uniform1i: () => {},
+    uniform4f: () => {},
+    createBuffer: () => ({}),
+    bindBuffer: () => {},
+    getAttribLocation: () => 0,
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    enable: () => {},
+    blendFunc: () => {},
+    pixelStorei: () => {},
+    createTexture: () => ({ id: nextTexId++ }),
+    bindTexture: (_t, tex) => {
+      boundTexture = tex;
+    },
+    texParameteri: () => {},
+    texImage2D: () => {},
+    deleteTexture: tex => {
+      deleted.push(tex.id);
+    },
+    viewport: () => {},
+    clearColor: () => {},
+    clear: () => {},
+    bufferData: (_t, data) => {
+      lastVerts = new Float32Array(data);
+    },
+    drawArrays: (_m, _first, count) => {
+      drawLog.push({ texId: boundTexture?.id ?? null, vertices: count, data: lastVerts });
+    },
+  };
+
+  return {
+    canvas: {
+      clientWidth,
+      clientHeight,
+      width: clientWidth,
+      height: clientHeight,
+      getContext: kind => (kind === 'webgl2' ? gl : null),
+    },
+    deleted,
+    drawLog,
+  };
+}
+
+test('1x and 2x HD frames preserve physical UVs while matching logical geometry', () => {
+  const f1x = normalizeFrame({ x: 16, y: 32, w: 48, h: 64, offX: -24, offY: -56, texture: '/p1.png' });
+  const f2x = normalizeFrame({
+    x: 32,
+    y: 64,
+    w: 96,
+    h: 128,
+    pixelScale: 2,
+    offX: -24,
+    offY: -56,
+    texture: '/p2.png',
+  });
+  assert.equal(drawWidth(f1x), 48);
+  assert.equal(drawHeight(f1x), 64);
+  assert.equal(drawWidth(f2x), 48);
+  assert.equal(drawHeight(f2x), 64);
+  assert.equal(f2x.w, 96);
+  assert.equal(f2x.h, 128);
+});
+
+test('viewport culling preserves 1px edge overlap and occlusion ignores side-standing actors', () => {
+  assert.equal(inViewport(99, 100, 50, 50, 100, 100, 300, 300), true); // 49px inside
+  assert.equal(inViewport(51, 100, 50, 50, 100, 100, 300, 300), true); // 1px overlap on left edge
+  assert.equal(inViewport(50, 100, 50, 50, 100, 100, 300, 300), false); // 0px overlap -> culled
+  assert.equal(inViewport(300, 100, 50, 50, 100, 100, 300, 300), false); // 0px overlap on right
+
+  // Actor standing behind obelisk (decorDepth 500 > foot.y 480) inside logical X [200, 260]: fade!
+  assert.equal(occludesActor(500, 200, 380, 60, 130, { x: 230, y: 480 }), true);
+  // Actor standing beside obelisk (foot.x 265 > 260, even if 2x physical width were 120): NO false fade!
+  assert.equal(occludesActor(500, 200, 380, 60, 130, { x: 265, y: 480 }), false);
+  // Actor standing in front of obelisk (decorDepth 500 < foot.y 510): NO fade!
+  assert.equal(occludesActor(500, 200, 380, 60, 130, { x: 230, y: 510 }), false);
+});
+
+test('decodeAppearances, decodeGroundDrops and pickGroundDrop match infinite-core schemas', () => {
+  const rows = [
+    {
+      entity: '2:1',
+      kind: 1,
+      instance: 0,
+      scope: 2,
+      words: [10, 785, 301, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    },
+    {
+      entity: '9:1',
+      kind: 4,
+      instance: 42,
+      scope: 3,
+      words: [
+        0, // gold
+        300, // 300g
+        1600, // x = 100px
+        3200, // y = 200px
+        0,
+        1,
+        5,
+        1,
+        1, // has exclusive owner
+        7,
+        0, // owner = 7n
+        30000,
+        0,
+        180000,
+        0,
+        0,
+      ],
+    },
+    {
+      entity: '9:1',
+      kind: 6,
+      instance: 42,
+      scope: 3,
+      words: [1, 7, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    },
+  ];
+
+  const apps = decodeAppearances(rows);
+  assert.deepEqual(apps.get('2:1'), { model: 10, weapon: 785, armor: 301, palette: 2, style: 5 });
+
+  const drops = decodeGroundDrops(rows);
+  assert.equal(drops.length, 1);
+  assert.equal(drops[0].dropId, 42);
+  assert.equal(drops[0].definition, 0);
+  assert.equal(drops[0].count, 300);
+  assert.equal(drops[0].x, 100);
+  assert.equal(drops[0].y, 200);
+  assert.equal(drops[0].exclusiveOwner, 7n);
+  assert.deepEqual(drops[0].members, [7n, 8n]);
+
+  assert.equal(pickGroundDrop({ x: 104, y: 196 }, drops)?.dropId, 42);
+  assert.equal(pickGroundDrop({ x: 200, y: 200 }, drops), null);
+});
+
+test('BoundedTextureCache prioritizes high-priority combat clips and pins active sheets under low VRAM', async () => {
+  const loadOrder = [];
+  const evictedTexIds = [];
+  let texSeq = 1;
+  const pendingResolvers = [];
+
+  const cache = new BoundedTextureCache({
+    maxBytes: 3 * 1024 * 1024, // 3 MiB tight mobile budget
+    targetBytes: 2 * 1024 * 1024, // 2 MiB target after eviction
+    maxConcurrent: 1,
+    uploadTexture: (_bmp, w, h) => ({ texture: { id: texSeq++ }, width: w, height: h, bytes: w * h * 4 }),
+    deleteTexture: tex => evictedTexIds.push(tex.id),
+    fetchBitmap: url =>
+      new Promise(resolve => {
+        loadOrder.push(url);
+        pendingResolvers.push(() => resolve({ width: 512, height: 512, close() {} })); // 1 MiB RGBA each
+      }),
+  });
+
+  // Frame 1: queue 3 normal background tiles; tile1 starts loading immediately (maxConcurrent = 1).
+  cache.beginFrame(1);
+  cache.request('/tile1.png', false);
+  cache.request('/tile2.png', false);
+  cache.request('/tile3.png', false);
+  // Sudden attack animation requested at high priority -> must jump ahead of tile2 & tile3!
+  cache.request('/attack.png', true);
+
+  await new Promise(r => setImmediate(r));
+  while (pendingResolvers.length > 0) {
+    const step = pendingResolvers.shift();
+    step();
+    await new Promise(r => setImmediate(r));
+  }
+
+  assert.deepEqual(loadOrder, ['/tile1.png', '/attack.png', '/tile2.png', '/tile3.png']);
+
+  // Frame 2: pin `/attack.png` + request `/walk.png` (high priority), pushing total past 3 MiB.
+  cache.beginFrame(2);
+  cache.pin('/attack.png');
+  cache.request('/walk.png', true);
+  await new Promise(r => setImmediate(r));
+  while (pendingResolvers.length > 0) {
+    pendingResolvers.shift()();
+    await new Promise(r => setImmediate(r));
+  }
+
+  // Background tiles from frame 1 were evicted to bring VRAM <= 2 MiB, while pinned `/attack.png` and `/walk.png` remain resident!
+  assert.equal(Boolean(cache.textures.get('/attack.png')?.texture), true);
+  assert.equal(Boolean(cache.textures.get('/walk.png')?.texture), true);
+  assert.ok(cache.textureBytes <= 2 * 1024 * 1024);
+  assert.ok(evictedTexIds.length >= 2);
+});
+
+test('SpriteView draws ground drops interleaved by depth, resolves weapon appearances, and roundtrips zoom coords', async () => {
+  const { canvas } = makeMockCanvas(800, 600);
+  const makeClip = tex => ({
+    texture: tex,
+    frameMs: 100,
+    framesPerDirection: 1,
+    directionAngles: [0],
+    frames: [{ x: 0, y: 0, w: 64, h: 96, pixelScale: 2, offX: -16, offY: -44 }],
+  });
+  const scene = {
+    mode: 'battle',
+    spawn: { x: 200, y: 200 },
+    gridWidth: 8,
+    gridHeight: 8,
+    tileIds: new Array(64).fill(0),
+    tiles: { 0: { x: 0, y: 0, w: 96, h: 48, pixelScale: 2, texture: '/tile.png' } },
+    decorAssets: { tree: [{ x: 0, y: 0, w: 120, h: 160, pixelScale: 2, offX: -30, offY: -70, texture: '/tree.png' }] },
+    decor: [
+      { asset: 'tree', x: 200, y: 210, depth: 210 }, // near player -> kept
+      { asset: 'tree', x: 3000, y: 3000, depth: 3000 }, // far outside viewport -> culled
+    ],
+    player: {
+      idle: makeClip('/hero-base.png'),
+      walk: makeClip('/hero-base.png'),
+      attack: makeClip('/hero-base.png'),
+      dead: makeClip('/hero-base.png'),
+    },
+    appearances: {
+      '1:785:0': {
+        idle: makeClip('/hero-sword.png'),
+        walk: makeClip('/hero-sword.png'),
+        attack: makeClip('/hero-sword.png'),
+        dead: makeClip('/hero-sword.png'),
+      },
+    },
+    navigation: { columnWidth: 48, rowHeight: 12, blocked: new Array(64).fill(0) },
+  };
+
+  const view = new SpriteView(canvas, scene, null, {
+    fetchBitmap: async () => ({ width: 128, height: 128, close() {} }),
+  });
+  await new Promise(r => setImmediate(r));
+
+  for (const zoom of [0.5, 1.0, 1.25, 2.0, 4.0]) {
+    view.zoom = zoom;
+    view.draw(
+      { x: 200, y: 200 },
+      1000,
+      {
+        owner: '1:1',
+        appearances: new Map([['1:1', { model: 1, weapon: 785, armor: 0, palette: 0, style: 0 }]]),
+        groundDrops: [
+          { dropId: 1, definition: 0, count: 100, x: 195, y: 190, height: 0, exclusiveOwner: 1n, exclusiveUntilMs: 5000 },
+          { dropId: 2, definition: 501, count: 2, x: 205, y: 220, height: 0, exclusiveOwner: null, exclusiveUntilMs: 0 },
+        ],
+      },
+    );
+    await new Promise(r => setImmediate(r));
+    const screen = view.screenPoint(200, 200);
+    const world = view.worldPoint(screen.x, screen.y);
+    assert.ok(Math.abs(world.x - 200) < 1e-6);
+    assert.ok(Math.abs(world.y - 200) < 1e-6);
+  }
+
+  assert.ok(view.textures.has('/hero-sword.png'));
+  assert.ok(view.culledCount >= 1); // distant tree at (3000, 3000) culled
+  assert.ok(view.drawnSprites >= 3);
+});

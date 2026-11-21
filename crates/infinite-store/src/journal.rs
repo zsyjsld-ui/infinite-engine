@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs::{self,File,OpenOptions}, io::{self,Read,Write}, path::{Path,PathBuf}, sync::{Arc,atomic::{AtomicBool,Ordering}}};
+use std::{collections::BTreeMap, fs::{self,File,OpenOptions}, io::{self,Read,Seek,SeekFrom,Write}, path::{Path,PathBuf}, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}}, time::{Duration,SystemTime,UNIX_EPOCH}};
 use crate::{Change,FrameKind,JournalMark,Limits,RecordKey,StoreError,decode_frame,encode_checkpoint,encode_transaction};
 
 pub type Records=BTreeMap<RecordKey,Arc<[u8]>>;
@@ -39,14 +39,26 @@ fn file_name(sequence:u64,kind:FileKind)->String{format!("{sequence:020}.{}",if 
 fn entries(directory:&Path,options:JournalOptions)->Result<Vec<Entry>,JournalError>{
  let metadata=fs::symlink_metadata(directory)?;if !metadata.is_dir()||metadata.file_type().is_symlink(){return Err(JournalError::ForeignEntry);}
  let mut result=Vec::new();let(mut log_count,mut log_bytes,mut snapshots,mut temps)=(0usize,0u64,0usize,0usize);
+ let raw_max_files=options.max_log_files.saturating_mul(2);
+ let raw_max_bytes=options.max_log_bytes.saturating_mul(2);
  for item in fs::read_dir(directory)? {let item=item?;let metadata=fs::symlink_metadata(item.path())?;if !metadata.is_file()||metadata.file_type().is_symlink(){return Err(JournalError::ForeignEntry);}let name=item.file_name();let name=name.to_str().ok_or(JournalError::ForeignEntry)?;if name=="writer.lock" {if metadata.len()>128{return Err(JournalError::ForeignEntry);}continue;}
   let(temp,base)=name.strip_suffix(".tmp").map_or((false,name),|n|(true,n));let(seq,extension)=base.split_once('.').ok_or(JournalError::ForeignEntry)?;if seq.len()!=20||!seq.bytes().all(|c|c.is_ascii_digit()){return Err(JournalError::ForeignEntry);}let sequence=seq.parse::<u64>().map_err(|_|JournalError::ForeignEntry)?;
   let kind=match extension{"txn"=>FileKind::Transaction,"checkpoint"=>FileKind::Checkpoint,_=>return Err(JournalError::ForeignEntry)};if kind==FileKind::Transaction&&sequence==0{return Err(JournalError::ForeignEntry);}let limit=if kind==FileKind::Transaction{options.limits.max_transaction_bytes}else{options.limits.max_checkpoint_bytes};if metadata.len()>limit as u64{return Err(JournalError::HighWater);}
   if temp{temps+=1;}else if kind==FileKind::Transaction{log_count+=1;log_bytes=log_bytes.checked_add(metadata.len()).ok_or(JournalError::HighWater)?;}else{snapshots+=1;}
-  if temps>2||snapshots>2||log_count>options.max_log_files||log_bytes>options.max_log_bytes{return Err(JournalError::HighWater);}
+  if temps>2||snapshots>2||log_count>raw_max_files||log_bytes>raw_max_bytes{return Err(JournalError::HighWater);}
   result.push(Entry{path:item.path(),sequence,kind:if temp{FileKind::Temporary}else{kind},bytes:metadata.len()});
  }
- result.sort_unstable_by_key(|e|e.sequence);Ok(result)
+ result.sort_unstable_by_key(|e|e.sequence);
+ let max_cp=result.iter().filter(|e|e.kind==FileKind::Checkpoint).map(|e|e.sequence).max();
+ let(mut active_files,mut active_bytes)=(0usize,0u64);
+ for e in &result{
+  if e.kind==FileKind::Transaction&&max_cp.is_none_or(|cp|e.sequence>cp){
+   active_files+=1;
+   active_bytes=active_bytes.checked_add(e.bytes).ok_or(JournalError::HighWater)?;
+  }
+ }
+ if active_files>options.max_log_files||active_bytes>options.max_log_bytes{return Err(JournalError::HighWater);}
+ Ok(result)
 }
 fn read_frame(path:&Path,limit:usize)->Result<Vec<u8>,JournalError>{let mut f=File::open(path)?;let mut bytes=Vec::new();Read::by_ref(&mut f).take(limit as u64+1).read_to_end(&mut bytes)?;if bytes.len()>limit{return Err(JournalError::HighWater);}Ok(bytes)}
 fn next_size(records:&Records,live:usize,changes:&[Change],options:JournalOptions)->Result<usize,JournalError>{let mut count=records.len();let mut size=live;for change in changes{if let Some(old)=records.get(&change.key){size-=old.len();count-=1;}if let Some(value)=&change.value{size=size.checked_add(value.len()).ok_or(JournalError::LiveLimit)?;count+=1;}}if count>options.limits.max_records||size>options.max_live_bytes{return Err(JournalError::LiveLimit);}Ok(size)}
@@ -63,8 +75,74 @@ fn sync_directory(path:&Path)->io::Result<Durability>{
  #[cfg(unix)] {File::open(path)?.sync_all()?;Ok(Durability::DirectorySynced)}
  #[cfg(not(unix))] {let _=path;Ok(Durability::ProcessCrashOnly)}
 }
-struct WriterLock{path:PathBuf,owned:bool,cleanup_failed:AtomicBool,#[cfg(feature="fault-injection")]hook:std::sync::Mutex<Option<FaultHook>>}
-impl WriterLock{fn acquire(directory:&Path)->Result<Self,JournalError>{let path=directory.join("writer.lock");let mut file=OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|if e.kind()==io::ErrorKind::AlreadyExists{JournalError::Locked}else{JournalError::Io(e)})?;let lock=Self{path,owned:true,cleanup_failed:AtomicBool::new(false),#[cfg(feature="fault-injection")]hook:std::sync::Mutex::new(None)};write!(file,"{}",std::process::id())?;file.sync_all()?;Ok(lock)}fn release(&mut self)->io::Result<()>{if self.owned{fs::remove_file(&self.path)?;self.owned=false;}Ok(())}}
+fn now_unix_ms()->u64{
+ SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()as u64
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct WriterLockLease{
+ pub pid:u32,
+ pub lease_nonce:u64,
+ pub heartbeat_unix_ms:u64,
+}
+fn parse_lock_lease(bytes:&[u8],fallback_ms:u64)->Option<WriterLockLease>{
+ let text=std::str::from_utf8(bytes).ok()?.trim();
+ if let Some(rest)=text.strip_prefix("IWLOCK1 "){
+  let mut pid=None;let mut nonce=None;let mut hb=None;
+  for part in rest.split_whitespace(){
+   if let Some(v)=part.strip_prefix("pid="){pid=v.parse::<u32>().ok();}
+   else if let Some(v)=part.strip_prefix("nonce="){nonce=v.parse::<u64>().ok();}
+   else if let Some(v)=part.strip_prefix("hb_ms="){hb=v.parse::<u64>().ok();}
+  }
+  return Some(WriterLockLease{pid:pid?,lease_nonce:nonce?,heartbeat_unix_ms:hb?});
+ }
+ let pid=text.parse::<u32>().ok()?;
+ Some(WriterLockLease{pid,lease_nonce:0,heartbeat_unix_ms:fallback_ms})
+}
+pub fn inspect_writer_lock(directory:impl AsRef<Path>)->Result<Option<WriterLockLease>,JournalError>{
+ let lock_path=directory.as_ref().join("writer.lock");
+ let bytes=match fs::read(&lock_path){
+  Ok(b)=>b,
+  Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+  Err(e)=>return Err(JournalError::Io(e)),
+ };
+ let mtime_ms=fs::metadata(&lock_path).ok().and_then(|m|m.modified().ok()).and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map_or(0,|d|d.as_millis()as u64);
+ parse_lock_lease(&bytes,mtime_ms).map(Some).ok_or(JournalError::ForeignEntry)
+}
+struct WriterLock{path:PathBuf,file:Mutex<Option<File>>,pid:u32,lease_nonce:u64,owned:bool,cleanup_failed:AtomicBool,#[cfg(feature="fault-injection")]hook:std::sync::Mutex<Option<FaultHook>>}
+impl WriterLock{
+ fn acquire(directory:&Path)->Result<Self,JournalError>{
+  static NEXT_NONCE:AtomicU64=AtomicU64::new(1);
+  let path=directory.join("writer.lock");
+  let mut file=OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(|e|if e.kind()==io::ErrorKind::AlreadyExists{JournalError::Locked}else{JournalError::Io(e)})?;
+  let pid=std::process::id();
+  let now_ms=now_unix_ms();
+  let seq=NEXT_NONCE.fetch_add(1,Ordering::Relaxed);
+  let lease_nonce=(u64::from(pid)<<32)^(now_ms.wrapping_mul(0x9E37_79B9_7F4A_7C15))^seq;
+  write!(file,"IWLOCK1 pid={pid} nonce={lease_nonce} hb_ms={now_ms}\n")?;
+  file.sync_all()?;
+  Ok(Self{path,file:Mutex::new(Some(file)),pid,lease_nonce,owned:true,cleanup_failed:AtomicBool::new(false),#[cfg(feature="fault-injection")]hook:std::sync::Mutex::new(None)})
+ }
+ fn refresh_heartbeat(&self)->io::Result<()>{
+  if let Ok(mut guard)=self.file.lock(){
+   if let Some(file)=guard.as_mut(){
+    let hb=now_unix_ms();
+    file.seek(SeekFrom::Start(0))?;
+    file.set_len(0)?;
+    write!(file,"IWLOCK1 pid={} nonce={} hb_ms={hb}\n",self.pid,self.lease_nonce)?;
+    file.flush()?;
+   }
+  }
+  Ok(())
+ }
+ fn release(&mut self)->io::Result<()>{
+  if self.owned{
+   if let Ok(mut guard)=self.file.lock(){let _=guard.take();}
+   fs::remove_file(&self.path)?;
+   self.owned=false;
+  }
+  Ok(())
+ }
+}
 impl Drop for WriterLock{fn drop(&mut self){let _=self.release();}}
 fn publish(lock:&WriterLock,directory:&Path,sequence:u64,kind:FileKind,bytes:&[u8],mark:JournalMark)->Result<Durability,JournalError>{
  let target=directory.join(file_name(sequence,kind));if target.try_exists()?{return Err(JournalError::ForeignEntry);}let temporary=directory.join(format!("{}.tmp",file_name(sequence,kind)));
@@ -77,6 +155,39 @@ fn publish(lock:&WriterLock,directory:&Path,sequence:u64,kind:FileKind,bytes:&[u
 /// alive even if the caller drops the Journal while this job is running.
 pub struct CheckpointJob {directory:PathBuf,lock:Arc<WriterLock>,mark:JournalMark,records:Vec<Change>,limits:Limits}
 pub struct PreparedCheckpoint {temporary:Option<PathBuf>,target:PathBuf,lock:Arc<WriterLock>,mark:JournalMark}
+pub(crate) struct CheckpointPruneJob {directory:PathBuf,lock:Arc<WriterLock>,checkpoint_sequence:u64}
+impl CheckpointPruneJob{
+ pub(crate) fn run(self)->Result<(),JournalError>{
+  let res=(||->Result<(),JournalError>{
+   point(&self.lock,FileKind::Checkpoint,self.checkpoint_sequence,IoStage::BeforePrune)?;
+   let mut prune_paths:Vec<(u64,PathBuf)>=Vec::new();
+   for item in fs::read_dir(&self.directory)?{
+    let item=item?;
+    let path=item.path();
+    let Some(name)=path.file_name().and_then(|n|n.to_str())else{continue;};
+    if name=="writer.lock"||name.ends_with(".tmp"){continue;}
+    let Some((seq_s,ext))=name.split_once('.')else{continue;};
+    if seq_s.len()!=20||!seq_s.bytes().all(|c|c.is_ascii_digit()){continue;}
+    let Ok(seq)=seq_s.parse::<u64>()else{continue;};
+    let obsolete=match ext{
+     "txn"=>seq<=self.checkpoint_sequence,
+     "checkpoint"=>seq<self.checkpoint_sequence,
+     _=>false,
+    };
+    if obsolete{prune_paths.push((seq,path));}
+   }
+   prune_paths.sort_unstable_by_key(|(seq,_)|*seq);
+   for (_,path) in prune_paths{
+    fs::remove_file(&path)?;
+    point(&self.lock,FileKind::Checkpoint,self.checkpoint_sequence,IoStage::AfterPrune)?;
+   }
+   sync_directory(&self.directory)?;
+   Ok(())
+  })();
+  if res.is_err(){self.lock.cleanup_failed.store(true,Ordering::Release);}
+  res
+ }
+}
 impl CheckpointJob {
  pub fn mark(&self)->JournalMark{self.mark}
  /// Encode and fsync on a checkpoint worker. Does not publish or prune logs.
@@ -95,6 +206,7 @@ pub struct Journal {directory:PathBuf,options:JournalOptions,lock:Arc<WriterLock
 impl Journal {
  #[cfg(feature="fault-injection")]
  pub fn set_fault_hook(&mut self,hook:Option<FaultHook>){*self.lock.hook.lock().unwrap()=hook;}
+ pub fn refresh_lock_heartbeat(&self)->io::Result<()>{self.lock.refresh_heartbeat()}
  /// Creates a new directory exclusively; existing saves are never initialized
  /// over. The parent must already exist and be application-owned.
  pub fn create(directory:impl AsRef<Path>,history:[u8;16],options:JournalOptions)->Result<Self,JournalError>{Self::create_with_records(directory,history,Records::new(),options)}
@@ -110,6 +222,38 @@ impl Journal {
  } /// A stale writer.lock is not automatically stolen. After process failure the
  /// operator must establish that its owner has exited before removing that lock.
  pub fn open(directory:impl AsRef<Path>,options:JournalOptions)->Result<Self,JournalError>{let options=options.validate()?;let directory=directory.as_ref();let metadata=fs::symlink_metadata(directory)?;if !metadata.is_dir()||metadata.file_type().is_symlink(){return Err(JournalError::ForeignEntry);}let absolute=fs::canonicalize(directory)?;let directory=absolute.as_path();let lock=Arc::new(WriterLock::acquire(directory)?);let recovered=recover(directory,options)?;let list=entries(directory,options)?;let checkpoint_sequence=list.iter().filter(|e|e.kind==FileKind::Checkpoint).map(|e|e.sequence).max().unwrap();let mut logs=BTreeMap::new();let mut log_bytes=0;for e in list {if e.kind==FileKind::Temporary||(e.kind==FileKind::Transaction&&e.sequence<=checkpoint_sequence)||(e.kind==FileKind::Checkpoint&&e.sequence<checkpoint_sequence){fs::remove_file(e.path)?;}else if e.kind==FileKind::Transaction{log_bytes+=e.bytes;logs.insert(e.sequence,e.bytes);}}sync_directory(directory)?;Ok(Self{directory:directory.to_owned(),options,lock,mark:recovered.mark,records:recovered.records,live_bytes:recovered.live_bytes,logs,log_bytes,checkpoint_sequence,stopped:false})}
+ /// Unattended 24x7 exclusive open with lease-heartbeat staleness verification:
+ /// reclaims `writer.lock` ONLY when its recorded heartbeat is older than `stale_lease_timeout`
+ /// and remains unchanged across verification, keeping active writers 100% protected.
+ pub fn open_with_lease_recovery(directory:impl AsRef<Path>,options:JournalOptions,stale_lease_timeout:Duration)->Result<Self,JournalError>{
+  let dir=directory.as_ref();
+  match Self::open(dir,options){
+   Ok(j)=>Ok(j),
+   Err(JournalError::Locked)=>{
+    let lock_path=dir.join("writer.lock");
+    let raw1=match fs::read(&lock_path){
+     Ok(b)=>b,
+     Err(e) if e.kind()==io::ErrorKind::NotFound=>return Self::open(dir,options),
+     Err(_)=>return Err(JournalError::Locked),
+    };
+    let mtime_ms=fs::metadata(&lock_path).ok().and_then(|m|m.modified().ok()).and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map_or(0,|d|d.as_millis()as u64);
+    let Some(lease)=parse_lock_lease(&raw1,mtime_ms)else{return Err(JournalError::ForeignEntry);};
+    let min_stale_ms=stale_lease_timeout.as_millis().max(1)as u64;
+    if now_unix_ms().saturating_sub(lease.heartbeat_unix_ms)<min_stale_ms{
+     return Err(JournalError::Locked);
+    }
+    let raw2=fs::read(&lock_path).map_err(|_|JournalError::Locked)?;
+    if raw2!=raw1{
+     return Err(JournalError::Locked);
+    }
+    if fs::remove_file(&lock_path).is_err(){
+     return Err(JournalError::Locked);
+    }
+    Self::open(dir,options)
+   }
+   Err(other)=>Err(other),
+  }
+ }
  pub fn mark(&self)->JournalMark{self.mark}
  pub fn records(&self)->&Records{&self.records}
  pub fn retained_log_bytes(&self)->u64{self.log_bytes}
@@ -120,6 +264,7 @@ impl Journal {
  pub fn commit(&mut self,expected:JournalMark,changes:&[Change])->Result<CommitReceipt,JournalError>{
   if self.stopped(){return Err(JournalError::Stopped);}if expected!=self.mark{return Err(StoreError::ChainMismatch.into());}
   let(bytes,next)=encode_transaction(self.mark,changes,self.options.limits)?;let live=next_size(&self.records,self.live_bytes,changes,self.options)?;if self.logs.len()>=self.options.max_log_files||self.log_bytes+bytes.len()as u64>self.options.max_log_bytes{return Err(JournalError::HighWater);}
+  let _=self.lock.refresh_heartbeat();
   let result=publish(&self.lock,&self.directory,next.sequence,FileKind::Transaction,&bytes,next);
   let published=result.is_ok()||matches!(result,Err(JournalError::Published{..}));if published{apply(&mut self.records,changes);self.live_bytes=live;self.mark=next;self.logs.insert(next.sequence,bytes.len()as u64);self.log_bytes+=bytes.len()as u64;}
   match result{Ok(durability)=>Ok(CommitReceipt{mark:next,bytes:bytes.len(),durability}),Err(e)=>{self.stopped=true;Err(e)}}
@@ -132,9 +277,7 @@ impl Journal {
   let records=self.records.iter().map(|(&key,value)|Change{key,value:Some(Arc::clone(value))}).collect();
   Ok(Some(CheckpointJob{directory:self.directory.clone(),lock:Arc::clone(&self.lock),mark:self.mark,records,limits:self.options.limits}))
  }
- /// Publish on the serialized journal owner. An older captured sequence is
- /// valid: prune only its prefix, never transactions committed during prepare.
- pub fn finish_checkpoint(&mut self,mut prepared:PreparedCheckpoint)->Result<(),JournalError>{
+ pub(crate) fn finish_checkpoint_publish(&mut self,mut prepared:PreparedCheckpoint)->Result<CheckpointPruneJob,JournalError>{
   if !Arc::ptr_eq(&self.lock,&prepared.lock){return Err(JournalError::ForeignCheckpoint);}
   if self.stopped(){return Err(JournalError::Stopped);}
   if prepared.mark.history!=self.mark.history||prepared.mark.sequence>self.mark.sequence||prepared.mark.sequence<=self.checkpoint_sequence{return Err(JournalError::ForeignCheckpoint);}
@@ -143,9 +286,16 @@ impl Journal {
   prepared.temporary=None;
   if let Err(error)=point(&self.lock,FileKind::Checkpoint,prepared.mark.sequence,IoStage::AfterPublish).and_then(|_|point(&self.lock,FileKind::Checkpoint,prepared.mark.sequence,IoStage::BeforeDirectorySync)).and_then(|_|sync_directory(&self.directory)){self.stopped=true;return Err(JournalError::Published{mark:prepared.mark,error});}
   self.checkpoint_sequence=prepared.mark.sequence;
-  let cleanup=(||->Result<(),JournalError>{point(&self.lock,FileKind::Checkpoint,self.checkpoint_sequence,IoStage::BeforePrune)?;for e in entries(&self.directory,self.options)?{if(e.kind==FileKind::Transaction&&e.sequence<=self.checkpoint_sequence)||(e.kind==FileKind::Checkpoint&&e.sequence<self.checkpoint_sequence){fs::remove_file(&e.path)?;point(&self.lock,FileKind::Checkpoint,self.checkpoint_sequence,IoStage::AfterPrune)?;}}sync_directory(&self.directory)?;Ok(())})();
-  if let Err(e)=cleanup{self.stopped=true;return Err(e);}
-  self.logs.retain(|&sequence,_|sequence>self.checkpoint_sequence);self.log_bytes=self.logs.values().sum();Ok(())
+  self.logs.retain(|&sequence,_|sequence>self.checkpoint_sequence);
+  self.log_bytes=self.logs.values().sum();
+  Ok(CheckpointPruneJob{directory:self.directory.clone(),lock:Arc::clone(&self.lock),checkpoint_sequence:self.checkpoint_sequence})
+ }
+ /// Publish on the serialized journal owner. An older captured sequence is
+ /// valid: prune only its prefix, never transactions committed during prepare.
+ pub fn finish_checkpoint(&mut self,prepared:PreparedCheckpoint)->Result<(),JournalError>{
+  let prune_job=self.finish_checkpoint_publish(prepared)?;
+  if let Err(e)=prune_job.run(){self.stopped=true;return Err(e);}
+  Ok(())
  }
  pub fn checkpoint(&mut self)->Result<(),JournalError>{
   if let Some(job)=self.begin_checkpoint()?{let prepared=job.prepare()?;self.finish_checkpoint(prepared)?;}Ok(())

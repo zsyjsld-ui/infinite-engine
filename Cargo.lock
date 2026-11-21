@@ -129,8 +129,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "infinite-client"
+version = "0.2.0-dev.1"
+dependencies = [
+ "infinite-core",
+ "infinite-protocol",
+ "infinite-runtime",
+]
+
+[[package]]
+name = "infinite-cluster"
+version = "0.2.0-dev.1"
+dependencies = [
+ "infinite-core",
+ "infinite-protocol",
+ "sha2",
+]
+
+[[package]]
 name = "infinite-core"
 version = "0.2.0-dev.1"
+
+[[package]]
+name = "infinite-guard"
+version = "0.2.0-dev.1"
+dependencies = [
+ "infinite-core",
+ "infinite-protocol",
+]
 
 [[package]]
 name = "infinite-protocol"
@@ -153,9 +179,13 @@ name = "infinite-server"
 version = "0.2.0-dev.1"
 dependencies = [
  "futures-util",
+ "infinite-client",
+ "infinite-cluster",
  "infinite-core",
+ "infinite-guard",
  "infinite-protocol",
  "infinite-runtime",
+ "infinite-store",
  "tokio",
  "tokio-tungstenite",
 ]

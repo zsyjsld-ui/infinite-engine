@@ -33,3 +33,48 @@ fn unfinished_temp_is_ignored_read_only_then_cleaned_by_exclusive_open(){
 fn stale_mark_and_duplicate_keys_never_create_a_transaction(){
  let path=dir("preflight");let opts=JournalOptions::default();let mut j=Journal::create(&path,[8;16],opts).unwrap();let old=j.mark();j.commit(old,&[put(1,b"a")]).unwrap();assert!(matches!(j.commit(old,&[put(1,b"b")]),Err(JournalError::Codec(StoreError::ChainMismatch))));assert!(matches!(j.commit(j.mark(),&[put(1,b"a"),put(1,b"b")]),Err(JournalError::Codec(StoreError::UnsortedKeys))));assert_eq!(j.mark().sequence,1);assert!(!path.join("00000000000000000002.txn").exists());j.close().unwrap();
 }
+#[test]
+fn mid_prune_crash_with_unpruned_and_new_logs_recovers_and_cleans_up_without_high_water(){
+ let path=dir("mid-prune-crash");
+ let mut j_probe=Journal::create(&dir("probe"),[11;16],JournalOptions::default()).unwrap();
+ let single_txn_bytes=j_probe.commit(j_probe.mark(),&[put(1,b"v1")]).unwrap().bytes as u64;
+ j_probe.close().unwrap();
+
+ // Allow at most 2 active `.txn` files and `2 * single_txn_bytes` active log bytes.
+ let opts=JournalOptions{max_log_files:2,max_log_bytes:single_txn_bytes*2,..JournalOptions::default()};
+ let mut j=Journal::create(&path,[12;16],opts).unwrap();
+ let cp0_bytes=fs::read(path.join("00000000000000000000.checkpoint")).unwrap();
+ j.commit(j.mark(),&[put(1,b"v1")]).unwrap();
+ j.commit(j.mark(),&[put(2,b"v2")]).unwrap();
+ let txn1_bytes=fs::read(path.join("00000000000000000001.txn")).unwrap();
+ let txn2_bytes=fs::read(path.join("00000000000000000002.txn")).unwrap();
+
+ // Publish `2.checkpoint`, then commit `3.txn` and `4.txn` up to the active limit.
+ j.checkpoint().unwrap();
+ j.commit(j.mark(),&[put(3,b"v3")]).unwrap();
+ j.commit(j.mark(),&[put(4,b"v4")]).unwrap();
+ let expected=j.records().clone();
+ j.close().unwrap();
+
+ // Simulate a crash before background `CheckpointPruneJob` deleted `0.checkpoint`, `1.txn`, `2.txn`:
+ // Directory now holds 2 checkpoints AND 4 `.txn` files (`2x` `max_log_files` & `2x` `max_log_bytes`)!
+ fs::write(path.join("00000000000000000000.checkpoint"),&cp0_bytes).unwrap();
+ fs::write(path.join("00000000000000000001.txn"),&txn1_bytes).unwrap();
+ fs::write(path.join("00000000000000000002.txn"),&txn2_bytes).unwrap();
+
+ let r=recover(&path,opts).unwrap();
+ assert_eq!(r.mark.sequence,4);
+ assert_eq!(r.replayed,2);
+ assert_eq!(r.records,expected);
+
+ // Re-opening cleans up all `<= 2` obsolete `.txn` and `< 2` `.checkpoint` files!
+ let mut reopened=Journal::open(&path,opts).unwrap();
+ assert!(!path.join("00000000000000000000.checkpoint").exists());
+ assert!(!path.join("00000000000000000001.txn").exists());
+ assert!(!path.join("00000000000000000002.txn").exists());
+ assert_eq!(reopened.retained_log_files(),2);
+ assert_eq!(reopened.records(),&expected);
+ reopened.checkpoint().unwrap();
+ assert_eq!(reopened.retained_log_files(),0);
+ reopened.close().unwrap();
+}

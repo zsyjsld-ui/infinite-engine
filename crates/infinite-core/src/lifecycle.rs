@@ -84,7 +84,7 @@ fn alive()->LifecycleState{LifecycleState{phase:LifecyclePhase::Alive,death_tick
 impl LifecycleColumns {
     pub(crate) fn can_register(&self,count:usize)->bool{self.entries.len()+count<=MAX_LIFECYCLE_ENTITIES}
     pub(crate) fn spawn(&mut self){self.rows.push(None);}
-    fn index(&self,row:usize)->Result<usize,LifecycleError>{self.rows[row].map(|v|(v.get()-1)as usize).ok_or(LifecycleError::Unregistered)}
+    fn index(&self,row:usize)->Result<usize,LifecycleError>{self.rows.get(row).and_then(|v|*v).map(|v|(v.get()-1)as usize).ok_or(LifecycleError::Unregistered)}
     fn clear_pending(&mut self,index:usize){
         if let Some(slot)=self.entries[index].pending.take(){let slot=(slot.get()-1)as usize;self.pending.swap_remove(slot);
             if let Some(&moved)=self.pending.get(slot){self.entries[moved].pending=NonZeroU32::new((slot+1)as u32);}}
@@ -133,6 +133,10 @@ impl LifecycleColumns {
 }
 fn due(death:Tick,delay:u32)->Result<Tick,LifecycleError>{death.0.checked_add(u64::from(delay)).map(Tick).ok_or(LifecycleError::TimeOverflow)}
 impl World {
+    pub fn lifecycle_retained_payload_bytes(&self)->usize{
+        let l=&self.lifecycle;l.entries.capacity()*std::mem::size_of::<Entry>()+l.rows.capacity()*std::mem::size_of::<Option<NonZeroU32>>()
+            +l.pending.capacity()*std::mem::size_of::<usize>()+l.batch.capacity()*std::mem::size_of::<TickTaskId>()+l.edits.capacity()*std::mem::size_of::<TickEdit<EntityId>>()+l.queue.capacity_bytes()
+    }
     pub fn register_lifecycle(&mut self,entity:EntityId,profile:LifecycleProfile)->Result<(),LifecycleError>{
         let row=self.dense_index(entity).map_err(|_|LifecycleError::InvalidEntity)?;let health=self.health.read(row).map_err(LifecycleError::Health)?;
         if self.lifecycle.rows[row].is_some(){return Err(LifecycleError::AlreadyRegistered);}

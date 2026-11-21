@@ -233,6 +233,37 @@ impl Movement {
         if progress>self.length||projected(self.origin,self.segment_target,progress,self.length)!=position{return Err(());}
         self.progress=progress;Ok(())
     }
+
+    /// Fast 2D AABB reject + exact supercover check testing whether the remaining active
+    /// route from `current_pos` crosses a newly blocked cell `(aabb_min..=aabb_max)` and is now obstructed.
+    pub(crate) fn remaining_route_blocked_near(
+        &self,
+        current_pos: GridPosition,
+        aabb_min: GridPosition,
+        aabb_max: GridPosition,
+        map: &CollisionMap,
+    ) -> bool {
+        let overlaps = |a: GridPosition, b: GridPosition| -> bool {
+            a.x.max(b.x) >= aabb_min.x
+                && a.x.min(b.x) <= aabb_max.x
+                && a.y.max(b.y) >= aabb_min.y
+                && a.y.min(b.y) <= aabb_max.y
+        };
+        if overlaps(current_pos, self.segment_target)
+            && !map.segment_is_clear(current_pos, self.segment_target)
+        {
+            return true;
+        }
+        let mut from = self.segment_target;
+        for leg in self.pending.iter().rev() {
+            let to = leg.target;
+            if overlaps(from, to) && !map.segment_is_clear(from, to) {
+                return true;
+            }
+            from = to;
+        }
+        false
+    }
 }
 
 fn distance(origin: GridPosition, target: GridPosition) -> u64 {

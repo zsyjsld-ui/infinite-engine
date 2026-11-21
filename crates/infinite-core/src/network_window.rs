@@ -1,6 +1,6 @@
 //! IC v5: bounded pipelined deltas with a cumulative ACK frontier.
 use std::collections::VecDeque;
-use crate::{AckDisposition,CombatSyncSender,NetworkError,CombatSyncError,SyncError};
+use crate::{AckDisposition,CombatSyncSender,NetworkError,CombatSyncError,SyncError,NetworkConfig};
 pub const MAX_COMBAT_WINDOW_PACKETS:usize=16;
 pub struct RetainedCombatPacket {pub sequence:u64,pub events:usize,pub bytes:Vec<u8>}
 /// Ownership transfer includes every unacknowledged wire packet. The sender's
@@ -20,7 +20,7 @@ impl SendWindow {
     pub(crate) fn offset(&self)->usize{self.offset}
     pub(crate) fn waiting(&self)->bool{self.packets.iter().any(|p|p.ever_sent)}
     pub(crate) fn is_full(&self)->bool{self.packets.len()==self.capacity}
-    pub(crate) fn ready(&self,now:u64,retry:u64)->bool{self.writing.is_some()||self.packets.iter().any(|p|!p.ever_sent||p.resend||p.last_sent.is_some_and(|t|now.saturating_sub(t)>=retry))}
+    pub(crate) fn ready(&self,now:u64,c:NetworkConfig)->bool{self.writing.is_some()||self.packets.iter().any(|p|!p.ever_sent||p.resend||p.last_sent.is_some_and(|t|now.saturating_sub(t)>=c.retry_interval(p.first_sent,p.last_sent)))}
     pub(crate) fn timed_out(&self,now:u64,limit:u64)->bool{self.packets.front().is_some_and(|p|p.first_sent.is_some_and(|t|now.saturating_sub(t)>=limit))}
     pub(crate) fn stage(&mut self,sender:&mut CombatSyncSender)->Result<bool,CombatSyncError>{
         if self.is_full(){return Ok(false);}if sender.prepare()?.is_none(){return Ok(false);}
@@ -36,9 +36,9 @@ impl SendWindow {
         self.commit(sequence);Ok(AckDisposition::Committed)
     }
     // Return true when starting an actual retransmission, never for a first send.
-    pub(crate) fn select(&mut self,now:u64,retry:u64)->bool{
+    pub(crate) fn select(&mut self,now:u64,c:NetworkConfig)->bool{
         if self.writing.is_some(){return false;}
-        let index=self.packets.iter().position(|p|p.resend||p.last_sent.is_some_and(|t|now.saturating_sub(t)>=retry)).or_else(||self.packets.iter().position(|p|!p.ever_sent));
+        let index=self.packets.iter().position(|p|p.resend||p.last_sent.is_some_and(|t|now.saturating_sub(t)>=c.retry_interval(p.first_sent,p.last_sent))).or_else(||self.packets.iter().position(|p|!p.ever_sent));
         if let Some(index)=index{let p=&self.packets[index];self.writing=Some(p.packet.sequence);self.offset=0;p.ever_sent}else{false}
     }
     pub(crate) fn packet(&self)->Option<&[u8]>{let seq=self.writing?;Some(&self.packets.iter().find(|p|p.packet.sequence==seq).unwrap().packet.bytes)}

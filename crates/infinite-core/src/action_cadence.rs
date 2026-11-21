@@ -15,6 +15,7 @@ pub struct CadenceDeadline {pub key:u16,pub ready:Tick,pub duration:u32}
 pub struct CadenceReadiness {pub cooldown:bool,pub recovery:bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum CadenceError {SkillCapacity,GroupCapacity,TimeOverflow}
+#[derive(Clone)]
 pub struct ActionCadence {
     grace:CadenceGrace,last_skill:Option<u16>,last_accepted:Tick,
     cooldowns:Vec<CadenceDeadline>,recoveries:Vec<CadenceDeadline>,

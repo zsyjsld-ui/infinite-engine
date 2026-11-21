@@ -86,7 +86,7 @@ pub(crate) struct CombatColumns {
 }
 impl CombatColumns {
     pub(crate) fn interrupt_chase(&mut self, row: usize) {
-        if let Some(index) = self.rows[row] {
+        if let Some(index) = self.rows.get(row).and_then(|v| *v) {
             let active = &mut self.active[usize::from(index.get()-1)];
             // A successful external movement command cancels a pending strike
             // even for a stationary attacker. Its reserved cooldown survives.
@@ -98,6 +98,11 @@ impl CombatColumns {
         }
     }
     pub(crate) fn spawn(&mut self) { self.rows.push(None); self.ready.push(Tick(0)); }
+    pub(crate) fn row_capacity_bytes(&self) -> usize {
+        self.rows.capacity() * std::mem::size_of::<Option<NonZeroU16>>()
+            + self.ready.capacity() * std::mem::size_of::<Tick>()
+            + self.active.capacity() * std::mem::size_of::<ActiveAttack>()
+    }
     pub(crate) fn reset_life(&mut self,row:usize){debug_assert!(self.rows[row].is_none());self.ready[row]=Tick(0);}
     pub(crate) fn despawn(&mut self, row: usize) {
         self.remove(row);
@@ -106,7 +111,7 @@ impl CombatColumns {
         if let Some(Some(index)) = self.rows.get(row) { self.active[usize::from(index.get()-1)].row = row; }
     }
     fn remove(&mut self, row: usize) -> bool {
-        let Some(index) = self.rows[row].take() else { return false; };
+        let Some(index) = self.rows.get_mut(row).and_then(Option::take) else { return false; };
         let index = usize::from(index.get()-1);
         let removed = self.active.swap_remove(index);
         if removed.chase.is_some() { self.chase_count -= 1; }
@@ -173,10 +178,11 @@ impl World {
     pub fn active_combatants(&self) -> usize { self.combat.active.len() }
     pub fn attack_state(&self, attacker: EntityId) -> Result<AttackState, AttackError> {
         let row = self.dense_index(attacker).map_err(|_| AttackError::InvalidAttacker)?;
-        let intent = self.combat.rows[row].map(|index| self.combat.active[usize::from(index.get()-1)].intent);
-        let chase = self.combat.rows[row].and_then(|index| self.combat.active[usize::from(index.get()-1)].chase.map(|c|c.state));
-        let windup = self.combat.rows[row].and_then(|index| self.combat.active[usize::from(index.get()-1)].windup);
-        Ok(AttackState { intent, next_ready:self.combat.ready[row], chase, windup })
+        let slot = self.combat.rows.get(row).and_then(|v| *v);
+        let intent = slot.map(|index| self.combat.active[usize::from(index.get()-1)].intent);
+        let chase = slot.and_then(|index| self.combat.active[usize::from(index.get()-1)].chase.map(|c|c.state));
+        let windup = slot.and_then(|index| self.combat.active[usize::from(index.get()-1)].windup);
+        Ok(AttackState { intent, next_ready:self.combat.ready.get(row).copied().unwrap_or(Tick(0)), chase, windup })
     }
 
     /// Explicit phase: call after movement and before capturing outgoing state.

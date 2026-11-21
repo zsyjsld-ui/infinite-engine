@@ -8,6 +8,63 @@ fn token(id:u64)->T {T{id,epoch:1}}
 fn attach(r:&mut MovementRuntime,id:u64,speed:u16) {r.attach(token(id),P{x:512,y:512},speed).unwrap();}
 
 #[test]
+fn committed_route_survives_input_silence_but_held_route_expires(){
+ let mut r=MovementRuntime::new(map(),Config::default()).unwrap();
+ for id in 1..=2{attach(&mut r,id,3200);}
+ let goal=P{x:20000,y:512};
+ r.submit(token(1),1,Input::RouteGoal(goal)).unwrap();r.submit(token(2),1,Input::Goal(goal)).unwrap();
+ for _ in 0..30{r.step().unwrap();}
+ assert_eq!(r.view(1).unwrap().phase,Phase::Running);assert_eq!(r.view(1).unwrap().lease_left,u32::MAX);
+ assert_eq!(r.view(2).unwrap().phase,Phase::Cancelled);assert!(r.view(1).unwrap().position.x>r.view(2).unwrap().position.x);
+ r.submit(token(1),2,Input::Stop).unwrap();r.step().unwrap();let p=r.view(1).unwrap().position;
+ for _ in 0..25{r.step().unwrap();}assert_eq!(r.view(1).unwrap().position,p);
+}
+
+#[test]
+fn route_policy_change_preserves_cursor_work_and_arrival(){
+ let mut r=runtime();for id in 1..=2{attach(&mut r,id,3199);r.submit(token(id),1,Input::Goal(P{x:6000,y:512})).unwrap();}
+ for _ in 0..4{r.step().unwrap();}
+ r.submit(token(1),2,Input::RouteGoal(P{x:6000,y:512})).unwrap();
+ for _ in 0..45{let report=r.step().unwrap();assert_eq!(report.navigation_work,0);assert_eq!(r.checkpoint(1).unwrap(),r.checkpoint(2).unwrap());assert_eq!(r.view(1).unwrap().position,r.view(2).unwrap().position);}
+ assert_eq!(r.view(1).unwrap().phase,Phase::Arrived);
+ r.submit(token(1),3,Input::Goal(P{x:6000,y:512})).unwrap();assert_eq!(r.step().unwrap().navigation_work,0);assert_eq!(r.view(1).unwrap().phase,Phase::Arrived);
+}
+
+#[test]
+fn committed_route_still_obeys_revoke_relocation_and_held_replacement(){
+ let mut r=MovementRuntime::new(map(),Config::default()).unwrap();attach(&mut r,1,3200);
+ for round in 0..3{
+  r.submit(token(1),round*2+1,Input::RouteGoal(P{x:20000,y:512})).unwrap();r.step().unwrap();
+  match round{0=>r.revoke(token(1)).unwrap(),1=>{let p=r.view(1).unwrap().position;r.relocate(token(1),p).unwrap();},_=>{r.submit(token(1),round*2+2,Input::Goal(P{x:20000,y:512})).unwrap();}}
+  for _ in 0..25{r.step().unwrap();}assert_eq!(r.view(1).unwrap().phase,Phase::Cancelled);let p=r.view(1).unwrap().position;r.step().unwrap();assert_eq!(r.view(1).unwrap().position,p);
+ }
+}
+
+#[test]
+fn explicit_relocation_retires_old_queued_input_without_renewing_its_lease(){
+ let mut r=runtime();attach(&mut r,1,3200);
+ r.submit_at_revision(token(1),0,1,Input::Goal(P{x:9000,y:512})).unwrap();r.step().unwrap();
+ r.submit_at_revision(token(1),0,2,Input::Direction{x:32767,y:0}).unwrap();
+ let entity=r.view(1).unwrap().entity;let target=P{x:8000,y:8000};assert_eq!(r.relocate(token(1),target).unwrap(),1);
+ r.step().unwrap();let state=r.view(1).unwrap();assert_eq!(state.entity,entity);assert_eq!(state.position,target);assert_eq!(state.phase,Phase::Cancelled);assert_eq!((state.processed_seq,state.intent_seq),(2,1));assert!(r.checkpoint(1).unwrap().is_none());
+ assert_eq!(r.submit_at_revision(token(1),0,3,Input::Goal(P{x:512,y:512})).unwrap(),Admission::RetiredMotion);
+ assert_eq!(r.view(1).unwrap(),state); // No sequence, lease or intent mutation.
+ assert!(matches!(r.submit_at_revision(token(1),2,3,Input::Stop),Err(RuntimeError::MotionRevision)));
+ assert!(matches!(r.submit_at_revision(T{id:1,epoch:2},0,3,Input::Stop),Err(RuntimeError::Epoch)));
+ assert_eq!(r.view(1).unwrap(),state);
+ r.submit_at_revision(token(1),1,4,Input::Direction{x:32767,y:0}).unwrap();r.step().unwrap();assert_eq!(r.view(1).unwrap().position,P{x:8160,y:8000});
+}
+
+#[test]
+fn invalid_relocation_is_atomic_and_same_position_still_retires_intent(){
+ let mut r=runtime();attach(&mut r,1,3200);r.submit(token(1),1,Input::Goal(P{x:4000,y:512})).unwrap();
+ let before=r.view(1).unwrap();assert!(r.relocate(token(1),P{x:-1,y:-1}).is_err());assert_eq!(r.view(1).unwrap(),before);
+ r.step().unwrap();assert_eq!(r.view(1).unwrap().phase,Phase::Running);
+ let p=r.view(1).unwrap().position;assert_eq!(r.relocate(token(1),p).unwrap(),1);assert_eq!(r.relocate(token(1),p).unwrap(),2);
+ r.step().unwrap();assert_eq!(r.view(1).unwrap().position,p);assert_eq!(r.view(1).unwrap().phase,Phase::Cancelled);
+}
+
+#[test]
 fn disconnect_retires_queued_work_but_old_disconnect_cannot_stop_new_owner(){
     let mut r=runtime();attach(&mut r,1,3200);
     r.submit(token(1),1,Input::Goal(P{x:3000,y:512})).unwrap();r.revoke(token(1)).unwrap();

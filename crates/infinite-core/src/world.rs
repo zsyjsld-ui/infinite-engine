@@ -19,12 +19,43 @@ pub enum WorldError {
     BlockedPosition,
     Navigation(PathError),
     NavigationQueueFull,
+    MotionRevisionExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicWorldObstacleError {
+    NoCollisionMap,
+    EntityOccupiesCell(EntityId),
+    Topology(crate::DynamicObstacleError),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DynamicObstacleMutationReport {
+    pub changed: bool,
+    pub geometry_epoch: u64,
+    pub invalidated_cached_routes: usize,
+    pub restarted_pending_searches: usize,
+    pub replanned_autonomous_movers: usize,
+    pub invalidated_controlled_movers: usize,
 }
 
 struct Slot {
     generation: u32,
     // One-based dense row; zero represents an unoccupied slot in Option.
     dense: Option<NonZeroU32>,
+}
+
+#[cfg(test)]
+mod relocation_revision_tests {
+    use super::*;
+    #[test]
+    fn exhausted_marker_does_not_wrap_or_change_position_and_route(){
+        let mut w=World::default();let e=w.spawn(GridPosition{x:0,y:0}).unwrap();
+        w.move_to(e,GridPosition{x:1000,y:0},NonZeroU16::new(100).unwrap()).unwrap();
+        let row=w.dense_index(e).unwrap();w.motion_revisions[row]=u32::MAX;
+        let before=w.entity_state(e).unwrap();assert_eq!(w.relocate(e,GridPosition{x:20,y:20}),Err(WorldError::MotionRevisionExhausted));
+        assert_eq!(w.entity_state(e).unwrap(),before);assert_eq!(w.motion_revision(e).unwrap(),u32::MAX);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +93,8 @@ pub struct World {
     movements: Vec<Option<Movement>>,
     controlled_motion: Vec<Option<ControlledMotion>>,
     movement_statuses: Vec<MovementStatus>,
+    motion_revisions: Vec<u32>,
+    domain_columns_active: bool,
     pub(crate) health: crate::health::HealthColumns,
     pub(crate) components: crate::component_state::ComponentColumns,
     pub(crate) attributes: crate::attributes::AttributeColumns,
@@ -88,7 +121,16 @@ pub struct World {
     navigation_config: NavigationConfig,
     navigation_cancellations: VecDeque<NavigationCancellation>,
     dropped_navigation_cancellations: u64,
+    pinned_shared_goals: Vec<u32>,
+    certified_route_epoch: u64,
+    pub(crate) world_identity: std::sync::Arc<()>,
+    pub(crate) structural_revision: u64,
+    pub(crate) motion_journal_revision: u64,
+    pub(crate) motion_journal: VecDeque<(u64, EntityId)>,
+    facing: Vec<(i16, i16)>,
 }
+
+const MOTION_JOURNAL_CAPACITY: usize = 4096;
 
 impl Default for World {
     fn default() -> Self {
@@ -117,6 +159,8 @@ impl World {
             movements: Vec::new(),
             controlled_motion: Vec::new(),
             movement_statuses: Vec::new(),
+            motion_revisions: Vec::new(),
+            domain_columns_active: true,
             health: crate::health::HealthColumns::default(),
             components: crate::component_state::ComponentColumns::default(),
             attributes: crate::attributes::AttributeColumns::default(),
@@ -142,12 +186,51 @@ impl World {
             navigation_config: config,
             navigation_cancellations: VecDeque::new(),
             dropped_navigation_cancellations: 0,
+            pinned_shared_goals: Vec::new(),
+            certified_route_epoch: 0,
+            world_identity: std::sync::Arc::new(()),
+            structural_revision: 0,
+            motion_journal_revision: 0,
+            motion_journal: VecDeque::new(),
+            facing: Vec::new(),
         })
+    }
+
+    #[inline]
+    fn mark_motion_dirty_at(&mut self, dense: usize) {
+        let index = self.entity_slots[dense];
+        let entity = EntityId { index, generation: self.slots[index as usize].generation };
+        if self.motion_journal_revision == u64::MAX {
+            self.world_identity = std::sync::Arc::new(());
+            self.motion_journal_revision = 0;
+            self.motion_journal.clear();
+        }
+        self.motion_journal_revision += 1;
+        if self.motion_journal.len() == MOTION_JOURNAL_CAPACITY {
+            self.motion_journal.pop_front();
+        }
+        self.motion_journal.push_back((self.motion_journal_revision, entity));
     }
 
     /// Create a map-bound world. The map becomes immutable for this first stage.
     pub fn with_map(tick_ms: NonZeroU32, map: CollisionMap) -> Self {
         let mut world = Self::new(tick_ms);
+        world.collision = Some(map);
+        world
+    }
+
+    /// Create a lightweight pure-motion world (collision, movement, and bounded
+    /// navigation) that defers allocating ARPG combat/effect/attribute/AI/lifecycle
+    /// columns until a domain mutator is actually invoked. Ideal for WASM client
+    /// prediction replicas and non-combat 2.5D social scenes.
+    pub fn new_motion_only(tick_ms: NonZeroU32) -> Self {
+        let mut world = Self::new(tick_ms);
+        world.domain_columns_active = false;
+        world
+    }
+
+    pub fn with_motion_map(tick_ms: NonZeroU32, map: CollisionMap) -> Self {
+        let mut world = Self::new_motion_only(tick_ms);
         world.collision = Some(map);
         world
     }
@@ -158,6 +241,48 @@ impl World {
         let mut world = Self::with_navigation_config(tick_ms, config)?;
         world.collision = Some(map);
         Ok(world)
+    }
+
+    pub fn domain_columns_allocated(&self) -> bool {
+        self.domain_columns_active
+    }
+
+    /// Materialize ARPG combat/component/attribute/effect/AI/lifecycle dense rows
+    /// for all currently live entities if this world was created in motion-only mode.
+    pub fn ensure_domain_columns(&mut self) {
+        if self.domain_columns_active {
+            return;
+        }
+        self.domain_columns_active = true;
+        for _ in 0..self.entity_slots.len() {
+            self.health.spawn();
+            self.components.spawn();
+            self.attributes.spawn();
+            self.resource.spawn();
+            self.skills.spawn();
+            self.effects.spawn();
+            self.shields.spawn();
+            self.ai.spawn();
+            self.lifecycle.spawn();
+            self.population.spawn();
+            self.combat.spawn();
+        }
+    }
+
+    /// Retained per-entity dense column buffer capacity across the 11 ARPG domain
+    /// column families (`0` bytes in `with_motion_map` worlds prior to domain use).
+    pub fn domain_entity_column_capacity_bytes(&self) -> usize {
+        self.health.row_capacity_bytes()
+            + self.component_payload_capacity_bytes()
+            + self.attributes.row_capacity_bytes()
+            + self.resource.row_capacity_bytes()
+            + self.skills.row_capacity_bytes()
+            + self.effect_capacity_bytes()
+            + self.shields.row_capacity_bytes()
+            + self.ai.row_capacity_bytes()
+            + self.lifecycle_retained_payload_bytes()
+            + self.population_retained_payload_bytes()
+            + self.combat.row_capacity_bytes()
     }
 
     pub fn navigation_config(&self) -> NavigationConfig { self.navigation_config }
@@ -172,6 +297,381 @@ impl World {
 
     pub fn collision_map(&self) -> Option<&CollisionMap> {
         self.collision.as_ref()
+    }
+
+    /// Current obstacle occupancy revision of the attached `CollisionMap` (`0` if unmapped).
+    pub fn collision_geometry_epoch(&self) -> u64 {
+        self.collision.as_ref().map_or(0, |m| m.geometry_epoch())
+    }
+
+    /// Number of reverse-Dijkstra flow fields currently warm in the 8-slot `SharedGoals` LRU.
+    pub fn cached_shared_goal_count(&self) -> usize {
+        self.navigation_goals.cached_goal_count()
+    }
+
+    /// Register a high-fan-in goal (such as an *Athena* ancient, *Gem TD* checkpoint, or Siege
+    /// throne) so even sequential 1-by-1 creep spawns build & reuse the shared reverse flow-field.
+    pub fn register_shared_goal(&mut self, goal: GridPosition) -> Result<bool, WorldError> {
+        self.require_walkable(goal)?;
+        let Some(map) = self.collision.as_ref() else {
+            return Ok(false);
+        };
+        let cell = map.nav_cell(goal).ok_or(WorldError::BlockedPosition)?;
+        if let Some(pos) = self.pinned_shared_goals.iter().position(|&c| c == cell) {
+            let c = self.pinned_shared_goals.remove(pos);
+            self.pinned_shared_goals.push(c);
+            return Ok(false);
+        }
+        if self.pinned_shared_goals.len() == crate::SHARED_GOAL_CAPACITY {
+            self.pinned_shared_goals.remove(0);
+        }
+        self.pinned_shared_goals.push(cell);
+        Ok(true)
+    }
+
+    pub fn unregister_shared_goal(&mut self, goal: GridPosition) -> bool {
+        let Some(cell) = self.collision.as_ref().and_then(|m| m.nav_cell(goal)) else {
+            return false;
+        };
+        if let Some(pos) = self.pinned_shared_goals.iter().position(|&c| c == cell) {
+            self.pinned_shared_goals.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_shared_goals(&mut self) {
+        self.pinned_shared_goals.clear();
+    }
+
+    /// Atomically place or remove a single dynamic obstacle cell at runtime.
+    pub fn mutate_dynamic_obstacle(
+        &mut self,
+        cell_x: u32,
+        cell_y: u32,
+        blocked: bool,
+        origins: &[(u32, u32)],
+        goals: &[(u32, u32)],
+        max_visited_cells: usize,
+        replan_all_on_open: bool,
+    ) -> Result<DynamicObstacleMutationReport, DynamicWorldObstacleError> {
+        self.mutate_dynamic_obstacles_batch(
+            &[(cell_x, cell_y)],
+            blocked,
+            origins,
+            goals,
+            max_visited_cells,
+            replan_all_on_open,
+        )
+    }
+
+    /// Atomically place or remove a multi-cell dynamic obstacle footprint (such as a `2x2` War3
+    /// TD tower, barricade wall, or destructible gate) at runtime:
+    /// 1. Rejects atomically (`EntityOccupiesCell`) if blocking `cells` would trap any live entity.
+    /// 2. Validates `origins -> goals` connectivity once (`~11 μs` reverse BFS) and rolls back all cells on seal.
+    /// 3. Flushes stale exact-route / `SharedGoals` caches, restarts only started `NavigationJob`s, and
+    ///    selectively hot-reroutes only in-flight movers whose remaining segments intersect the union AABB.
+    pub fn mutate_dynamic_obstacles_batch(
+        &mut self,
+        cells: &[(u32, u32)],
+        blocked: bool,
+        origins: &[(u32, u32)],
+        goals: &[(u32, u32)],
+        max_visited_cells: usize,
+        replan_all_on_open: bool,
+    ) -> Result<DynamicObstacleMutationReport, DynamicWorldObstacleError> {
+        self.mutate_dynamic_obstacles_with_paths(cells, blocked, crate::ObstaclePaths::AnyGoal { origins, goals },
+            max_visited_cells, replan_all_on_open)
+    }
+
+    pub fn mutate_dynamic_obstacles_with_paths(
+        &mut self,
+        cells: &[(u32, u32)],
+        blocked: bool,
+        paths: crate::ObstaclePaths<'_>,
+        max_visited_cells: usize,
+        replan_all_on_open: bool,
+    ) -> Result<DynamicObstacleMutationReport, DynamicWorldObstacleError> {
+        self.edit_obstacle_cells(cells, blocked, paths, max_visited_cells, replan_all_on_open, true)
+    }
+
+    /// Install geometry already accepted by the authority. Replica entities may
+    /// still occupy old positions until the next owner snapshot arrives.
+    pub fn apply_replica_obstacles(&mut self, cells: &[(u32, u32)], blocked: bool)
+        -> Result<DynamicObstacleMutationReport, DynamicWorldObstacleError> {
+        self.edit_obstacle_cells(cells, blocked, crate::ObstaclePaths::AnyGoal { origins: &[], goals: &[] }, 1, false, false)
+    }
+
+    fn edit_obstacle_cells(&mut self, cells: &[(u32, u32)], blocked: bool, paths: crate::ObstaclePaths<'_>,
+        max_visited_cells: usize, replan_all_on_open: bool, protect_occupants: bool)
+        -> Result<DynamicObstacleMutationReport, DynamicWorldObstacleError> {
+        let (aabb_min, aabb_max, initial_epoch, any_diff) = {
+            let map = self
+                .collision
+                .as_ref()
+                .ok_or(DynamicWorldObstacleError::NoCollisionMap)?;
+            if cells.is_empty() {
+                return Ok(DynamicObstacleMutationReport {
+                    changed: false,
+                    geometry_epoch: map.geometry_epoch(),
+                    ..Default::default()
+                });
+            }
+            let mut bmin = GridPosition {
+                x: i32::MAX,
+                y: i32::MAX,
+            };
+            let mut bmax = GridPosition {
+                x: i32::MIN,
+                y: i32::MIN,
+            };
+            let mut diff = false;
+            for &(cx, cy) in cells {
+                let wb = map
+                    .is_cell_blocked(cx, cy)
+                    .map_err(|e| DynamicWorldObstacleError::Topology(crate::DynamicObstacleError::Map(e)))?;
+                if wb != blocked {
+                    diff = true;
+                }
+                let (cmin, cmax) = map
+                    .cell_touch_bounds(cx, cy)
+                    .map_err(|e| DynamicWorldObstacleError::Topology(crate::DynamicObstacleError::Map(e)))?;
+                bmin.x = bmin.x.min(cmin.x);
+                bmin.y = bmin.y.min(cmin.y);
+                bmax.x = bmax.x.max(cmax.x);
+                bmax.y = bmax.y.max(cmax.y);
+            }
+            (bmin, bmax, map.geometry_epoch(), diff)
+        };
+
+        if !any_diff {
+            if blocked {
+                let ok = paths.reachable(self.collision.as_ref().unwrap(), max_visited_cells)
+                    .map_err(DynamicWorldObstacleError::Topology)?;
+                if !ok {
+                    return Err(DynamicWorldObstacleError::Topology(
+                        crate::DynamicObstacleError::BlocksRequiredPath,
+                    ));
+                }
+            }
+            return Ok(DynamicObstacleMutationReport {
+                changed: false,
+                geometry_epoch: initial_epoch,
+                ..Default::default()
+            });
+        }
+
+        let mut near_entities: Vec<(usize, GridPosition)> = Vec::new();
+        if blocked && protect_occupants {
+            for dense in 0..self.entity_slots.len() {
+                let px = self.xs[dense];
+                let py = self.ys[dense];
+                if px >= aabb_min.x && px <= aabb_max.x && py >= aabb_min.y && py <= aabb_max.y {
+                    near_entities.push((dense, GridPosition { x: px, y: py }));
+                }
+            }
+        }
+
+        let mut prior_states: Vec<((u32, u32), bool)> = Vec::with_capacity(cells.len());
+        {
+            let map = self.collision.as_mut().unwrap();
+            for &(cx, cy) in cells {
+                let was = map.is_cell_blocked(cx, cy).unwrap();
+                prior_states.push(((cx, cy), was));
+            }
+            map.try_set_blocked_batch_with_paths(
+                cells,
+                blocked,
+                paths,
+                max_visited_cells,
+            )
+            .map_err(DynamicWorldObstacleError::Topology)?;
+
+            if blocked {
+                for &(dense, pos) in &near_entities {
+                    if !map.is_walkable(pos) {
+                        for ((cx, cy), was) in prior_states.into_iter().rev() {
+                            let _ = map.set_blocked_incremental(cx, cy, was);
+                        }
+                        map.restore_geometry_epoch(initial_epoch);
+                        let slot_idx = self.entity_slots[dense];
+                        let entity = EntityId {
+                            index: slot_idx,
+                            generation: self.slots[slot_idx as usize].generation,
+                        };
+                        return Err(DynamicWorldObstacleError::EntityOccupiesCell(entity));
+                    }
+                }
+            }
+        }
+
+        let new_epoch = self.collision.as_ref().unwrap().geometry_epoch();
+        let invalidated_cached_routes = self.navigation_routes.len();
+        self.navigation_routes.clear();
+        self.navigation_goals.sync_epoch(new_epoch);
+
+        let mut restarted_pending_searches = 0usize;
+        for job in &mut self.navigation_jobs {
+            if let Some(row) = self
+                .slots
+                .get(job.entity.index as usize)
+                .filter(|s| s.generation == job.entity.generation)
+                .and_then(|s| s.dense)
+            {
+                let dense = (row.get() - 1) as usize;
+                let cur = GridPosition {
+                    x: self.xs[dense],
+                    y: self.ys[dense],
+                };
+                if job.work_used > 0 || job.origin != cur {
+                    job.origin = cur;
+                    let mut search = PathSearch::new(cur, job.target);
+                    if job.smooth {
+                        search.enable_smoothing();
+                    }
+                    job.search = search;
+                    job.work_used = 0;
+                    restarted_pending_searches += 1;
+                }
+            }
+        }
+
+        // Collect affected active movers before mutating `self.moving_entities` via `clear_movement`.
+        let mut affected_dense: Vec<usize> = Vec::new();
+        let mut suspended_to_clear: Vec<usize> = Vec::new();
+        {
+            let map = self.collision.as_ref().unwrap();
+            for &d_u32 in &self.moving_entities {
+                let dense = d_u32 as usize;
+                let cur = GridPosition {
+                    x: self.xs[dense],
+                    y: self.ys[dense],
+                };
+                if matches!(self.navigation_statuses[dense], NavigationStatus::Pending { .. }) {
+                    if blocked
+                        && self.movements[dense]
+                            .as_ref()
+                            .is_some_and(|m| m.remaining_route_blocked_near(cur, aabb_min, aabb_max, map))
+                    {
+                        suspended_to_clear.push(dense);
+                    }
+                    continue;
+                }
+                let hit = if blocked {
+                    self.movements[dense]
+                        .as_ref()
+                        .is_some_and(|m| m.remaining_route_blocked_near(cur, aabb_min, aabb_max, map))
+                } else {
+                    replan_all_on_open
+                        && self.controlled_motion[dense].is_none()
+                        && self.movements[dense].as_ref().is_some_and(|m| m.planned)
+                };
+                if hit {
+                    affected_dense.push(dense);
+                }
+            }
+        }
+
+        for dense in suspended_to_clear {
+            self.clear_movement(dense);
+        }
+
+        let mut replanned_autonomous_movers = 0usize;
+        let mut invalidated_controlled_movers = 0usize;
+        for dense in affected_dense {
+            if self.controlled_motion[dense].is_some() {
+                self.clear_movement(dense);
+                self.movement_statuses[dense] = MovementStatus::Blocked;
+                self.navigation_statuses[dense] = NavigationStatus::Idle;
+                invalidated_controlled_movers += 1;
+            } else if let Some(active) = self.movements[dense].as_ref() {
+                let target = active.target;
+                let speed = active.speed;
+                let planned = active.planned;
+                self.clear_movement(dense);
+                let target_open = self
+                    .collision
+                    .as_ref()
+                    .is_some_and(|m| m.is_walkable(target));
+                if planned && target_open && self.navigation_jobs.len() < crate::MAX_PENDING_NAVIGATIONS {
+                    let slot_idx = self.entity_slots[dense];
+                    let entity = EntityId {
+                        index: slot_idx,
+                        generation: self.slots[slot_idx as usize].generation,
+                    };
+                    let cur = GridPosition {
+                        x: self.xs[dense],
+                        y: self.ys[dense],
+                    };
+                    if cur == target {
+                        self.movement_statuses[dense] = MovementStatus::Arrived;
+                        self.navigation_statuses[dense] = NavigationStatus::Ready { target };
+                    } else {
+                        self.navigation_jobs.push_back(NavigationJob {
+                            entity,
+                            origin: cur,
+                            target,
+                            speed,
+                            search: PathSearch::new(cur, target),
+                            smooth: false,
+                            enqueued_at: self.tick,
+                            work_used: 0,
+                        });
+                        self.navigation_statuses[dense] = NavigationStatus::Pending { target };
+                        self.movement_statuses[dense] = MovementStatus::Moving;
+                        replanned_autonomous_movers += 1;
+                    }
+                } else {
+                    self.movement_statuses[dense] = MovementStatus::Blocked;
+                    self.navigation_statuses[dense] = NavigationStatus::Idle;
+                }
+            }
+        }
+
+        self.structural_revision = self.structural_revision.wrapping_add(1);
+        Ok(DynamicObstacleMutationReport {
+            changed: true,
+            geometry_epoch: new_epoch,
+            invalidated_cached_routes,
+            restarted_pending_searches,
+            replanned_autonomous_movers,
+            invalidated_controlled_movers,
+        })
+    }
+
+    /// Restore `World`'s collision map back to a pristine static `baseline` bitset (e.g. on client
+    /// reconnect / room switch onto a fresh instance of the same map).
+    pub fn reset_dynamic_obstacles_to_bitset(&mut self, baseline: &[u8]) {
+        let new_epoch = if let Some(cmap) = &mut self.collision {
+            if cmap.reset_blocked_from_bitset(baseline) {
+                cmap.prepare_target_selection();
+                Some(cmap.geometry_epoch())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(new_epoch) = new_epoch {
+            self.structural_revision = self.structural_revision.wrapping_add(1);
+            self.navigation_routes.clear();
+            self.navigation_goals.sync_epoch(new_epoch);
+            self.navigation_jobs.clear();
+            self.certified_route_epoch = 0;
+            for dense in 0..self.entity_slots.len() {
+                self.controlled_motion[dense] = None;
+                let had_pending = matches!(self.navigation_statuses[dense], NavigationStatus::Pending { .. });
+                let had_movement = self.movements[dense].is_some();
+                if had_movement {
+                    self.clear_movement(dense);
+                }
+                if had_pending || had_movement {
+                    self.navigation_statuses[dense] = NavigationStatus::Idle;
+                    self.movement_statuses[dense] = MovementStatus::Stopped;
+                }
+            }
+        }
     }
 
     pub fn tick(&self) -> Tick {
@@ -229,6 +729,7 @@ impl World {
                 Err(()) => {
                     self.clear_movement(dense);
                     self.movement_statuses[dense] = MovementStatus::Blocked;
+                    self.mark_motion_dirty_at(dense);
                     continue;
                 }
             };
@@ -238,7 +739,11 @@ impl World {
             if arrived {
                 self.clear_movement(dense);
                 self.movement_statuses[dense] = MovementStatus::Arrived;
+                self.mark_motion_dirty_at(dense);
                 continue;
+            }
+            if position != from {
+                self.mark_motion_dirty_at(dense);
             }
             // Removal fills this cursor from the unprocessed tail, so only
             // advance the cursor when the current entity remains in the list.
@@ -286,22 +791,30 @@ impl World {
         self.movements.push(None);
         self.controlled_motion.push(None);
         self.movement_statuses.push(MovementStatus::Idle);
-        self.health.spawn();
-        self.components.spawn();
-        self.attributes.spawn();
-        self.resource.spawn();
-        self.skills.spawn();
-        self.effects.spawn();
-        self.shields.spawn();
-        self.ai.spawn();
-        self.lifecycle.spawn();
-        self.population.spawn();
-        self.combat.spawn();
+        self.motion_revisions.push(0);
+        if self.domain_columns_active {
+            self.health.spawn();
+            self.components.spawn();
+            self.attributes.spawn();
+            self.resource.spawn();
+            self.skills.spawn();
+            self.effects.spawn();
+            self.shields.spawn();
+            self.ai.spawn();
+            self.lifecycle.spawn();
+            self.population.spawn();
+            self.combat.spawn();
+        }
         self.navigation_statuses.push(NavigationStatus::Idle);
         self.moving_rows.push(None);
+        if !self.facing.is_empty() {
+            self.facing.push((0, 1));
+        }
         let slot = &mut self.slots[index as usize];
         slot.dense = Some(dense_row);
-        Ok(EntityId { index, generation: slot.generation })
+        let generation = slot.generation;
+        self.structural_revision = self.structural_revision.wrapping_add(1);
+        Ok(EntityId { index, generation })
     }
 
     /// Remove an entity and invalidate its handle. A generation-exhausted slot
@@ -311,25 +824,33 @@ impl World {
         let dense_row = self.slots[entity.index as usize].dense;
         self.cancel_navigation_at(dense, NavigationCancelReason::Despawned);
         self.clear_movement(dense);
-        self.combat.despawn(dense);
+        if self.domain_columns_active {
+            self.combat.despawn(dense);
+        }
         self.entity_slots.swap_remove(dense);
         self.xs.swap_remove(dense);
         self.ys.swap_remove(dense);
         self.movements.swap_remove(dense);
         self.controlled_motion.swap_remove(dense);
         self.movement_statuses.swap_remove(dense);
-        self.health.despawn(dense);
-        self.components.despawn(dense,entity);
-        self.attributes.despawn(dense);
-        self.resource.despawn(dense);
-        self.skills.despawn(dense);
-        self.effects.despawn(dense);
-        self.shields.despawn(dense);
-        self.ai.despawn(dense);
-        self.lifecycle.despawn(dense);
-        self.population.despawn(dense,self.tick);
+        self.motion_revisions.swap_remove(dense);
+        if self.domain_columns_active {
+            self.health.despawn(dense);
+            self.components.despawn(dense,entity);
+            self.attributes.despawn(dense);
+            self.resource.despawn(dense);
+            self.skills.despawn(dense);
+            self.effects.despawn(dense);
+            self.shields.despawn(dense);
+            self.ai.despawn(dense);
+            self.lifecycle.despawn(dense);
+            self.population.despawn(dense,self.tick);
+        }
         self.navigation_statuses.swap_remove(dense);
         self.moving_rows.swap_remove(dense);
+        if !self.facing.is_empty() {
+            self.facing.swap_remove(dense);
+        }
         if let Some(&moved_index) = self.entity_slots.get(dense) {
             self.slots[moved_index as usize].dense = dense_row;
             // The last entity changed dense row; repair its movement-list entry.
@@ -343,6 +864,7 @@ impl World {
             slot.generation = next_generation;
             self.free_slots.push(entity.index);
         }
+        self.structural_revision = self.structural_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -388,7 +910,126 @@ impl World {
         self.clear_movement(dense);
         self.controlled_motion[dense]=None;
         self.movement_statuses[dense] = MovementStatus::Idle;
+        self.mark_motion_dirty_at(dense);
         Ok(())
+    }
+
+    /// Update an entity's authoritative position for continuous directional motion while
+    /// publishing its explicit `MovementStatus` (`Moving` or `Blocked`) to replication.
+    pub fn set_directional_position(
+        &mut self,
+        entity: EntityId,
+        position: GridPosition,
+        status: MovementStatus,
+    ) -> Result<(), WorldError> {
+        self.set_position(entity, position)?;
+        let dense = self.dense_index(entity)?;
+        self.movement_statuses[dense] = status;
+        self.mark_motion_dirty_at(dense);
+        Ok(())
+    }
+
+    /// Explicit trusted discontinuity, distinct from replica/continuous writes.
+    /// Validate before changing either position or revision; never wrap a marker.
+    pub fn relocate(&mut self,entity:EntityId,position:GridPosition)->Result<u32,WorldError>{
+        let dense=self.dense_index(entity)?;
+        let revision=self.motion_revisions[dense].checked_add(1).ok_or(WorldError::MotionRevisionExhausted)?;
+        self.set_position(entity,position)?;
+        self.motion_revisions[dense]=revision;Ok(revision)
+    }
+    pub fn motion_revision(&self,entity:EntityId)->Result<u32,WorldError>{Ok(self.motion_revisions[self.dense_index(entity)?])}
+
+    /// Read an entity's authoritative facing vector (`(0, 1)` south by default).
+    pub fn entity_facing(&self, entity: EntityId) -> Result<(i16, i16), WorldError> {
+        let dense = self.dense_index(entity)?;
+        Ok(self.facing.get(dense).copied().unwrap_or((0, 1)))
+    }
+
+    /// Read an entity's authoritative 8-direction octant (`0=E, 1=SE, 2=S, 3=SW, 4=W, 5=NW, 6=N, 7=NE`).
+    pub fn entity_facing_octant(&self, entity: EntityId) -> Result<u8, WorldError> {
+        let (dx, dy) = self.entity_facing(entity)?;
+        Ok(octant_from_vector(i32::from(dx), i32::from(dy)).unwrap_or(2))
+    }
+
+    /// Trusted authoritative facing write (`(0, 0)` is ignored and returns `Ok(false)`).
+    pub fn set_entity_facing(&mut self, entity: EntityId, dx: i16, dy: i16) -> Result<bool, WorldError> {
+        let dense = self.dense_index(entity)?;
+        if dx == 0 && dy == 0 {
+            return Ok(false);
+        }
+        if dx == 0 && dy == 1 && self.facing.is_empty() {
+            return Ok(true);
+        }
+        if self.facing.is_empty() {
+            self.facing.resize(self.entity_slots.len(), (0, 1));
+        }
+        self.facing[dense] = (dx, dy);
+        Ok(true)
+    }
+
+    pub fn set_entity_facing_from_delta(&mut self, entity: EntityId, dx: i32, dy: i32) -> Result<bool, WorldError> {
+        let Some(oct) = octant_from_vector(dx, dy) else {
+            let _ = self.dense_index(entity)?;
+            return Ok(false);
+        };
+        let (ux, uy) = octant_unit_vector(oct);
+        self.set_entity_facing(entity, ux, uy)
+    }
+
+    /// Collision-checked knockback/pull displacement along `(dx, dy)` up to `distance` world units.
+    /// Uses `slide_integer` against `CollisionMap` if configured and advances `motion_revision` when moved.
+    pub fn displace_entity_sliding(
+        &mut self,
+        entity: EntityId,
+        dx: i32,
+        dy: i32,
+        distance: u32,
+    ) -> Result<crate::HitDisplacementOutcome, WorldError> {
+        let dense = self.dense_index(entity)?;
+        let origin = self.position_at(dense);
+        let len = ((i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy)) as u128).isqrt();
+        if len == 0 || distance == 0 {
+            return Ok(crate::HitDisplacementOutcome {
+                before: origin,
+                after: origin,
+                motion_revision: self.motion_revisions[dense],
+            });
+        }
+        let capped_dist = distance.min(65_536);
+        let step_x = ((i128::from(dx) * i128::from(capped_dist)) / (len as i128)) as i32;
+        let step_y = ((i128::from(dy) * i128::from(capped_dist)) / (len as i128)) as i32;
+        if step_x == 0 && step_y == 0 {
+            return Ok(crate::HitDisplacementOutcome {
+                before: origin,
+                after: origin,
+                motion_revision: self.motion_revisions[dense],
+            });
+        }
+        let next_pos = if let Some(map) = self.collision.as_ref() {
+            let slide = crate::slide_integer(origin, GridPosition { x: step_x, y: step_y }, |from, to| {
+                map.is_walkable(to) && map.segment_is_clear(from, to)
+            })
+            .map_err(|_| WorldError::BlockedPosition)?;
+            slide.position
+        } else {
+            GridPosition {
+                x: origin.x.saturating_add(step_x),
+                y: origin.y.saturating_add(step_y),
+            }
+        };
+        if next_pos == origin {
+            return Ok(crate::HitDisplacementOutcome {
+                before: origin,
+                after: origin,
+                motion_revision: self.motion_revisions[dense],
+            });
+        }
+        let revision = self.relocate(entity, next_pos)?;
+        Ok(crate::HitDisplacementOutcome {
+            before: origin,
+            after: next_pos,
+            motion_revision: revision,
+        })
     }
 
     /// Set a trusted target and speed in position units/second (1..=65535).
@@ -410,6 +1051,7 @@ impl World {
         if origin == target {
             self.clear_movement(dense);
             self.movement_statuses[dense] = MovementStatus::Arrived;
+            self.mark_motion_dirty_at(dense);
             return Ok(());
         }
         let mut remainder = 0;
@@ -424,6 +1066,7 @@ impl World {
         self.movements[dense] = Movement::new(origin, target, speed, remainder);
         self.index_movement(dense);
         self.movement_statuses[dense] = MovementStatus::Moving;
+        self.mark_motion_dirty_at(dense);
         Ok(())
     }
 
@@ -444,6 +1087,7 @@ impl World {
             self.controlled_motion[dense]=None;
             self.clear_movement(dense);
             self.movement_statuses[dense] = MovementStatus::Arrived;
+            self.mark_motion_dirty_at(dense);
             return Ok(());
         }
         let mut remainder = 0;
@@ -487,6 +1131,7 @@ impl World {
         self.movements[dense] = movement;
         self.index_movement(dense);
         self.movement_statuses[dense] = MovementStatus::Moving;
+        self.mark_motion_dirty_at(dense);
         Ok(())
     }
 
@@ -548,10 +1193,11 @@ impl World {
             return Ok(ControlledRouteSample{position,forecast:position,path:active.remaining_waypoints(8)});
         }
         let outcome=self.movements[dense].as_mut().unwrap().controlled_step(from,micros,speed,settings.radius,&mut settings.remainder,self.collision.as_ref());
-        let (position,arrived)=match outcome{Ok(result)=>result,Err(())=>{self.clear_movement(dense);self.movement_statuses[dense]=MovementStatus::Blocked;return Ok(ControlledRouteSample{position:from,forecast:from,path:Vec::new()});}};
+        let (position,arrived)=match outcome{Ok(result)=>result,Err(())=>{self.clear_movement(dense);self.movement_statuses[dense]=MovementStatus::Blocked;self.mark_motion_dirty_at(dense);return Ok(ControlledRouteSample{position:from,forecast:from,path:Vec::new()});}};
         self.xs[dense]=position.x;self.ys[dense]=position.y;self.ai.position_changed(dense,position);
         self.controlled_motion[dense]=Some(settings);
-        if arrived {self.clear_movement(dense);self.movement_statuses[dense]=MovementStatus::Arrived;return Ok(ControlledRouteSample{position,forecast:position,path:Vec::new()});}
+        if arrived {self.clear_movement(dense);self.movement_statuses[dense]=MovementStatus::Arrived;self.mark_motion_dirty_at(dense);return Ok(ControlledRouteSample{position,forecast:position,path:Vec::new()});}
+        if position != from { self.mark_motion_dirty_at(dense); }
         let active=self.movements[dense].as_ref().unwrap();
         if !details{return Ok(ControlledRouteSample{position,forecast:active.segment_target(),path:Vec::new()});}
         let forecast=active.controlled_preview(position,50_000,speed,settings.radius,settings.remainder,self.collision.as_ref()).unwrap_or(position);
@@ -574,7 +1220,12 @@ impl World {
             return Err(WorldError::Navigation(PathError::SearchLimit));
         }
         self.require_walkable(snapshot.position)?;
-        let certified=self.controlled_motion[dense].is_some()&&self.movements[dense].as_ref().is_some_and(|m|m.certifies_suffix(snapshot.origin,&snapshot.waypoints));
+        let current_epoch = self.collision_geometry_epoch();
+        let certified = self.certified_route_epoch == current_epoch
+            && self.controlled_motion[dense].is_some()
+            && self.movements[dense]
+                .as_ref()
+                .is_some_and(|m| m.certifies_suffix(snapshot.origin, &snapshot.waypoints));
         if !certified{self.require_walkable(snapshot.origin)?;
             let mut from=snapshot.origin;for &point in &snapshot.waypoints{
                 self.require_walkable(point)?;
@@ -585,6 +1236,7 @@ impl World {
         let previous=*snapshot.waypoints.last().expect("validated nonempty route");
         let mut movement=Movement::from_waypoints(snapshot.origin,snapshot.waypoints,NonZeroU16::new(1).unwrap(),0).ok_or(WorldError::BlockedPosition)?;
         movement.restore_progress(snapshot.progress,snapshot.position).map_err(|_|WorldError::BlockedPosition)?;
+        self.certified_route_epoch = current_epoch;
         self.install_route_checkpoint(dense,snapshot.position,movement,ControlledMotion{radius:snapshot.radius,remainder:snapshot.remainder},previous);Ok(())
     }
 
@@ -607,6 +1259,7 @@ impl World {
         self.controlled_motion[dense]=Some(settings);
         self.navigation_statuses[dense]=NavigationStatus::Ready{target:goal};self.movement_statuses[dense]=MovementStatus::Moving;
         self.combat.interrupt_chase(dense);
+        self.mark_motion_dirty_at(dense);
     }
 
     // Same queue/budget, with ownership handled by the combat controller.
@@ -621,6 +1274,7 @@ impl World {
             self.clear_movement(dense);
             self.movement_statuses[dense] = MovementStatus::Arrived;
             self.navigation_statuses[dense] = NavigationStatus::Ready { target };
+            self.mark_motion_dirty_at(dense);
             return Ok(());
         }
         if let Some(job) = self.navigation_jobs.iter_mut().find(|job| job.entity == entity) {
@@ -668,6 +1322,9 @@ impl World {
                 }
             }
         }
+        if let Some(map) = self.collision.as_ref() {
+            self.navigation_goals.sync_epoch(map.geometry_epoch());
+        }
         let before = self.navigation_budget.used();
         while self.navigation_budget.remaining() != 0 {
             let Some(mut job) = self.navigation_jobs.pop_front() else { break; };
@@ -678,6 +1335,16 @@ impl World {
             // insufficient allowance preserves the request and its turn.
             let cached = self.navigation_routes.iter().find(|entry|
                 entry.origin == job.origin && entry.target == job.target && entry.smooth==job.smooth);
+            // Let an already-started exact request finish before spending work
+            // on an identical frontier. Followers retain their own cancellation,
+            // timeout and speed; completion still uses the charged route cache.
+            // This bounded queue scan needs no shared task ownership. Removing
+            // the leader automatically lets the next untouched request proceed.
+            if cached.is_none() && job.work_used == 0 && self.navigation_jobs.iter().any(|other|
+                other.work_used > 0 && other.origin == job.origin && other.target == job.target && other.smooth == job.smooth) {
+                self.navigation_jobs.push_back(job);
+                continue;
+            }
             let result = if let Some(entry) = cached {
                 let cost = 4 * (entry.path.waypoints().len() as u32 + 1);
                 if slice.try_charge(cost) {
@@ -689,7 +1356,16 @@ impl World {
                 // a reverse frontier for just duplicated clicks can expand far
                 // more cells than A*, particularly across many distinct goals.
                 // Preserve shared goal search for genuinely different origins.
-                let grouped=self.navigation_jobs.iter().any(|other|other.target==job.target&&other.origin!=job.origin);
+                let pinned_goal = self
+                    .collision
+                    .as_ref()
+                    .and_then(|m| m.nav_cell(job.target))
+                    .is_some_and(|cell| self.pinned_shared_goals.contains(&cell));
+                let grouped = pinned_goal
+                    || self
+                        .navigation_jobs
+                        .iter()
+                        .any(|other| other.target == job.target && other.origin != job.origin);
                 let result = job.search.resume_shared(self.collision.as_ref(), &mut slice,
                     &mut self.navigation_goals,grouped);
                 if matches!(&result,Some(Ok(_))) && job.search.used_shared_route(){report.shared+=1;}
@@ -737,6 +1413,7 @@ impl World {
                         self.movement_statuses[dense] = MovementStatus::Arrived;
                     }
                     self.navigation_statuses[dense] = NavigationStatus::Ready { target: job.target };
+                    self.mark_motion_dirty_at(dense);
                     report.completed += 1;
                 }
             }
@@ -809,9 +1486,10 @@ impl World {
     pub(crate) fn halt_movement_at(&mut self, dense: usize) {
         self.controlled_motion[dense]=None;
         let cancelled = self.cancel_navigation_at(dense, NavigationCancelReason::Stopped);
-        if cancelled || self.movements[dense].is_some() {
+        if cancelled || self.movements[dense].is_some() || self.movement_statuses[dense] == MovementStatus::Moving {
             self.clear_movement(dense);
             self.movement_statuses[dense] = MovementStatus::Stopped;
+            self.mark_motion_dirty_at(dense);
         }
     }
 
@@ -840,6 +1518,16 @@ impl World {
         })
     }
 
+    pub(crate) fn motion_state_at(&self, dense: usize) -> crate::MotionState {
+        let index = self.entity_slots[dense];
+        crate::MotionState {
+            entity: EntityId { index, generation: self.slots[index as usize].generation },
+            position: GridPosition { x: self.xs[dense], y: self.ys[dense] },
+            movement: self.movement_statuses[dense],
+            motion_revision: self.motion_revisions[dense],
+        }
+    }
+
     /// Public motion projection for replication. Navigation diagnostics and
     /// private application state are intentionally not part of this projection.
     pub fn motion_states(&self) -> impl Iterator<Item = crate::MotionState> + '_ {
@@ -847,6 +1535,7 @@ impl World {
             entity: EntityId { index, generation: self.slots[index as usize].generation },
             position: GridPosition { x: self.xs[dense], y: self.ys[dense] },
             movement: self.movement_statuses[dense],
+            motion_revision: self.motion_revisions[dense],
         })
     }
 
@@ -891,5 +1580,39 @@ impl World {
         slot.dense
             .map(|row| (row.get() - 1) as usize)
             .ok_or(WorldError::InvalidEntity)
+    }
+}
+
+/// Pure-integer 8-direction octant classification (`0=E, 1=SE, 2=S, 3=SW, 4=W, 5=NW, 6=N, 7=NE`).
+pub fn octant_from_vector(dx: i32, dy: i32) -> Option<u8> {
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let ax = i128::from(dx).abs();
+    let ay = i128::from(dy).abs();
+    if ay < ax && 2 * ax * ay < ax * ax - ay * ay {
+        return Some(if dx > 0 { 0 } else { 4 });
+    }
+    if ax < ay && 2 * ax * ay < ay * ay - ax * ax {
+        return Some(if dy > 0 { 2 } else { 6 });
+    }
+    Some(match (dx >= 0, dy >= 0) {
+        (true, true) => 1,
+        (false, true) => 3,
+        (false, false) => 5,
+        (true, false) => 7,
+    })
+}
+
+pub const fn octant_unit_vector(octant: u8) -> (i16, i16) {
+    match octant & 7 {
+        0 => (1, 0),
+        1 => (1, 1),
+        2 => (0, 1),
+        3 => (-1, 1),
+        4 => (-1, 0),
+        5 => (-1, -1),
+        6 => (0, -1),
+        _ => (1, -1),
     }
 }

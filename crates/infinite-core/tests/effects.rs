@@ -112,3 +112,18 @@ fn skill_ready_dispatches_periodic_damage_and_v3_ack_does_not_repeat_pulses(){
  for _ in 0..2{w.advance_tick().unwrap();combat.clear();w.resolve_effects(10,&mut output,&mut combat).unwrap();frame.capture(&w,&combat).unwrap();sender.observe(&frame,ViewRect{min:GridPosition{x:-1,y:-1},max:GridPosition{x:1,y:1}}).unwrap();let packet=sender.prepare().unwrap().unwrap().to_vec();let report=replica.apply(&packet).unwrap();hits+=replica.drain_feedback().count();assert!(replica.apply(&packet).unwrap().duplicate);assert_eq!(replica.drain_feedback().count(),0);sender.acknowledge_packet(&report.acknowledgement()).unwrap();}
  assert_eq!(hits,2);assert_eq!(w.health(b).unwrap().current,86);assert!(w.start_cast(request).unwrap().duplicate);assert_eq!(w.active_effects(),0);
 }
+
+#[test]
+fn stronger_or_extend_across_different_intervals_caps_pulses_to_duration(){
+ let mut w=World::default();w.use_millisecond_effects().unwrap();
+ let a=actor(&mut w,100);let b=actor(&mut w,100);
+ let strong=w.apply_hit_status_milliseconds(a,b,HitStatus{key:7,damage:n(10),interval_ms:t(2000),duration_ms:n(4000)},0).unwrap();
+ let refreshed=w.apply_hit_status_milliseconds(a,b,HitStatus{key:7,damage:n(2),interval_ms:t(250),duration_ms:n(5000)},500).unwrap();
+ assert_eq!(strong.id,refreshed.id);assert_eq!(refreshed.disposition,EffectDisposition::Extended);
+ let state=w.effect_state(strong.id).unwrap();
+ assert_eq!(state.kind,EffectStateKind::Periodic{kind:PeriodicKind::Damage,amount:n(10),interval:t(2000),remaining:2});
+ assert!(state.expires_at>=Tick(4000)&&state.expires_at<=Tick(6000));
+ let(mut out,mut combat)=(Vec::new(),Vec::new());
+ w.resolve_effects_milliseconds(10_000,16,&mut out,&mut combat).unwrap();
+ assert_eq!(combat.len(),2);assert_eq!(w.health(b).unwrap().current,80);assert_eq!(w.active_effects(),0);
+}

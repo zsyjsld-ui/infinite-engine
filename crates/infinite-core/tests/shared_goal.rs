@@ -50,3 +50,33 @@ fn shared_unreachable_goal_reports_failure_without_crossing_the_wall(){
     for _ in 0..20{w.advance_tick().unwrap();assert!(w.last_navigation_budget().used()<=65536);}
     for(id,at)in ids{assert_eq!(w.position(id).unwrap(),at);assert!(matches!(w.entity_state(id).unwrap().navigation,NavigationStatus::Failed{error:PathError::Unreachable,..}));}
 }
+
+#[test]
+fn reset_dynamic_obstacles_clears_pending_navigation_and_advances_geometry_epoch(){
+    let nav=NavigationConfig{work_per_tick:MIN_NAVIGATION_WORK_SLICE,work_per_slice:MIN_NAVIGATION_WORK_SLICE,queued_work_reserve:MIN_NAVIGATION_WORK_SLICE,..NavigationConfig::default()};
+    let base_map=map(false);
+    let baseline=base_map.blocked_bitset().to_vec();
+    let mut w=World::with_map_and_navigation_config(DEFAULT_TICK_MS,base_map,nav).unwrap();
+    let epoch0=w.collision_geometry_epoch();
+    w.mutate_dynamic_obstacle(2,2,true,&[],&[],64,false).unwrap();
+    let epoch1=w.collision_geometry_epoch();
+    assert!(epoch1>epoch0);
+    // Warm SharedGoals cache at epoch1, then queue extra pending searches.
+    let warm1=w.spawn(p(96,224)).unwrap();let warm2=w.spawn(p(160,224)).unwrap();
+    w.queue_navigation(warm1,p(1120,224),NonZeroU16::new(80).unwrap()).unwrap();
+    w.queue_navigation(warm2,p(1120,224),NonZeroU16::new(80).unwrap()).unwrap();
+    for _ in 0..40{w.advance_tick().unwrap();}
+    let pending=w.spawn(p(96,352)).unwrap();
+    w.queue_navigation(pending,p(1120,1600),NonZeroU16::new(80).unwrap()).unwrap();
+    assert!(matches!(w.entity_state(pending).unwrap().navigation,NavigationStatus::Pending{..}));
+    // Reset to baseline: epoch must advance monotonically (> epoch1) and Pending must clear cleanly.
+    w.reset_dynamic_obstacles_to_bitset(&baseline);
+    let epoch2=w.collision_geometry_epoch();
+    assert!(epoch2>epoch1);
+    assert_eq!(w.cached_shared_goal_count(),0);
+    assert_eq!(w.entity_state(pending).unwrap().navigation,NavigationStatus::Idle);
+    // Subsequent stop_moving, set_position, and despawn must never panic.
+    w.stop_moving(pending).unwrap();
+    w.set_position(pending,p(160,352)).unwrap();
+    w.despawn(pending).unwrap();
+}

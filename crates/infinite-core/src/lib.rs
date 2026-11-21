@@ -36,7 +36,14 @@ mod resource;
 mod tick_queue;
 mod skills;
 mod effects;
+mod interaction;
+pub use interaction::{Interaction,InteractionTime,InteractionKind,InteractionOutcome,InteractionPolicy,OpenInteractions,DamageRuleRejected,ApplicationCastSnapshot,ApplicationCastRequest,CastImpact,CastDamageQuote,HitRecovery,
+    HitDisplacementSpec,HitDisplacementOutcome,HitSettlementExt};
 mod shields;
+mod treatment;
+pub use treatment::{Treatment,TreatmentShield,TreatmentOutcome,TreatmentError,ApplicationTreatmentRequest,ApplicationTreatment,TreatmentCommit};
+mod damage_exchange;
+pub use damage_exchange::{DamageExchange,DamageExchangeError,DamageExchangeEvent};
 mod ai;
 mod lifecycle;
 mod population;
@@ -60,9 +67,10 @@ pub use component_wire::{ComponentSender,ComponentReplica,ComponentApplyReport,M
 pub use component_projection::{AppearanceComponent,GroundItemComponent,ground_members_component,MAX_GROUND_OWNER_MEMBERS};
 pub use component_state::{ComponentKind,ComponentScope,ComponentKey,ComponentFields,ComponentRecord,
     ComponentError,VisibleComponent,ComponentFrame,ComponentCaptureReport,ComponentSelector,
-    COMPONENT_FIELDS,MAX_COMPONENTS_PER_ENTITY,MAX_COMPONENT_RECORDS,MAX_COMPONENT_VIEW_RECORDS,COMPONENT_JOURNAL_CAPACITY};
+    COMPONENT_FIELDS,MAX_COMPONENTS_PER_ENTITY,MAX_COMPONENT_RECORDS,MAX_COMPONENT_VIEW_RECORDS,COMPONENT_JOURNAL_CAPACITY,
+    SPATIAL_PROJECTION_BASE,MAX_SPATIAL_PROJECTIONS};
 
-pub use collision::{CollisionMap, MAX_COLLISION_CELLS, MapError};
+pub use collision::{CollisionMap, ObstaclePaths, DynamicObstacleError, MAX_COLLISION_CELLS, MapError};
 pub use combat::{AttackProfile, AttackIntent, AttackWindup, AttackState, AttackError, CombatEndReason,
     CombatEventKind, CombatEvent, CombatPhaseError, CombatReport, MAX_ACTIVE_COMBATANTS,
     within_attack_range};
@@ -73,19 +81,26 @@ pub use commands::{CommandBatchError, MAX_MOVEMENT_COMMANDS, MovementCommand};
 pub use movement::{DEFAULT_TICK_MS, MovementStatus, POSITION_UNITS_PER_PIXEL};
 pub use navigation_budget::{DEFAULT_NAVIGATION_WORK_LIMIT, NavigationBudget};
 pub use navigation_queue::{
-    DEFAULT_QUEUED_WORK_RESERVE, MAX_NAVIGATION_CANCELLATIONS, MAX_PENDING_NAVIGATIONS,
-    MIN_NAVIGATION_WORK_SLICE, NAVIGATION_WORK_SLICE, NavigationCancellation, NavigationCancelReason,
-    NavigationConfig, NavigationConfigError, NavigationPhase, NavigationProgress, NavigationStatus, NavigationWait,
+    DEFAULT_PENDING_NAVIGATIONS, DEFAULT_QUEUED_WORK_RESERVE, MAX_NAVIGATION_CANCELLATIONS,
+    MAX_PENDING_NAVIGATIONS, MIN_NAVIGATION_WORK_SLICE, NAVIGATION_WORK_SLICE,
+    NavigationCancellation, NavigationCancelReason, NavigationConfig, NavigationConfigError,
+    NavigationPhase, NavigationProgress, NavigationStatus, NavigationWait,
 };
-pub use pathfinding::{MAX_PATH_SEARCH_NODES, MAX_PATH_WAYPOINTS, PathError, PathPlanner, PlannedPath,PathTask};
+pub use pathfinding::{
+    MAX_PATH_SEARCH_NODES, MAX_PATH_WAYPOINTS, PathError, PathPlanner, PathTask, PlannedPath,
+    SHARED_GOAL_CAPACITY,
+};
 pub use state::{EntityState, MAX_STATE_READS, StateReadError, StateReadReport};
 pub use step::{StepError, StepReport};
-pub use world::{World, WorldError, ControlledRouteSample, RouteCheckpoint};
+pub use world::{
+    ControlledRouteSample, DynamicObstacleMutationReport, DynamicWorldObstacleError,
+    RouteCheckpoint, World, WorldError, octant_from_vector, octant_unit_vector,
+};
 pub use movement::ControlledPresentation;
-pub use sync::{MotionState, ViewRect, SpatialFrame, SyncSender, SyncChange, AxisChange, SyncHeader,
+pub use sync::{MotionState, MotionLodPolicy, ViewRect, SpatialFrame, SyncSender, SyncChange, AxisChange, SyncHeader,
     SyncError, MAX_SYNC_ENTITIES, MAX_VISIBLE_ENTITIES};
-pub use sync_wire::{Replica, ApplyReport, SYNC_HEADER_BYTES, MAX_SYNC_PACKET_BYTES};
-pub use combat_sync::{CombatFrame,CombatSyncSender,CombatSyncConfig,CombatSyncError,CombatObserveReport,VitalState,
+pub use sync_wire::{Replica, ApplyReport, SYNC_HEADER_BYTES, MIN_SYNC_V3_PACKET_BYTES, MAX_SYNC_PACKET_BYTES};
+pub use combat_sync::{CombatTimebase,CombatFrame,CombatSyncSender,CombatSyncConfig,CombatSyncError,CombatObserveReport,VitalState,
     WindupView,CombatFeedback,CombatFeedbackKind,MAX_COMBAT_EVENTS_PER_PACKET,MAX_PENDING_COMBAT_EVENTS};
 pub use combat_sync_wire::{CombatReplica,CombatApplyReport,COMBAT_SYNC_HEADER_BYTES,MAX_COMBAT_SYNC_PACKET_BYTES};
 pub use combat_query::{CombatArea, CombatQuery, CombatNearestQuery, CombatQueryHit,
@@ -96,18 +111,22 @@ pub use combat_actions::{CombatActions, CombatActionPhase, CombatActionError,
     AcquireAttack, AreaDamage, AreaDamageReport};
 pub use attributes::{CombatAttributes, AttributeKind, AttributeModifiers, AttributeError,
     AttributeChange, AttributeReport, ArmorCurve, physical_damage,
+    DamageBreakdown, ElementalResistances, ElementalCurve, elemental_damage,
+    PoisonCurve, poison_damage, CompositeMitigation, composite_damage,
     ATTRIBUTE_COUNT, ATTRIBUTE_RATE_SCALE, MAX_DIRTY_ATTRIBUTES};
 pub use resource::{ResourceState,ResourceOutcome,ResourceCommand,ResourceError};
+mod actor;
+pub use actor::{ActorKind,ActorState,ActorPhase};
 pub use tick_queue::{TickQueue,TickTask,TickTaskId,TickQueueError,MAX_TICK_TASKS};
 pub use skills::{SkillId,SkillRecovery,SkillSpec,CastTarget,CastRequest,CastTicket,
     CastReceipt,CastAdmission,CastCancelReason,SkillEvent,SkillError,SkillState,SkillReport,
     MAX_SKILLS_PER_ENTITY,MAX_RECOVERY_GROUPS,MAX_ACTIVE_CASTS};
-pub use effects::{EffectId,PeriodicKind,PeriodicRefresh,PeriodicEffect,BuffModifiers,AttributeBuff,
-    EffectDisposition,EffectApplication,EffectState,EffectStateKind,EffectEnd,EffectEventKind,EffectEvent,EffectError,EffectReport,
-    MAX_ACTIVE_EFFECTS,MAX_EFFECTS_PER_ENTITY,MAX_EFFECT_WORK};
+pub use effects::{ControlKind,ControlSpec,ControlState,HitStatus,EffectId,PeriodicKind,PeriodicRefresh,PeriodicEffect,BuffModifiers,AttributeBuff,
+    EffectDisposition,EffectApplication,EffectState,EffectStateKind,EffectEnd,EffectEventKind,EffectEvent,EffectError,EffectReport,EffectWorkReservation,EffectWorkLease,EffectWorkInterval,EffectSlotClaim,EffectTargetSlot,
+    MAX_ACTIVE_EFFECTS,MAX_EFFECTS_PER_ENTITY,MAX_EFFECT_WORK,MAX_DEBUFF_DURATION_BPS};
 pub use shields::{ShieldProfile,ShieldSpec,ShieldState,ShieldError,ShieldExpired,ShieldReport,
     DamageOutcome,MAX_ACTIVE_SHIELDS,MAX_SHIELD_WORK};
-pub use ai::{AiProfile,AiMode,AiState,AiError,AiThreat,AiReason,AiEvent,AiReport,AiSystem,
+pub use ai::{AiSenses,AiProfile,AiMode,AiState,AiError,AiThreat,AiReason,AiEvent,AiReport,AiSystem,
     MAX_AI_ACTORS,MAX_AI_TARGETS,MAX_AI_THREATS,MAX_AI_TOTAL_THREATS,MAX_AI_WORK};
 pub use lifecycle::{LifecycleProfile,LifecyclePhase,LifecycleState,RespawnTicket,LifecycleEventKind,LifecycleEvent,
     LifecycleError,LifecycleReport,LifecycleActivity,RespawnOutcome,MAX_LIFECYCLE_ENTITIES,MAX_LIFECYCLE_WORK};
@@ -120,6 +139,14 @@ pub use network::{CombatConnections,ConnectionId,ConnectionStatus,NetworkConfig,
 pub use observation::{ObservationQueue,ObservationTarget,ObservationRecovery,ObservationRestart,ObservationError,
     ObservationFailure,ObservationReport,MAX_OBSERVATION_FRAMES};
 pub use network_window::{RetainedCombatSender,RetainedCombatPacket,MAX_COMBAT_WINDOW_PACKETS};
+mod rpg_mechanics;
+pub use rpg_mechanics::{
+    ArenaHazardZone, ChainBounceSpec, ChainHop, FactionVisionFilter, HazardSample,
+    IndexedChainHop, LaneWaypointCursor, MAX_CHAIN_BOUNCES, MAX_FACTIONS, MAX_LANE_WAYPOINTS,
+    SpatialTargetGrid, TargetCandidate, TargetPriority, TeamId, VipCoreState, VisionObserver,
+    VisionSubject, WaveDirector, WavePhase, WaveSpec, WaveStepOutcome, plan_chain_bounces,
+    select_priority_target,
+};
 
 /// A simulation step number. Tick duration belongs to the simulation rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1,0 +1,784 @@
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use futures_util::{SinkExt, StreamExt};
+use infinite_client::{
+    battle::{BattleClient, RedirectNotice, Update},
+    replica::Receipt,
+};
+use infinite_cluster::{
+    ChannelId, ClusterPlacementTicket, FederationPeerRegistry, GameArchetype, GamePackManifest,
+    HomeRewardPolicy, LeaseId, MapEntryRoute, MapId, NodeId, NodeLifecycle, RealmTrustTier,
+    StatClampEnvelope, WorkloadDemand,
+};
+use infinite_core::GridPosition;
+use infinite_protocol::{
+    cluster::{DrainDirectiveWire, WorkloadLeaseWire},
+    federation::{CarriedCharacterSummary, CrossRealmMode, RealmId},
+};
+use infinite_runtime::{BattleInput, Input};
+use infinite_server::{
+    cluster_edge::HostedWorldMapShard,
+    multi_room_daemon::{MultiRoomEdgeConfig, MultiRoomEdgeServer},
+    pack_loader::PackMatchOutcome,
+    sovereign_store::DurableSovereignLedger,
+};
+use tokio::{
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{
+        Message,
+        handshake::client::{Request, generate_key},
+    },
+};
+
+async fn dial_edge_ws(ws_url: &str) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+    let stripped = ws_url.strip_prefix("ws://").expect("ws:// url");
+    let host_port = stripped.split('/').next().unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri(ws_url)
+        .header("Host", host_port)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", generate_key())
+        .body(())
+        .unwrap();
+    let tcp = TcpStream::connect(host_port).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let (ws, _) = client_async(req, tcp).await.unwrap();
+    ws
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/g13-test-tmp");
+    fs::create_dir_all(&base).unwrap();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = base.join(format!("{tag}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const GEM_TD_FAST_TOML: &str = r#"
+[pack]
+id = "gem_td_fast"
+title = "宝石迷宫TD·极速联调包"
+version = "1.0.0"
+archetype = "maze_td"
+cross_realm_mode = "fair_template"
+min_players = 1
+max_players = 4
+
+[map]
+width = 20
+height = 16
+cell_size = 128
+rpg_swarm_nav = true
+static_blocked_rects = [[0, 0, 19, 0], [0, 15, 19, 15]]
+player_spawns = [[3, 3], [3, 12]]
+shared_goals = [[10, 8], [17, 8]]
+
+[rules]
+vip_core_hp = 500
+vip_core_cell = [17, 8]
+starting_gold = 400
+allow_dynamic_maze_towers = true
+tower_footprint = 2
+fair_player_hp = 1200
+fair_player_attack = 45
+fair_player_defense = 10
+fair_player_speed = 2800
+
+[[lanes]]
+name = "main"
+spawn_cell = [2, 8]
+waypoints = [[10, 8], [17, 8]]
+
+[[waves]]
+wave = 1
+count = 4
+spawn_interval_ticks = 1
+prep_ticks = 6
+hp = 70
+speed = 2400
+attack = 20
+bounty_gold = 35
+
+[[towers]]
+id = 1
+name = "闪电弹射塔"
+cost_gold = 120
+range_units = 2400
+cooldown_ms = 150
+damage = 75
+priority = "most_progress"
+chain_bounces = 4
+chain_retention_bps = 9000
+"#;
+
+const ATHENA_COHOST_TOML: &str = r#"
+[pack]
+id = "athena_cohost"
+title = "守护雅典娜·混跑包"
+version = "1.0.0"
+archetype = "hero_defense"
+cross_realm_mode = "fair_template"
+min_players = 1
+max_players = 4
+
+[map]
+width = 20
+height = 16
+cell_size = 128
+rpg_swarm_nav = true
+player_spawns = [[9, 8], [10, 8]]
+shared_goals = [[10, 8]]
+
+[rules]
+vip_core_hp = 20000
+vip_core_cell = [10, 8]
+starting_gold = 300
+
+[[lanes]]
+name = "north"
+spawn_cell = [10, 1]
+waypoints = [[10, 8]]
+
+[[waves]]
+wave = 1
+count = 6
+spawn_interval_ticks = 4
+prep_ticks = 10
+hp = 150
+speed = 1600
+attack = 15
+bounty_gold = 20
+"#;
+
+const OPEN_MEADOW_TOML: &str = r#"
+[pack]
+id = "meadow_world"
+title = "银杏新手村"
+version = "1.0.0"
+archetype = "open_world_map"
+min_players = 1
+max_players = 200
+
+[map]
+width = 24
+height = 24
+cell_size = 128
+player_spawns = [[4, 4], [6, 6], [8, 8]]
+
+[rules]
+persistent_map_id = 701
+scaling_mode = "single_world_fanout"
+"#;
+
+#[tokio::test]
+async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_and_settles_store_ledger() {
+    let store_dir = temp_dir("g13-fed-ledger");
+    let cluster_secret = [0x42; 32];
+    let pair_secret = [0x99; 32];
+    let home_realm = RealmId(10);
+    let host_realm = RealmId(20);
+
+    let mut home_peers = FederationPeerRegistry::new(home_realm, [0x10; 32]);
+    home_peers.upsert_peer(
+        host_realm,
+        "HostEdge20",
+        pair_secret,
+        RealmTrustTier::NormalizedMegaEvent,
+    );
+    let mut host_peers = FederationPeerRegistry::new(host_realm, [0x20; 32]);
+    host_peers.upsert_peer(
+        home_realm,
+        "HomeRealm10",
+        pair_secret,
+        RealmTrustTier::NormalizedMegaEvent,
+    );
+
+    // 1. Start single-port `MultiRoomEdgeServer` hosting BOTH `gem_td_fast` AND `athena_cohost`!
+    let mut edge_cfg = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), cluster_secret);
+    edge_cfg.tick_interval_ms = 20; // accelerate test wall-clock while keeping 50ms logical step
+    let server = MultiRoomEdgeServer::start(edge_cfg).await.unwrap();
+    server.configure_federation(host_peers, StatClampEnvelope::default());
+    server
+        .register_pack_toml("gem_td.toml", GEM_TD_FAST_TOML)
+        .unwrap();
+    server
+        .register_pack_toml("athena.toml", ATHENA_COHOST_TOML)
+        .unwrap();
+
+    let gem_manifest = GamePackManifest::parse_toml(GEM_TD_FAST_TOML).unwrap();
+    let gem_demand = gem_manifest.derive_workload_demand(true);
+    let gem_lease = WorkloadLeaseWire {
+        lease_id: 1001,
+        target_node_id: 1,
+        archetype_code: gem_demand.archetype.to_code(),
+        expected_players: 4,
+        cpu_millicores: gem_demand.cpu_millicores,
+        egress_kbps: gem_demand.egress_kbps,
+        memory_mib: gem_demand.memory_mib,
+        migratable: false,
+        lease_epoch: 1,
+    };
+    server
+        .install_pack_room_lease(
+            gem_lease,
+            "gem_td_fast",
+            0,
+        )
+        .unwrap();
+
+    let athena_manifest = GamePackManifest::parse_toml(ATHENA_COHOST_TOML).unwrap();
+    let athena_demand = athena_manifest.derive_workload_demand(true);
+    server
+        .install_pack_room_lease(
+            WorkloadLeaseWire {
+                lease_id: 1002,
+                target_node_id: 1,
+                archetype_code: athena_demand.archetype.to_code(),
+                expected_players: 4,
+                cpu_millicores: athena_demand.cpu_millicores,
+                egress_kbps: athena_demand.egress_kbps,
+                memory_mib: athena_demand.memory_mib,
+                migratable: false,
+                lease_epoch: 1,
+            },
+            "athena_cohost",
+            0,
+        )
+        .unwrap();
+
+    // 2. Home Server issues persistent `NF01` `RealmPassportWire` via `DurableSovereignLedger`!
+    let mut ledger = DurableSovereignLedger::open_or_create(
+        &store_dir,
+        [0x13; 16],
+        home_realm,
+        HomeRewardPolicy::default(),
+    )
+    .unwrap();
+    let (_, passport) = ledger
+        .stage_issue_passport(
+            &home_peers,
+            77,
+            "[十服]清风".into(),
+            host_realm,
+            1001,
+            GameArchetype::MazeTowerDefense,
+            CrossRealmMode::FairTemplate,
+            1,
+            CarriedCharacterSummary {
+                profession_code: 2,
+                level: 99,
+                raw_max_hp: 999_999,
+                raw_attack: 88_888,
+                raw_defense: 77_777,
+                move_speed_bps: 15_000,
+            },
+            0,
+            60_000,
+        )
+        .unwrap();
+    ledger.flush_batches().unwrap();
+    while ledger.poll_confirmed().unwrap().is_empty() {
+        sleep(Duration::from_millis(1)).await;
+    }
+
+    // 3. Real `BattleClient` connects over TCP/WebSocket to the single edge port & presents `NF01` passport!
+    let mut ws = dial_edge_ws(server.ws_endpoint()).await;
+    ws.send(Message::Binary(passport.encode().unwrap().into()))
+        .await
+        .unwrap();
+
+    let mut client = BattleClient::new(gem_manifest.build_map_asset().unwrap());
+    let mut now_us = 10_000u64;
+
+    // Receive `NB01::Welcome`!
+    let Message::Binary(w_bin) = timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected binary Welcome");
+    };
+    let u0 = client.receive(&w_bin, now_us).unwrap();
+    assert!(matches!(u0, Update::Movement(Receipt::Welcome)));
+
+    // Wait for first `NB01\x83` Owner state so `client.movement().authority()` is populated!
+    while client.movement().authority().is_none() {
+        let Message::Binary(pkt) = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            continue;
+        };
+        now_us += 20_000;
+        let (_ups, maybe_iack) = client.receive_coalesced(&pkt, now_us).unwrap();
+        if let Some(iack) = maybe_iack {
+            ws.send(Message::Binary(iack.into())).await.unwrap();
+        }
+    }
+
+    assert_eq!(client.movement().authority().unwrap().speed, 2800);
+
+    // 4. Send `NB01` movement command AND `NA01` dynamic `2x2` tower build commands over the live WebSocket!
+    let move_cmd = client
+        .command(
+            1,
+            BattleInput::Move(Input::RouteGoal(GridPosition { x: 1024, y: 512 })),
+        )
+        .unwrap();
+    ws.send(Message::Binary(move_cmd.clone().into()))
+        .await
+        .unwrap();
+    client.commit(&move_cmd, now_us).unwrap();
+
+    let pack_tower_arg = |tid: u16, cx: u8, cy: u8| -> u32 {
+        (u32::from(tid) << 16) | (u32::from(cx) << 8) | u32::from(cy)
+    };
+    // Tower #1 at (6, 6) -> legal (`status == 0`)!
+    let app1 = client
+        .application_command(1, 100, pack_tower_arg(1, 6, 6))
+        .unwrap();
+    ws.send(Message::Binary(app1.clone().into())).await.unwrap();
+    client.commit_application(&app1).unwrap();
+
+    let mut app_replies = Vec::new();
+    while app_replies.len() < 1 {
+        let Message::Binary(pkt) = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            continue;
+        };
+        now_us += 20_000;
+        let (ups, maybe_iack) = client.receive_coalesced(&pkt, now_us).unwrap();
+        if let Some(iack) = maybe_iack {
+            ws.send(Message::Binary(iack.into())).await.unwrap();
+        }
+        for u in ups {
+            if let Update::Application { reply, duplicate: false } = u {
+                app_replies.push(reply.status);
+            }
+        }
+    }
+    assert_eq!(app_replies, vec![0]);
+
+    // Tower #2 at (12, 9) -> legal (`status == 0`), then illegal Tower #3 on spawn `(2, 8)` -> rejected (`status == 1`)!
+    for (seq, arg) in [(2u64, pack_tower_arg(1, 12, 9)), (3u64, pack_tower_arg(1, 2, 8))] {
+        let cmd_bytes = client.application_command(seq, 100, arg).unwrap();
+        ws.send(Message::Binary(cmd_bytes.clone().into()))
+            .await
+            .unwrap();
+        client.commit_application(&cmd_bytes).unwrap();
+        loop {
+            let Message::Binary(pkt) = timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            else {
+                continue;
+            };
+            now_us += 20_000;
+            let (ups, maybe_iack) = client.receive_coalesced(&pkt, now_us).unwrap();
+            if let Some(iack) = maybe_iack {
+                ws.send(Message::Binary(iack.into())).await.unwrap();
+            }
+            let mut got = false;
+            for u in ups {
+                if let Update::Application { reply, duplicate: false } = u {
+                    app_replies.push(reply.status);
+                    got = true;
+                }
+            }
+            if got {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        app_replies,
+        vec![0, 0, 1],
+        "2 valid 2x2 towers must succeed (0) and spawn-blocking tower must reject (1) over live WS"
+    );
+
+    // 5. Pump live `Bandwidth 2.0` (`ITB2` + `IS\x03`) frames until the 2x2 towers clear Wave 1 (`Victory`)!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        if server
+            .room_snapshot(1001)
+            .is_some_and(|s| s.outcome == PackMatchOutcome::Victory)
+        {
+            break;
+        }
+        if let Ok(Some(Ok(Message::Binary(pkt)))) =
+            timeout(Duration::from_millis(40), ws.next()).await
+        {
+            now_us += 20_000;
+            let (_ups, maybe_iack) = client.receive_coalesced(&pkt, now_us).unwrap();
+            if let Some(iack) = maybe_iack {
+                let _ = ws.send(Message::Binary(iack.into())).await;
+            }
+        }
+    }
+    let final_snap = server.room_snapshot(1001).unwrap();
+    assert_eq!(final_snap.outcome, PackMatchOutcome::Victory);
+    assert_eq!(final_snap.creeps_slain, 4);
+
+    // 6. Check real telemetry heartbeat, complete federated room -> sign `NF01` attestation -> commit to `DurableSovereignLedger`!
+    let hb = server.sample_heartbeat(server.now_ms().max(250));
+    assert_eq!(hb.active_match_rooms, 2);
+
+    assert!(server.complete_federated_room(LeaseId(1001), 0, 59_999).is_none());
+    assert!(server.room_snapshot(1001).is_some());
+    let attestations = server
+        .complete_federated_room(LeaseId(1001), 1, 60_000)
+        .unwrap();
+    assert_eq!(attestations.len(), 1);
+    assert_eq!(attestations[0].placement_rank, 1);
+    assert!(server.room_snapshot(1001).is_none());
+    assert_eq!(server.complete_federated_room(LeaseId(1001), 1, 61_000).unwrap(), attestations);
+
+    ledger
+        .stage_redeem_attestation(&home_peers, &attestations[0])
+        .unwrap();
+    let _ = ledger.shutdown().unwrap();
+
+    let reopened = DurableSovereignLedger::open_or_create(
+        &store_dir,
+        [0x13; 16],
+        home_realm,
+        HomeRewardPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(reopened.confirmed_redeemed_count(), 1);
+    assert!(reopened.confirmed_balance(77).total_currency > 0);
+    let _ = reopened.shutdown().unwrap();
+    assert!(server.acknowledge_federated_settlement(LeaseId(1001), 1));
+    server.install_pack_room_lease(WorkloadLeaseWire { lease_epoch: 2, ..gem_lease }, "gem_td_fast", 61_500).unwrap();
+    assert!(server.complete_federated_room(LeaseId(1001), 1, 62_000).is_none());
+    assert!(server.room_snapshot(1001).is_some(), "old federation retry retired the replacement");
+
+    let _ = ws.close(None).await;
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[tokio::test]
+async fn live_liquid_gateway_displacement_and_map_cutover_perform_zero_drop_ws_handover() {
+    let cluster_secret = [0x77; 32];
+
+    let mut cfg1 = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), cluster_secret);
+    cfg1.tick_interval_ms = 20;
+    let node1 = MultiRoomEdgeServer::start(cfg1).await.unwrap();
+    node1
+        .register_pack_toml("meadow.toml", OPEN_MEADOW_TOML)
+        .unwrap();
+
+    let mut cfg2 = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(2), cluster_secret);
+    cfg2.tick_interval_ms = 20;
+    let node2 = MultiRoomEdgeServer::start(cfg2).await.unwrap();
+    node2
+        .register_pack_toml("meadow.toml", OPEN_MEADOW_TOML)
+        .unwrap();
+
+    // Install liquid gateway slice `lease_id = 2001` (`epoch = 1`) on Node 1, and stage target
+    // `lease_id = 2001` (`epoch = 2`) + isolated dedicated map `(MapId(701), ChannelId(1), map_epoch = 3)` on Node 2!
+    let gw_demand = WorkloadDemand::open_world_gateway_slice(25);
+    node1
+        .install_gateway_lease(
+            WorkloadLeaseWire {
+                lease_id: 2001,
+                target_node_id: 1,
+                archetype_code: gw_demand.archetype.to_code(),
+                expected_players: 25,
+                cpu_millicores: gw_demand.cpu_millicores,
+                egress_kbps: gw_demand.egress_kbps,
+                memory_mib: gw_demand.memory_mib,
+                migratable: true,
+                lease_epoch: 1,
+            },
+            Some("meadow_world"),
+            0,
+        )
+        .unwrap();
+
+    node2
+        .install_gateway_lease(
+            WorkloadLeaseWire {
+                lease_id: 2001,
+                target_node_id: 2,
+                archetype_code: gw_demand.archetype.to_code(),
+                expected_players: 25,
+                cpu_millicores: gw_demand.cpu_millicores,
+                egress_kbps: gw_demand.egress_kbps,
+                memory_mib: gw_demand.memory_mib,
+                migratable: true,
+                lease_epoch: 2,
+            },
+            Some("meadow_world"),
+            0,
+        )
+        .unwrap();
+
+    node2
+        .mount_open_world_pack_shard(
+            HostedWorldMapShard {
+                map_id: MapId(701),
+                channel_id: ChannelId::PRIMARY,
+                map_epoch: 3,
+                demand: WorkloadDemand::dedicated_open_world_map(80, 20, 80),
+            },
+            "meadow_world",
+        )
+        .unwrap();
+
+    // Verify forged ticket is rejected on Node 1!
+    let mut bad_ticket = ClusterPlacementTicket::issue(
+        &cluster_secret,
+        2001,
+        NodeId(1),
+        5001,
+        GameArchetype::OpenWorldGatewayShard,
+        1,
+        0,
+        60_000,
+    )
+    .to_wire();
+    bad_ticket.signature[0] ^= 0xFF;
+    {
+        let mut bad_ws = dial_edge_ws(node1.ws_endpoint()).await;
+        bad_ws
+            .send(Message::Binary(bad_ticket.encode().to_vec().into()))
+            .await
+            .unwrap();
+        let closed = timeout(Duration::from_secs(1), bad_ws.next()).await.unwrap();
+        assert!(
+            matches!(closed, Some(Ok(Message::Close(_))) | None | Some(Err(_))),
+            "forged placement ticket must be rejected at handshake"
+        );
+    }
+
+    // 1. Connect real `BattleClient` (`account_id = 5001`) to Node 1!
+    let meadow_manifest = GamePackManifest::parse_toml(OPEN_MEADOW_TOML).unwrap();
+    let mut client = BattleClient::new(meadow_manifest.build_map_asset().unwrap());
+    let mut now_us = 10_000u64;
+
+    let ticket1 = ClusterPlacementTicket::issue(
+        &cluster_secret,
+        2001,
+        NodeId(1),
+        5001,
+        GameArchetype::OpenWorldGatewayShard,
+        1,
+        0,
+        60_000,
+    );
+    let mut ws1 = dial_edge_ws(node1.ws_endpoint()).await;
+    ws1.send(Message::Binary(ticket1.to_wire().encode().to_vec().into()))
+        .await
+        .unwrap();
+
+    let Message::Binary(w1) = timeout(Duration::from_secs(2), ws1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected Welcome from Node 1");
+    };
+    assert!(matches!(
+        client.receive(&w1, now_us).unwrap(),
+        Update::Movement(Receipt::Welcome)
+    ));
+
+    // Give connection coroutine a brief moment to register in `live_clients`, then trigger live liquid gateway drain -> Node 2!
+    sleep(Duration::from_millis(30)).await;
+    assert!(node1.apply_drain_directive(DrainDirectiveWire {
+        target_node_id: 1,
+        drain_epoch: 1,
+        hard_deadline_ms: 30_000,
+    }));
+    let pushed = node1.migrate_gateway_lease(
+        LeaseId(2001),
+        NodeId(2),
+        2,
+        node2.ws_endpoint(),
+        5_000,
+        node1.now_ms(),
+    );
+    assert_eq!(pushed, 1);
+    assert_eq!(
+        node1.lifecycle(),
+        NodeLifecycle::Draining,
+        "source must stay alive while the redirect is outstanding"
+    );
+
+    // 2. Client receives `Update::Redirect(RedirectNotice::Gateway)` over `ws1` and seamlessly swaps to `ws2` (`Node 2`)!
+    let mut gw_redirect: Option<RedirectNotice> = None;
+    while gw_redirect.is_none() {
+        let Message::Binary(pkt) = timeout(Duration::from_secs(2), ws1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            continue;
+        };
+        now_us += 20_000;
+        let (ups, _) = client.receive_coalesced(&pkt, now_us).unwrap();
+        for u in ups {
+            if let Update::Redirect(r) = u {
+                gw_redirect = Some(r);
+            }
+        }
+    }
+    let handover1 = client.prepare_seamless_handover().unwrap().unwrap();
+    assert_eq!(handover1.target_node_id(), 2);
+    assert_eq!(handover1.ws_endpoint(), node2.ws_endpoint());
+    let _ = ws1.close(None).await;
+    timeout(Duration::from_secs(2),async{while node1.lifecycle()!=NodeLifecycle::ReadyToTerminate{sleep(Duration::from_millis(5)).await;}}).await.unwrap();
+
+    let mut ws2 = dial_edge_ws(handover1.ws_endpoint()).await;
+    let resume_wire1 = handover1.build_resume_hello(5001, 2001);
+    ws2.send(Message::Binary(resume_wire1.encode().to_vec().into()))
+        .await
+        .unwrap();
+
+    let Message::Binary(w2) = timeout(Duration::from_secs(2), ws2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected seamless Welcome from Node 2");
+    };
+    now_us += 10_000;
+    assert!(matches!(
+        client.receive(&w2, now_us).unwrap(),
+        Update::Movement(Receipt::Welcome)
+    ));
+
+    // 3. Now trigger a live `MapCutoverRedirectWire` on Node 2 -> moving Player 5001 onto dedicated `(MapId(701), ChannelId(1), epoch=3)`!
+    sleep(Duration::from_millis(30)).await;
+    let route = MapEntryRoute {
+        map_id: MapId(701),
+        channel_id: ChannelId::PRIMARY,
+        map_epoch: 3,
+        authority_node: NodeId(2),
+        ingress_gateway_node: NodeId(2),
+        ws_endpoint: node2.ws_endpoint().to_owned(),
+        via_vpc_overflow_relay: false,
+    };
+    node2
+        .push_map_cutover_redirect(5001, 9_901, &route, node2.now_ms(), 15_000)
+        .unwrap();
+
+    let mut cutover_notice: Option<RedirectNotice> = None;
+    while cutover_notice.is_none() {
+        let Message::Binary(pkt) = timeout(Duration::from_secs(2), ws2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            continue;
+        };
+        now_us += 20_000;
+        let (ups, _) = client.receive_coalesced(&pkt, now_us).unwrap();
+        for u in ups {
+            if let Update::Redirect(r) = u {
+                cutover_notice = Some(r);
+            }
+        }
+    }
+    let handover2 = client.prepare_seamless_handover().unwrap().unwrap();
+    assert!(matches!(handover2, RedirectNotice::MapCutover(_)));
+    let _ = ws2.close(None).await;
+
+    let mut ws3 = dial_edge_ws(handover2.ws_endpoint()).await;
+    let resume_wire2 = handover2.build_resume_hello(5001, 2001);
+    ws3.send(Message::Binary(resume_wire2.encode().to_vec().into()))
+        .await
+        .unwrap();
+
+    let Message::Binary(w3) = timeout(Duration::from_secs(2), ws3.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected seamless Welcome from dedicated map shard");
+    };
+    now_us += 10_000;
+    assert!(matches!(
+        client.receive(&w3, now_us).unwrap(),
+        Update::Movement(Receipt::Welcome)
+    ));
+
+    // Walk on the dedicated map shard and confirm authoritative position updates!
+    while client.movement().authority().is_none() {
+        let Message::Binary(pkt) = timeout(Duration::from_secs(2), ws3.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            continue;
+        };
+        now_us += 20_000;
+        let _ = client.receive_coalesced(&pkt, now_us).unwrap();
+    }
+    let start_pos = client.movement().authority().unwrap().position;
+    let walk_cmd = client
+        .command(
+            1,
+            BattleInput::Move(Input::RouteGoal(GridPosition {
+                x: start_pos.x + 768,
+                y: start_pos.y,
+            })),
+        )
+        .unwrap();
+    ws3.send(Message::Binary(walk_cmd.clone().into()))
+        .await
+        .unwrap();
+    client.commit(&walk_cmd, now_us).unwrap();
+
+    for _ in 0..8 {
+        if let Ok(Some(Ok(Message::Binary(pkt)))) =
+            timeout(Duration::from_millis(60), ws3.next()).await
+        {
+            now_us += 20_000;
+            let (_, maybe_iack) = client.receive_coalesced(&pkt, now_us).unwrap();
+            if let Some(iack) = maybe_iack {
+                let _ = ws3.send(Message::Binary(iack.into())).await;
+            }
+        }
+    }
+    assert!(
+        client.movement().authority().unwrap().position.x > start_pos.x,
+        "player must seamlessly walk on dedicated map shard after 2 live WS handovers"
+    );
+
+    let _ = ws3.close(None).await;
+    node1.shutdown().await;
+    node2.shutdown().await;
+}

@@ -75,7 +75,7 @@ impl PopulationColumns {
     pub(crate) fn spawn(&mut self){self.rows.push(None);}
     fn retire(&mut self,at:usize){let index=self.enabled.remove(at);self.slots[usize::from(index)].reservation=None;self.slots[usize::from(index)].order=u16::MAX;self.retired.push(index);self.rebuild_masks();}
     pub(crate) fn release(&mut self,row:usize,now:Tick)->bool{
-        let Some(index)=self.rows[row].take()else{return false;};let index=usize::from(index.get()-1);let slot=&mut self.slots[index];
+        let Some(index)=self.rows.get_mut(row).and_then(Option::take)else{return false;};let index=usize::from(index.get()-1);let slot=&mut self.slots[index];
         slot.members-=1;if slot.members==0{
             slot.ready_at=now.0.checked_add(u64::from(slot.cooldown)).map(Tick);
             if self.enabled.len()>self.capacity{let at=self.enabled.iter().position(|&i|usize::from(i)==index).unwrap();self.retire(at);}
@@ -118,10 +118,23 @@ impl PopulationColumns {
     }
 }
 impl World {
+    pub fn population_retained_payload_bytes(&self)->usize{
+        let p=&self.population;p.slots.capacity()*std::mem::size_of::<Slot>()+(p.enabled.capacity()+p.retired.capacity())*std::mem::size_of::<u16>()
+            +p.rows.capacity()*std::mem::size_of::<Option<NonZeroU16>>()+p.gates.capacity()*std::mem::size_of::<(u32,Tick)>()
+    }
+    /// Atomic natural birth with decision-only AI. No core combat executor is
+    /// enabled between allocation and the external runtime's controller bind.
+    pub fn spawn_decision_group(&mut self,species:u32,reservation:Option<SpawnReservation>,mut template:SpawnTemplate,senses:crate::AiSenses,positions:&[GridPosition],budget:&mut SpawnBudget,output:&mut Vec<EntityId>)->Result<SpawnGroupId,PopulationError>{
+        template.ai=Some(senses.profile());
+        let group=self.spawn_group(species,reservation,template,positions,budget,output)?;
+        for &entity in output.iter(){self.mark_ai_external(entity);}Ok(group)
+    }
     /// Vacancies retire first; living excess groups retire on their final death.
     /// Retired slots retain their cooldown and are restored in LIFO order.
     pub fn resize_population(&mut self,capacity:usize)->Result<(),PopulationError>{
-        if capacity>MAX_POPULATION_SLOTS{return Err(PopulationError::InvalidCapacity);}let p=&mut self.population;p.capacity=capacity;
+        if capacity>MAX_POPULATION_SLOTS{return Err(PopulationError::InvalidCapacity);}
+        self.ensure_domain_columns();
+        let p=&mut self.population;p.capacity=capacity;
         for at in (0..p.enabled.len()).rev(){if p.enabled.len()<=capacity{break;}if p.slots[usize::from(p.enabled[at])].members==0{p.retire(at);}}
         while p.enabled.len()<capacity{let index=p.retired.pop().unwrap_or_else(||{let index=p.slots.len()as u16;p.slots.push(Slot::default());index});p.enabled.push(index);}p.rebuild_masks();Ok(())
     }
@@ -155,7 +168,7 @@ impl World {
         }}
     }
     pub fn spawn_group_of(&self,entity:EntityId)->Result<Option<SpawnGroupId>,PopulationError>{
-        let row=self.dense_index(entity).map_err(|_|PopulationError::InvalidEntity)?;Ok(self.population.rows[row].and_then(|i|self.population.slots[usize::from(i.get()-1)].group))
+        let row=self.dense_index(entity).map_err(|_|PopulationError::InvalidEntity)?;Ok(self.population.rows.get(row).and_then(|v|*v).and_then(|i|self.population.slots[usize::from(i.get()-1)].group))
     }
     pub fn set_spawn_group_cooldown(&mut self,group:SpawnGroupId,ticks:u32)->Result<(),PopulationError>{
         let s=self.population.slots.iter_mut().find(|s|s.group==Some(group)&&s.members>0).ok_or(PopulationError::UnknownGroup)?;s.cooldown=ticks;Ok(())
