@@ -289,6 +289,12 @@ async fn live_vpc_multiplexed_trunk_borrows_relay_5m_bandwidth_with_edge_isg1_cr
                 Update::Movement(Receipt::Welcome)
             ));
 
+            // One older client shares the relay with a packing-capable one.
+            if acc_id != 1003 {
+                let offer = bc.edge_packed_records_ack().unwrap();
+                let sealed = cipher2.seal(&offer, 0).unwrap();
+                ws.send(Message::Binary(sealed.into())).await.unwrap();
+            }
             // Wait for initial Owner + IP reset (with scrambled EntityIds & phantom decoys)
             while bc.movement().authority().is_none() {
                 let Message::Binary(enc_pkt) = timeout(Duration::from_secs(2), ws.next())
@@ -330,6 +336,15 @@ async fn live_vpc_multiplexed_trunk_borrows_relay_5m_bandwidth_with_edge_isg1_cr
         "multiple relayed players must multiplex onto ONE internal VPC TCP trunk!"
     );
     assert_eq!(tel2.active_relayed_sessions, 2);
+    timeout(Duration::from_secs(2), async {
+        while auth_node.packing_stats().negotiated_sessions == 0
+            || relay_node.packing_stats().negotiated_sessions == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(auth_node.packing_stats().negotiated_sessions, 1);
+    assert_eq!(relay_node.packing_stats().negotiated_sessions, 1);
 
     // Verify per-session order-preserving `EntityId` scrambling (`owner.index >= 128` and distinct offsets)
     let own1 = bc1.owner().unwrap();

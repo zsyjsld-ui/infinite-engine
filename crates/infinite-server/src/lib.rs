@@ -35,6 +35,6 @@ pub use edge_http::{
     guess_mime_type, sync_http_handler,
 };
 pub use multi_room_daemon::{
-    DirectMapSessionGrant, InboundRateLimitConfig, UnifiedEdgeConfig, UnifiedEdgeHost,
+    DirectMapSessionGrant, InboundRateLimitConfig, PackingStats, UnifiedEdgeConfig, UnifiedEdgeHost,
 };
 pub use world_worker_pool::WorldShardSpec;

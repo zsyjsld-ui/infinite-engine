@@ -64,6 +64,15 @@ impl TickPacer {
         Some(second)
     }
 
+    /// Stop optional edge work immediately on a late wake or an expensive
+    /// turn. While simulation protection is latched, resume only with the
+    /// same spare time required for a catch-up step.
+    pub fn defer_packing(&self) -> bool {
+        let work_limit = if self.health.under_pressure { 400 } else { 850 };
+        self.health.last_lateness_ms >= self.period / 2
+            || self.health.last_work_us >= self.period * work_limit
+    }
+
     pub fn finish(&mut self, now_ms: u64, work_us: u64) {
         self.health.last_work_us = work_us;
         let stressed = self.health.last_lateness_ms >= self.period / 2
@@ -106,6 +115,23 @@ mod tests {
         let wake = p.wake(3251);
         assert_eq!(wake.first_ms, 3250);
         assert_eq!(p.recover(wake, 10), None);
+    }
+
+    #[test]
+    fn packing_reacts_to_current_work_even_while_motion_protection_is_latched() {
+        let mut p = TickPacer::new(50, 0);
+        assert!(!p.defer_packing());
+        p.wake(25);
+        assert!(p.defer_packing());
+        p.wake(50);
+        p.finish(95, 45_000);
+        assert!(p.defer_packing());
+        p.health.under_pressure = true;
+        p.finish(120, 20_000);
+        assert!(p.defer_packing());
+        p.finish(155, 5_000);
+        assert!(!p.defer_packing());
+        assert!(p.health.under_pressure);
     }
 
     #[test]

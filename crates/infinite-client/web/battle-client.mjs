@@ -193,7 +193,14 @@ export class NativeBattleClient extends NativeClient {
       return { ...updates.at(-1), updates, ack, ackUnreliable: isDatagram };
     }
     try {
-      return this.decorate(super.receivePlain(plain, nowUs, isDatagram), undefined, isDatagram);
+      const update = this.decorate(super.receivePlain(plain, nowUs, isDatagram), undefined, isDatagram);
+      // The multi-room Welcome arrives alone on the reliable stream. Only
+      // advertise a decoder that is actually present in the loaded WASM.
+      if (update.result === 1 && !isDatagram && this.edgeAccount !== undefined &&
+          this.e.make_edge_packed_records_ack) {
+        update.ack = this.sealWire(this.output(this.e.make_edge_packed_records_ack()));
+      }
+      return update;
     } catch (err) {
       if (isDatagram) return null;
       throw err;

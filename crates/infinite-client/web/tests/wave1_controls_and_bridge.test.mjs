@@ -56,6 +56,29 @@ function buildWelcome(mapBuf, epoch = 1n) {
   return b;
 }
 
+test('WASM advertises packing on edge Welcome only, bound to the current epoch and stream', async () => {
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMapBin();
+  const client = new NativeBattleClient(instance, map);
+  const ticket = Buffer.alloc(83);
+  ticket.write('NC01'); ticket[4] = 6;
+  ticket.writeBigUInt64LE(111n, 5); ticket.writeBigUInt64LE(42n, 17);
+  for (const epoch of [1n, 0xfffffffffffe0001n]) {
+    client.hello(ticket);
+    const welcome = buildWelcome(map, epoch);
+    welcome.writeBigUInt64LE(33n, 72);
+    const { ack, ackUnreliable } = client.receive(welcome, 1000);
+    assert.equal(ackUnreliable, false);
+    const expected = Buffer.alloc(22);
+    expected.write('IACK'); expected[4] = 32; expected[5] = 1;
+    expected.writeBigUInt64LE(epoch, 6); expected.writeBigUInt64LE(33n, 14);
+    assert.deepEqual(Buffer.from(ack), expected);
+    client.disconnect();
+  }
+  client.hello(new Uint8Array(32));
+  assert.equal(client.receive(buildWelcome(map), 2000).ack, null);
+});
+
 test('WASM receives a packed ITB2 combat subframe and acknowledges the original sequence', async () => {
   const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
   const map = buildMapBin();

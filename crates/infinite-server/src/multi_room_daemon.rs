@@ -75,6 +75,8 @@ use crate::{
 
 pub mod recovery;
 mod bandwidth;
+pub(crate) mod packing;
+pub use packing::PackingStats;
 
 const WS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -431,6 +433,7 @@ struct EdgeDaemonShared {
     bytes_sent_total: AtomicU64,
     last_heartbeat_bytes: AtomicU64,
     egress_health: Mutex<crate::EgressHealth>,
+    packing: packing::Meter,
     bandwidth: bandwidth::Bandwidth,
     assessment: crate::capacity::Telemetry,
     bytes_rcvd_delta: AtomicU64,
@@ -514,20 +517,22 @@ impl EdgeDaemonShared {
     }
 
     fn prepare_outbound(&self, guard: &mut SessionGuardContext, packet: Vec<u8>) -> Result<Vec<u8>, &'static str> {
-        if matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
-        let start = Instant::now();
-        let result = guard.prepare_edge_outbound(packet, self.now_ms());
-        self.edge_transform_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        result
+        self.prepare_batch(guard, packet, false, false)
     }
 
     #[cfg(feature = "webtransport")]
     fn prepare_outbound_datagram(&self, guard: &mut SessionGuardContext, packet: Vec<u8>) -> Result<Vec<u8>, &'static str> {
-        if matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
+        self.prepare_batch(guard, packet, true, false)
+    }
+
+    fn prepare_batch(&self, guard: &mut SessionGuardContext, packet: Vec<u8>, datagram: bool, pack: bool) -> Result<Vec<u8>, &'static str> {
+        if !pack && matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
         let start = Instant::now();
-        let result = guard.prepare_edge_outbound_datagram(packet, self.now_ms());
+        let result = guard.prepare_edge_outbound_mode(packet, self.now_ms(), datagram, pack);
         self.edge_transform_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        result
+        let (packet, saved) = result?;
+        self.packing.record(saved);
+        Ok(packet)
     }
 
     fn flush_telemetry_deltas(&self, now_ms: u64) {
@@ -777,6 +782,7 @@ impl MultiRoomEdgeServer {
             bytes_sent_total: AtomicU64::new(0),
             last_heartbeat_bytes: AtomicU64::new(0),
             egress_health: Mutex::new(egress.health),
+            packing: packing::Meter::default(),
             bandwidth: bandwidth::Bandwidth::default(),
             assessment: crate::capacity::Telemetry::default(),
             bytes_rcvd_delta: AtomicU64::new(0),
@@ -819,6 +825,7 @@ impl MultiRoomEdgeServer {
             .spawn(move || {
                 let _runtime = runtime.enter();
                 let mut pacer = crate::adaptive::TickPacer::new(tick_ms, tick_shared.now_ms());
+                let mut packing = packing::Controller::default();
                 while !*tick_shared.stopping.borrow() {
                     let delay = pacer.next_ms.saturating_sub(tick_shared.now_ms());
                     if delay != 0 {
@@ -835,6 +842,7 @@ impl MultiRoomEdgeServer {
                     let bytes = tick_shared.bytes_sent_total.load(Ordering::Relaxed);
                     let event = egress.sample(now_ms, bytes);
                     let health = egress.effective_health();
+                    packing.observe(&tick_shared.packing, now_ms, bytes, health, pacer.defer_packing());
                     *tick_shared.egress_health.lock().expect("egress health") = health;
                     if let Some(state) = event {
                         tick_shared.bandwidth.publish(crate::BandwidthNotice {
@@ -1966,6 +1974,17 @@ impl MultiRoomEdgeServer {
         self.shared.motion_stream_fallbacks.load(Ordering::Relaxed)
     }
 
+    /// Enabled by default for negotiated sessions. Disable for a downstream
+    /// intermediary that parses ITB2 without supporting packed records.
+    /// Explicit worker-side packing remains under the application's control.
+    pub fn set_adaptive_packing(&self, enabled: bool) {
+        self.shared.packing.set_enabled(enabled);
+    }
+
+    pub fn packing_stats(&self) -> PackingStats {
+        self.shared.packing.stats()
+    }
+
     pub fn egress_health(&self) -> crate::EgressHealth {
         *self.shared.egress_health.lock().expect("egress health")
     }
@@ -2181,6 +2200,7 @@ async fn handle_edge_ws_connection(
         }
     };
 
+    let mut packing = packing::Session::default();
     let (route_lifetime, mut route_closed) = oneshot::channel();
     let (pub_acc, guest_stats, mut session_guard, inbound_route) = match admitted {
         AdmittedEdgeSession::ShardPlayer {
@@ -2202,6 +2222,7 @@ async fn handle_edge_ws_connection(
                     return Err("guard admission rejected");
                 }
             };
+            packing.bind(&join.welcome);
             let sealed_welcome = match guard.prepare_welcome(
                 join.session_epoch,
                 join.map_hash,
@@ -2258,6 +2279,7 @@ async fn handle_edge_ws_connection(
                     resume,
                     RelayRoute { packets: pkt_tx.clone(), _lifetime: route_lifetime },
                 )).await??;
+            packing.bind(&raw_welcome);
             let sealed_welcome = match guard.prepare_welcome(
                 session_epoch,
                 map_hash,
@@ -2364,7 +2386,10 @@ async fn handle_edge_ws_connection(
             }
             maybe_out = outbox.recv(&mut pkt_rx) => {
                 let Some(Ok(wire_pkt)) = maybe_out else { break };
-                let Ok(sealed_pkt) = shared.prepare_outbound(&mut session_guard, wire_pkt)
+                let now = shared.now_ms();
+                if pkt_rx.len() >= 4 { packing.slow_path(now); }
+                let pack = packing.should_pack(&shared.packing, now, &wire_pkt);
+                let Ok(sealed_pkt) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack)
                 else {
                     break;
                 };
@@ -2374,6 +2399,8 @@ async fn handle_edge_ws_connection(
                     break;
                 }
                 shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
+                let sent = shared.now_ms();
+                if sent.saturating_sub(now) >= 50 { packing.slow_path(sent); }
             }
             maybe_in = ws.next() => {
                 match maybe_in {
@@ -2394,6 +2421,7 @@ async fn handle_edge_ws_connection(
                         }
                         match session_guard.open_inbound(&bin, shared.now_ms()) {
                             Ok(InboundFrameOutcome::Forward(plain)) => {
+                                if packing.consume(&plain, &shared.packing) { continue; }
                                 // Microsecond-direct I/O `NM04::Ping -> Pong` fastpath: eliminates
                                 // 50ms simulation-tick queueing jitter and `IVPC` trunk roundtrips!
                                 if plain.starts_with(b"NM04") {
@@ -2601,6 +2629,7 @@ async fn handle_edge_wt_connection(
         }
     };
 
+    let mut packing = packing::Session::default();
     let (route_lifetime, mut route_closed) = oneshot::channel();
     let (pub_acc, guest_stats, mut session_guard, inbound_route) = match admitted {
         AdmittedEdgeSession::ShardPlayer {
@@ -2622,6 +2651,7 @@ async fn handle_edge_wt_connection(
                     return Err("wt guard admission rejected");
                 }
             };
+            packing.bind(&join.welcome);
             let sealed_welcome = match guard.prepare_welcome(
                 join.session_epoch,
                 join.map_hash,
@@ -2694,6 +2724,7 @@ async fn handle_edge_wt_connection(
                 ),
             )
             .await??;
+            packing.bind(&raw_welcome);
             let sealed_welcome = match guard.prepare_welcome(
                 session_epoch,
                 map_hash,
@@ -2824,6 +2855,7 @@ async fn handle_edge_wt_connection(
             maybe_out = outbox.recv(&mut pkt_rx) => {
                 let Some(Ok(packet)) = maybe_out else { break };
                 let now = shared.now_ms();
+                if pkt_rx.len() >= 4 { packing.slow_path(now); }
                 if sampler.due(now) && matches!(inbound_route, InboundRoute::LocalShard { .. }) {
                     shared.assessment.record(&mut sampler, now, quinn_conn.stats().path);
                 }
@@ -2835,6 +2867,7 @@ async fn handle_edge_wt_connection(
                         .saturating_sub(16).min(SAFE_WT_DATAGRAM_PAYLOAD_BYTES);
                     let Ok((parts, fallback)) = datagram_health.split(packet, max_dgram, now) else { break };
                     if fallback {
+                        packing.slow_path(now);
                         shared.motion_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
                     }
                     (parts.reliable, parts.datagram)
@@ -2843,16 +2876,20 @@ async fn handle_edge_wt_connection(
                 };
 
                 if let Some(wire_pkt) = reliable {
-                    let Ok(sealed) = shared.prepare_outbound(&mut session_guard, wire_pkt) else { break };
+                    let pack = packing.should_pack(&shared.packing, now, &wire_pkt);
+                    let Ok(sealed) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack) else { break };
                     let out_len = sealed.len() as u64;
                     if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
                         break;
                     }
                     shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
+                    let sent = shared.now_ms();
+                    if sent.saturating_sub(now) >= 50 { packing.slow_path(sent); }
                 }
 
                 if let Some(unrel_pkt) = datagram {
-                    let Ok(sealed_dgram) = shared.prepare_outbound_datagram(&mut session_guard, unrel_pkt) else {
+                    let pack = packing.should_pack(&shared.packing, now, &unrel_pkt);
+                    let Ok(sealed_dgram) = shared.prepare_batch(&mut session_guard, unrel_pkt, true, pack) else {
                         break;
                     };
                     let framed = encode_h3_datagram(quarter_stream_id, &sealed_dgram);
@@ -2860,6 +2897,7 @@ async fn handle_edge_wt_connection(
                     if quinn_conn.send_datagram(framed).is_ok() {
                         shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                     } else {
+                        packing.slow_path(shared.now_ms());
                         datagram_health.failed(shared.now_ms());
                     }
                 }
@@ -2875,6 +2913,7 @@ async fn handle_edge_wt_connection(
                 }
                 match session_guard.open_inbound(&bin, shared.now_ms()) {
                     Ok(InboundFrameOutcome::Forward(plain)) => {
+                        if packing.consume(&plain, &shared.packing) { continue; }
                         if plain.starts_with(b"NM04") {
                             if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =
                                 infinite_protocol::wire::decode(&plain)
@@ -2939,6 +2978,7 @@ async fn handle_edge_wt_connection(
                 match session_guard.open_inbound_datagram(payload, shared.now_ms()) {
                     Ok(InboundFrameOutcome::Forward(plain)) => {
                         consecutive_dgram_bad_mac = 0;
+                        if plain.starts_with(infinite_protocol::bundle::PACKED_ACK_PREFIX) { continue; }
                         datagram_health.observe(&plain);
                         if plain.starts_with(b"NM04") {
                             if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =

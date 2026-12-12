@@ -130,6 +130,12 @@ cargo run --locked --release -p infinite-server --example crowd_load -- 128 5
 
 当视野涵盖分片内所有实体且行索引与实体代次仍有效时，引擎可复用有序名单，仍从当前帧读取位置与状态。视野收窄或实体离场时重新检查成员。
 
+`crowd_load` 对比原格式与工作线程强制压缩。验证[自动协商与压力切换](PROTOCOL.md#可选的-itb2-记录压缩)可运行下面的确定性双节点测试。两台模拟主机共享 2 Mbps，合计 128 个客户端，包含 32 个重新接入的会话、6 次 150 ms 调度停顿、抖动和数据报丢失。测试比较下行载荷、客户端收到自身权威状态时的 P99 数据年龄和峰值排队时间，同时核对带宽告警与恢复、最终位置及私有消息确认。数据年龄从模拟生成状态到客户端收到该状态为止。
+
+```sh
+cargo test --locked -p infinite-server --features webtransport --lib shared_fifo_two_hosts_negotiate_packing -- --nocapture
+```
+
 ## 整机出口自适应
 
 单机用 `UnifiedEdgeHost` 即可自动调速和提示。默认容量为 5 Mbps，预留 12%，目标为 4,400 kbps。若实际为 10 Mbps，启动前设置 `config.capacity = config.capacity.with_egress_mbps(10).expect("有效带宽")`。这会保留原来的 CPU、内存和安全比例。零和换算溢出会返回 `None`。注册调度节点时请使用同一份容量。若出口由多台节点共用，再按[下节](#多节点共享公网出口)配置。

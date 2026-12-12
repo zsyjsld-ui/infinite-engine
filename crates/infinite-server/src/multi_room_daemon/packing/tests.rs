@@ -1,0 +1,199 @@
+use super::*;
+use super::super::*;
+use infinite_client::visibility::CombatSet;
+use infinite_cluster::GameArchetype;
+use infinite_protocol::bundle::{BundleError, encode_coalesced_or_single, visit_coalesced_subframes};
+
+fn health() -> crate::EgressHealth {
+    crate::EgressHealth { target_kbps: 1000, payload_kbps: 0, coordinate_stride: 1, saturated: false }
+}
+
+fn hits(stream: u64) -> Vec<u8> {
+    let mut frame = vec![0; 40];
+    frame[..4].copy_from_slice(b"IC\x09\x01");
+    frame[4..12].copy_from_slice(&stream.to_le_bytes());
+    frame[12] = 1;
+    frame[38] = 20;
+    frame.push(0);
+    for _ in 0..20 { frame.extend_from_slice(&[2, 0, 1, 1, 2, 1, 7, 93]); }
+    frame
+}
+
+fn welcome(epoch: u64) -> Vec<u8> {
+    battle::welcome(&battle::Welcome {
+        epoch, actor: 1, instance: 1, map: [0; 32], stream: 5,
+        owner: infinite_core::EntityId { index: 0, generation: 1 }, targets: vec![],
+    }).unwrap()
+}
+
+#[test]
+fn only_the_current_session_can_opt_in_and_normal_acks_pass_through() {
+    let meter = Meter::default();
+    let mut peer = Session::default();
+    let ack = bundle::packed_records_ack(7, 5).unwrap();
+    let normal = bundle::CombinedAck { stream_id: 5, combat_ca_seq: Some(1), ..Default::default() }
+        .encode().unwrap();
+    assert!(bundle::CombinedAck::decode(&ack).is_err());
+    assert!(peer.consume(&ack, &meter));
+    peer.bind(&welcome(7));
+    assert!(!peer.consume(&normal, &meter));
+    let mut wrong_version = ack;
+    wrong_version[5] += 1;
+    for bad in [wrong_version, bundle::packed_records_ack(7, 6).unwrap(), bundle::packed_records_ack(6, 5).unwrap()] {
+        assert!(peer.consume(&bad, &meter));
+    }
+    assert!(peer.consume(&ack[..21], &meter));
+    assert!(!peer.enabled);
+    assert!(peer.consume(&ack, &meter));
+    assert!(peer.consume(&ack, &meter));
+    assert!(peer.enabled);
+    peer.bind(&welcome(8));
+    assert!(peer.consume(&ack, &meter));
+    assert!(!peer.enabled);
+    assert_eq!(meter.stats().negotiated_sessions, 1);
+}
+
+#[test]
+fn demand_includes_savings_and_cpu_pause_overrides_both_link_signals() {
+    let mut controller = Controller::default();
+    let meter = Meter::default();
+    let mut peer = Session::default();
+    peer.bind(&welcome(7));
+    peer.consume(&bundle::packed_records_ack(7, 5).unwrap(), &meter);
+    let packet = encode_coalesced_or_single(&[hits(5)]).unwrap();
+    let enabled = |p: &Session, now| p.should_pack(&meter, now, &packet);
+    controller.observe(&meter, 500, 45_000, health(), false);
+    assert!(!enabled(&peer, 500));
+    peer.slow_path(500);
+    assert!(enabled(&peer, 500));
+    assert!(!meter.stats().egress_pressure);
+    controller.observe(&meter, 1000, 95_000, health(), false);
+    assert!(meter.stats().egress_pressure);
+    controller.observe(&meter, 1050, 95_000, health(), true);
+    assert!(!enabled(&peer, 1050));
+    controller.observe(&meter, 1100, 95_000, health(), false);
+    assert!(!enabled(&peer, 1100));
+    for i in 1..=8 {
+        meter.record(40_000);
+        controller.observe(&meter, 1000 + 500 * i, 95_000 + 10_000 * i, health(), false);
+    }
+    assert!(enabled(&peer, 5000));
+    assert_eq!(meter.stats().saved_body_bytes, 320_000);
+    assert!(!enabled(&Session::default(), 5000));
+    meter.set_enabled(false);
+    assert!(!enabled(&peer, 5000));
+    meter.set_enabled(true);
+    controller.observe(&meter, 7500, 175_000, health(), false);
+    assert!(enabled(&peer, 7500));
+    controller.observe(&meter, 8000, 175_000, health(), false);
+    assert!(!enabled(&peer, 8000));
+    let mut burst = health();
+    burst.coordinate_stride = 12;
+    controller.observe(&meter, 8050, 175_000, burst, false);
+    assert!(enabled(&peer, 8050));
+}
+
+#[test]
+fn sealed_edge_packs_after_transform_and_preserves_combat_receipts() {
+    let cfg = Arc::new(ServerGuardConfig::new([3; 32], [7; 16]));
+    let nonce = [4; 16];
+    let mut guard = SessionGuardContext::from_edge_handshake(Some(&cfg), 1, &nonce).unwrap();
+    let mut client = infinite_guard::WireCipher::new_client(cfg.derive_edge_connection_keys(1, &nonce));
+    let hello = guard.prepare_welcome(1, [0; 32], GridPosition::default(), welcome(1), 0).unwrap();
+    client.open(&hello).unwrap();
+    let batch = encode_coalesced_or_single(&[hits(5)]).unwrap();
+    let mut reference = Vec::new();
+    for pack in [false, true] {
+        let (sealed, saved) = guard.prepare_edge_outbound_mode(batch.clone(), 50, false, pack).unwrap();
+        assert_eq!(saved > 0, pack);
+        let payload = client.open(&sealed).unwrap().payload;
+        visit_coalesced_subframes::<BundleError, _>(&payload, |sub| {
+            if !pack { reference = sub.to_vec(); }
+            assert_eq!(sub, reference);
+            let update = CombatSet::new(5).apply(sub).unwrap();
+            assert_eq!(update.events.len(), 20);
+            assert_eq!(&update.acknowledgement[12..], &1u64.to_le_bytes());
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[cfg(feature = "webtransport")]
+#[test]
+fn mixed_batch_keeps_all_combat_on_the_reliable_stream_when_motion_is_lost() {
+    let mut motion = vec![0; 300];
+    motion[..3].copy_from_slice(b"IS\x03");
+    motion[4] = 5;
+    motion[12] = 1;
+    let packet = encode_coalesced_or_single(&[motion, hits(5)]).unwrap();
+    let mut path = crate::datagram_health::DatagramHealth::default();
+    let (parts, _) = path.split(packet, 1200, 50).unwrap();
+    assert!(parts.datagram.is_some());
+    let mut guard = SessionGuardContext::Plaintext;
+    let (packed, saved) = guard.prepare_edge_outbound_mode(parts.reliable.unwrap(), 50, false, true).unwrap();
+    assert!(saved > 0);
+    let mut combat = CombatSet::new(5);
+    let mut events = 0;
+    visit_coalesced_subframes::<BundleError, _>(&packed, |sub| {
+        assert_eq!(sub, hits(5));
+        let received = combat.apply(sub).unwrap();
+        events += received.events.len();
+        assert_eq!(&received.acknowledgement[12..], &1u64.to_le_bytes());
+        Ok(())
+    }).unwrap();
+    assert_eq!(events, 20);
+}
+
+#[tokio::test]
+async fn live_ws_uses_the_negotiated_format_only_under_pressure() {
+    let secret = [9; 32];
+    let node = NodeId(1);
+    let host = UnifiedEdgeHost::start(UnifiedEdgeConfig::loopback_2c_5m(node, secret)).await.unwrap();
+    host.register_pack_toml("review", include_str!("../../../tests/fixtures/lifecycle_map.toml")).unwrap();
+    let kind = GameArchetype::HeroDefense;
+    host.install_pack_room_lease(WorkloadLeaseWire {
+        lease_id: 9, target_node_id: 1, archetype_code: kind.to_code(), expected_players: 1,
+        cpu_millicores: 1, egress_kbps: 1, memory_mib: 1, migratable: false, lease_epoch: 1,
+    }, "review", 0).unwrap();
+    let tcp = TcpStream::connect(host.local_addr()).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async(host.ws_endpoint(), tcp).await.unwrap();
+    let ticket = ClusterPlacementTicket::issue(&secret, 9, node, 8, kind, 1, 0, 60_000);
+    ws.send(Message::Binary(ticket.to_wire().encode().to_vec().into())).await.unwrap();
+    let Message::Binary(raw) = timeout(Duration::from_secs(2), ws.next()).await.unwrap().unwrap().unwrap()
+        else { panic!("welcome") };
+    let battle::ServerFrame::Welcome(w) = battle::decode_server(&raw).unwrap() else { panic!("welcome") };
+    let ack = bundle::packed_records_ack(w.epoch, w.stream).unwrap();
+    ws.send(Message::Binary(ack.to_vec().into())).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while host.packing_stats().negotiated_sessions == 0 { tokio::task::yield_now().await; }
+    }).await.unwrap();
+
+    // Freeze the live sampler while injecting deterministic egress and tick pressure.
+    let turn = host.shared.simulation_turn.lock().await;
+    let tx = host.shared.live_clients.lock().unwrap()[&ShardAccount::Local(8)].pkt_tx.clone();
+    let frame = hits(w.stream);
+    let raw = encode_coalesced_or_single(&[&frame]).unwrap();
+    let mut control = Controller::default();
+    for (now, bytes, cpu, pack) in [(500, 0, false, false), (1000, 60_000, false, true),
+        (1050, 60_000, true, false), (2100, 60_000, false, true), (4500, 60_000, false, false)]
+    {
+        control.observe(&host.shared.packing, now, bytes, health(), cpu);
+        tx.try_send(raw.clone()).unwrap();
+        let size = timeout(Duration::from_secs(2), async {
+            loop {
+                let Message::Binary(bytes) = ws.next().await.unwrap().unwrap() else { panic!("binary") };
+                let mut found = false;
+                visit_coalesced_subframes::<BundleError, _>(&bytes, |sub| {
+                    found |= sub == frame;
+                    Ok(())
+                }).unwrap();
+                if found { break bytes.len(); }
+            }
+        }).await.unwrap();
+        assert_eq!(size < raw.len(), pack, "time {now}");
+    }
+    assert_eq!(host.packing_stats().packed_batches, 2);
+    drop(turn);
+    drop(ws);
+    host.shutdown().await;
+}

@@ -25,7 +25,7 @@ use infinite_guard::{
 use infinite_protocol::{
     battle,
     bundle::{
-        BundleError, CombinedAck, is_coalesced_bundle, rewrite_bundle_into,
+        BundleError, CombinedAck, is_coalesced_bundle, rewrite_bundle_for_peer_into,
     },
     state_delta::StateHistory,
 };
@@ -601,7 +601,7 @@ impl SessionGuardContext {
         wire_pkt: Vec<u8>,
         now_ms: u64,
     ) -> Result<Vec<u8>, &'static str> {
-        self.prepare_edge_outbound_mode(wire_pkt, now_ms, false)
+        self.prepare_edge_outbound_mode(wire_pkt, now_ms, false, false).map(|p| p.0)
     }
 
     pub fn prepare_edge_outbound_datagram(
@@ -609,17 +609,25 @@ impl SessionGuardContext {
         wire_pkt: Vec<u8>,
         now_ms: u64,
     ) -> Result<Vec<u8>, &'static str> {
-        self.prepare_edge_outbound_mode(wire_pkt, now_ms, true)
+        self.prepare_edge_outbound_mode(wire_pkt, now_ms, true, false).map(|p| p.0)
     }
 
-    fn prepare_edge_outbound_mode(
+    pub(crate) fn prepare_edge_outbound_mode(
         &mut self,
         wire_pkt: Vec<u8>,
         now_ms: u64,
         as_datagram: bool,
-    ) -> Result<Vec<u8>, &'static str> {
+        pack: bool,
+    ) -> Result<(Vec<u8>, usize), &'static str> {
         match self {
-            Self::Plaintext => Ok(wire_pkt),
+            Self::Plaintext if pack && is_coalesced_bundle(&wire_pkt) => {
+                let mut out = Vec::with_capacity(wire_pkt.len());
+                let saved = rewrite_bundle_for_peer_into::<BundleError, _>(
+                    &wire_pkt, &mut out, true, |sub| Ok(std::borrow::Cow::Borrowed(sub)),
+                ).map_err(|_| "edge bundle packing")?;
+                if out.len() < wire_pkt.len() { Ok((out, saved)) } else { Ok((wire_pkt, 0)) }
+            }
+            Self::Plaintext => Ok((wire_pkt, 0)),
             Self::Secured {
                 config,
                 cipher,
@@ -644,11 +652,11 @@ impl SessionGuardContext {
                     }
                 };
                 if wire_pkt.starts_with(b"NC01") {
-                    return seal_fn(cipher, &wire_pkt);
+                    return seal_fn(cipher, &wire_pkt).map(|p| (p, 0));
                 }
 
                 if is_coalesced_bundle(&wire_pkt) {
-                    rewrite_bundle_into::<BundleError, _>(&wire_pkt, bundle_scratch, |sub| {
+                    let saved = rewrite_bundle_for_peer_into::<BundleError, _>(&wire_pkt, bundle_scratch, pack, |sub| {
                         observe_edge_subframe(
                             sub,
                             config,
@@ -671,7 +679,7 @@ impl SessionGuardContext {
                         .map_err(|_| BundleError::Malformed)
                     })
                     .map_err(|_| "edge bundle scramble")?;
-                    seal_fn(cipher, bundle_scratch)
+                    seal_fn(cipher, bundle_scratch).map(|p| (p, saved))
                 } else {
                     observe_edge_subframe(
                         &wire_pkt,
@@ -693,7 +701,7 @@ impl SessionGuardContext {
                         ip_scramble_state,
                     )
                     .map_err(|_| "edge subframe scramble")?;
-                    seal_fn(cipher, &plain)
+                    seal_fn(cipher, &plain).map(|p| (p, 0))
                 }
             }
         }

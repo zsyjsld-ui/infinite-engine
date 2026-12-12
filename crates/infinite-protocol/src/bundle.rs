@@ -32,6 +32,20 @@ pub const ACK_MASK_COMPONENT_IQ: u8 = 0x04;
 pub const ACK_MASK_OWNER_NB01: u8 = 0x08;
 pub const ACK_MASK_PRIVATE_IB01: u8 = 0x10;
 
+/// Standalone edge capability, never ORed into a data ACK. Old multi-room
+/// workers ignore the unknown mask without losing a channel acknowledgement.
+pub const PACKED_ACK_PREFIX: &[u8; 5] = b"IACK\x20";
+
+pub fn packed_records_ack(epoch: u64, stream: u64) -> Option<[u8; 22]> {
+    if epoch == 0 || stream == 0 { return None; }
+    let mut ack = [0; 22];
+    ack[..5].copy_from_slice(PACKED_ACK_PREFIX);
+    ack[5] = 1; // ITB2 packed records v1
+    ack[6..14].copy_from_slice(&epoch.to_le_bytes());
+    ack[14..].copy_from_slice(&stream.to_le_bytes());
+    Some(ack)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BundleError {
     EmptyBundle,
@@ -235,7 +249,19 @@ fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack
 
 /// Stream each transformed frame into caller-owned storage. ITB2 already carries
 /// the shared stream in its header; legacy ITB1 uses a preliminary scan.
-pub fn rewrite_bundle_into<E, F>(bytes: &[u8], out: &mut Vec<u8>, mut transform: F) -> Result<(), E>
+pub fn rewrite_bundle_into<E, F>(bytes: &[u8], out: &mut Vec<u8>, transform: F) -> Result<(), E>
+where
+    E: From<BundleError>,
+    F: for<'a> FnMut(&'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, E>,
+{
+    rewrite_bundle_for_peer_into(bytes, out, false, transform).map(|_| ())
+}
+
+/// Pack after the edge transform in the same pass. Returns body bytes saved
+/// by this edge only, excluding records already packed by the worker.
+pub fn rewrite_bundle_for_peer_into<E, F>(
+    bytes: &[u8], out: &mut Vec<u8>, allow_packing: bool, mut transform: F,
+) -> Result<usize, E>
 where
     E: From<BundleError>,
     F: for<'a> FnMut(&'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, E>,
@@ -257,13 +283,17 @@ where
     out.push(count | if shared.is_some() { 128 } else { 0 });
     if let Some(id) = shared { put_var_u64(out, id); }
     let mut savings = 0;
-    visit_with_ranges(bytes, |frame, start, _| {
+    let mut additional = 0;
+    visit_with_ranges::<E, _>(bytes, |frame, start, _| {
         let frame = transform(frame)?;
-        let pack = bytes.starts_with(&BUNDLE_V2_MAGIC) && bytes[start] & packed::FLAG != 0;
-        savings += append_subframe(out, shared, &frame, pack);
+        let packed = bytes.starts_with(&BUNDLE_V2_MAGIC) && bytes[start] & packed::FLAG != 0;
+        let saved = append_subframe(out, shared, &frame, packed || allow_packing);
+        savings += saved;
+        if !packed { additional += saved; }
         if out.len() + savings > MAX_BUNDLE_TOTAL_BYTES { return Err(BundleError::PayloadTooLarge.into()); }
         Ok(())
-    })
+    })?;
+    Ok(additional)
 }
 
 /// Coalesce 1 or more outbound subframes (`IS`, `IC`, `IP`, `NB01 Owner`, `NA01 Reply`) ready in

@@ -1,0 +1,139 @@
+//! Negotiate at the public edge. A relay can compress for its own client
+//! without requiring its authority or the private trunk to change formats.
+use infinite_protocol::{battle, bundle};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+
+#[cfg(test)]
+mod tests;
+
+const LINK: u8 = 1;
+const CPU: u8 = 2;
+const HOLD_MS: u64 = 3_000;
+
+/// Cumulative counters for automatic edge packing since host startup.
+/// Worker-forced packing and transport framing are excluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackingStats {
+    pub automatic: bool,
+    pub negotiated_sessions: u64,
+    pub packed_batches: u64,
+    pub saved_body_bytes: u64,
+    pub egress_pressure: bool,
+    pub cpu_paused: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Meter {
+    disabled: AtomicBool,
+    state: AtomicU8,
+    negotiated: AtomicU64,
+    batches: AtomicU64,
+    saved: AtomicU64,
+}
+
+impl Meter {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.disabled.store(!enabled, Relaxed);
+    }
+
+    pub fn record(&self, saved: usize) {
+        if saved != 0 {
+            self.saved.fetch_add(saved as u64, Relaxed);
+            self.batches.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn stats(&self) -> PackingStats {
+        let state = self.state.load(Relaxed);
+        PackingStats {
+            automatic: !self.disabled.load(Relaxed),
+            negotiated_sessions: self.negotiated.load(Relaxed),
+            packed_batches: self.batches.load(Relaxed),
+            saved_body_bytes: self.saved.load(Relaxed),
+            egress_pressure: state & LINK != 0,
+            cpu_paused: state & CPU != 0,
+        }
+    }
+}
+
+/// Owned by the coordinator. Socket tasks only read one atomic flag byte.
+#[derive(Default)]
+pub(crate) struct Controller {
+    last_ms: u64,
+    last_demand: u64,
+    hot: bool,
+    hold_until: u64,
+    cpu_until: u64,
+}
+
+impl Controller {
+    pub fn observe(&mut self, meter: &Meter, now: u64, bytes: u64, health: crate::EgressHealth, cpu: bool) {
+        if cpu {
+            self.cpu_until = now.saturating_add(1_000);
+        }
+        if health.saturated || health.coordinate_stride > 1 {
+            self.hot = true;
+            self.hold_until = now.saturating_add(HOLD_MS);
+        }
+        let elapsed = now.saturating_sub(self.last_ms);
+        if elapsed >= 500 {
+            // Include savings in the estimated uncompressed demand. Otherwise
+            // successful compression would turn itself off every other window.
+            let demand = bytes.wrapping_add(meter.saved.load(Relaxed));
+            let kbps = demand.wrapping_sub(self.last_demand).saturating_mul(8) / elapsed;
+            self.last_ms = now;
+            self.last_demand = demand;
+            let target = u64::from(health.target_kbps);
+            if target != 0 && kbps.saturating_mul(5) >= target * 4 {
+                self.hot = true;
+                self.hold_until = now.saturating_add(HOLD_MS);
+            } else if now >= self.hold_until && (target == 0 || kbps * 5 <= target * 3) {
+                self.hot = false;
+            }
+        }
+        let mut state = if self.hot { LINK } else { 0 };
+        if cpu || now < self.cpu_until { state |= CPU; }
+        meter.state.store(state, Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    expected: Option<[u8; 22]>,
+    enabled: bool,
+    slow_until: u64,
+}
+
+impl Session {
+    pub fn bind(&mut self, welcome: &[u8]) {
+        *self = Self::default();
+        if let Ok(battle::ServerFrame::Welcome(w)) = battle::decode_server(welcome) {
+            self.expected = bundle::packed_records_ack(w.epoch, w.stream);
+        }
+    }
+
+    /// Consume the dedicated capability only on the reliable stream, after
+    /// envelope validation. No data ACK, command, or sequence is synthesized.
+    pub fn consume(&mut self, bytes: &[u8], meter: &Meter) -> bool {
+        if !bytes.starts_with(bundle::PACKED_ACK_PREFIX) { return false; }
+        if self.expected.as_ref().is_some_and(|expected| bytes == expected) {
+            self.expected = None;
+            self.enabled = true;
+            meter.negotiated.fetch_add(1, Relaxed);
+        }
+        true
+    }
+
+    pub fn slow_path(&mut self, now: u64) {
+        self.slow_until = now.saturating_add(HOLD_MS);
+    }
+
+    pub fn should_pack(&self, meter: &Meter, now: u64, packet: &[u8]) -> bool {
+        if !self.enabled || packet.len() < 128 || !packet.starts_with(&bundle::BUNDLE_V2_MAGIC)
+            || packet[4] & 0x80 == 0 {
+            return false;
+        }
+        let state = meter.state.load(Relaxed);
+        state & CPU == 0 && (state & LINK != 0 || now < self.slow_until) && !meter.disabled.load(Relaxed)
+    }
+}

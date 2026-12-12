@@ -110,6 +110,11 @@ impl BattleClient{
  pub fn movement_mut(&mut self)->&mut Client{&mut self.movement}
  pub fn owner(&self)->Option<EntityId>{self.owner}
  pub fn stream_id(&self)->u64{self.stream_id}
+ /// Send once on the reliable multi-room edge stream after Welcome.
+ /// Standalone battle and world hosts do not use this extension.
+ pub fn edge_packed_records_ack(&self)->Option<[u8;22]>{
+  infinite_protocol::bundle::packed_records_ack(self.movement.epoch(),self.stream_id)
+ }
  pub fn private_sequence(&self)->u64{self.private_seq}
  pub fn private_acknowledgement(&self)->Option<[u8;20]>{self.private_ack}
  pub fn targets(&self)->&[EntityId]{&self.targets}

@@ -1,6 +1,7 @@
 //! A single deterministic FIFO for one or more independent hosts. Each packet, including
 //! retries, takes real link capacity in virtual time. No wall-clock sleeps.
 use super::EgressController;
+use crate::multi_room_daemon::packing;
 use crate::{
     battle_application::{BattleApplication, OwnerProjection, PrivateDeltaEnvelope},
     world_worker_pool::{BattleWorldShard, ManagedWorldShard, WorldShardSpec},
@@ -53,6 +54,7 @@ fn spawn(i: usize) -> GridPosition {
 }
 
 struct Peer {
+    packing: packing::Session,
     client: BattleClient,
     outbound: mpsc::Receiver<Vec<u8>>,
     inbound: mpsc::Sender<Vec<u8>>,
@@ -91,7 +93,25 @@ fn shared_fifo_two_hosts_avoid_false_alarms_with_more_headroom() {
     }
 }
 
+#[cfg(feature = "webtransport")]
+#[test]
+fn shared_fifo_two_hosts_negotiate_packing_and_drain_after_cpu_stalls() {
+    let (plain, age, peak) = simulate_link::<128, 2>(2000, true, true, false);
+    let (packed, packed_age, packed_peak) = simulate_link::<128, 2>(2000, true, true, true);
+    assert!(packed < plain && packed_age < age && packed_peak < peak);
+}
+
 fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, mixed: bool) {
+    simulate_link::<PLAYERS, HOSTS>(link, stress, mixed, false);
+}
+
+// Compare total payload, P99 age of authoritative state and peak queue time.
+fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
+    link: u64, stress: bool, mixed: bool, auto: bool,
+) -> (u64, u64, u64) {
+    let counters: [packing::Meter; HOSTS] = std::array::from_fn(|_| Default::default());
+    let mut controllers: [packing::Controller; HOSTS] = std::array::from_fn(|_| Default::default());
+    let mut pacer = crate::adaptive::TickPacer::new(50, 50);
     let share = HOSTS > 1;
     let end = LAST + if share { 200 } else { 60 };
     let half_rtt = if stress { 80_000 } else { 40_000 };
@@ -130,8 +150,11 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
         let mut client = BattleClient::new(map());
         client.set_datagram_mode(stress);
         let welcome = shard.build_welcome_frame(id, 1).unwrap();
+        let mut packing = packing::Session::default();
+        if auto { packing.bind(&welcome); }
         (
             Peer {
+                packing,
                 client,
                 outbound,
                 inbound: shard.peer_inbound_sender(id).unwrap(),
@@ -148,6 +171,10 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
             shards[i % HOSTS].detach_player(i as u64 + 1).unwrap();
         } else {
             peer.client.receive(&welcome, 0).unwrap();
+            if auto {
+                let ack = peer.client.edge_packed_records_ack().unwrap();
+                peer.acks.push_back((half_rtt, ack.to_vec(), false));
+            }
             peers.push(peer);
         }
     }
@@ -195,6 +222,7 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
             paused += 150_000;
         }
         let now = tick * 50_000 + paused;
+        pacer.wake(now / 1000);
         if tick <= LAST {
             times[tick as usize] = now;
         }
@@ -213,6 +241,10 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
             let p = &mut peers[i];
             let prev = p.client.movement().authority().map(|a| a.tick);
             let (_, ack) = p.client.receive_coalesced(&packet, at).unwrap();
+            if auto && packet.starts_with(b"NB01\x80") {
+                let offer = p.client.edge_packed_records_ack().unwrap();
+                p.acks.push_back((at + half_rtt, offer.to_vec(), false));
+            }
             if let Some(a) = p.client.movement().authority() {
                 if i >= resident && prev.is_none() {
                     joined += 1;
@@ -232,6 +264,7 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
         for (i, p) in peers.iter_mut().enumerate() {
             while p.acks.front().is_some_and(|a| a.0 <= now) {
                 let (_, ack, _lossy) = p.acks.pop_front().unwrap();
+                if auto && p.packing.consume(&ack, &counters[i % HOSTS]) { continue; }
                 #[cfg(feature = "webtransport")]
                 if mixed && _lossy {
                     p.path.observe(&ack);
@@ -288,6 +321,10 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
                 }
             }
             let health = meter.effective_health();
+            if share { shard.set_tick_pressure(pacer.health.under_pressure); }
+            if auto {
+                controllers[h].observe(&counters[h], now / 1000, bytes[h], health, pacer.defer_packing());
+            }
             protected |= health.saturated && health.payload_kbps < health.target_kbps;
             shard.set_coordinate_stride(health.coordinate_stride);
             shard.step_tick(tick, now / 1000, 262144).unwrap();
@@ -323,7 +360,15 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
         for offset in 0..peers.len() {
             let i = (offset + tick as usize) % peers.len();
             while let Ok(packet) = peers[i].outbound.try_recv() {
-                let mut enqueue = |packet: Vec<u8>, lossy: bool| {
+                let peer = &mut peers[i];
+                let mut enqueue = |peer: &Peer, packet: Vec<u8>, lossy: bool| {
+                    let meter = &counters[i % HOSTS];
+                    let packet = if auto && peer.packing.should_pack(meter, now / 1000, &packet) {
+                        let (out, saved) = crate::guard_session::SessionGuardContext::Plaintext
+                            .prepare_edge_outbound_mode(packet, now / 1000, lossy, true).unwrap();
+                        meter.record(saved);
+                        out
+                    } else { packet };
                     let payload = packet.len() as u64 + if mixed { 36 } else { 0 };
                     let cost = payload + 28;
                     bytes[i % HOSTS] += if stress { payload } else { cost };
@@ -339,17 +384,30 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
                 };
                 #[cfg(feature = "webtransport")]
                 if mixed {
-                    let (parts, _) = peers[i].path.split(packet, 1100, now / 1000).unwrap();
-                    if let Some(p) = parts.reliable { enqueue(p, false); }
-                    if let Some(p) = parts.datagram { enqueue(p, true); }
+                    let (parts, fallback) = peer.path.split(packet, 1100, now / 1000).unwrap();
+                    if fallback { peer.packing.slow_path(now / 1000); }
+                    if let Some(p) = parts.reliable { enqueue(peer, p, false); }
+                    if let Some(p) = parts.datagram { enqueue(peer, p, true); }
                     continue;
                 }
                 let lossy = stress && packet.starts_with(b"IS") && packet[3] == 0;
-                enqueue(packet, lossy);
+                enqueue(peer, packet, lossy);
             }
         }
         peak = peak.max(departure.saturating_sub(now));
+        pacer.finish(now / 1000, 5000);
     }
+    if auto {
+        assert!(pacer.health.pressure_events > 0);
+        for meter in &counters {
+            let stats = meter.stats();
+            eprintln!("adaptive {stats:?}");
+            assert_eq!(stats.negotiated_sessions as usize, PLAYERS / HOSTS);
+            assert!(stats.saved_body_bytes > 0 && stats.packed_batches > 0);
+            assert!(!stats.cpu_paused && !stats.egress_pressure);
+        }
+    }
+    let mut owner_age = 0;
     if stress {
         assert!(dropped > 100);
         assert_eq!(joined, PLAYERS - resident);
@@ -375,12 +433,14 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
             assert_eq!(r.players, 64);
             assert_eq!(r.additional_players(), Some(0));
             assert!(r.quic.is_none());
-            if link == 2000 {
+            if link == 2000 && !auto {
                 assert!(r.recommended_players.unwrap() < r.players);
             }
         }
         ages.sort_unstable();
         let p99 = ages[(ages.len() * 99).div_ceil(100) - 1];
+        owner_age = p99;
+        eprintln!("auto={auto} payload={bytes:?} dropped={dropped}");
         let gap = gaps[(gaps.len() * 99).div_ceil(100) - 1];
         eprintln!(
             "{link} kbps, owner P99 age {p99} us, P99 gap {gap} us, max gap {worst_gap} us, \
@@ -393,6 +453,7 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
         };
         assert!(p99 < age_limit && peak < queue_limit);
         assert!(gap < 520_000 && worst_gap < 700_000 && max_join < 600_000);
+        eprintln!("warnings {warnings:?}, recoveries {recoveries:?}");
         assert_eq!(warnings, [usize::from(link == 2000); HOSTS]);
         assert_eq!(recoveries, warnings);
         assert!(meters.iter().all(|m| m.effective_health().coordinate_stride == 1));
@@ -417,4 +478,5 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
             );
         }
     }
+    (bytes.iter().sum(), owner_age, peak)
 }

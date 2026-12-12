@@ -276,6 +276,22 @@ pub extern "C" fn init_battle_map(length: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn make_edge_packed_records_ack() -> i32 {
+    STATE.with(|state| {
+        let mut s = state.borrow_mut();
+        let Some(Replica::Battle(client)) = s.client.as_ref() else {
+            return failure(&mut s, "battle session required");
+        };
+        let Some(ack) = client.edge_packed_records_ack() else {
+            return failure(&mut s, "edge welcome required");
+        };
+        s.output.clear();
+        s.output.extend_from_slice(&ack);
+        ack.len() as i32
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn make_hello() -> i32 {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
