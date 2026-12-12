@@ -12,7 +12,7 @@ pub use group_commit::{
     GroupCommitCoordinator, LogicalCommitOutcome, LogicalTxId, SharedJournalHub, SharedStoreClient,
     StageError,
 };
-pub use journal::{CheckpointJob,PreparedCheckpoint,CommitReceipt,Durability,Journal,JournalError,JournalOptions,Records,Recovered,WriterLockLease,inspect_writer_lock,recover};
+pub use journal::{CheckpointJob,PreparedCheckpoint,CommitReceipt,Durability,Journal,JournalError,JournalOptions,JournalStatus,Records,Recovered,WriterLockLease,inspect_writer_lock,recover};
 pub use service::{AutoCheckpointPolicy,JournalService,JournalTelemetrySnapshot,ServiceOptions,ServiceError,SubmitError,RejectedCommit,Ticket,Completion,CompletionKind,Shutdown};
 #[cfg(feature="fault-injection")]
 pub use journal::{FaultHook,IoPoint,IoStage};

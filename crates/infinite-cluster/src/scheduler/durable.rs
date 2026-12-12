@@ -105,6 +105,56 @@ struct Layout {
 }
 
 impl Layout {
+    fn ingest_heartbeat_at(&mut self, report: EdgeHeartbeatWire, received_ms: u64) -> bool {
+        // A queued report from before reconciliation must not roll back
+        // the new registration's local clock or affect its lifecycle.
+        self.director
+            .nodes
+            .get(&NodeId(report.node_id))
+            .is_some_and(|node| received_ms >= node.last_heartbeat_ms)
+            && self.director.ingest_heartbeat_at(report, received_ms)
+    }
+
+    fn routable_lease(
+        &self,
+        id: LeaseId,
+        now_ms: u64,
+        pending_leases: &BTreeSet<LeaseId>,
+    ) -> Option<&HostedLease> {
+        if pending_leases.contains(&id) {
+            return None;
+        }
+        let lease = self.director.current_lease(id)?;
+        let d = &self.director;
+        d.active_at(d.nodes.get(&lease.node_id)?, now_ms)
+            .then_some(lease)
+    }
+
+    fn route(
+        &self,
+        map: MapId,
+        preferred: Option<ChannelId>,
+        now_ms: u64,
+        pending_maps: &BTreeSet<ChannelKey>,
+        pending_leases: &BTreeSet<LeaseId>,
+    ) -> Option<MapEntryRoute> {
+        let d = &self.director;
+        let channels = &self.topology.maps.get(&map)?.channels;
+        // Do not consume the operator's expiry notifications during lookups.
+        self.topology.route_confirmed(
+            d,
+            map,
+            preferred,
+            |channel| {
+                !pending_maps.contains(&ChannelKey { map, channel })
+                    && d.nodes
+                        .get(&channels[&channel].authority_node)
+                        .is_some_and(|n| d.active_at(n, now_ms))
+            },
+            |id| self.routable_lease(id, now_ms, pending_leases).is_some(),
+        )
+    }
+
     fn fork(&self) -> Self {
         Self {
             director: self.director.clone(),
@@ -163,6 +213,10 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+fn checkpoint_due(journal: &Journal) -> bool {
+    journal.retained_log_files() >= 256 || journal.retained_log_bytes() >= 8 * 1024 * 1024
 }
 
 /// All disk operations are synchronous. Keep this owner on a control worker.
@@ -238,8 +292,7 @@ impl DurableCluster {
     }
 
     fn checkpoint_due(&self) -> bool {
-        self.journal.retained_log_files() >= 256
-            || self.journal.retained_log_bytes() >= 8 * 1024 * 1024
+        checkpoint_due(&self.journal)
     }
 
     fn checkpoint_if_due(&mut self) -> Result<()> {
@@ -337,19 +390,7 @@ impl DurableCluster {
     }
 
     pub fn ingest_heartbeat_at(&mut self, report: EdgeHeartbeatWire, received_ms: u64) -> bool {
-        // A queued report from before reconciliation must not roll back
-        // the new registration's local clock or affect its lifecycle.
-        self.ready().is_ok()
-            && self
-                .layout
-                .director
-                .nodes
-                .get(&NodeId(report.node_id))
-                .is_some_and(|node| received_ms >= node.last_heartbeat_ms)
-            && self
-                .layout
-                .director
-                .ingest_heartbeat_at(report, received_ms)
+        self.ready().is_ok() && self.layout.ingest_heartbeat_at(report, received_ms)
     }
 
     pub fn expire_stale_nodes(&mut self, now_ms: u64) -> Vec<NodeId> {
@@ -368,13 +409,8 @@ impl DurableCluster {
     }
 
     pub fn routable_lease(&self, id: LeaseId, now_ms: u64) -> Option<&HostedLease> {
-        if self.pending_leases.contains(&id) {
-            return None;
-        }
-        let lease = self.lease(id)?;
-        let d = &self.layout.director;
-        d.active_at(d.nodes.get(&lease.node_id)?, now_ms)
-            .then_some(lease)
+        self.ready().ok()?;
+        self.layout.routable_lease(id, now_ms, &self.pending_leases)
     }
 
     pub fn map_lease(&self, key: ChannelKey) -> Option<&HostedLease> {
@@ -401,20 +437,12 @@ impl DurableCluster {
         now_ms: u64,
     ) -> Option<MapEntryRoute> {
         self.ready().ok()?;
-        let d = &self.layout.director;
-        let channels = &self.layout.topology.maps.get(&map)?.channels;
-        // Do not consume the operator's expiry notifications during lookups.
-        self.layout.topology.route_confirmed(
-            d,
+        self.layout.route(
             map,
             preferred,
-            |channel| {
-                !self.pending_maps.contains(&ChannelKey { map, channel })
-                    && d.nodes
-                        .get(&channels[&channel].authority_node)
-                        .is_some_and(|n| d.active_at(n, now_ms))
-            },
-            |id| self.routable_lease(id, now_ms).is_some(),
+            now_ms,
+            &self.pending_maps,
+            &self.pending_leases,
         )
     }
 

@@ -12,11 +12,13 @@ use std::{
 mod adaptive;
 mod images;
 mod priority;
+mod storage;
 pub use adaptive::{BatchStats, Latency, WriterLatency};
 use adaptive::{Tuning, Windows};
 use images::Images;
 pub use priority::ControlStats;
 use priority::{Dispatch, FAST_LIMIT, Fast};
+use storage::Storage;
 #[cfg(test)]
 mod tests;
 
@@ -172,6 +174,7 @@ pub struct MapSubmitter {
     state: Arc<Mutex<State>>,
     options: MapWriterOptions,
     clock: Clock,
+    wake: mpsc::SyncSender<()>,
 }
 
 impl MapSubmitter {
@@ -285,7 +288,9 @@ impl MapWriter {
         };
         // One reserved slot for the single synchronous control caller.
         let (sender, receiver) = mpsc::sync_channel(options.max_pending + FAST_LIMIT + 1);
+        let (storage, wake) = Storage::start()?;
         let submitter = MapSubmitter {
+            wake,
             state: Arc::new(Mutex::new(State {
                 sender: Some(sender),
                 active: BTreeSet::new(),
@@ -301,7 +306,7 @@ impl MapWriter {
         let client = submitter.clone();
         let worker = thread::Builder::new()
             .name("map-writer".into())
-            .spawn(move || run(cluster, client, receiver, tuning))?;
+            .spawn(move || run(cluster, client, receiver, tuning, storage))?;
         Ok(Self {
             submitter,
             worker: Some(worker),
@@ -371,6 +376,7 @@ fn run(
     client: MapSubmitter,
     rx: mpsc::Receiver<Command>,
     tuning: Tuning,
+    storage: Storage,
 ) -> DurableCluster {
     // A panicking control callback must also close existing producer clones.
     struct CloseOnExit<'a>(&'a MapSubmitter);
@@ -386,7 +392,11 @@ fn run(
         ready: Images::default(),
         batch: Batch::default(),
     };
-    while dispatch.begin(&mut cluster, &client) {
+    loop {
+        cluster = storage.maintain(cluster, &mut dispatch, &client);
+        if !dispatch.begin(&mut cluster, &client) {
+            break;
+        }
         let target = worker.tuning.begin(Instant::now());
         for _ in 0..target {
             let Some(job) = dispatch.next_write(&mut cluster, &client) else {
@@ -410,7 +420,7 @@ fn run(
                     let encoded = encoded_transaction_bytes(&p.changes).unwrap();
                     let elapsed = started.elapsed();
                     if !worker.batch.fits(p.changes.len(), encoded) {
-                        worker.flush(&mut cluster, &client, true);
+                        cluster = worker.flush(cluster, &client, &storage, &mut dispatch, true);
                     }
                     worker.batch.add(ack, p, encoded, elapsed);
                     worker.ready.allow_for(&worker.batch.cache);
@@ -418,7 +428,8 @@ fn run(
             }
         }
         dispatch.service(&mut cluster, &client);
-        worker.flush(&mut cluster, &client, dispatch.has_backlog());
+        let backlog = dispatch.has_backlog();
+        cluster = worker.flush(cluster, &client, &storage, &mut dispatch, backlog);
         dispatch.barrier(&mut cluster, &client);
         if cluster.journal.stopped() {
             client.close();
@@ -498,14 +509,21 @@ struct Worker {
 }
 
 impl Worker {
-    fn flush(&mut self, c: &mut DurableCluster, client: &MapSubmitter, backlog: bool) {
+    fn flush(
+        &mut self,
+        c: DurableCluster,
+        client: &MapSubmitter,
+        storage: &Storage,
+        dispatch: &mut Dispatch,
+        backlog: bool,
+    ) -> DurableCluster {
         if self.batch.writes.is_empty() {
-            return;
+            return c;
         }
         let batch = std::mem::take(&mut self.batch);
         let prepared = batch.writes.len();
         // Check each owner again after preparation, before building the transaction.
-        client.maintain(c);
+        let c = storage.maintain(c, dispatch, client);
         if let Err(e) = c.ready() {
             if c.journal.stopped() {
                 client.close();
@@ -514,7 +532,7 @@ impl Worker {
             for (ack, _, _) in batch.writes {
                 client.finish(ack, Err(error.clone()), false);
             }
-            return;
+            return c;
         }
         let mut changes = Vec::with_capacity(batch.records);
         let mut acknowledgements = Vec::with_capacity(batch.writes.len());
@@ -528,20 +546,24 @@ impl Worker {
             }
         }
         if changes.is_empty() {
-            return;
+            return c;
         }
         changes.sort_unstable_by_key(|change| change.key);
-        let started = Instant::now();
-        let outcome = c.commit(&changes).map_err(Arc::new);
-        let elapsed = started.elapsed();
+        let (c, outcome, elapsed) = storage.commit(c, changes, dispatch, client);
+        let outcome = outcome.map_err(Arc::new);
         if c.journal.stopped() {
             client.close();
         }
         if outcome.is_ok() {
             batch.cache.publish(&mut self.ready, &acknowledgements);
             if prepared == acknowledgements.len() {
-                self.tuning
-                    .record(prepared, batch.prep, elapsed, backlog, Instant::now());
+                self.tuning.record(
+                    prepared,
+                    batch.prep,
+                    elapsed,
+                    backlog || dispatch.has_backlog(),
+                    Instant::now(),
+                );
             }
         }
         {
@@ -556,5 +578,6 @@ impl Worker {
         for (ack, stamp) in acknowledgements {
             client.finish(ack, outcome.clone().map(|()| stamp), false);
         }
+        c
     }
 }

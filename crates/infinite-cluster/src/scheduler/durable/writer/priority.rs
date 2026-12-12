@@ -77,6 +77,8 @@ impl MapSubmitter {
             })?;
         state.control.pending += 1;
         state.control.peak_pending = state.control.peak_pending.max(state.control.pending);
+        drop(state);
+        let _ = self.wake.try_send(());
         Ok(ticket)
     }
 
@@ -104,7 +106,7 @@ impl MapSubmitter {
         self.state.lock().unwrap().checkpoint_error.clone()
     }
 
-    fn checkpoint_result(&self, result: std::result::Result<bool, JournalError>) {
+    pub(super) fn checkpoint_result(&self, result: std::result::Result<bool, JournalError>) {
         match result {
             Ok(false) => {}
             Ok(true) => {
@@ -117,21 +119,6 @@ impl MapSubmitter {
                     .checkpoint_error
                     .get_or_insert_with(|| Arc::new(error));
                 state.sender.take();
-            }
-        }
-    }
-
-    pub(super) fn maintain(&self, c: &mut DurableCluster) {
-        if c.journal.background_checkpoint_pending() {
-            self.checkpoint_result(c.journal.poll_background_checkpoint());
-        }
-        if c.journal.stopped() {
-            self.close();
-            return;
-        }
-        if c.checkpoint_due() && !c.journal.background_checkpoint_pending() {
-            if let Err(e) = c.journal.start_background_checkpoint() {
-                self.checkpoint_result(Err(e));
             }
         }
     }
@@ -162,55 +149,99 @@ impl Dispatch {
 
     pub fn begin(&mut self, c: &mut DurableCluster, client: &MapSubmitter) -> bool {
         self.remaining = FAST_LIMIT;
-        loop {
-            client.maintain(c);
-            if !self.writes.is_empty() || self.fence.is_some() {
-                return true;
-            }
-            // No idle polling when there is no outstanding checkpoint.
-            let first = if c.journal.background_checkpoint_pending() {
-                match self.rx.recv_timeout(Duration::from_millis(10)) {
-                    Ok(cmd) => cmd,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-                }
-            } else {
-                match self.rx.recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => return false,
-                }
-            };
-            self.accept(first, c, client);
+        if !self.writes.is_empty() || self.fence.is_some() {
             return true;
         }
+        // Wake periodically only when a background checkpoint needs polling.
+        let first = if c.journal.background_checkpoint_pending() {
+            match self.rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => return true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        } else {
+            match self.rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => return false,
+            }
+        };
+        self.accept_ready(first, c, client);
+        true
     }
 
-    // At most one priority window can run per map batch, even if producers
-    // refill every released slot immediately. Writes stay charged while here.
+    fn accept_ready(&mut self, cmd: Command, c: &mut DurableCluster, client: &MapSubmitter) {
+        if matches!(cmd, Command::Fast(..)) {
+            self.remaining -= 1;
+        }
+        self.accept(
+            cmd,
+            client,
+            &mut c.layout,
+            &c.pending_maps,
+            &c.pending_leases,
+            c.journal.stopped(),
+        );
+    }
+
+    fn next_command(&mut self) -> Option<Command> {
+        if self.fence.is_some() {
+            return None;
+        }
+        self.rx.try_recv().ok()
+    }
+
+    pub fn during_io(
+        &mut self,
+        client: &MapSubmitter,
+        layout: &mut Layout,
+        maps: &BTreeSet<ChannelKey>,
+        leases: &BTreeSet<LeaseId>,
+        status: &infinite_store::JournalStatus,
+    ) -> bool {
+        let Some(cmd) = self.next_command() else {
+            return false;
+        };
+        self.accept(cmd, client, layout, maps, leases, status.stopped());
+        true
+    }
+
+    // Cap work between writes. While the journal is busy, completion is
+    // checked before each command instead, so refilling slots cannot starve it.
     pub fn service(&mut self, c: &mut DurableCluster, client: &MapSubmitter) {
-        while self.remaining > 0 && self.fence.is_none() {
-            let Ok(cmd) = self.rx.try_recv() else {
+        while self.remaining > 0 {
+            let Some(cmd) = self.next_command() else {
                 break;
             };
-            self.accept(cmd, c, client);
+            self.accept_ready(cmd, c, client);
         }
     }
 
-    fn accept(&mut self, cmd: Command, c: &mut DurableCluster, client: &MapSubmitter) {
+    fn accept(
+        &mut self,
+        cmd: Command,
+        client: &MapSubmitter,
+        layout: &mut Layout,
+        maps: &BTreeSet<ChannelKey>,
+        leases: &BTreeSet<LeaseId>,
+        stopped: bool,
+    ) {
         match cmd {
             Command::Write(job) => self.writes.push_back(job),
             Command::Control(queued, op) => self.fence = Some((queued, op)),
             Command::Fast(queued, request) => {
-                self.remaining -= 1;
                 let delay = queued.elapsed();
                 match request {
                     Fast::Heartbeat(report, received, reply) => {
-                        let ok = c.ingest_heartbeat_at(report, received);
+                        let ok = !stopped && layout.ingest_heartbeat_at(report, received);
                         client.finish_priority(Some(ok), delay);
                         let _ = reply.send(ok);
                     }
                     Fast::Route(map, preferred, reply) => {
-                        let route = c.route(map, preferred, client.now_ms());
+                        let route = if stopped {
+                            None
+                        } else {
+                            layout.route(map, preferred, client.now_ms(), maps, leases)
+                        };
                         client.finish_priority(None, delay);
                         let _ = reply.send(route);
                     }

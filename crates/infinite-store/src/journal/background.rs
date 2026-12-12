@@ -63,6 +63,16 @@ impl Journal {
         self.background.0.is_some()
     }
 
+    /// A poll can advance without waiting for a background worker.
+    /// Publishing the result may still require a blocking directory sync.
+    pub fn background_checkpoint_ready(&self) -> bool {
+        match &self.background.0 {
+            Some(Phase::Prepare(job)) => job.is_finished(),
+            Some(Phase::Prune(job)) => job.is_finished(),
+            None => false,
+        }
+    }
+
     /// Never wait on encoding, file sync or pruning. The serialized rename
     /// and directory sync may block. True means the entire task completed.
     /// A failed worker or publication stops this journal for recovery.
@@ -79,12 +89,7 @@ impl Journal {
     }
 
     fn advance_background_checkpoint(&mut self, wait: bool) -> Result<bool, JournalError> {
-        let done = match &self.background.0 {
-            Some(Phase::Prepare(job)) => job.is_finished(),
-            Some(Phase::Prune(job)) => job.is_finished(),
-            None => return Ok(false),
-        };
-        if !done && !wait {
+        if !self.background_checkpoint_pending() || (!wait && !self.background_checkpoint_ready()) {
             return Ok(false);
         }
         let result = match self.background.0.take().unwrap() {

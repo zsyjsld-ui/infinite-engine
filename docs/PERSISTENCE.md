@@ -100,7 +100,7 @@ cargo run -p infinite-store --example background
 
 ### 多地图后台写入与背压
 
-地图更新集中在同一逻辑帧时，可以启用 `infinite_cluster::durable::writer::MapWriter`。它持有原来的 `DurableCluster`，后台线程独占控制日志并负责重放、摘要、检查点和同步写盘。同步接口仍可使用。两种方式共用同一套记录格式和恢复流程。
+地图更新集中在同一逻辑帧时，可以启用 `infinite_cluster::durable::writer::MapWriter`。它持有原来的 `DurableCluster`，每个写入器常驻一个调度线程和一个日志线程。调度线程处理地图重放、摘要及优先请求。日志线程负责地图事务提交和自动检查点维护，每次独占日志执行一个操作，完成后将日志交还调度线程。同步接口仍可使用。两种方式共用同一套记录格式和恢复流程。
 
 1. 用 `MapWriter::start(cluster, now_ms, options)` 传入调度器、同一单调时钟的当前毫秒数和配置。主控保留写入器，向各模拟线程分发 `writer.submitter()`。继续在一致的帧边界采集业务状态，释放分片锁后再提交。
 2. 第一次保存用 `MapWrite::initial`，后续用 `MapWrite::event` 或 `MapWrite::replace`。后两者都要提供最近确认的 `ImageStamp`。快照接收不可变的 `Arc<[u8]>`，增量只复制编码所需的修改内容。采集和序列化本身仍由应用负责。
@@ -158,17 +158,27 @@ cargo test --locked --release -p infinite-cluster --features fault-injection --l
 | `try_route(map, preferred)` | 按执行时的节点状态和已确认的地图代次查询。无可用路由时返回 `None`。取到路由后应及时使用，并由目标宿主验证代次 |
 | `writer.control(op)` | 按提交顺序处理管理操作。该操作之前的写入和优先请求都要先执行，后来的请求不能越过它。若需确认某笔写入是否成功，仍须查看对应票据 |
 
-两类优先请求共享 128 个独立名额，按入队顺序处理。每批最多处理 128 条，防止连续心跳挤占全部写入机会。它们能越过尚未开始的地图写入，无法打断已在执行的磁盘同步、摘要计算或管理回调。若收到离线报告，尚未提交的相关写入会重新核对权威节点并可能返回 `StaleOwner`。
+两类优先请求共享 128 个独立名额，按入队顺序处理。准备地图时，每批最多处理 128 条优先请求。日志线程在执行事务同步或发布检查点时，调度线程可以继续处理心跳和路由，已释放的名额可复用。调度线程在处理每条请求之前都检查日志结果，持续的心跳不会阻止写入完成。摘要计算、重放单张地图、管理回调或调度线程本身暂停时，优先请求仍可能排队。
+
+- 调度线程使用同一份已确认的拓扑和节点状态。报告按本机接收时间入账，查询按执行时刻判断节点是否可用。离线报告会立即影响后续路由。尚未交给日志线程的写入会重新核对权威节点，可能返回 `StaleOwner`。
+- 已经交给日志线程的事务无法取消，仍按实际写盘结果返回票据。即使心跳或路由已返回，也不能据此确认某张地图已保存。`writer.control` 保持顺序，接管等管理操作等待此前的写入完成，后续优先请求也不能越过管理操作。
+- 磁盘错误导致日志停止后，调度线程拒绝心跳，路由返回 `None`，提交端随后关闭。已接收的写入仍需逐张查看结果。发布后发生错误或票据断开时，重新打开原日志核对结果。
 
 优先通道返回 `Busy` 或 `Full` 时，路由可稍后再查。心跳应使用新采样，避免把积压的旧报告当成新到达的心跳。需要保留原接收时间时，在接收端记录 `submitter.now_ms()` 并通过 `writer.control` 传给 `ingest_heartbeat_at`。持久调度器拒绝本地接收时间早于该节点上次记录的报告。
 
 `submitter.control_stats()` 提供优先请求的当前和峰值数量、队满次数、已接纳和拒绝的心跳数、查询数、优先请求与管理操作的最长排队时间，以及完成的检查点数量。参见[慢盘、暂停和接管测试](../crates/infinite-cluster/src/scheduler/durable/writer/control_tests.rs)。
 
+[固定频率测试](../crates/infinite-cluster/src/scheduler/durable/writer/priority_load.rs) 分别让事务写入、检查点目录同步和管理回调停顿约 250 毫秒。每 4 毫秒提交一对心跳和路由请求，共 50 对，发起下一对时无需等待上一次回复。输出的 `early` 是恢复前已处理的路由数，分位数按全部 100 个请求的优先排队时间计算。另见[写入并发与失败测试](../crates/infinite-cluster/src/scheduler/durable/writer/storage_tests.rs)。
+
+~~~sh
+cargo test --locked --release -p infinite-cluster --features fault-injection --lib fixed_rate_priority_load -- --ignored --nocapture
+~~~
+
 ### 后台检查点
 
-使用 `MapWriter` 时，调度日志达到 256 个事务文件或 8 MiB 后，写入器会自动准备检查点。编码、快照文件写入与同步、清理旧文件由后台完成。日志所有者仍负责捕获已提交记录、发布检查点和同步目录，这些步骤可能带来短暂停顿。每次只处理一个检查点，清理范围限于已发布快照覆盖的历史。准备期间和清理期间提交的新事务可从日志继续重放。
+使用 `MapWriter` 时，调度日志达到 256 个事务文件或 8 MiB 后，写入器会自动准备检查点。编码、快照文件写入与同步、清理旧文件由后台完成。日志线程负责捕获已提交记录、发布检查点和同步目录，期间其他写入等待，优先请求仍可执行。每次只处理一个检查点，清理范围限于已发布快照覆盖的历史。准备期间和清理期间提交的新事务可从日志继续重放。
 
-独立使用 `Journal` 时可调用 `start_background_checkpoint()` 启动任务，随后由同一日志所有者轮询 `poll_background_checkpoint()`。通过 `background_checkpoint_pending()` 区分空闲和未完成状态。需要等待任务结束时使用 `drain_background_checkpoint()`。显式关闭日志或移交给 `JournalService` 时会等待已启动的任务结束。
+独立使用 `Journal` 时可调用 `start_background_checkpoint()` 启动任务，随后由同一日志所有者轮询 `poll_background_checkpoint()`。通过 `background_checkpoint_pending()` 区分空闲和未完成状态。`background_checkpoint_ready()` 表示当前后台阶段已结束，可以推进下一步。发布检查点时仍需同步目录。通过 `status()` 取得只读失败标志，持有它不会延长写锁寿命，也不能据此判断日志是否正常关闭。需要等待任务结束时使用 `drain_background_checkpoint()`。显式关闭日志或移交给 `JournalService` 时会等待已启动的任务结束。
 
 后台任务或发布失败时停止写入。从 `submitter.checkpoint_error()` 查看错误，关闭并重新打开原日志，核对恢复结果后再接入。检查点失败不会撤销先前已确认的事务。日志格式与同步检查点一致。
 

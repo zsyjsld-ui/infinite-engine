@@ -9,6 +9,12 @@ mod control_tests;
 #[cfg(feature = "fault-injection")]
 #[path = "mixed_load.rs"]
 mod mixed_load;
+#[cfg(feature = "fault-injection")]
+#[path = "priority_load.rs"]
+mod priority_load;
+#[cfg(feature = "fault-injection")]
+#[path = "storage_tests.rs"]
+mod storage_tests;
 
 fn maps(dir: &Path, n: u32) -> (DurableCluster, Vec<Authority>) {
     let mut c = DurableCluster::create(
