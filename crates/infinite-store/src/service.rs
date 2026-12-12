@@ -59,7 +59,17 @@ impl SharedTelemetry{
 pub struct ServiceOptions{pub outstanding:usize,pub retained_bytes:usize}
 impl Default for ServiceOptions{fn default()->Self{Self{outstanding:256,retained_bytes:32*1024*1024}}}
 #[derive(Debug)]
-pub enum ServiceError{InvalidOptions,Spawn(io::Error),WorkerLost,Journal(JournalError)}
+pub enum ServiceError {
+    InvalidOptions,
+    Spawn(io::Error),
+    WorkerLost,
+    Journal(JournalError),
+    /// A staged batch could not be submitted during shutdown.
+    Submission(SubmitError),
+}
+
+pub(crate) const COMMIT_OVERHEAD_BYTES: usize = 128;
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum SubmitError{Full,Oversize,Closed,TicketExhausted}
 #[derive(Debug)]
@@ -305,11 +315,13 @@ impl JournalService{
  pub fn outstanding(&self)->usize{self.pending.len()}
  pub fn retained_bytes(&self)->usize{self.bytes}
  pub fn max_transaction_bytes(&self)->usize{self.limits.max_transaction_bytes}
+ pub(crate) fn max_record_bytes(&self)->usize{self.limits.max_record_bytes}
+ pub(crate) fn accepting(&self)->bool{self.sender.is_some()&&!self.lost&&self.next!=u64::MAX}
  pub fn max_transaction_records(&self)->usize{self.limits.max_transaction_records}
  pub fn max_commit_reservation_bytes(&self)->usize{self.options.retained_bytes}
  /// Latest commit confirmed by a polled receipt, not a speculative queue head.
  pub fn confirmed_mark(&self)->JournalMark{self.mark}
- fn admit(&self,bytes:usize)->Result<(),SubmitError>{if self.sender.is_none()||self.lost{return Err(SubmitError::Closed);}if self.next==u64::MAX{return Err(SubmitError::TicketExhausted);}if bytes>self.options.retained_bytes{return Err(SubmitError::Oversize);}if self.pending.len()==self.options.outstanding||bytes>self.options.retained_bytes-self.bytes{return Err(SubmitError::Full);}Ok(())}
+ pub(crate) fn admit(&self,bytes:usize)->Result<(),SubmitError>{if self.sender.is_none()||self.lost{return Err(SubmitError::Closed);}if self.next==u64::MAX{return Err(SubmitError::TicketExhausted);}if bytes>self.options.retained_bytes{return Err(SubmitError::Oversize);}if self.pending.len()==self.options.outstanding||bytes>self.options.retained_bytes-self.bytes{return Err(SubmitError::Full);}Ok(())}
  fn enqueue(&mut self,kind:CommandKind,bytes:usize)->Result<Ticket,(SubmitError,CommandKind)>{
   if let Err(e)=self.admit(bytes){return Err((e,kind));}let ticket=Ticket{id:self.next,state:Arc::new(AtomicU8::new(QUEUED))};let command=Command{ticket:ticket.clone(),kind};
   if let Err(e)=self.sender.as_ref().unwrap().try_send(command){return Err(match e{TrySendError::Full(c)=>(SubmitError::Full,c.kind),TrySendError::Disconnected(c)=>{self.lost=true;(SubmitError::Closed,c.kind)}});}
@@ -319,7 +331,7 @@ impl JournalService{
  /// The host owns business reservations until receipt and must not expose asset
  /// grants on acceptance alone. Rejection returns the original immutable set.
  pub fn try_commit(&mut self,expected:Option<JournalMark>,changes:Vec<Change>)->Result<Ticket,RejectedCommit>{
-  let mut bytes=changes.capacity().checked_mul(std::mem::size_of::<Change>()).and_then(|n|n.checked_add(128));let mut oversize=changes.len()>self.limits.max_transaction_records;
+  let mut bytes=changes.capacity().checked_mul(std::mem::size_of::<Change>()).and_then(|n|n.checked_add(COMMIT_OVERHEAD_BYTES));let mut oversize=changes.len()>self.limits.max_transaction_records;
   for change in &changes{if let Some(value)=&change.value{oversize|=value.len()>self.limits.max_record_bytes;bytes=bytes.and_then(|n|n.checked_add(value.len()));}}
   let wire_bytes=encoded_transaction_bytes(&changes);
   oversize|=wire_bytes.is_none_or(|n|n>self.limits.max_transaction_bytes);

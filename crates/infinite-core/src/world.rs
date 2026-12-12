@@ -2,7 +2,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::collections::VecDeque;
 
 use crate::movement::Movement;
-use crate::navigation_queue::{NavigationJob, CachedRoute, ROUTE_CACHE_CAPACITY};
+use crate::navigation_queue::{NavigationGroups, NavigationJob, CachedRoute, ROUTE_CACHE_CAPACITY};
 use crate::pathfinding::PathSearch;
 use crate::{CollisionMap, DEFAULT_TICK_MS, EntityId, EntityState, GridPosition, MovementStatus, Tick};
 use crate::{NavigationBudget, PathError, PathPlanner};
@@ -594,7 +594,7 @@ impl World {
                     .collision
                     .as_ref()
                     .is_some_and(|m| m.is_walkable(target));
-                if planned && target_open && self.navigation_jobs.len() < crate::MAX_PENDING_NAVIGATIONS {
+                if planned && target_open && self.navigation_jobs.len() < self.navigation_config.queue_capacity {
                     let slot_idx = self.entity_slots[dense];
                     let entity = EntityId {
                         index: slot_idx,
@@ -1152,11 +1152,7 @@ impl World {
     pub fn queue_navigation_smoothed(
         &mut self, entity: EntityId, target: GridPosition, speed: NonZeroU16,
     ) -> Result<(), WorldError> {
-        self.queue_navigation_internal(entity,target,speed)?;
-        if let Some(job) = self.navigation_jobs.iter_mut().find(|job| job.entity == entity) {
-            job.smooth = true;
-            job.search.enable_smoothing();
-        }
+        self.queue_navigation_mode(entity, target, speed, true)?;
         let dense = self.dense_index(entity).expect("accepted live entity");
         self.controlled_motion[dense] = None;
         self.combat.interrupt_chase(dense);
@@ -1166,8 +1162,7 @@ impl World {
     /// Same resumable queue, exact-route cache and shared-goal fields as normal
     /// navigation. World ticks plan the route; only the application advances it.
     pub fn queue_controlled_navigation(&mut self,entity:EntityId,target:GridPosition,speed:NonZeroU16,radius:u32)->Result<(),WorldError>{
-        self.queue_navigation_internal(entity,target,speed)?;
-        if let Some(job)=self.navigation_jobs.iter_mut().find(|job|job.entity==entity){job.smooth=true;job.search.enable_smoothing();}
+        self.queue_navigation_mode(entity, target, speed, true)?;
         let dense=self.dense_index(entity)?;
         let remainder=self.controlled_motion[dense].map_or(0,|s|s.remainder);
         self.controlled_motion[dense]=Some(ControlledMotion{radius,remainder});
@@ -1281,6 +1276,12 @@ impl World {
     pub(crate) fn queue_navigation_internal(
         &mut self, entity: EntityId, target: GridPosition, speed: NonZeroU16,
     ) -> Result<(), WorldError> {
+        self.queue_navigation_mode(entity, target, speed, false)
+    }
+
+    fn queue_navigation_mode(
+        &mut self, entity: EntityId, target: GridPosition, speed: NonZeroU16, smooth: bool,
+    ) -> Result<(), WorldError> {
         let dense = self.dense_index(entity)?;
         self.require_walkable(target)?;
         let origin = GridPosition { x: self.xs[dense], y: self.ys[dense] };
@@ -1292,8 +1293,14 @@ impl World {
             self.mark_motion_dirty_at(dense);
             return Ok(());
         }
-        if let Some(job) = self.navigation_jobs.iter_mut().find(|job| job.entity == entity) {
-            if job.target == target {
+        if let NavigationStatus::Pending { target: pending } = self.navigation_statuses[dense] {
+            if pending == target {
+                let job = self.navigation_jobs.iter_mut().find(|job| job.entity == entity)
+                    .expect("pending request is queued");
+                if smooth {
+                    job.smooth = true;
+                    job.search.enable_smoothing();
+                }
                 job.speed = speed; // Preserve search progress and queue position.
                 return Ok(());
             }
@@ -1310,8 +1317,12 @@ impl World {
             }
         }
         self.cancel_navigation_at(dense, NavigationCancelReason::Replaced);
+        let mut search = PathSearch::new(origin, target);
+        if smooth {
+            search.enable_smoothing();
+        }
         self.navigation_jobs.push_back(NavigationJob {
-            entity, origin, target, speed, search: PathSearch::new(origin, target),smooth:false,
+            entity, origin, target, speed, search, smooth,
             enqueued_at: self.tick, work_used: 0,
         });
         self.navigation_statuses[dense] = NavigationStatus::Pending { target };
@@ -1341,9 +1352,19 @@ impl World {
             self.navigation_goals.sync_epoch(map.geometry_epoch());
         }
         let before = self.navigation_budget.used();
+        let mut groups = None;
+        let mut misses = 0;
         while self.navigation_budget.remaining() != 0 {
+            // Small queues and cache-heavy waves are cheaper to scan. Build once
+            // only after several misses, and only on maps with resumable searches.
+            if misses == 8 && groups.is_none() && self.navigation_jobs.len() > 64 {
+                groups = Some(NavigationGroups::new(&self.navigation_jobs));
+            }
             let Some(mut job) = self.navigation_jobs.pop_front() else { break; };
-            let Ok(dense) = self.dense_index(job.entity) else { continue; };
+            let Ok(dense) = self.dense_index(job.entity) else {
+                if let Some(index) = &mut groups { index.remove(&job); }
+                continue;
+            };
             let mut slice = NavigationBudget::new(self.navigation_budget.remaining().min(self.navigation_config.work_per_slice));
             // The at-most-16 key comparisons are bounded queue bookkeeping.
             // Copying/installing a route is charged, including cache hits;
@@ -1353,10 +1374,16 @@ impl World {
             // Let an already-started exact request finish before spending work
             // on an identical frontier. Followers retain their own cancellation,
             // timeout and speed; completion still uses the charged route cache.
-            // This bounded queue scan needs no shared task ownership. Removing
-            // the leader automatically lets the next untouched request proceed.
-            if cached.is_none() && job.work_used == 0 && self.navigation_jobs.iter().any(|other|
-                other.work_used > 0 && other.origin == job.origin && other.target == job.target && other.smooth == job.smooth) {
+            if cached.is_none() && self.collision.is_some() {
+                misses += 1;
+            }
+            if cached.is_none() && self.collision.is_some() && job.work_used == 0
+                && groups.as_ref().map_or_else(
+                    || self.navigation_jobs.iter().any(|other| other.work_used > 0
+                        && other.origin == job.origin && other.target == job.target && other.smooth == job.smooth),
+                    |index| index.has_leader(&job),
+                )
+            {
                 self.navigation_jobs.push_back(job);
                 continue;
             }
@@ -1376,11 +1403,10 @@ impl World {
                     .as_ref()
                     .and_then(|m| m.nav_cell(job.target))
                     .is_some_and(|cell| self.pinned_shared_goals.contains(&cell));
-                let grouped = pinned_goal
-                    || self
-                        .navigation_jobs
-                        .iter()
-                        .any(|other| other.target == job.target && other.origin != job.origin);
+                let grouped = pinned_goal || (self.collision.is_some() && groups.as_ref().map_or_else(
+                    || self.navigation_jobs.iter().any(|other| other.target == job.target && other.origin != job.origin),
+                    |index| index.has_other_origin(&job),
+                ));
                 let result = job.search.resume_shared(self.collision.as_ref(), &mut slice,
                     &mut self.navigation_goals,grouped);
                 if matches!(&result,Some(Ok(_))) && job.search.used_shared_route(){report.shared+=1;}
@@ -1400,6 +1426,13 @@ impl World {
                 result
             };
             self.navigation_budget.charge(slice.used()).expect("slice fits world allowance");
+            if let Some(index) = &mut groups {
+                if result.is_some() {
+                    index.remove(&job);
+                } else if job.work_used == 0 && slice.used() > 0 {
+                    index.started(&job);
+                }
+            }
             job.work_used = job.work_used.saturating_add(u64::from(slice.used()));
             match result {
                 None => {

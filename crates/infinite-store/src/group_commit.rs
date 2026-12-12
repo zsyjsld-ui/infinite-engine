@@ -12,6 +12,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::service::COMMIT_OVERHEAD_BYTES;
 use crate::{
     AutoCheckpointPolicy, Change, CommitReceipt, CompletionKind, Journal, JournalError,
     JournalMark, JournalOptions, JournalService, JournalTelemetrySnapshot, Limits, RecordKey,
@@ -53,6 +54,9 @@ pub enum StageError {
     EmptyChanges,
     DuplicateKeyWithinTransaction,
     QueueFull,
+    /// This logical transaction cannot fit even in an empty journal service.
+    Oversize,
+    Closed,
 }
 
 impl Default for GroupCommitCoordinator {
@@ -128,12 +132,36 @@ impl GroupCommitCoordinator {
     }
 
     /// Stage a logical transaction for coalesced Group Commit.
-    pub fn stage(&mut self, mut changes: Vec<Change>) -> Result<LogicalTxId, StageError> {
+    pub fn stage(&mut self, changes: Vec<Change>) -> Result<LogicalTxId, StageError> {
+        self.stage_checked(changes, None)
+    }
+
+    /// Reject transactions which a particular service can never admit, while
+    /// retaining FIFO staging during temporary service backpressure.
+    pub fn stage_for_service(
+        &mut self,
+        changes: Vec<Change>,
+        service: &JournalService,
+    ) -> Result<LogicalTxId, StageError> {
+        if !service.accepting() {
+            return Err(StageError::Closed);
+        }
+        self.stage_checked(changes, Some(service))
+    }
+
+    fn stage_checked(
+        &mut self,
+        mut changes: Vec<Change>,
+        service: Option<&JournalService>,
+    ) -> Result<LogicalTxId, StageError> {
         if changes.is_empty() {
             return Err(StageError::EmptyChanges);
         }
         if self.staged.len() >= self.max_staged_txs {
             return Err(StageError::QueueFull);
+        }
+        if service.is_some_and(|s| changes.len() > s.max_transaction_records()) {
+            return Err(StageError::Oversize);
         }
         changes.sort_by_key(|c| c.key);
         if changes.windows(2).any(|w| w[0].key == w[1].key) {
@@ -145,9 +173,21 @@ impl GroupCommitCoordinator {
             wire_body_bytes = wire_body_bytes
                 .saturating_add(encoded_change_bytes(c).unwrap_or(usize::MAX / 2));
             let val_len = c.value.as_ref().map_or(0, |v| v.len());
+            if service.is_some_and(|s| val_len > s.max_record_bytes()) {
+                return Err(StageError::Oversize);
+            }
             mem_body_bytes = mem_body_bytes
                 .saturating_add(std::mem::size_of::<Change>())
                 .saturating_add(val_len);
+        }
+        // merge_sorted_changes reserves exactly the sum of the input lengths.
+        // Check permanent limits only. Temporary backpressure is handled at flush.
+        if let Some(service) = service {
+            if TRANSACTION_ENVELOPE_BYTES.saturating_add(wire_body_bytes) > service.max_transaction_bytes()
+                || COMMIT_OVERHEAD_BYTES.saturating_add(mem_body_bytes) > service.max_commit_reservation_bytes()
+            {
+                return Err(StageError::Oversize);
+            }
         }
         let id = LogicalTxId(self.next_tx_id);
         self.next_tx_id += 1;
@@ -171,7 +211,7 @@ impl GroupCommitCoordinator {
         let mut total_records = first.changes.len();
         let mut total_wire_bytes =
             TRANSACTION_ENVELOPE_BYTES.saturating_add(first.wire_body_bytes);
-        let mut total_mem_bytes = 128usize.saturating_add(first.mem_body_bytes);
+        let mut total_mem_bytes = COMMIT_OVERHEAD_BYTES.saturating_add(first.mem_body_bytes);
         for c in &first.changes {
             seen_keys.insert(c.key);
         }
@@ -229,9 +269,13 @@ impl GroupCommitCoordinator {
         let max_mem_bytes = service.max_commit_reservation_bytes();
         let mut batches = 0usize;
         let mut total_txs = 0usize;
-        while let Some(group) =
-            self.take_next_coalesced_batch(max_records, max_wire_bytes, max_mem_bytes)
-        {
+        while let Some(first) = self.staged.front() {
+            // Avoid sorting, cloning and restoring a batch when even its head cannot fit.
+            if let Err(reason) = service.admit(COMMIT_OVERHEAD_BYTES.saturating_add(first.mem_body_bytes)) {
+                return if batches > 0 { Ok((batches, total_txs)) } else { Err(reason) };
+            }
+            let group = self.take_next_coalesced_batch(max_records, max_wire_bytes, max_mem_bytes)
+                .expect("nonempty staging queue");
             let count = group.len();
             let (tx_ids, merged_changes) = Self::merge_sorted_changes(&group);
             match service.try_commit(None, merged_changes) {
@@ -339,6 +383,7 @@ impl GroupCommitCoordinator {
 }
 
 struct SharedHubInner {
+    closing: bool,
     service: JournalService,
     batcher: GroupCommitCoordinator,
     owner_by_tx: BTreeMap<LogicalTxId, u64>,
@@ -360,6 +405,7 @@ impl SharedJournalHub {
         Arc::new(Self {
             next_client_id: AtomicU64::new(1),
             inner: Mutex::new(SharedHubInner {
+                closing: false,
                 service,
                 batcher,
                 owner_by_tx: BTreeMap::new(),
@@ -412,8 +458,7 @@ impl SharedJournalHub {
             inner.client_inboxes.insert(client_id, VecDeque::new());
         }
         SharedStoreClient {
-            client_id,
-            hub: Arc::clone(self),
+            registration: Arc::new(ClientRegistration { client_id, hub: Arc::clone(self) }),
         }
     }
 
@@ -434,12 +479,11 @@ impl SharedJournalHub {
     }
 
     pub fn request_checkpoint(&self) -> Result<u64, SubmitError> {
-        self.inner
-            .lock()
-            .expect("shared journal hub lock")
-            .service
-            .try_checkpoint()
-            .map(|t| t.id())
+        let mut inner = self.inner.lock().expect("shared journal hub lock");
+        if inner.closing {
+            return Err(SubmitError::Closed);
+        }
+        inner.service.try_checkpoint().map(|t| t.id())
     }
 
     fn pump_locked(inner: &mut SharedHubInner) -> Result<(), ServiceError> {
@@ -454,20 +498,25 @@ impl SharedJournalHub {
         Ok(())
     }
 
-    /// Gracefully flush all remaining staged batches across all registered clients and finish the worker.
+    /// Stop admission and drain accepted writes. Blocking lifecycle operation.
+    /// Callers still need to inspect their individual commit outcomes after shutdown.
     pub fn shutdown(&self) -> Result<(), ServiceError> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let mut guard = self.inner.lock().expect("shared journal hub lock");
             let inner = &mut *guard;
-            let _ = inner.batcher.flush_to_service(&mut inner.service);
-            Self::pump_locked(inner)?;
-            if (inner.batcher.staged_count() == 0 && inner.batcher.in_flight_batch_count() == 0)
-                || std::time::Instant::now() >= deadline
-            {
-                let res = inner.service.finish_worker();
-                let _ = Self::pump_locked(inner);
-                return res;
+            inner.closing = true;
+            let result = Self::pump_locked(inner).and_then(|()| {
+                match inner.batcher.flush_to_service(&mut inner.service) {
+                    Ok(_) | Err(SubmitError::Full) => Ok(()),
+                    Err(reason) => Err(ServiceError::Submission(reason)),
+                }
+            });
+            if result.is_err() || inner.batcher.staged_count() == 0 {
+                // The worker uses an unbounded receipt channel. Join before the final
+                // poll so all accepted service requests have an observable outcome.
+                let worker = inner.service.finish_worker();
+                let receipts = Self::pump_locked(inner);
+                return result.and(worker).and(receipts);
             }
             drop(guard);
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -475,51 +524,72 @@ impl SharedJournalHub {
     }
 }
 
-#[derive(Clone)]
-pub struct SharedStoreClient {
+struct ClientRegistration {
     client_id: u64,
     hub: Arc<SharedJournalHub>,
 }
 
+impl Drop for ClientRegistration {
+    fn drop(&mut self) {
+        // A detached client no longer consumes receipts. Accepted writes stay
+        // in the hub and are still persisted, including during shutdown.
+        if let Ok(mut inner) = self.hub.inner.lock() {
+            inner.client_inboxes.remove(&self.client_id);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SharedStoreClient {
+    registration: Arc<ClientRegistration>,
+}
+
 impl SharedStoreClient {
     pub fn hub(&self) -> &Arc<SharedJournalHub> {
-        &self.hub
+        &self.registration.hub
     }
 
     pub fn stage(&self, changes: Vec<Change>) -> Result<LogicalTxId, StageError> {
-        let mut inner = self.hub.inner.lock().expect("shared journal hub lock");
-        let tx_id = inner.batcher.stage(changes)?;
-        inner.owner_by_tx.insert(tx_id, self.client_id);
+        let mut guard = self.hub().inner.lock().expect("shared journal hub lock");
+        let inner = &mut *guard;
+        if inner.closing {
+            return Err(StageError::Closed);
+        }
+        let tx_id = inner.batcher.stage_for_service(changes, &inner.service)?;
+        inner.owner_by_tx.insert(tx_id, self.registration.client_id);
         Ok(tx_id)
     }
 
     pub fn flush_batches(&self) -> Result<(usize, usize), SubmitError> {
-        let mut guard = self.hub.inner.lock().expect("shared journal hub lock");
+        let mut guard = self.hub().inner.lock().expect("shared journal hub lock");
         let inner = &mut *guard;
         inner.batcher.flush_to_service(&mut inner.service)
     }
 
     pub fn poll_outcomes(&self) -> Result<Vec<LogicalCommitOutcome>, ServiceError> {
-        let mut guard = self.hub.inner.lock().expect("shared journal hub lock");
+        let mut guard = self.hub().inner.lock().expect("shared journal hub lock");
         let inner = &mut *guard;
-        SharedJournalHub::pump_locked(inner)?;
+        let result = SharedJournalHub::pump_locked(inner);
         let inbox = inner
             .client_inboxes
-            .entry(self.client_id)
+            .entry(self.registration.client_id)
             .or_default();
+        if inbox.is_empty() {
+            result?;
+        }
         Ok(inbox.drain(..).collect())
     }
 
     pub fn confirmed_mark(&self) -> JournalMark {
-        self.hub.confirmed_mark()
+        self.hub().confirmed_mark()
     }
 
     pub fn telemetry(&self) -> JournalTelemetrySnapshot {
-        self.hub.telemetry()
+        self.hub().telemetry()
     }
 
     pub fn request_checkpoint(&self) -> Result<u64, SubmitError> {
-        self.hub.request_checkpoint()
+        self.hub().request_checkpoint()
     }
 }
 
@@ -537,6 +607,89 @@ mod tests {
             .unwrap()
             .as_nanos();
         root.join(format!("gc-{label}-{}-{stamp}", std::process::id()))
+    }
+
+    fn change(size: usize) -> Change {
+        Change {
+            key: RecordKey { table: 1, id: 1 },
+            value: Some(vec![7; size].into()),
+        }
+    }
+
+    #[test]
+    fn shared_hub_rejects_oversize_and_drains_accepted_writes() {
+        let path = temp_dir("drain");
+        let opts = JournalOptions::default();
+        let journal = Journal::create(&path, [0x31; 16], opts).unwrap();
+        let service = JournalService::start(
+            journal,
+            ServiceOptions { outstanding: 1, retained_bytes: 256 },
+        ).unwrap();
+        let hub = SharedJournalHub::from_service(service, GroupCommitCoordinator::default());
+        let client = hub.register_client();
+        assert_eq!(client.stage(vec![change(1024)]), Err(StageError::Oversize));
+        let ids: Vec<_> = (1..=8).map(|n| client.stage(vec![change(n)]).unwrap()).collect();
+        hub.shutdown().unwrap();
+        assert_eq!(client.stage(vec![change(1)]), Err(StageError::Closed));
+        assert_eq!(client.request_checkpoint(), Err(SubmitError::Closed));
+        let outcomes = client.poll_outcomes().unwrap();
+        assert_eq!(outcomes.iter().map(|o| o.tx_id).collect::<Vec<_>>(), ids);
+        assert!(outcomes.iter().all(|o| o.result.is_ok()));
+        assert_eq!(recover(&path, opts).unwrap().mark.sequence, 8);
+    }
+
+    #[test]
+    fn service_staging_checks_record_count_value_size_and_encoded_size() {
+        let path = temp_dir("limits");
+        let mut opts = JournalOptions::default();
+        opts.limits.max_transaction_records = 2;
+        opts.limits.max_record_bytes = 16;
+        opts.limits.max_transaction_bytes = TRANSACTION_ENVELOPE_BYTES + 20;
+        let journal = Journal::create(&path, [0x34; 16], opts).unwrap();
+        let service = JournalService::start(journal, ServiceOptions::default()).unwrap();
+        let mut batcher = GroupCommitCoordinator::default();
+        let mut second = change(8);
+        second.key.id = 2;
+        let mut third = change(1);
+        third.key.id = 3;
+        for rejected in [vec![change(1), second.clone(), third], vec![change(17)], vec![change(8), second]] {
+            assert_eq!(batcher.stage_for_service(rejected, &service), Err(StageError::Oversize));
+        }
+        assert_eq!(batcher.staged_count(), 0);
+        assert_eq!(batcher.stage_for_service(vec![change(16)], &service), Ok(LogicalTxId(1)));
+    }
+
+    #[test]
+    fn last_client_handle_releases_inbox_without_cancelling_writes() {
+        let path = temp_dir("detach");
+        let opts = JournalOptions::default();
+        let journal = Journal::create(&path, [0x33; 16], opts).unwrap();
+        let service = JournalService::start(journal, ServiceOptions::default()).unwrap();
+        let hub = SharedJournalHub::from_service(service, GroupCommitCoordinator::default());
+        let client = hub.register_client();
+        let other = client.clone();
+        client.stage(vec![change(8)]).unwrap();
+        drop(client);
+        assert_eq!(hub.inner.lock().unwrap().client_inboxes.len(), 1);
+        drop(other);
+        assert!(hub.inner.lock().unwrap().client_inboxes.is_empty());
+        hub.shutdown().unwrap();
+        assert!(hub.inner.lock().unwrap().owner_by_tx.is_empty());
+        assert_eq!(recover(&path, opts).unwrap().mark.sequence, 1);
+    }
+
+    #[test]
+    fn shutdown_reports_permanently_rejected_preloaded_batch() {
+        let path = temp_dir("rejected");
+        let journal = Journal::create(&path, [0x32; 16], JournalOptions::default()).unwrap();
+        let service = JournalService::start(
+            journal,
+            ServiceOptions { outstanding: 1, retained_bytes: 256 },
+        ).unwrap();
+        let mut batcher = GroupCommitCoordinator::default();
+        batcher.stage(vec![change(1024)]).unwrap();
+        let hub = SharedJournalHub::from_service(service, batcher);
+        assert!(matches!(hub.shutdown(), Err(ServiceError::Submission(SubmitError::Oversize))));
     }
 
     #[test]

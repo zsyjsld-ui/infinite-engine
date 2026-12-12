@@ -85,6 +85,11 @@ pub(crate) struct CombatColumns {
     chase_count: usize,
 }
 impl CombatColumns {
+    pub(crate) fn windup_at(&self, row: usize) -> Option<AttackWindup> {
+        let index = self.rows.get(row).copied().flatten()?;
+        self.active[usize::from(index.get() - 1)].windup
+    }
+
     pub(crate) fn interrupt_chase(&mut self, row: usize) {
         if let Some(index) = self.rows.get(row).and_then(|v| *v) {
             let active = &mut self.active[usize::from(index.get()-1)];

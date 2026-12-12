@@ -288,3 +288,29 @@ fn empty_views_and_configuration_limits_are_explicit(){
     capture(&mut w,&mut f,&mut s);let(bytes,events)=deliver(&mut s,&mut c);assert_eq!(bytes.len(),40);assert!(events.is_empty());assert!(c.states().is_empty());assert_eq!(MAX_COMBAT_SYNC_PACKET_BYTES,272173);
     capture(&mut w,&mut f,&mut s);assert!(s.prepare().unwrap().is_none());
 }
+
+#[test]
+fn adaptive_capture_matches_full_motion_and_refreshes_stationary_vitals() {
+    let (mut w, a, b, mut frame, mut sender, mut client) = setup();
+    let others: Vec<_> = (0..128).map(|i| actor(&mut w, 800 + i, 50)).collect();
+    let mut full = SpatialFrame::new(n(512));
+    for step in 0..9 {
+        match step {
+            1 => { w.apply_damage(a, 9).unwrap(); }
+            2 => { w.relocate(b, p(64)).unwrap(); }
+            3 => { w.move_to(a, p(128), NonZeroU16::new(20).unwrap()).unwrap(); }
+            4 => { w.stop_moving(a).unwrap(); }
+            5 => { w.set_position(others[0], p(-513)).unwrap(); w.set_position(others[0], p(-512)).unwrap(); }
+            6 => { for (i, &id) in others.iter().enumerate() { w.set_position(id, p(i as i32)).unwrap(); } }
+            7 => { w.despawn(b).unwrap(); actor(&mut w, 64, 32); }
+            _ => {}
+        }
+        capture(&mut w, &mut frame, &mut sender);
+        full.capture(&w).unwrap();
+        assert_eq!(frame.motion_frame().visible(view()).unwrap(), full.visible(view()).unwrap());
+        if step <= 1 {
+            deliver(&mut sender, &mut client);
+            assert_eq!(hp(&client, a), Some(w.health(a).unwrap()));
+        }
+    }
+}

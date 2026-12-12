@@ -73,6 +73,7 @@ pub(crate) struct AiColumns {
     targets: Vec<Target>, target_rows: Vec<Option<NonZeroU16>>, sequence: u64,
     cursor: usize, tick: Option<Tick>, remaining: usize, target_revision: u64, resolved_targets: u64, threat_count: usize,
     activation: Activation,
+    wake_due: bool,
 }
 impl AiColumns {
     pub(crate) fn activity(&self)->(bool,bool){(!self.activation.active.is_empty(),!self.activation.dirty.is_empty())}
@@ -351,9 +352,74 @@ impl TargetBucketGrid {
 /// immutable positions for this call; no app callbacks run during a decision.
 #[derive(Clone,Copy)]
 struct PreparedTarget { entity: EntityId, position: GridPosition, order: u64 }
-pub struct AiSystem { frame: SpatialFrame, target_grid: TargetBucketGrid, cell_size: NonZeroU32, target_bounds: Option<ViewRect>, targets:Vec<PreparedTarget>, target_rows:Vec<Option<NonZeroU16>>, eager_capture: bool }
+pub struct AiSystem {
+    frame: SpatialFrame,
+    target_grid: TargetBucketGrid,
+    cell_size: NonZeroU32,
+    target_bounds: Option<ViewRect>,
+    targets: Vec<PreparedTarget>,
+    target_rows: Vec<Option<NonZeroU16>>,
+    eager_capture: bool,
+    prepared_for: Option<(std::sync::Arc<()>, u64)>,
+}
 impl AiSystem {
-    pub fn new(cell_size:NonZeroU32)->Self { Self { frame:SpatialFrame::new(cell_size), target_grid:TargetBucketGrid::default(), cell_size, target_bounds:None,targets:Vec::new(),target_rows:Vec::new(), eager_capture:false } }
+    pub fn new(cell_size: NonZeroU32) -> Self {
+        Self {
+            frame: SpatialFrame::new(cell_size),
+            target_grid: TargetBucketGrid::default(),
+            cell_size,
+            target_bounds: None,
+            targets: Vec::new(),
+            target_rows: Vec::new(),
+            eager_capture: false,
+            prepared_for: None,
+        }
+    }
+
+    // Reuse only the target snapshot. Per-actor eligibility callbacks and query
+    // budgets must still be evaluated on every visit, including within one tick.
+    fn prepare_targets(&mut self, world: &World) -> Result<(), AiError> {
+        if world.len() > crate::MAX_SYNC_ENTITIES {
+            return Err(AiError::Spatial(SyncError::LimitExceeded));
+        }
+        if !self.eager_capture && self.prepared_for.as_ref().is_some_and(|(source, revision)| {
+            std::sync::Arc::ptr_eq(source, &world.world_identity) && *revision == world.ai.target_revision
+        }) {
+            return Ok(());
+        }
+        self.prepared_for = None;
+        self.target_bounds = None;
+        self.targets.clear();
+        self.target_rows.clear();
+        self.target_rows.resize(world.ai.targets.len(), None);
+        for (index, target) in world.ai.targets.iter().enumerate() {
+            if !target.eligible || !world.health.read(target.row).is_ok_and(|h| !h.is_depleted()) {
+                continue;
+            }
+            let point = world.position_at(target.row);
+            self.targets.push(PreparedTarget { entity: target.entity, position: point, order: target.order });
+            self.target_rows[index] = NonZeroU16::new(self.targets.len() as u16);
+            self.target_bounds = Some(match self.target_bounds {
+                None => ViewRect { min: point, max: point },
+                Some(rect) => ViewRect {
+                    min: GridPosition { x: rect.min.x.min(point.x), y: rect.min.y.min(point.y) },
+                    max: GridPosition { x: rect.max.x.max(point.x), y: rect.max.y.max(point.y) },
+                },
+            });
+        }
+        if self.eager_capture {
+            self.frame.capture(world).map_err(AiError::Spatial)?;
+        } else {
+            if self.targets.len() >= 8 {
+                if let Some(bounds) = self.target_bounds {
+                    self.target_grid.rebuild(bounds, self.cell_size.get(), &self.targets);
+                }
+            }
+            self.prepared_for = Some((world.world_identity.clone(), world.ai.target_revision));
+        }
+        Ok(())
+    }
+
     /// Toggle legacy full-world `SpatialFrame` capture (`true`) vs target-only L1 generation grid (`false`, default).
     /// Both modes produce identical AI target selections, `AiState` transitions, and `AiEvent`s.
     pub fn set_eager_spatial_capture(&mut self, eager: bool) { self.eager_capture = eager; }
@@ -450,9 +516,15 @@ impl AiSystem {
         let tick=world.tick();if world.ai.tick!=Some(tick)||world.ai.resolved_targets!=world.ai.target_revision{world.ai.tick=Some(tick);world.ai.resolved_targets=world.ai.target_revision;world.ai.remaining=world.ai.activation.active.len();}
         let old_work=budget.work();let mut report=AiReport{tick,visited:0,processed:0,remaining:world.ai.remaining,rejected:0,deferred:None,work:CombatQueryWork::default(),wake_jobs:0,woken:0,pending_wakes:0,sleeping:0};
         let mut prepared=false;
+        // Active intents get the first slice. If they used the entire slice,
+        // reserve one wake job on the next call. Alternate even for a limit of
+        // one or a partially scanned bucket so neither queue can starve the other.
+        let reserve_wake = limit > 0 && world.ai.wake_due && !world.ai.activation.dirty.is_empty();
+        if reserve_wake {
+            world.ai.wake_targets(&world.health, 1, budget, &mut report);
+        }
         loop {
-        // Validate already-running intents before spending the slice on optional
-        // wake work. A slow wake queue must not postpone a stale windup cancel.
+        if report.deferred.is_some() { break; }
         if world.ai.remaining==0{world.ai.wake_targets(&world.health,limit-report.visited,budget,&mut report);}
         if report.deferred.is_some()||report.visited+report.wake_jobs==limit||world.ai.remaining==0{break;}
         let mut skipped_settled=0usize;
@@ -484,29 +556,10 @@ impl AiSystem {
                 world.ai.actors[index].last_tick=Some(tick);
                 world.ai.cursor+=1;world.ai.remaining-=1;report.visited+=1;continue;
             }
-        if !prepared {
-        if world.len() > crate::MAX_SYNC_ENTITIES { return Err(AiError::Spatial(SyncError::LimitExceeded)); }
-        self.target_bounds=None;self.targets.clear();self.target_rows.clear();self.target_rows.resize(world.ai.targets.len(),None);
-        for (index,target) in world.ai.targets.iter().enumerate(){if target.eligible&&world.health.read(target.row).is_ok_and(|h|!h.is_depleted()){
-            let point=world.position_at(target.row);
-            self.targets.push(PreparedTarget{entity:target.entity,position:point,order:target.order});self.target_rows[index]=NonZeroU16::new(self.targets.len()as u16);
-            self.target_bounds=Some(match self.target_bounds {
-                None=>ViewRect{min:point,max:point},
-                Some(rect)=>ViewRect {
-                    min:GridPosition{x:rect.min.x.min(point.x),y:rect.min.y.min(point.y)},
-                    max:GridPosition{x:rect.max.x.max(point.x),y:rect.max.y.max(point.y)},
-                },
-            });
-        }}
-        if self.eager_capture {
-            self.frame.capture(world).map_err(AiError::Spatial)?;
-        } else if self.targets.len() >= 8 {
-            if let Some(bounds) = self.target_bounds {
-                self.target_grid.rebuild(bounds, self.cell_size.get(), &self.targets);
+            if !prepared {
+                self.prepare_targets(world)?;
+                prepared = true;
             }
-        }
-        prepared=true;
-        }
             let previous=world.ai.actors[index].state;let mut can_sleep=previous.mode==AiMode::Idle&&previous.target.is_none();
             match self.resolve_actor(world,index,budget,&mut allow_target){
                 Ok((event,filtered_out))=>{
@@ -541,6 +594,10 @@ impl AiSystem {
             world.ai.remaining-=1;report.visited+=1;report.processed+=1;
         }
         if report.deferred.is_some(){break;}
+        }
+        if limit > 0 {
+            world.ai.wake_due = !reserve_wake && report.wake_jobs == 0
+                && world.ai.remaining > 0 && !world.ai.activation.dirty.is_empty();
         }
         finish_report(&world.ai,budget,old_work,&mut report);Ok(report)
     }

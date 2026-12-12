@@ -87,3 +87,39 @@ fn attack_loss_gets_next_tick_idle_acquisition_before_sleeping(){
  w.set_ai_target_eligible(a,false).unwrap();let r=drain(&mut w,&mut ai,4096,10000);assert_eq!(w.ai_state(m).unwrap().target,None);assert_eq!(r.sleeping,0);
  w.advance_tick().unwrap();drain(&mut w,&mut ai,4096,10000);assert_eq!(w.ai_state(m).unwrap().target,Some(b));
 }
+
+#[test]
+fn saturated_active_visits_still_wake_nearby_sleepers() {
+    for limit in [1, 2] {
+        let mut w = World::default();
+        let mut ai = AiSystem::new(n(32));
+        for _ in 0..4 {
+            monster(&mut w, p(0, 0), 100);
+        }
+        let sleeper = monster(&mut w, p(5000, 0), 60);
+        player(&mut w, p(10, 0));
+        let mover = player(&mut w, p(6000, 0));
+        assert_eq!(drain(&mut w, &mut ai, 4096, 10000).sleeping, 1);
+        w.set_position(mover, p(5010, 0)).unwrap();
+        for _ in 0..20 {
+            w.advance_tick().unwrap();
+            run(&mut w, &mut ai, limit, 10000);
+        }
+        assert_eq!(w.ai_state(sleeper).unwrap().target, Some(mover), "limit {limit}");
+    }
+}
+
+#[test]
+fn target_snapshots_are_scoped_to_the_world_and_capture_mode() {
+    let mut ai = AiSystem::new(n(32));
+    for (eager, near) in [(false, 0), (false, 1), (true, 2), (false, 3)] {
+        let mut w = World::default();
+        let actor = monster(&mut w, p(0, 0), 50);
+        let targets: Vec<_> = (0..10).map(|i| {
+            player(&mut w, p(if i == near { 1 } else { 1000 + i }, 0))
+        }).collect();
+        ai.set_eager_spatial_capture(eager);
+        drain(&mut w, &mut ai, 10, 10000);
+        assert_eq!(w.ai_state(actor).unwrap().target, Some(targets[near as usize]));
+    }
+}

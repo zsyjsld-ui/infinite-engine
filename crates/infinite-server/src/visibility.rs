@@ -465,7 +465,7 @@ impl Visibility{
  }
  pub fn view(&mut self,id:ConnectionId,view:ViewRect)->Result<(),NetworkError>{self.net.set_motion_view(id,view)}
  pub fn acknowledge(&mut self,id:ConnectionId,ack:&[u8])->Result<(),NetworkError>{self.net.acknowledge(id,ack).map(|_|())}
- pub fn capture(&mut self,world:&World)->Result<(),infinite_core::SyncError>{self.frame.capture(world)}
+ pub fn capture(&mut self,world:&World)->Result<(),infinite_core::SyncError>{self.frame.capture_adaptive(world)}
  pub fn poll(&mut self,now_ms:u64,budget:&mut NetworkBudget)->Result<NetworkReport,NetworkError>{
   let slots=&mut self.slots;
   let dirty=&mut self.dirty_unused;

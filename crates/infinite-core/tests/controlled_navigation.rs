@@ -75,3 +75,18 @@ fn disconnected_result_does_not_move_or_fall_back(){
  for _ in 0..20{w.advance_tick().unwrap();w.controlled_route(e,200_000,speed(1000),false).unwrap();}
  assert!(matches!(w.entity_state(e).unwrap().navigation,NavigationStatus::Failed{error:PathError::Unreachable,..}));assert_eq!(w.position(e).unwrap(),start);
 }
+
+#[test]
+fn obstacle_replans_respect_configured_queue_capacity() {
+    let map = CollisionMap::new(P { x: 0, y: 0 }, n(20), n(8), n(64)).unwrap();
+    let config = infinite_core::NavigationConfig { queue_capacity: 1, ..Default::default() };
+    let mut world = World::with_map_and_navigation_config(n(50), map, config).unwrap();
+    for y in [80, 96, 112] {
+        let id = world.spawn(P { x: 32, y }).unwrap();
+        world.queue_navigation(id, P { x: 1100, y }, speed(100)).unwrap();
+        assert_eq!(world.plan_pending_navigation().completed, 1);
+    }
+    let report = world.mutate_dynamic_obstacle(8, 1, true, &[], &[], 1, false).unwrap();
+    assert_eq!(report.replanned_autonomous_movers, 1);
+    assert_eq!(world.plan_pending_navigation().completed, 1);
+}

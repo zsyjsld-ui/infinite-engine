@@ -111,15 +111,22 @@ impl CombatFrame {
         let now=if self.milliseconds{Tick(world.tick().0.checked_mul(u64::from(world.tick_ms().get())).ok_or(SyncError::LimitExceeded)?)}else{world.tick()};
         if self.tick.is_some_and(|t|now<=t){return Err(SyncError::StaleTick);}
         let serial=self.serial.checked_add(1).ok_or(SyncError::LimitExceeded)?;
-        self.spatial.capture(world)?;
-        // Both captures iterate the same immutable world, including dense swaps
-        // after despawn. No allocation indexed by lifetime entity slot numbers.
+        self.spatial.capture_adaptive(world)?;
+        // Stationary actors can still take damage or change their windup. Read
+        // these columns every frame in the same immutable world's dense order.
         self.states.clear();
-        for motion in world.motion_states(){
-            let entity=motion.entity;
-            let windup=if let Some((windups,_))=external{windups.binary_search_by_key(&key(entity),|&(id,_)|key(id)).ok().map(|i|windups[i].1)}else{world.attack_state(entity).ok().and_then(|s|s.windup).map(|w|WindupView{target:w.target,started_at:w.started_at,hit_at:w.hit_at})};
-            let windup_target=windup.and_then(|w|world.position(w.target).ok());
-            self.states.push(CapturedVital{state:VitalState{entity,health:world.health(entity).ok(),windup},windup_target});
+        for (row, motion) in world.motion_states().enumerate() {
+            let entity = motion.entity;
+            let windup = if let Some((windups, _)) = external {
+                windups.binary_search_by_key(&key(entity), |&(id, _)| key(id)).ok().map(|i| windups[i].1)
+            } else {
+                world.combat.windup_at(row).map(|w| WindupView {
+                    target: w.target, started_at: w.started_at, hit_at: w.hit_at,
+                })
+            };
+            let windup_target = windup.and_then(|w| world.position(w.target).ok());
+            let state = VitalState { entity, health: world.health.read(row).ok(), windup };
+            self.states.push(CapturedVital { state, windup_target });
         }
         self.events.clear();
         for event in events{

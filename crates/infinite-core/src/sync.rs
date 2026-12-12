@@ -107,6 +107,10 @@ impl SpatialFrame {
         let size = i64::from(self.cell_size.get());
         let next_revision=self.geometry_revision.checked_add(1).unwrap_or(1);
         let mut geometry_changed=false;
+        // Crowds often move together in the same cell. Its geometry stamp is
+        // identical for this entire pass. Membership still needs its own write
+        // for each change of entity identity.
+        let mut stamped_cell = None;
         for (row,state) in world.motion_states().enumerate() {
             if let Some(old) = self.entries.get(row) {
                 if old.state == state { continue; }
@@ -129,9 +133,13 @@ impl SpatialFrame {
                     }else{self.in_cell_moved=true;}
                 }
                 if !relinked&&(identity_changed||self.entries[row].state.position!=state.position){
-                    let bucket=self.buckets.get_mut(&self.entries[row].cell).expect("indexed bucket");
-                    bucket.revision.geometry=next_revision;
-                    if identity_changed{bucket.revision.membership=next_revision;}
+                    let cell = self.entries[row].cell;
+                    if identity_changed || stamped_cell != Some(cell) {
+                        let bucket = self.buckets.get_mut(&cell).expect("indexed bucket");
+                        bucket.revision.geometry = next_revision;
+                        if identity_changed { bucket.revision.membership = next_revision; }
+                        stamped_cell = Some(cell);
+                    }
                 }
                 self.entries[row].state = state;
             } else {
@@ -164,6 +172,19 @@ impl SpatialFrame {
         self.structural_revision = world.structural_revision;
         self.motion_cursor = world.motion_journal_revision;
         Ok(())
+    }
+
+    /// Use the motion journal for sparse changes and a sequential pass for dense
+    /// updates. Repeated writes count toward the threshold because each needs
+    /// a row lookup before deduplication. Incremental capture handles gaps,
+    /// world changes and dense row swaps by falling back to a full pass.
+    pub fn capture_adaptive(&mut self, world: &World) -> Result<(), SyncError> {
+        let writes = world.motion_journal_revision.saturating_sub(self.motion_cursor);
+        if writes <= (world.len() / 8) as u64 {
+            self.capture_incremental(world).map(|_| ())
+        } else {
+            self.capture(world)
+        }
     }
 
     /// Incrementally synchronize only entities whose positions/statuses changed since the

@@ -25,7 +25,7 @@ use infinite_protocol::federation::{
 use infinite_store::{
     AutoCheckpointPolicy, Change, CommitReceipt, GroupCommitCoordinator, Journal, JournalError,
     JournalMark, JournalOptions, JournalService, JournalTelemetrySnapshot, LogicalTxId, RecordKey,
-    Records, ServiceError, ServiceOptions, SharedJournalHub, SharedStoreClient, SubmitError,
+    Records, ServiceError, ServiceOptions, SharedJournalHub, SharedStoreClient, StageError, SubmitError,
 };
 
 pub const TABLE_OPEN_VISA: u16 = 201;
@@ -263,13 +263,15 @@ enum LedgerStoreBackend {
 impl LedgerStoreBackend {
     fn stage(&mut self, changes: Vec<Change>) -> Result<LogicalTxId, StoreLedgerError> {
         match self {
-            Self::Exclusive { batcher, .. } => batcher
-                .stage(changes)
-                .map_err(|_| StoreLedgerError::Submit(SubmitError::Full)),
-            Self::Shared { client } => client
-                .stage(changes)
-                .map_err(|_| StoreLedgerError::Submit(SubmitError::Full)),
+            Self::Exclusive { batcher, service } => batcher.stage_for_service(changes, service),
+            Self::Shared { client } => client.stage(changes),
         }
+        .map_err(|error| match error {
+            StageError::QueueFull => StoreLedgerError::Submit(SubmitError::Full),
+            StageError::Oversize => StoreLedgerError::Submit(SubmitError::Oversize),
+            StageError::Closed => StoreLedgerError::Submit(SubmitError::Closed),
+            StageError::EmptyChanges | StageError::DuplicateKeyWithinTransaction => StoreLedgerError::CorruptRecord,
+        })
     }
 
     fn flush_batches(&mut self) -> Result<(usize, usize), SubmitError> {
