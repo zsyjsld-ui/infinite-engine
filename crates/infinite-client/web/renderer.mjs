@@ -426,6 +426,7 @@ void main() {
     this.drawPool = [];
     this.groundCache = null;
     this.preparedDecor = [];
+    this.actorSurfaceTextures = new Map();
     this.labelSurface = createCanvas2D(512, 512);
     this.labelEntries = new Map();
     this.labelShelfX = 2;
@@ -453,6 +454,7 @@ void main() {
     this.animation = new MotionAnimation();
     this.remoteAnimation.clear();
     this.groundCache = null;
+    this.#clearActorSurfaceTextures();
     this.cache.beginFrame(this.frame);
     this.setTextureBudget(scene.maxTextureBytes ?? 192 * 1024 * 1024, scene.targetTextureBytes);
     if (scene.maxUploadBytesPerFrame) {
@@ -473,8 +475,9 @@ void main() {
     }
     const hasExplicit = Boolean(scene?.cameraBounds || scene?.clampCamera);
     const hasTiles = scene?.tiles && Object.keys(scene.tiles).length > 0 && (scene?.tileIds?.length ?? 0) > 0;
+    const hasGroundImages = Array.isArray(scene?.groundImages) && scene.groundImages.length > 0;
     const hasWholeMap = Array.isArray(scene?.decor) && scene.decor.some(d => d.tag === 'wholemap');
-    this.cameraBounds = hasExplicit || hasWholeMap || (hasTiles && scene?.clampCamera !== false)
+    this.cameraBounds = hasExplicit || hasWholeMap || hasGroundImages || (hasTiles && scene?.clampCamera !== false)
       ? mapCameraBounds(scene)
       : null;
   }
@@ -571,8 +574,9 @@ void main() {
     const texture = gl.createTexture();
     gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    const filter = format === 'rgba-linear' ? gl.LINEAR : gl.NEAREST;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
@@ -937,10 +941,14 @@ void main() {
         depth: 0,
         order: 0,
         frame: null,
+        surfaceTex: null,
         x: 0,
         y: 0,
+        w: 0,
+        h: 0,
         alpha: 1,
         foot: null,
+        ringFoot: null,
         priority: false,
         paletteId: null,
         paletteRow: 0,
@@ -954,7 +962,102 @@ void main() {
     return item;
   }
 
+  #clearActorSurfaceTextures() {
+    if (!this.actorSurfaceTextures) return;
+    const gl = this.gl;
+    for (const entry of this.actorSurfaceTextures.values()) {
+      if (entry?.texture && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(entry.texture);
+      }
+    }
+    this.actorSurfaceTextures.clear();
+  }
+
+  #syncActorSurfaceTexture(entityId, surface) {
+    const key = String(entityId ?? '__owner__');
+    const gl = this.gl;
+    const rev = surface.revision ?? 0;
+    const w = Math.max(1, surface.width ?? surface.canvas?.width ?? 1);
+    const h = Math.max(1, surface.height ?? surface.canvas?.height ?? 1);
+    let entry = this.actorSurfaceTextures.get(key);
+    if (!entry) {
+      const texture = gl.createTexture();
+      gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+      if (this.bound) gl.bindTexture(gl.TEXTURE_2D, this.bound.texture);
+      entry = {
+        texture,
+        width: w,
+        height: h,
+        bytes: w * h * 4,
+        indexed: false,
+        indexedSemantic: false,
+        revision: rev,
+        lastFrame: this.frame,
+      };
+      this.actorSurfaceTextures.set(key, entry);
+      return entry;
+    }
+    entry.lastFrame = this.frame;
+    if (entry.revision !== rev || entry.width !== w || entry.height !== h) {
+      gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
+      gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+      if (this.bound) gl.bindTexture(gl.TEXTURE_2D, this.bound.texture);
+      entry.width = w;
+      entry.height = h;
+      entry.bytes = w * h * 4;
+      entry.revision = rev;
+    }
+    return entry;
+  }
+
+  #pruneActorSurfaceTextures() {
+    if (!this.actorSurfaceTextures?.size) return;
+    const gl = this.gl;
+    for (const [key, entry] of this.actorSurfaceTextures.entries()) {
+      if (this.frame - entry.lastFrame > 90) {
+        if (entry.texture && typeof gl.deleteTexture === 'function') {
+          gl.deleteTexture(entry.texture);
+        }
+        this.actorSurfaceTextures.delete(key);
+      }
+    }
+  }
+
   #drawGroundTilesCached(scene, cw, rh, right, bottom) {
+    // Pre-composited ground image sheets (replaces legacy small-tile rendering when provided).
+    if (Array.isArray(scene.groundImages) && scene.groundImages.length > 0) {
+      for (let i = 0; i < scene.groundImages.length; i++) {
+        const sheet = scene.groundImages[i];
+        if (!sheet?.texture || !(sheet.w > 0) || !(sheet.h > 0)) continue;
+        if (!inViewport(sheet.x, sheet.y, sheet.w, sheet.h, this.left, this.top, right, bottom)) {
+          this.culledCount++;
+          continue;
+        }
+        const tex = this.texture(sheet.texture, true);
+        if (tex) {
+          if (sheet.linear !== false && !tex._linearApplied && tex.texture && !tex.indexed) {
+            const gl = this.gl;
+            gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
+            gl.bindTexture(gl.TEXTURE_2D, tex.texture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            if (this.bound) gl.bindTexture(gl.TEXTURE_2D, this.bound.texture);
+            tex._linearApplied = true;
+          }
+          this.quad(tex, sheet.x, sheet.y, sheet.w, sheet.h, 0, 0, 1, 1, sheet.alpha ?? 1);
+          this.drawnSprites++;
+        }
+      }
+      return;
+    }
+
     const x0 = Math.max(0, Math.floor(this.left / cw) - 2);
     const x1 = Math.min(scene.gridWidth, Math.ceil(right / cw) + 2);
     const y0 = Math.max(0, Math.floor(this.top / rh) - 4);
@@ -1607,6 +1710,34 @@ void main() {
 
     const pushActorLayers = (entityId, anim, pos, info, app, alpha, isSelected, explicitFlash = 0) => {
       const shieldKind = shieldByEntity?.get?.(entityId) ?? -1;
+      const customSurface = options.actorSurfaces?.get?.(entityId) ?? null;
+      if (customSurface?.canvas && customSurface.w > 0 && customSurface.h > 0) {
+        if (
+          entityId !== options.owner &&
+          !inViewport(customSurface.x, customSurface.y, customSurface.w, customSurface.h, this.left, this.top, right, bottom)
+        ) {
+          this.culledCount++;
+          return;
+        }
+        const style = resolveActorTintAndAlpha(entityId, alpha, null, explicitFlash);
+        const surfaceTex = this.#syncActorSurfaceTexture(entityId, customSurface);
+        const item = this.#allocDrawItem(poolCount++);
+        item.kind = 'surface';
+        item.depth = pos.y;
+        item.order = orderSeq++;
+        item.surfaceTex = surfaceTex;
+        item.x = customSurface.x;
+        item.y = customSurface.y;
+        item.w = customSurface.w;
+        item.h = customSurface.h;
+        item.alpha = style.alpha;
+        item.foot = customSurface.hasShadow ? null : pos;
+        item.ringFoot = pos;
+        item.tint = style.tint;
+        item.shieldKind = shieldKind;
+        item.selectedRing = isSelected;
+        return;
+      }
       const paperdoll = resolvePaperdollLayers(scene, info, app);
       if (paperdoll) {
         let emittedAny = false;
@@ -1716,6 +1847,36 @@ void main() {
         this.#drawWorldStall(item.drop);
       } else if (item.kind === 'vfx') {
         this.#drawSkillVfxItem(item.drop, now, this.left, this.top, right, bottom);
+      } else if (item.kind === 'surface') {
+        const ringPos = item.ringFoot ?? item.foot;
+        if (item.foot) {
+          this.quad(this.colors.get('shadow'), item.foot.x - 10, item.foot.y, 20, 3);
+        }
+        if (item.selectedRing && ringPos) {
+          this.quadRing(ringPos.x, ringPos.y + 1, 16, 7, 1.0, 0.94, 0.47, 0.92);
+        }
+        this.quad(
+          item.surfaceTex,
+          item.x,
+          item.y,
+          item.w,
+          item.h,
+          0,
+          0,
+          1,
+          1,
+          item.alpha,
+          item.tint ? item.tint[0] : 1,
+          item.tint ? item.tint[1] : 1,
+          item.tint ? item.tint[2] : 1,
+        );
+        this.drawnSprites++;
+        if (item.shieldKind >= 0 && ringPos) {
+          const sr = item.shieldKind === 0 ? 0.42 : item.shieldKind === 1 ? 0.58 : 1.0;
+          const sg = item.shieldKind === 0 ? 0.85 : item.shieldKind === 1 ? 0.52 : 0.79;
+          const sb = item.shieldKind === 0 ? 1.0 : item.shieldKind === 1 ? 1.0 : 0.35;
+          this.quadRing(ringPos.x, ringPos.y - 24, 21, 30, sr, sg, sb, 0.78);
+        }
       } else if (item.kind === 'actorFallback') {
         this.quad(this.colors.get('shadow'), item.x - 10, item.y, 20, 3);
         if (item.selectedRing) {
@@ -1796,6 +1957,7 @@ void main() {
     }
     this.#drawWorldOverlay(overlay, this.left, this.top, right, bottom, now, points, autoStallLabels);
     this.flush();
+    this.#pruneActorSurfaceTextures();
     this.cache.evictIfNeeded();
   }
 }

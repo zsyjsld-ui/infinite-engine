@@ -313,3 +313,49 @@ test('SpriteView draws ground drops interleaved by depth, resolves weapon appear
   assert.ok(view.culledCount >= 1); // distant tree at (3000, 3000) culled
   assert.ok(view.drawnSprites >= 3);
 });
+
+test('SpriteView renders pre-composited groundImages without small tiles and depth-sorts custom actorSurfaces', async () => {
+  const { canvas, deleted } = makeMockCanvas(800, 600);
+  const fetchedUrls = [];
+  const scene = {
+    mode: 'battle',
+    spawn: { x: 400, y: 300 },
+    width: 2048,
+    height: 2048,
+    gridWidth: 8,
+    gridHeight: 8,
+    tileIds: new Array(64).fill(0),
+    tiles: { 0: { x: 0, y: 0, w: 48, h: 24, texture: '/legacy-small-tile.png' } },
+    groundImages: [
+      { texture: '/ground/c_0_0.webp', x: 0, y: 0, w: 1024, h: 1024 },
+      { texture: '/ground/c_1_1.webp', x: 1024, y: 1024, w: 1024, h: 1024 }, // offscreen -> culled
+    ],
+    decorAssets: { pillar: [{ x: 0, y: 0, w: 40, h: 120, offX: -20, offY: -100, texture: '/pillar.png' }] },
+    decor: [{ asset: 'pillar', x: 400, y: 310, depth: 310 }],
+    navigation: { columnWidth: 48, rowHeight: 12, blocked: new Array(64).fill(0) },
+  };
+
+  const view = new SpriteView(canvas, scene, null, {
+    fetchBitmap: async url => {
+      fetchedUrls.push(url);
+      return { width: 1024, height: 1024, close() {} };
+    },
+  });
+  const fakeCanvas = { width: 576, height: 384 };
+  const actorSurfaces = new Map([
+    ['1:1', { canvas: fakeCanvas, width: 576, height: 384, x: 350, y: 200, w: 100, h: 120, revision: 1, hasShadow: true }],
+  ]);
+
+  view.draw({ x: 400, y: 300 }, 1000, { owner: '1:1', actorSurfaces });
+  await new Promise(r => setImmediate(r));
+  view.draw({ x: 400, y: 300 }, 1016, { owner: '1:1', actorSurfaces });
+
+  assert.ok(fetchedUrls.includes('/ground/c_0_0.webp'), 'visible pre-composited ground sheet should load');
+  assert.ok(!fetchedUrls.includes('/ground/c_1_1.webp'), 'offscreen ground sheet should be culled');
+  assert.ok(!fetchedUrls.includes('/legacy-small-tile.png'), 'legacy small tiles must be skipped when groundImages exist');
+  assert.equal(view.actorSurfaceTextures.size, 1);
+
+  view.switchScene({ ...scene, groundImages: [] });
+  assert.equal(view.actorSurfaceTextures.size, 0);
+  assert.ok(deleted.length >= 1, 'actor surface WebGL texture should be released on switchScene');
+});
