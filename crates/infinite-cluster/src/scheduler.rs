@@ -112,6 +112,7 @@ struct NodeEntry {
     measured_cpu_mcpu: u32,
     reported_cpu_reservation: u32,
     last_report_ms: Option<u64>,
+    edge_ready_to_terminate: bool,
     measured_egress_kbps: u32,
     measured_memory_mib: u32,
     last_heartbeat_ms: u64,
@@ -119,6 +120,18 @@ struct NodeEntry {
 }
 
 impl NodeEntry {
+    // The edge can still have pending settlements or migrating connections
+    // after the director releases its final lease. In a lease-only simulation
+    // there is no heartbeat to await.
+    fn refresh_drain_completion(&mut self) {
+        if self.lifecycle == NodeLifecycle::Draining
+            && self.leases.is_empty()
+            && (self.last_report_ms.is_none() || self.edge_ready_to_terminate)
+        {
+            self.lifecycle = NodeLifecycle::ReadyToTerminate;
+        }
+    }
+
     fn recompute_reservations(&self) -> (u32, u32, u32, u32, u32, usize, usize) {
         let mut r_cpu = 0u32;
         let mut r_bw = 0u32;
@@ -203,6 +216,7 @@ impl ClusterDirector {
             existing.lifecycle = NodeLifecycle::Active;
             existing.last_heartbeat_ms = now_ms;
             existing.last_report_ms = None;
+            existing.edge_ready_to_terminate = false;
             existing.reported_cpu_reservation = 0;
             return;
         }
@@ -216,6 +230,7 @@ impl ClusterDirector {
                 measured_cpu_mcpu: 0,
                 reported_cpu_reservation: 0,
                 last_report_ms: None,
+                edge_ready_to_terminate: false,
                 measured_egress_kbps: 0,
                 measured_memory_mib: 0,
                 last_heartbeat_ms: now_ms,
@@ -260,15 +275,25 @@ impl ClusterDirector {
         if node.last_report_ms.is_some_and(|last| hb.timestamp_ms <= last) {
             return false;
         }
+        if hb.lifecycle_code > NodeLifecycle::Offline as u8 {
+            return false;
+        }
+        let reported = NodeLifecycle::from_code(hb.lifecycle_code);
+        node.edge_ready_to_terminate = reported == NodeLifecycle::ReadyToTerminate
+            && hb.active_match_rooms == 0 && hb.active_gateway_conns == 0;
+        // Only registration can reactivate a cordoned or expired node.
+        if reported == NodeLifecycle::Offline || node.lifecycle == NodeLifecycle::Offline {
+            node.lifecycle = NodeLifecycle::Offline;
+        } else if reported != NodeLifecycle::Active || node.lifecycle != NodeLifecycle::Active {
+            node.lifecycle = NodeLifecycle::Draining;
+        }
         node.last_report_ms = Some(hb.timestamp_ms);
         node.reported_cpu_reservation = hb.reserved_cpu_millicores;
         node.measured_cpu_mcpu = hb.measured_cpu_millicores;
         node.measured_egress_kbps = hb.measured_egress_kbps;
         node.measured_memory_mib = hb.used_memory_mib;
         node.last_heartbeat_ms = received_ms;
-        if node.lifecycle == NodeLifecycle::Draining && node.leases.is_empty() {
-            node.lifecycle = NodeLifecycle::ReadyToTerminate;
-        }
+        node.refresh_drain_completion();
         true
     }
 
@@ -290,11 +315,11 @@ impl ClusterDirector {
     /// zero-drop migration of all liquid gateway slices off `node_id` onto complementary active nodes.
     pub fn begin_draining_node(&mut self, node_id: NodeId, now_ms: u64) -> Vec<GatewayMigrationMove> {
         if let Some(node) = self.nodes.get_mut(&node_id) {
-            if node.leases.is_empty() {
-                node.lifecycle = NodeLifecycle::ReadyToTerminate;
+            if node.lifecycle == NodeLifecycle::Offline {
                 return Vec::new();
             }
             node.lifecycle = NodeLifecycle::Draining;
+            node.refresh_drain_completion();
         } else {
             return Vec::new();
         }
@@ -306,7 +331,9 @@ impl ClusterDirector {
         let Some(node) = self.nodes.get(&node_id) else {
             return false;
         };
-        if !node.leases.is_empty() {
+        if !node.leases.is_empty()
+            || !matches!(node.lifecycle, NodeLifecycle::ReadyToTerminate | NodeLifecycle::Offline)
+        {
             return false;
         }
         self.nodes.remove(&node_id).is_some()
@@ -317,9 +344,7 @@ impl ClusterDirector {
         let node_id = self.lease_index.remove(&lease_id)?;
         let node = self.nodes.get_mut(&node_id)?;
         let removed = node.leases.remove(&lease_id);
-        if node.lifecycle == NodeLifecycle::Draining && node.leases.is_empty() {
-            node.lifecycle = NodeLifecycle::ReadyToTerminate;
-        }
+        node.refresh_drain_completion();
         removed
     }
 
@@ -761,9 +786,7 @@ impl ClusterDirector {
             }
         }
         if let Some(d_node) = self.nodes.get_mut(&draining_id) {
-            if d_node.lifecycle == NodeLifecycle::Draining && d_node.leases.is_empty() {
-                d_node.lifecycle = NodeLifecycle::ReadyToTerminate;
-            }
+            d_node.refresh_drain_completion();
         }
         out
     }
@@ -783,9 +806,7 @@ impl ClusterDirector {
             src.measured_egress_kbps = src
                 .measured_egress_kbps
                 .saturating_sub(lease.demand.egress_kbps);
-            if src.lifecycle == NodeLifecycle::Draining && src.leases.is_empty() {
-                src.lifecycle = NodeLifecycle::ReadyToTerminate;
-            }
+            src.refresh_drain_completion();
         }
         let new_epoch = self.alloc_epoch();
         lease.lease_epoch = new_epoch;
@@ -969,6 +990,45 @@ impl ClusterDirector {
 mod tests {
     use super::*;
     use crate::workload::ResourceQuadrant;
+
+    #[test]
+    fn heartbeat_draining_requires_both_local_release_and_edge_confirmation() {
+        let mut director = ClusterDirector::new(5000);
+        let id = NodeId(1);
+        director.register_node(id, "ws://node", NodeCapacity::default(), 0);
+        let demand = WorkloadDemand::hero_defense_athena(4, 600);
+        let lease = director.schedule_workload(demand, 0).unwrap().lease_id;
+        let mut report = EdgeHeartbeatWire {
+            node_id: id.0,
+            timestamp_ms: 1,
+            lifecycle_code: NodeLifecycle::Active as u8,
+            reserved_cpu_millicores: 0,
+            measured_cpu_millicores: 0,
+            measured_egress_kbps: 0,
+            measured_ingress_kbps: 0,
+            used_memory_mib: 0,
+            active_match_rooms: 0,
+            active_gateway_conns: 0,
+            reserved_egress_kbps: 0,
+        };
+        assert!(director.ingest_heartbeat(report));
+        director.begin_draining_node(id, 1);
+        report.timestamp_ms = 2;
+        assert!(director.ingest_heartbeat(report));
+        assert!(director.schedule_workload(demand, 2).is_err());
+        director.release_lease(lease).unwrap();
+        assert!(!director.remove_terminated_node(id));
+        report.timestamp_ms = 3;
+        report.lifecycle_code = NodeLifecycle::ReadyToTerminate as u8;
+        report.active_gateway_conns = 1;
+        assert!(director.ingest_heartbeat(report));
+        assert!(!director.remove_terminated_node(id));
+        report.active_gateway_conns = 0;
+        assert!(!director.ingest_heartbeat(report));
+        report.timestamp_ms = 4;
+        assert!(director.ingest_heartbeat(report));
+        assert!(director.remove_terminated_node(id));
+    }
 
     #[test]
     fn complementary_scheduler_pairs_high_cpu_rpg_node_with_high_bw_workloads() {

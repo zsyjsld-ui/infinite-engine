@@ -33,7 +33,6 @@ use infinite_core::{
     GridPosition, MAX_COMBAT_SYNC_PACKET_BYTES, MAX_COMPONENT_PACKET_BYTES,
 };
 use infinite_protocol::{
-    bundle::{MAX_BUNDLE_SUBFRAMES, encode_coalesced_or_single},
     cluster::{
         ClientRedirectResumeWire, ClusterWireFrame, DrainDirectiveWire, EdgeHeartbeatWire, MapCutoverRedirectWire,
         WorkloadLeaseWire, decode_cluster_frame,
@@ -76,7 +75,6 @@ use crate::{
 const WS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const OWNER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
-const SAFE_EDGE_BUNDLE_BYTES: usize = infinite_protocol::bundle::MAX_BUNDLE_TOTAL_BYTES - 1024;
 const MAX_CONSUMED_HANDSHAKES: usize = 65_536;
 
 #[derive(Default)]
@@ -1958,63 +1956,12 @@ async fn handle_edge_ws_connection(
     let mut rate_limiter = shared
         .inbound_rate_limit
         .map(|cfg| TokenBucketLimiter::new(cfg, Instant::now()));
-    let mut coalesce_buf: Vec<Vec<u8>> = Vec::new();
-    let mut deferred_out: Option<Vec<u8>> = None;
+    let mut outbox = crate::edge_outbox::EdgeOutbox::default();
 
     loop {
         if *stop.borrow() {
             break;
         }
-        if let Some(first) = deferred_out.take() {
-            let wire_pkt = if first.starts_with(b"NC01")
-                || infinite_protocol::bundle::is_coalesced_bundle(&first)
-            {
-                first
-            } else {
-                coalesce_buf.clear();
-                let mut cur_bytes = 16usize + first.len() + 5;
-                coalesce_buf.push(first);
-                while coalesce_buf.len() < MAX_BUNDLE_SUBFRAMES {
-                    match pkt_rx.try_recv() {
-                        Ok(more)
-                            if more.starts_with(b"NC01")
-                                || infinite_protocol::bundle::is_coalesced_bundle(&more)
-                                || cur_bytes + more.len() + 5 > SAFE_EDGE_BUNDLE_BYTES =>
-                        {
-                            deferred_out = Some(more);
-                            break;
-                        }
-                        Ok(more) => {
-                            cur_bytes += more.len() + 5;
-                            coalesce_buf.push(more);
-                        }
-                        Err(_) => break,
-                    }
-                }
-                if coalesce_buf.len() == 1
-                    && !infinite_protocol::bundle::has_compressible_stream_header(&coalesce_buf[0])
-                {
-                    coalesce_buf.pop().unwrap()
-                } else {
-                    match encode_coalesced_or_single(&coalesce_buf) {
-                        Ok(b) => b,
-                        Err(_) => break,
-                    }
-                }
-            };
-            let Ok(sealed_pkt) = shared.prepare_outbound(&mut session_guard, wire_pkt)
-            else {
-                break;
-            };
-            let out_len = sealed_pkt.len() as u64;
-            if !matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed_pkt.into()))).await, Ok(Ok(())))
-            {
-                break;
-            }
-            shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
-            continue;
-        }
-
         tokio::select! {
             _ = wait_shutdown(&mut stop) => break,
             _ = tokio::time::sleep_until(owner_ack_deadline),
@@ -2034,7 +1981,7 @@ async fn handle_edge_ws_connection(
             }
             _ = &mut superseded => break,
             _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
-                while let Ok(pending_pkt) = pkt_rx.try_recv() {
+                while let Some(pending_pkt) = outbox.drain_one(&mut pkt_rx) {
                     if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
                         let out_len = sealed.len() as u64;
                         if matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed.into()))).await, Ok(Ok(()))) {
@@ -2047,44 +1994,8 @@ async fn handle_edge_ws_connection(
                 let _ = timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
                 break;
             }
-            maybe_out = pkt_rx.recv() => {
-                let Some(first) = maybe_out else { break };
-                let wire_pkt = if first.starts_with(b"NC01")
-                    || infinite_protocol::bundle::is_coalesced_bundle(&first)
-                {
-                    first
-                } else {
-                    coalesce_buf.clear();
-                    let mut cur_bytes = 16usize + first.len() + 5;
-                    coalesce_buf.push(first);
-                    while coalesce_buf.len() < MAX_BUNDLE_SUBFRAMES {
-                        match pkt_rx.try_recv() {
-                            Ok(more)
-                                if more.starts_with(b"NC01")
-                                    || infinite_protocol::bundle::is_coalesced_bundle(&more)
-                                    || cur_bytes + more.len() + 5 > SAFE_EDGE_BUNDLE_BYTES =>
-                            {
-                                deferred_out = Some(more);
-                                break;
-                            }
-                            Ok(more) => {
-                                cur_bytes += more.len() + 5;
-                                coalesce_buf.push(more);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if coalesce_buf.len() == 1
-                        && !infinite_protocol::bundle::has_compressible_stream_header(&coalesce_buf[0])
-                    {
-                        coalesce_buf.pop().unwrap()
-                    } else {
-                        match encode_coalesced_or_single(&coalesce_buf) {
-                            Ok(b) => b,
-                            Err(_) => break,
-                        }
-                    }
-                };
+            maybe_out = outbox.recv(&mut pkt_rx) => {
+                let Some(Ok(wire_pkt)) = maybe_out else { break };
                 let Ok(sealed_pkt) = shared.prepare_outbound(&mut session_guard, wire_pkt)
                 else {
                     break;
@@ -2488,9 +2399,7 @@ async fn handle_edge_wt_connection(
     let mut rate_limiter = shared
         .inbound_rate_limit
         .map(|cfg| TokenBucketLimiter::new(cfg, Instant::now()));
-    let mut reliable_subs: Vec<Vec<u8>> = Vec::with_capacity(8);
-    let mut unreliable_subs: Vec<Vec<u8>> = Vec::with_capacity(4);
-    let mut raw_batch: Vec<Vec<u8>> = Vec::with_capacity(8);
+    let mut outbox = crate::edge_outbox::EdgeOutbox::default();
     // Keep partially received length prefixes and payloads alive across select!
     // iterations, including when outbound traffic or datagrams win the race.
     let bi_frames = crate::webtransport_gateway::bistream_frames(bi_rx, 2048);
@@ -2524,7 +2433,7 @@ async fn handle_edge_wt_connection(
             }
             _ = &mut superseded => break,
             _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
-                while let Ok(pending_pkt) = pkt_rx.try_recv() {
+                while let Some(pending_pkt) = outbox.drain_one(&mut pkt_rx) {
                     if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
                         let out_len = sealed.len() as u64;
                         if matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
@@ -2543,112 +2452,41 @@ async fn handle_edge_wt_connection(
                     break;
                 }
             }
-            maybe_out = pkt_rx.recv() => {
-                let Some(first) = maybe_out else { break };
-                raw_batch.clear();
-                raw_batch.push(first);
-                while raw_batch.len() < 8 {
-                    match pkt_rx.try_recv() {
-                        Ok(more) => raw_batch.push(more),
-                        Err(_) => break,
-                    }
-                }
-
-                reliable_subs.clear();
-                unreliable_subs.clear();
-                for pkt in raw_batch.drain(..) {
-                    if pkt.starts_with(b"NC01") {
-                        if !reliable_subs.is_empty() {
-                            let Ok(rel_wire) = encode_coalesced_or_single(&reliable_subs) else { break; };
-                            reliable_subs.clear();
-                            let Ok(sealed) = shared.prepare_outbound(&mut session_guard, rel_wire) else { break; };
-                            let out_len = sealed.len() as u64;
-                            if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
-                                break;
+            maybe_out = outbox.recv(&mut pkt_rx) => {
+                let Some(Ok(packet)) = maybe_out else { break };
+                // Relay authorities use chained deltas. Never reorder those.
+                let (reliable, datagram) = if matches!(inbound_route, InboundRoute::LocalShard { .. })
+                    && !packet.starts_with(b"NC01")
+                {
+                    let max_dgram = quinn_conn.max_datagram_size().unwrap_or(0)
+                        .saturating_sub(16).min(SAFE_WT_DATAGRAM_PAYLOAD_BYTES);
+                    let Ok(parts) = infinite_protocol::bundle::split_for_datagram(
+                        packet, is_unreliable_motion_subframe, |size| {
+                            if max_dgram < 96 || size + 36 > max_dgram {
+                                return false;
                             }
-                            shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
-                        }
-                        let Ok(sealed_nc) = shared.prepare_outbound(&mut session_guard, pkt) else { break; };
-                        let out_len = sealed_nc.len() as u64;
-                        if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed_nc)).await, Ok(Ok(()))) {
-                            break;
-                        }
-                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
-                        continue;
-                    }
-                    let _ = infinite_protocol::bundle::visit_coalesced_subframes::<
-                        infinite_protocol::bundle::BundleError,
-                        _,
-                    >(&pkt, |sub| {
-                        // Relay authorities use chained stream deltas. Keep them ordered.
-                        if matches!(inbound_route, InboundRoute::LocalShard { .. })
-                            && is_unreliable_motion_subframe(sub)
-                        {
-                            unreliable_subs.push(sub.to_vec());
-                        } else {
-                            reliable_subs.push(sub.to_vec());
-                        }
-                        Ok(())
-                    });
-                }
-
-                let max_dgram = quinn_conn
-                    .max_datagram_size()
-                    .unwrap_or(0)
-                    .saturating_sub(16)
-                    .min(SAFE_WT_DATAGRAM_PAYLOAD_BYTES);
-
-                // Check if coalesced unreliable motion fits in 1 MTU-safe QUIC datagram; if any
-                // subframe overflows `max_dgram`, seamlessly spill it onto the reliable BiStream!
-                let mut dgram_wire: Option<Vec<u8>> = None;
-                if !unreliable_subs.is_empty() {
-                    if max_dgram >= 96 {
-                        if let Ok(candidate) = encode_coalesced_or_single(&unreliable_subs) {
-                            if candidate.len() + 36 <= max_dgram {
-                                if datagram_health.try_send(shared.now_ms()) {
-                                    dgram_wire = Some(candidate);
-                                } else {
-                                    shared.motion_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
-                                }
+                            if !datagram_health.try_send(shared.now_ms()) {
+                                shared.motion_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                return false;
                             }
-                        }
-                    }
-                    if dgram_wire.is_none() {
-                        reliable_subs.append(&mut unreliable_subs);
-                    }
-                }
+                            true
+                        },
+                    ) else { break };
+                    (parts.reliable, parts.datagram)
+                } else {
+                    (Some(packet), None)
+                };
 
-                // 1) Send reliable subframes (`IC`, `IP`, `IB01`, `IM\x01`, `NA01`, `IS\x03` reset) on BiStream
-                if !reliable_subs.is_empty() {
-                    let mut idx = 0usize;
-                    let mut ok_io = true;
-                    while idx < reliable_subs.len() {
-                        let end = (idx + MAX_BUNDLE_SUBFRAMES).min(reliable_subs.len());
-                        let chunk = &reliable_subs[idx..end];
-                        let wire_pkt = if chunk.len() == 1
-                            && !infinite_protocol::bundle::has_compressible_stream_header(&chunk[0])
-                        {
-                            chunk[0].clone()
-                        } else {
-                            let Ok(b) = encode_coalesced_or_single(chunk) else { ok_io = false; break; };
-                            b
-                        };
-                        let Ok(sealed) = shared.prepare_outbound(&mut session_guard, wire_pkt) else { ok_io = false; break; };
-                        let out_len = sealed.len() as u64;
-                        if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
-                            ok_io = false;
-                            break;
-                        }
-                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
-                        idx = end;
-                    }
-                    if !ok_io {
+                if let Some(wire_pkt) = reliable {
+                    let Ok(sealed) = shared.prepare_outbound(&mut session_guard, wire_pkt) else { break };
+                    let out_len = sealed.len() as u64;
+                    if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
                         break;
                     }
+                    shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
                 }
 
-                // 2) Send unreliable high-frequency motion (`Owner` + `IS\x03`) via Zero-HoL QUIC UDP Datagram!
-                if let Some(unrel_pkt) = dgram_wire {
+                if let Some(unrel_pkt) = datagram {
                     let Ok(sealed_dgram) = shared.prepare_outbound_datagram(&mut session_guard, unrel_pkt) else {
                         break;
                     };
@@ -3611,7 +3449,25 @@ mod migration_pressure_tests {
         assert_eq!(end.outcome, PackMatchOutcome::DefeatVipDestroyed);
         let first = srv.complete_local_room(LeaseId(19), 2, srv.now_ms(), vec![]).unwrap();
         assert_eq!(srv.complete_local_room(LeaseId(19), 2, srv.now_ms(), vec![]), Some(first));
+        // The room is gone, but its receipt still prevents termination. The
+        // director must wait even when it has no local lease for this room.
+        let mut director = infinite_cluster::ClusterDirector::new(5000);
+        let id = srv.node_id();
+        director.register_node(id, srv.ws_endpoint(), NodeCapacity::default(), 0);
+        assert!(!director.remove_terminated_node(id));
+        assert!(srv.apply_drain_directive(DrainDirectiveWire {
+            target_node_id: id.0, drain_epoch: 1, hard_deadline_ms: 10_000,
+        }));
+        let now = srv.now_ms();
+        assert!(director.ingest_heartbeat(srv.sample_heartbeat(now)));
+        assert_eq!(director.node_snapshot(id).unwrap().lifecycle, NodeLifecycle::Draining);
+        director.begin_draining_node(id, now);
+        assert!(!director.remove_terminated_node(id));
+
         assert!(srv.acknowledge_local_settlement(LeaseId(19), 2));
+        assert!(director.ingest_heartbeat(srv.sample_heartbeat(now + 1)));
+        assert_eq!(director.node_snapshot(id).unwrap().lifecycle, NodeLifecycle::ReadyToTerminate);
+        assert!(director.remove_terminated_node(id));
         assert_eq!(handle.snapshot(), end);
         srv.shutdown().await;
     }

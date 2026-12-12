@@ -8,7 +8,7 @@ const session = {
   wtCertHashSha256: btoa('x'.repeat(32)),
 };
 
-function setup(t, handshake = true) {
+function setup(t, handshake = true, chunks = null) {
   let now = 0;
   t.mock.method(performance, 'now', () => now);
   t.mock.timers.enable({ apis: ['setInterval'] });
@@ -27,7 +27,18 @@ function setup(t, handshake = true) {
     ready = handshake ? Promise.resolve() : new Promise(() => {});
     closed = new Promise(() => {});
     datagrams = pipe();
-    async createBidirectionalStream() { return pipe(); }
+    async createBidirectionalStream() {
+      const bi = pipe();
+      if (chunks) {
+        bi.readable = new ReadableStream({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+            controller.close();
+          },
+        });
+      }
+      return bi;
+    }
     close() {}
   };
   return {
@@ -105,4 +116,41 @@ test('missing pin uses WS, deliberate shutdown leaves a healthy endpoint eligibl
   const next = policy.open(session);
   assert.ok(next.isWebTransport);
   next.close();
+});
+
+function readFrames(t, chunks) {
+  const { policy } = setup(t, true, chunks);
+  const socket = policy.open(session);
+  const frames = [];
+  socket.onmessage = ev => frames.push(new Uint8Array(ev.data));
+  return new Promise(resolve => {
+    socket.onclose = ev => resolve({ frames, code: ev.code, retry: socket.retryViaWebSocket });
+  });
+}
+
+test('fragmented WT stream delivers a maximum frame and adjacent frames exactly once', async t => {
+  const large = Uint8Array.from({length: 262144}, (_, i) => i % 251);
+  const wire = new Uint8Array(4 + large.length + 11);
+  new DataView(wire.buffer).setUint32(0, large.length, true);
+  wire.set(large, 4);
+  wire.set([1, 0, 0, 0, 7, 2, 0, 0, 0, 8, 9], 4 + large.length);
+  const chunks = [wire.subarray(0, 1), wire.subarray(1, 3), wire.subarray(3, 4)];
+  for (let i = 4; i < wire.length; i += 257) chunks.push(wire.subarray(i, i + 257));
+  const { frames, code } = await readFrames(t, chunks);
+  wire.fill(0);
+  assert.equal(code, 1000);
+  assert.deepEqual(frames, [large, Uint8Array.of(7), Uint8Array.of(8, 9)]);
+});
+
+for (const [label, bytes] of [['header', [2, 0]], ['payload', [2, 0, 0, 0, 9]]]) {
+  test('WT EOF inside a ' + label + ' discards partial bytes and requests fallback', async t => {
+    const result = await readFrames(t, [Uint8Array.from(bytes)]);
+    assert.deepEqual(result, { frames: [], code: 1006, retry: true });
+  });
+}
+
+test('oversized WT length closes the stream before processing further frames', async t => {
+  const result = await readFrames(t, [Uint8Array.of(1, 0, 4, 0, 1, 0, 0, 0, 7)]);
+  assert.equal(result.code, 1002);
+  assert.deepEqual(result.frames, []);
 });

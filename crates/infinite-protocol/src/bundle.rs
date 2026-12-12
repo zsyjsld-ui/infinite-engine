@@ -366,6 +366,75 @@ where
     E: From<BundleError>,
     F: FnMut(&[u8]) -> Result<(), E>,
 {
+    visit_with_ranges(bytes, |frame, _, _| visitor(frame))
+}
+
+/// Split an outbound packet without flattening or re-encoding compressed
+/// subframes. Both outputs preserve order within their channel. If the
+/// caller rejects the datagram length, keep the original packet intact.
+pub fn split_for_datagram(
+    bytes: Vec<u8>,
+    mut eligible: impl FnMut(&[u8]) -> bool,
+    allow: impl FnOnce(usize) -> bool,
+) -> Result<SplitFrames, BundleError> {
+    let mut ranges = [(0, 0, false); MAX_BUNDLE_SUBFRAMES];
+    let mut count = 0;
+    let mut counts = [0usize; 2];
+    let mut sizes = [0usize; 2];
+    visit_with_ranges::<BundleError, _>(&bytes, |frame, start, end| {
+        let selected = eligible(frame);
+        let index = usize::from(selected);
+        ranges[count] = (start, end, selected);
+        count += 1;
+        counts[index] += 1;
+        sizes[index] += end - start;
+        Ok(())
+    })?;
+    let hdr = ranges[0].0;
+    // ITB1 singletons are sent bare. Its length prefix makes this
+    // conservative size estimate a few bytes larger than the final frame.
+    if counts[1] == 0 || !allow(hdr + sizes[1]) {
+        return Ok(SplitFrames { reliable: Some(bytes), datagram: None });
+    }
+    if counts[0] == 0 {
+        return Ok(SplitFrames { reliable: None, datagram: Some(bytes) });
+    }
+
+    let legacy = bytes.starts_with(&BUNDLE_MAGIC);
+    let build = |selected: bool| -> Result<Vec<u8>, BundleError> {
+        let index = usize::from(selected);
+        let mut out = Vec::with_capacity(hdr + sizes[index]);
+        out.extend_from_slice(&bytes[..hdr]);
+        out[4] = (out[4] & 0x80) | counts[index] as u8;
+        for &(start, end, route) in &ranges[..count] {
+            if route != selected { continue; }
+            if legacy && counts[index] == 1 {
+                let mut reader = SliceReader { b: &bytes, at: start };
+                reader.var_u32()?;
+                out.clear();
+                out.extend_from_slice(&bytes[reader.at..end]);
+            } else {
+                out.extend_from_slice(&bytes[start..end]);
+            }
+        }
+        Ok(out)
+    };
+    Ok(SplitFrames { reliable: Some(build(false)?), datagram: Some(build(true)?) })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SplitFrames {
+    pub reliable: Option<Vec<u8>>,
+    pub datagram: Option<Vec<u8>>,
+}
+
+// The encoded range starts at the tag (ITB2) or length (ITB1), after
+// the shared header. Expose ranges only after validating each subframe.
+fn visit_with_ranges<E, F>(bytes: &[u8], mut visitor: F) -> Result<(), E>
+where
+    E: From<BundleError>,
+    F: FnMut(&[u8], usize, usize) -> Result<(), E>,
+{
     if bytes.is_empty() || bytes.len() > MAX_BUNDLE_TOTAL_BYTES {
         return Err(BundleError::Malformed.into());
     }
@@ -379,6 +448,7 @@ where
         }
         let mut r = SliceReader { b: bytes, at: 5 };
         for _ in 0..count {
+            let start = r.at;
             let sub_len = r.var_u32()? as usize;
             if sub_len == 0 {
                 return Err(BundleError::Malformed.into());
@@ -387,7 +457,7 @@ where
             if is_coalesced_bundle(sub) {
                 return Err(BundleError::Malformed.into());
             }
-            visitor(sub)?;
+            visitor(sub, start, r.at)?;
         }
         if r.at != bytes.len() {
             return Err(BundleError::Malformed.into());
@@ -414,6 +484,7 @@ where
         let mut spill_buf: Vec<u8> = Vec::new();
 
         for _ in 0..count {
+            let start = r.at;
             let tag = r.byte()?;
             match tag {
                 0 => {
@@ -425,7 +496,7 @@ where
                     if is_coalesced_bundle(sub) {
                         return Err(BundleError::Malformed.into());
                     }
-                    visitor(sub)?;
+                    visitor(sub, start, r.at)?;
                 }
                 1 => {
                     let stream = shared_stream.ok_or(BundleError::Malformed)?;
@@ -443,7 +514,7 @@ where
                         stack_buf[4..12].copy_from_slice(&stream.to_le_bytes());
                         stack_buf[12..20].copy_from_slice(&seq.to_le_bytes());
                         stack_buf[20..total].copy_from_slice(rest);
-                        visitor(&stack_buf[..total])?;
+                        visitor(&stack_buf[..total], start, r.at)?;
                     } else {
                         spill_buf.clear();
                         spill_buf.reserve(total);
@@ -452,7 +523,7 @@ where
                         spill_buf.extend_from_slice(&stream.to_le_bytes());
                         spill_buf.extend_from_slice(&seq.to_le_bytes());
                         spill_buf.extend_from_slice(rest);
-                        visitor(&spill_buf)?;
+                        visitor(&spill_buf, start, r.at)?;
                     }
                 }
                 2..=4 => {
@@ -484,7 +555,7 @@ where
                         stack_buf[28..36].copy_from_slice(&tick.to_le_bytes());
                         stack_buf[36..40].copy_from_slice(counts);
                         stack_buf[40..total].copy_from_slice(body);
-                        visitor(&stack_buf[..total])?;
+                        visitor(&stack_buf[..total], start, r.at)?;
                     } else {
                         spill_buf.clear();
                         spill_buf.reserve(total);
@@ -496,7 +567,7 @@ where
                         spill_buf.extend_from_slice(&tick.to_le_bytes());
                         spill_buf.extend_from_slice(counts);
                         spill_buf.extend_from_slice(body);
-                        visitor(&spill_buf)?;
+                        visitor(&spill_buf, start, r.at)?;
                     }
                 }
                 5 => {
@@ -522,7 +593,7 @@ where
                         stack_buf[16..24].copy_from_slice(&stream.to_le_bytes());
                         stack_buf[24..32].copy_from_slice(&seq.to_le_bytes());
                         stack_buf[32..total].copy_from_slice(body);
-                        visitor(&stack_buf[..total])?;
+                        visitor(&stack_buf[..total], start, r.at)?;
                     } else {
                         spill_buf.clear();
                         spill_buf.reserve(total);
@@ -533,7 +604,7 @@ where
                         spill_buf.extend_from_slice(&stream.to_le_bytes());
                         spill_buf.extend_from_slice(&seq.to_le_bytes());
                         spill_buf.extend_from_slice(body);
-                        visitor(&spill_buf)?;
+                        visitor(&spill_buf, start, r.at)?;
                     }
                 }
                 _ => return Err(BundleError::Malformed.into()),
@@ -545,7 +616,7 @@ where
         return Ok(());
     }
 
-    visitor(bytes)
+    visitor(bytes, 0, bytes.len())
 }
 
 /// Reliable Server-to-Client private business delta / snapshot frame (`b"IB01"`).
@@ -800,6 +871,66 @@ impl CombinedAck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unpack(wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        visit_coalesced_subframes::<BundleError, _>(wire, |frame| {
+            out.push(frame.to_vec());
+            Ok(())
+        }).unwrap();
+        out
+    }
+
+    #[test]
+    fn partition_preserves_compressed_headers_and_fallback_order() {
+        let motion = |seq: u64| {
+            let mut frame = b"IS\x03\x00".to_vec();
+            frame.extend_from_slice(&u64::MAX.to_le_bytes());
+            frame.extend_from_slice(&seq.to_le_bytes());
+            frame.extend_from_slice(&[0, 0]);
+            frame
+        };
+        let private = PrivateDeltaFrame::new(1, u64::MAX, 3, 1, vec![7; 4096]).encode().unwrap();
+        let frames = [motion(7), private, motion(8), b"NA01reply".to_vec()];
+        let wire = encode_coalesced_or_single(&frames).unwrap();
+        let eligible = |f: &[u8]| f.starts_with(b"IS");
+        let mut size = 0;
+        let parts = split_for_datagram(wire.clone(), eligible, |n| { size = n; true }).unwrap();
+        let dgram = parts.datagram.unwrap();
+        assert_eq!(size, dgram.len());
+        assert_eq!(unpack(&dgram), [frames[0].clone(), frames[2].clone()]);
+        assert_eq!(unpack(&parts.reliable.unwrap()), [frames[1].clone(), frames[3].clone()]);
+
+        let ptr = wire.as_ptr();
+        let fallback = split_for_datagram(wire, eligible, |_| false).unwrap();
+        assert!(fallback.datagram.is_none());
+        let original = fallback.reliable.unwrap();
+        assert_eq!(original.as_ptr(), ptr);
+        assert_eq!(unpack(&original), frames);
+        let mut truncated = original;
+        truncated.pop();
+        assert!(split_for_datagram(truncated, eligible, |_| panic!("invalid packet")).is_err());
+    }
+
+    #[test]
+    fn legacy_singletons_are_bare_and_uniform_traffic_reuses_the_original_allocation() {
+        let mut legacy = b"ITB1\x02".to_vec();
+        put_var_u32(&mut legacy, 130);
+        legacy.extend_from_slice(&[1; 130]);
+        legacy.extend_from_slice(&[2, 2, 3]);
+        let parts = split_for_datagram(legacy, |s| s[0] == 1, |_| true).unwrap();
+        assert_eq!(parts.reliable.unwrap(), [2, 3]);
+        let motion = parts.datagram.unwrap();
+        assert_eq!(motion, [1; 130]);
+        let ptr = motion.as_ptr();
+        let all = split_for_datagram(motion, |_| true, |_| true).unwrap();
+        assert!(all.reliable.is_none());
+        assert_eq!(all.datagram.as_ref().unwrap().as_ptr(), ptr);
+        let single = vec![7];
+        let ptr = single.as_ptr();
+        let none = split_for_datagram(single, |_| false, |_| panic!("no probe")).unwrap();
+        assert_eq!(none.reliable.as_ref().unwrap().as_ptr(), ptr);
+    }
 
     #[test]
     fn itb2_bundle_header_dedup_and_iack_combined_ack_roundtrip_without_bloat() {

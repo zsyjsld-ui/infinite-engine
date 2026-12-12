@@ -119,35 +119,46 @@ export class HybridWebTransportSocket {
   }
 
   async _pumpBiStream() {
-    let acc = new Uint8Array(0);
+    // A stream read may split the length prefix, the body, or both. Copy
+    // each byte once, even when a large snapshot arrives in tiny fragments.
+    const prefix = new Uint8Array(4);
+    const view = new DataView(prefix.buffer);
+    let frame = null;
+    let used = 0;
     try {
       while (!this._closed && this._biReader) {
         const { value, done } = await this._biReader.read();
         if (done || !value) break;
-        if (acc.byteLength === 0) {
-          acc = value;
-        } else {
-          const merged = new Uint8Array(acc.byteLength + value.byteLength);
-          merged.set(acc, 0);
-          merged.set(value, acc.byteLength);
-          acc = merged;
-        }
         let offset = 0;
-        while (acc.byteLength - offset >= 4) {
-          const view = new DataView(acc.buffer, acc.byteOffset + offset, 4);
-          const len = view.getUint32(0, true);
-          if (len === 0 || len > 262144) {
-            this.close(1002, 'wt-bistream-frame-bounds');
-            return;
+        while (offset < value.byteLength && !this._closed) {
+          if (frame === null) {
+            const n = Math.min(4 - used, value.byteLength - offset);
+            prefix.set(value.subarray(offset, offset + n), used);
+            used += n;
+            offset += n;
+            if (used < 4) break;
+            const length = view.getUint32(0, true);
+            if (length === 0 || length > 262144) {
+              this.close(1002, 'wt-bistream-frame-bounds');
+              return;
+            }
+            frame = new Uint8Array(length);
+            used = 0;
           }
-          if (acc.byteLength - offset < 4 + len) break;
-          const frame = acc.slice(offset + 4, offset + 4 + len);
-          offset += 4 + len;
-          this._deliverInbound(frame, false);
+          const n = Math.min(frame.length - used, value.byteLength - offset);
+          frame.set(value.subarray(offset, offset + n), used);
+          used += n;
+          offset += n;
+          if (used === frame.length) {
+            this._deliverInbound(frame, false);
+            frame = null;
+            used = 0;
+          }
         }
-        if (offset > 0) {
-          acc = offset === acc.byteLength ? new Uint8Array(0) : acc.slice(offset);
-        }
+      }
+      if (frame !== null || used !== 0) {
+        this._finalizeClose(1006, 'wt-stream-truncated');
+        return;
       }
     } catch {
       this._finalizeClose(1006, 'wt-stream-aborted');

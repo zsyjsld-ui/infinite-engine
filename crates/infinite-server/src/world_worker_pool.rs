@@ -1774,8 +1774,8 @@ struct DispatchState {
     tick: u64,
     now_ms: u64,
     batch: Option<Arc<[Arc<ShardSlot>]>>,
-    finished_helpers: usize,
-    expected_helpers: usize,
+    // Only helpers holding an actual shard claim can delay completion.
+    active_helpers: usize,
 }
 
 struct PoolSync {
@@ -1811,6 +1811,7 @@ pub struct MultiWorldWorkerPool {
     tick: u64,
     under_pressure: bool,
     shards: BTreeMap<u64, Arc<ShardSlot>>,
+    active_scratch: Vec<Arc<ShardSlot>>,
     sync: Arc<PoolSync>,
     helpers: Vec<JoinHandle<()>>,
 }
@@ -1840,8 +1841,7 @@ impl MultiWorldWorkerPool {
                 tick: 0,
                 now_ms: 0,
                 batch: None,
-                finished_helpers: 0,
-                expected_helpers: helper_count,
+                active_helpers: 0,
             }),
             cursor: AtomicUsize::new(0),
             wake_helpers: Condvar::new(),
@@ -1856,34 +1856,39 @@ impl MultiWorldWorkerPool {
                 .spawn(move || {
                     let mut seen_epoch = 0u64;
                     loop {
-                        let (local_batch, tick, now_ms) = {
+                        let (local_batch, tick, now_ms, mut claim) = {
                             let mut st = sync_clone.state.lock().expect("pool state");
-                            while !st.shutdown && st.batch_epoch == seen_epoch {
+                            loop {
+                                if st.shutdown {
+                                    return;
+                                }
+                                if st.batch_epoch != seen_epoch {
+                                    seen_epoch = st.batch_epoch;
+                                    // A delayed wakeup can arrive after the coordinator
+                                    // finished the entire batch and retired its Arc.
+                                    if let Some(batch) = &st.batch {
+                                        let first = sync_clone.cursor.fetch_add(1, Ordering::AcqRel);
+                                        if first < batch.len() {
+                                            let batch = Arc::clone(batch);
+                                            st.active_helpers += 1;
+                                            break (batch, st.tick, st.now_ms, first);
+                                        }
+                                    }
+                                }
                                 st = sync_clone.wake_helpers.wait(st).expect("pool wait");
                             }
-                            if st.shutdown {
-                                return;
-                            }
-                            seen_epoch = st.batch_epoch;
-                            (
-                                Arc::clone(st.batch.as_ref().expect("active batch")),
-                                st.tick,
-                                st.now_ms,
-                            )
                         };
 
-                        loop {
-                            let claim = sync_clone.cursor.fetch_add(1, Ordering::AcqRel);
-                            if claim >= local_batch.len() {
-                                break;
-                            }
+                        while claim < local_batch.len() {
                             execute_shard_slot(&local_batch[claim], tick, now_ms);
+                            claim = sync_clone.cursor.fetch_add(1, Ordering::AcqRel);
                         }
 
+                        // Release the old batch before allowing removal of a shard.
                         drop(local_batch);
                         let mut st = sync_clone.state.lock().expect("pool state");
-                        st.finished_helpers += 1;
-                        if st.finished_helpers == st.expected_helpers {
+                        st.active_helpers -= 1;
+                        if st.active_helpers == 0 {
                             sync_clone.done_batch.notify_one();
                         }
                     }
@@ -1895,6 +1900,7 @@ impl MultiWorldWorkerPool {
         Self {
             tick: 0,
             shards: BTreeMap::new(),
+            active_scratch: Vec::new(),
             under_pressure: false,
             sync,
             helpers,
@@ -2008,7 +2014,9 @@ impl MultiWorldWorkerPool {
         self.tick += 1;
         let tick = self.tick;
 
-        let mut active_slots = Vec::with_capacity(self.shards.len());
+        // Most resident maps can sleep for long stretches. Allocate only for awake slots.
+        let active_slots = &mut self.active_scratch;
+        debug_assert!(active_slots.is_empty());
         let mut dormant_skipped = 0usize;
         let mut estimated_total_ns = 0u64;
         for slot in self.shards.values() {
@@ -2040,7 +2048,7 @@ impl MultiWorldWorkerPool {
         // Adaptive micro-batch fastpath: if total work across shards is under 100us, execute inline
         // on Worker #0 to avoid OS Condvar wake overhead!
         if self.helpers.is_empty() || active_slots.len() == 1 || estimated_total_ns < 100_000 {
-            for slot in &active_slots {
+            for slot in active_slots.iter() {
                 execute_shard_slot(slot, tick, now_ms);
             }
         } else {
@@ -2050,10 +2058,18 @@ impl MultiWorldWorkerPool {
                 self.sync.cursor.store(0, Ordering::Release);
                 st.tick = tick;
                 st.now_ms = now_ms;
-                st.finished_helpers = 0;
+                debug_assert_eq!(st.active_helpers, 0);
                 st.batch = Some(Arc::clone(&shared_batch));
                 st.batch_epoch = st.batch_epoch.wrapping_add(1);
-                self.sync.wake_helpers.notify_all();
+                // The coordinator participates too. Waking idle helpers also
+                // costs CPU on oversubscribed hosts, especially for tiny batches.
+                if shared_batch.len() > self.helpers.len() {
+                    self.sync.wake_helpers.notify_all();
+                } else {
+                    for _ in 1..shared_batch.len() {
+                        self.sync.wake_helpers.notify_one();
+                    }
+                }
             }
 
             // Coordinator participates directly as Worker #0!
@@ -2067,7 +2083,7 @@ impl MultiWorldWorkerPool {
 
             {
                 let mut st = self.sync.state.lock().expect("pool state");
-                while st.finished_helpers < st.expected_helpers {
+                while st.active_helpers != 0 {
                     st = self.sync.done_batch.wait(st).expect("pool done wait");
                 }
                 st.batch = None;
@@ -2077,7 +2093,8 @@ impl MultiWorldWorkerPool {
         let mut shard_stats = Vec::with_capacity(active_slots.len());
         let mut sum_cpu_ns = 0u64;
         let mut max_single_ns = 0u64;
-        for slot in &active_slots {
+        // Drain also releases every scratch reference on an early error.
+        for slot in active_slots.drain(..) {
             let res = slot
                 .last_result
                 .lock()
@@ -2125,5 +2142,57 @@ impl MultiWorldWorkerPool {
 impl Drop for MultiWorldWorkerPool {
     fn drop(&mut self) {
         self.stop_workers();
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    struct CountingShard {
+        id: u64,
+        last: u64,
+        fail_at: Option<u64>,
+    }
+
+    impl ManagedWorldShard for CountingShard {
+        fn shard_id(&self) -> u64 { self.id }
+        fn label(&self) -> &str { "counting" }
+        fn is_dormant(&self) -> bool { false }
+        fn as_any(&self) -> &dyn Any { self }
+        fn as_any_mut(&mut self) -> &mut dyn Any { self }
+
+        fn step_tick(&mut self, tick: u64, now_ms: u64, _: u32) -> Result<ShardStepStats, String> {
+            if self.last + 1 != tick || now_ms != tick * 50 {
+                return Err(format!("shard {} saw tick {} after {}", self.id, tick, self.last));
+            }
+            self.last = tick;
+            if self.fail_at == Some(tick) {
+                return Err("expected shard error".into());
+            }
+            // Alternate parallel and inline dispatch to exercise late worker wakes.
+            let elapsed_ns = if tick % 3 == 0 { 1 } else { 100_000 };
+            Ok(ShardStepStats { shard_id: self.id, elapsed_ns, ..Default::default() })
+        }
+    }
+
+    #[test]
+    fn short_batches_retire_without_skipping_ticks_or_holding_shards() {
+        for slots in [2, 12] {
+            let mut pool = MultiWorldWorkerPool::new(NonZeroUsize::new(6).unwrap());
+            for id in 0..slots {
+                let shard = CountingShard { id, last: 0, fail_at: (id == 0).then_some(500) };
+                pool.insert_shard(Box::new(shard), 1).unwrap();
+            }
+            for tick in 1..500 {
+                let report = pool.step_all_once(tick * 50).unwrap();
+                assert_eq!(report.shard_stats.len(), slots as usize);
+            }
+            assert_eq!(pool.step_all_once(25_000).unwrap_err(), "expected shard error");
+            for id in 0..slots {
+                let shard = pool.remove_shard(id).unwrap();
+                assert_eq!(shard.as_any().downcast_ref::<CountingShard>().unwrap().last, 500);
+            }
+        }
     }
 }
