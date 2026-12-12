@@ -35,13 +35,27 @@ impl DatagramHealth {
         let mut last_owner = self.last_owner_ms;
         let mut fallback = false;
         let sparse = std::cell::Cell::new(false);
+        // Before the normal loss detector takes over, keep a paired action
+        // receipt with its combat events when datagram ACKs are overdue.
+        let delayed = self.pending_since.is_some_and(|start| {
+            (SPARSE_OWNER_MS..ACK_GRACE_MS).contains(&now.saturating_sub(start))
+        });
+        let combat = std::cell::Cell::new(false);
+        let owner = std::cell::Cell::new(false);
         let parts = bundle::split_for_datagram(
             packet,
             |frame| {
+                // IC v1..v9 carry the event count after the vital-state count.
+                if delayed && frame.len() >= 40 && frame.starts_with(b"IC")
+                    && (1..=9).contains(&frame[2]) && frame[38..40] != [0, 0]
+                {
+                    combat.set(true);
+                }
                 if !crate::webtransport_gateway::is_unreliable_motion_subframe(frame) {
                     return false;
                 }
                 if frame.starts_with(b"NB01") {
+                    owner.set(true);
                     let Some(last) = last_owner.replace(now) else {
                         return false; // First owner stays with the welcome.
                     };
@@ -55,7 +69,9 @@ impl DatagramHealth {
                 // Keep the sparse owner and its coalesced motion together on
                 // the stream. Splitting would add another envelope and packet
                 // at the exact moment the link is already falling behind.
-                if sparse.get() || max_datagram < 96 || size + 36 > max_datagram {
+                if sparse.get() || (combat.get() && owner.get())
+                    || max_datagram < 96 || size + 36 > max_datagram
+                {
                     return false;
                 }
                 fallback = !self.try_send(now);
@@ -213,6 +229,41 @@ mod tests {
             let ack = CombinedAck { stream_id: 1, motion_ia_seq: Some(2), ..Default::default() };
             path.observe(&ack.ia_frame().unwrap());
             assert!(path.split(owner.to_vec(), 1100, 8400).unwrap().0.datagram.is_some());
+        }
+    }
+
+    #[test]
+    fn late_feedback_keeps_owner_with_events_without_blocking_recovery_probes() {
+        for reverse in [false, true] {
+            let mut path = DatagramHealth::default();
+            let owner = b"NB01\x83\0\0\0";
+            let mut combat = [0u8; 40];
+            combat[..3].copy_from_slice(b"IC\x09");
+            let batch = |ic: &[u8]| {
+                let mut frames = [&owner[..], ic];
+                if reverse { frames.reverse(); }
+                bundle::encode_coalesced_or_single(&frames).unwrap()
+            };
+            let vitals = batch(&combat);
+            combat[38] = 1;
+            let events = batch(&combat);
+            path.split(owner.to_vec(), 1100, 0).unwrap();
+            let healthy = path.split(events.clone(), 1100, 50).unwrap().0;
+            assert!(healthy.reliable.is_some() && healthy.datagram.is_some());
+            assert!(path.split(owner.to_vec(), 1100, 150).unwrap().0.datagram.is_some());
+            let (late, fallback) = path.split(events.clone(), 1100, 200).unwrap();
+            assert_eq!(late.reliable.unwrap(), events);
+            assert!(!fallback && late.datagram.is_none());
+            assert_eq!(path.attempts, 2);
+            assert!(path.split(vitals, 1100, 250).unwrap().0.datagram.is_some());
+            for now in (350..1250).step_by(100) {
+                assert!(path.split(events.clone(), 1100, now).unwrap().0.datagram.is_none());
+            }
+            assert!(path.split(events.clone(), 1100, 1250).unwrap().1);
+            path.split(events.clone(), 1100, 9200).unwrap();
+            assert!(path.split(events.clone(), 1100, 9250).unwrap().0.datagram.is_some());
+            path.observe(&battle::acknowledge(1, 1, 0));
+            assert!(path.split(events, 1100, 9300).unwrap().0.datagram.is_some());
         }
     }
 

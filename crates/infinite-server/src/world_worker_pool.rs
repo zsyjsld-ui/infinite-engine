@@ -93,14 +93,17 @@ pub trait ManagedWorldShard: Send + 'static {
 }
 
 const SHARED_ACK_MARGIN_MS: u64 = 150;
+// Five normal 50 ms steps, the longest active-owner sampling interval.
+const ACTIVE_OWNER_REFRESH_MS: u64 = 250;
 
 #[derive(Default)]
 struct ShardOwnerGate {
     last: Option<(ActorView, Owner)>,
+    last_sample_ms: u64,
 }
 
 impl ShardOwnerGate {
-    fn due(&self, view: ActorView, owner: Owner, delayed: bool, queued: bool) -> bool {
+    fn due(&self, view: ActorView, owner: Owner, delayed: bool, queued: bool, now_ms: u64) -> bool {
         let Some((old, old_owner)) = self.last else {
             return true;
         };
@@ -128,11 +131,17 @@ impl ShardOwnerGate {
         }
         // Only thin periodic samples after all semantic changes, input
         // acknowledgements and expiring direction leases have been handled.
+        // A scheduler stall can make a few simulation ticks span several
+        // network intervals. Refresh a moving owner once on the next turn.
+        if active_motion && now_ms.saturating_sub(self.last_sample_ms) >= ACTIVE_OWNER_REFRESH_MS {
+            return true;
+        }
         let stride = if !active_motion { 20 } else if delayed { 5 } else if queued { 4 } else { 2 };
         view.tick.0.saturating_sub(old.tick.0) >= stride
     }
 
-    fn published(&mut self, view: ActorView, owner: Owner) {
+    fn published(&mut self, view: ActorView, owner: Owner, now_ms: u64) {
+        self.last_sample_ms = now_ms;
         self.last = Some((view, owner));
     }
 }
@@ -1737,7 +1746,7 @@ impl ManagedWorldShard for BattleWorldShard {
                 ) {
                     self.delayed_motion_players += 1;
                 }
-                if peer.owner_gate.due(mv_view, owner_meta, delayed, self.burst_pressure) {
+                if peer.owner_gate.due(mv_view, owner_meta, delayed, self.burst_pressure, now_ms) {
                     if let Ok(cursor) = self.runtime.movement().checkpoint(peer.token.id) {
                         let full = wire::state(mv_view, cursor.as_ref(), sample_us);
                         if peer
@@ -1757,7 +1766,7 @@ impl ManagedWorldShard for BattleWorldShard {
                             };
                             if accepted {
                                 let _ = peer.state_encoder.commit_sent(full.into());
-                                peer.owner_gate.published(mv_view, owner_meta);
+                                peer.owner_gate.published(mv_view, owner_meta, now_ms);
                             }
                         }
                     }
@@ -2349,6 +2358,35 @@ impl Drop for MultiWorldWorkerPool {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+
+    #[test]
+    fn stalled_owner_refresh_waits_for_acceptance_and_keeps_idle_cadence() {
+        use infinite_core::Tick;
+        let mut view = ActorView {
+            controller: 1, entity: EntityId { index: 1, generation: 1 }, epoch: 1,
+            received_seq: 1, processed_seq: 1, intent_seq: 1,
+            tick: Tick(10), position: GridPosition::default(), phase: Phase::Running, speed: 3200,
+            input: Input::Goal(GridPosition { x: 2000, y: 0 }), direction_remainder: Default::default(),
+            arrival_radius: 80, lease_left: 0, motion_revision: 0, catchup_backlog_us: 0,
+        };
+        let owner = Owner { retired: 1, received: 1, intent: 1, target: None, phase: infinite_runtime::BattlePhase::Idle };
+        let mut gate = ShardOwnerGate::default();
+        gate.published(view, owner, 1000);
+        view.tick = Tick(12);
+        view.position.x = 320;
+        assert!(!gate.due(view, owner, true, true, 1249));
+        assert!(gate.due(view, owner, true, true, 1250));
+        assert!(gate.due(view, owner, true, true, 1350));
+        gate.published(view, owner, 1350);
+        view.tick = Tick(13);
+        assert!(!gate.due(view, owner, true, true, 1400));
+        view.input = Input::Stop;
+        view.phase = Phase::Idle;
+        assert!(gate.due(view, owner, true, true, 1400));
+        gate.published(view, owner, 1400);
+        view.tick = Tick(14);
+        assert!(!gate.due(view, owner, true, true, 1800));
+    }
 
     #[test]
     fn private_ack_only_retires_enqueued_frames_and_bounds_retry_delay() {

@@ -6,10 +6,13 @@ use crate::{
     battle_application::{BattleApplication, OwnerProjection, PrivateDeltaEnvelope},
     world_worker_pool::{BattleWorldShard, ManagedWorldShard, WorldShardSpec},
 };
-use infinite_client::battle::BattleClient;
+use infinite_client::battle::{BattleClient, Update};
 use infinite_cluster::{ClusterDirector, GamePackManifest, NodeCapacity, NodeId, SlidingBandwidthMeter};
 use infinite_protocol::cluster::EdgeHeartbeatWire;
-use infinite_core::{EntityId, GridPosition};
+use infinite_core::{
+    ApplicationTreatment, ApplicationTreatmentRequest, CadenceTiming, CombatFeedbackKind,
+    DamageRuleRejected, EntityId, GridPosition, Interaction, InteractionPolicy, World,
+};
 use infinite_runtime::{BattleInput, BattleRuntime, ControlToken, Input};
 use std::collections::VecDeque;
 use tokio::sync::mpsc;
@@ -18,8 +21,31 @@ const LINK_KBPS: u64 = 2000;
 const REJOIN: u64 = 101;
 const LAST: u64 = 240;
 
-struct App(u64);
+const CASTERS_PER_HOST: usize = 2;
+
+struct App {
+    tick: u64,
+    skill_accounts: u64,
+}
+
+impl InteractionPolicy for App {
+    fn permits(&self, _: &World, _: Interaction) -> bool { true }
+    fn treatment(&mut self, _: &World, request: ApplicationTreatmentRequest)
+        -> Result<ApplicationTreatment, DamageRuleRejected>
+    {
+        Ok(ApplicationTreatment { target: request.source, amount: 1, shield: None })
+    }
+}
 impl BattleApplication for App {
+    fn interaction_policy(&mut self) -> Option<&mut dyn InteractionPolicy> {
+        if self.skill_accounts > 0 { Some(self) } else { None }
+    }
+    fn treatment_skills(&self, account: u64) -> &[infinite_runtime::TreatmentSkill] {
+        if account > self.skill_accounts { return &[]; }
+        &[infinite_runtime::TreatmentSkill {
+            id: 16, resource_cost: 1, timing_ms: CadenceTiming { cooldown: 200, recovery: None },
+        }]
+    }
     fn can_spawn(&self, _: usize) -> bool {
         true
     }
@@ -30,14 +56,14 @@ impl BattleApplication for App {
         Ok(())
     }
     fn observe(&mut self, _: &BattleRuntime) -> Result<(), String> {
-        self.0 += 1;
+        self.tick += 1;
         Ok(())
     }
     fn projections(&self) -> &[OwnerProjection] {
         &[]
     }
     fn drain_private_deltas(&mut self, _: u64, out: &mut Vec<PrivateDeltaEnvelope>) {
-        if self.0 % 40 == 0 && self.0 <= LAST {
+        if self.tick % 40 == 0 && self.tick <= LAST {
             out.push(PrivateDeltaEnvelope {
                 channel: 2,
                 flags: 0,
@@ -96,18 +122,24 @@ fn shared_fifo_two_hosts_avoid_false_alarms_with_more_headroom() {
 #[cfg(feature = "webtransport")]
 #[test]
 fn shared_fifo_two_hosts_negotiate_packing_and_drain_after_cpu_stalls() {
-    let (plain, age, peak) = simulate_link::<128, 2>(2000, true, true, false);
-    let (packed, packed_age, packed_peak) = simulate_link::<128, 2>(2000, true, true, true);
+    let (plain, age, peak) = simulate_link::<128, 2>(2000, true, true, false, &[]);
+    let (packed, packed_age, packed_peak) = simulate_link::<128, 2>(2000, true, true, true, &[]);
     assert!(packed < plain && packed_age < age && packed_peak < peak);
 }
 
+#[cfg(feature = "webtransport")]
+#[test]
+fn shared_fifo_keeps_skill_feedback_during_stalls_and_loss() {
+    simulate_link::<128, 2>(2000, true, true, true, &[145, 165, 185, 205, 212, 225]);
+}
+
 fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, mixed: bool) {
-    simulate_link::<PLAYERS, HOSTS>(link, stress, mixed, false);
+    simulate_link::<PLAYERS, HOSTS>(link, stress, mixed, false, &[]);
 }
 
 // Compare total payload, P99 age of authoritative state and peak queue time.
 fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
-    link: u64, stress: bool, mixed: bool, auto: bool,
+    link: u64, stress: bool, mixed: bool, auto: bool, casts: &[u64],
 ) -> (u64, u64, u64) {
     let counters: [packing::Meter; HOSTS] = std::array::from_fn(|_| Default::default());
     let mut controllers: [packing::Controller; HOSTS] = std::array::from_fn(|_| Default::default());
@@ -128,11 +160,12 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
         spec.reconnect_grace = std::time::Duration::from_secs(60);
         spec
     };
+    let casters = if casts.is_empty() { 0 } else { HOSTS * CASTERS_PER_HOST };
     let hp = spec().default_player_max_health;
     let atk = spec().default_attack;
     let mut shards: [_; HOSTS] = std::array::from_fn(|host| {
         let mut shard = BattleWorldShard::from_spec(
-            host as u64 + 1, "link", spec(), Box::new(App(0)),
+            host as u64 + 1, "link", spec(), Box::new(App { tick: 0, skill_accounts: casters as u64 }),
         ).unwrap();
         shard.set_worker_coalesce(!stress || mixed);
         shard
@@ -214,6 +247,8 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
         telemetry
     });
     let mut ages = Vec::new();
+    let mut combat_ages = Vec::new();
+    let mut receipts = vec![Vec::new(); PLAYERS];
     let mut times = [0; LAST as usize + 1];
     for tick in 1..=end {
         // Six 150 ms scheduling stalls. Queued packets can keep draining
@@ -240,7 +275,22 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
             let (at, i, packet, lossy) = wire.pop_front().unwrap();
             let p = &mut peers[i];
             let prev = p.client.movement().authority().map(|a| a.tick);
-            let (_, ack) = p.client.receive_coalesced(&packet, at).unwrap();
+            let (updates, ack) = p.client.receive_coalesced(&packet, at).unwrap();
+            for update in updates {
+                if let Update::Combat(batch) = update {
+                    assert!(!lossy);
+                    for event in batch.events {
+                        assert!(matches!(event.kind, CombatFeedbackKind::Treatment { skill: 16, .. }));
+                        let seen = &mut receipts[i];
+                        // Each scheduled cast targets the caster. Every client
+                        // on that host sees the same pair of ordered events.
+                        assert_eq!(event.attacker, event.target);
+                        let issued = casts[seen.len() / CASTERS_PER_HOST];
+                        combat_ages.push(at - times[issued as usize]);
+                        seen.push((event.tick, event.attacker));
+                    }
+                }
+            }
             if auto && packet.starts_with(b"NB01\x80") {
                 let offer = p.client.edge_packed_records_ack().unwrap();
                 p.acks.push_back((at + half_rtt, offer.to_vec(), false));
@@ -271,6 +321,12 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
                 }
                 p.inbound.try_send(ack).unwrap();
             }
+            if i < casters && casts.contains(&tick) {
+                let seq = p.client.movement().sent_sequence() + 1;
+                let cmd = p.client.command(seq, BattleInput::Skill(16)).unwrap();
+                p.client.commit(&cmd, now).unwrap();
+                p.inbound.try_send(cmd).unwrap();
+            }
             let first = if i >= resident { 151 } else { 31 };
             if (i != 0 || stress) && (first..=LAST + 1).contains(&tick) && (tick - first) % 10 == 0
             {
@@ -282,7 +338,7 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
                 } else {
                     Input::Goal(goal)
                 };
-                let cmd = p.client.command(seq, BattleInput::Move(input)).unwrap();
+                let cmd = p.client.command(p.client.movement().sent_sequence() + 1, BattleInput::Move(input)).unwrap();
                 p.client.commit(&cmd, now).unwrap();
                 p.inbound.try_send(cmd).unwrap();
             }
@@ -407,6 +463,23 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
             assert!(!stats.cpu_paused && !stats.egress_pressure);
         }
     }
+    if !casts.is_empty() {
+        for (i, seen) in receipts.iter().enumerate() {
+            assert_eq!(seen.len(), casts.len() * CASTERS_PER_HOST, "peer {i}");
+            assert_eq!(seen, &receipts[i % HOSTS]);
+            let mut previous = None;
+            for wave in seen.chunks_exact(CASTERS_PER_HOST) {
+                assert_eq!(wave[0].0, wave[1].0);
+                assert_ne!(wave[0].1, wave[1].1);
+                assert!(previous.is_none_or(|tick| tick < wave[0].0));
+                previous = Some(wave[0].0);
+            }
+        }
+        combat_ages.sort_unstable();
+        let p99 = combat_ages[(combat_ages.len() * 99).div_ceil(100) - 1];
+        eprintln!("combat deliveries {} P99 {p99} us max {} us", combat_ages.len(), combat_ages.last().unwrap());
+        assert!(p99 < 450_000 && *combat_ages.last().unwrap() < 500_000);
+    }
     let mut owner_age = 0;
     if stress {
         assert!(dropped > 100);
@@ -453,6 +526,9 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
         };
         assert!(p99 < age_limit && peak < queue_limit);
         assert!(gap < 520_000 && worst_gap < 700_000 && max_join < 600_000);
+        if auto {
+            assert!(gap < 450_000 && worst_gap < 525_000 && max_join < 490_000);
+        }
         eprintln!("warnings {warnings:?}, recoveries {recoveries:?}");
         assert_eq!(warnings, [usize::from(link == 2000); HOSTS]);
         assert_eq!(recoveries, warnings);
@@ -471,7 +547,8 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
         assert_eq!(shard.pending_private_delta_count(id), 0);
         if i != 0 || stress {
             let auth = p.client.movement().authority().unwrap();
-            assert_eq!(auth.processed_seq, if i >= resident { 10 } else { 22 });
+            let skills = if i < casters { casts.len() as u64 } else { 0 };
+            assert_eq!(auth.processed_seq, if i >= resident { 10 } else { 22 + skills });
             assert_eq!(
                 auth.position,
                 shard.runtime().movement().view(id).unwrap().position

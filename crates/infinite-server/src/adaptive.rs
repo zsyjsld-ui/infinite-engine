@@ -64,12 +64,13 @@ impl TickPacer {
         Some(second)
     }
 
-    /// Stop optional edge work immediately on a late wake or an expensive
-    /// turn. While simulation protection is latched, resume only with the
-    /// same spare time required for a catch-up step.
+    /// One late wake after a light turn need not inflate every packet during
+    /// a reconnect burst. Repeated delays or costly work still pause packing.
     pub fn defer_packing(&self) -> bool {
         let work_limit = if self.health.under_pressure { 400 } else { 850 };
-        self.health.last_lateness_ms >= self.period / 2
+        let late = self.health.last_lateness_ms >= self.period / 2;
+        let spare = self.health.last_work_us > 0 && self.health.last_work_us < self.period * 400;
+        (late && (self.score != 0 || self.health.under_pressure || !spare))
             || self.health.last_work_us >= self.period * work_limit
     }
 
@@ -115,6 +116,20 @@ mod tests {
         let wake = p.wake(3251);
         assert_eq!(wake.first_ms, 3250);
         assert_eq!(p.recover(wake, 10), None);
+    }
+
+    #[test]
+    fn one_late_wake_with_headroom_keeps_packing_but_a_second_one_pauses_it() {
+        for (cost, defer) in [(0, true), (5_000, false), (20_000, true), (44_000, true)] {
+            let mut p = TickPacer::new(50, 0);
+            p.wake(0);
+            p.finish(cost / 1000, cost);
+            p.wake(200);
+            assert_eq!(p.defer_packing(), defer);
+            p.finish(205, 5_000);
+            p.wake(400);
+            assert!(p.defer_packing());
+        }
     }
 
     #[test]

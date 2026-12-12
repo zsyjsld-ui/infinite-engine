@@ -6,6 +6,7 @@ pub use notice::{BandwidthNotice, BandwidthState};
 use infinite_cluster::EgressShare;
 
 const WINDOW_MS: u64 = 500;
+const BURST_QUEUE_MS: u64 = 85;
 pub(crate) const BURST_STRIDE: u8 = 12;
 pub(crate) const SHARE_TTL_MS: u64 = 3000;
 const MAX_STRIDE: u8 = 6;
@@ -158,11 +159,13 @@ struct QueueEstimate {
     last_bytes: u64,
     bits: u64,
     hold_until: u64,
+    extended: bool,
     high: bool,
 }
 
 impl QueueEstimate {
     fn observe(&mut self, now: u64, total: u64, target: u32) {
+        let interrupted = self.active();
         let elapsed = now.saturating_sub(self.last_ms);
         let bytes = total.wrapping_sub(self.last_bytes);
         self.last_ms = now;
@@ -174,12 +177,20 @@ impl QueueEstimate {
             self.high = false;
             return;
         }
+        // A scheduler pause can drain the queue without showing that
+        // normal traffic fits. Extend the hold once per burst, even when
+        // several consecutive turns are delayed.
+        if elapsed > BURST_QUEUE_MS && interrupted && !self.extended {
+            self.hold_until = self.hold_until.saturating_add(WINDOW_MS);
+            self.extended = true;
+        }
         let rate = u64::from(target);
         self.bits = self.bits.saturating_sub(elapsed.saturating_mul(rate))
             .saturating_add(bytes.saturating_mul(8)).min(rate * 1000);
-        self.high = self.bits > rate.saturating_mul(elapsed.max(85));
+        self.high = self.bits > rate.saturating_mul(elapsed.max(BURST_QUEUE_MS));
         if self.high {
             self.hold_until = now.saturating_add(850);
+            self.extended = false;
         }
     }
 
@@ -237,6 +248,23 @@ impl SharedDelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_turns_do_not_release_a_burst_early_or_latch_it_forever() {
+        for (step, deadline) in [(50, 900), (200, 1400)] {
+            let mut queue = QueueEstimate::default();
+            queue.observe(50, 12_500, 1000);
+            assert!(queue.active());
+            for now in (50 + step..deadline).step_by(step as usize) {
+                queue.observe(now, 12_500, 1000);
+                assert!(queue.active());
+            }
+            queue.observe(deadline, 12_500, 1000);
+            assert!(!queue.active());
+            queue.observe(deadline + 200, 12_500, 1000);
+            assert!(!queue.active());
+        }
+    }
 
     #[test]
     fn shared_delay_detects_hidden_queues_without_penalizing_one_peer_or_one_wake() {
