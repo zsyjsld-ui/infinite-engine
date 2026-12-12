@@ -4,11 +4,16 @@ use std::{fs, path::PathBuf, process::Command as Process};
 
 #[path = "adaptive_tests.rs"]
 mod adaptive_tests;
+#[path = "batch_tests.rs"]
+mod batch_tests;
 #[path = "control_tests.rs"]
 mod control_tests;
 #[cfg(feature = "fault-injection")]
 #[path = "mixed_load.rs"]
 mod mixed_load;
+#[cfg(feature = "fault-injection")]
+#[path = "paced_load.rs"]
+mod paced_load;
 #[cfg(feature = "fault-injection")]
 #[path = "priority_load.rs"]
 mod priority_load;

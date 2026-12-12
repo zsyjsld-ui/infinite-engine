@@ -125,6 +125,21 @@ cargo run -p infinite-store --example background
 cargo test --locked --release -p infinite-cluster --features fault-injection --lib writer:: -- --nocapture
 ~~~
 
+### 同一帧保存多张地图
+
+将同一帧已准备好的请求放在一个切片里，调用 `submitter.try_submit_batch(&writes)`。写入器只在入队时检查一次队列并发送一条命令。提交侧保留请求和一张 `MapBatchTicket`。整组处理完后，票据返回 `Vec<MapOutcome>`，顺序与输入一致。每一项分别是确认凭据或错误。需要尽早知道每张地图的结果时，继续使用 `try_submit`。
+
+- 一组最多 32 个不同的地图分线，且不能超过配置的在途条数和字节上限。空切片在开放的写入器上返回空结果。组内重复或与在途分线冲突会返回 `InFlight`。整组本身超过限制时返回 `Oversize`，可拆成更小的组。如果剩余容量不够，会返回 `Full`。入队被拒绝时整组都没有入队，也不占用容量。
+- **整组入队不保证整组写入同一笔事务。** 写入器仍会按实际批量目标和日志上限拆分。校验失败只影响对应请求。遇到部分成功时仅推进已确认的凭据，原样保留其他请求，按各自的错误处理。前序事务已确认后，后续事务仍可能失败。丢弃票据不会取消保存。
+- 当 `ticket.try_recv()` 返回 `Empty` 时保留票据，在之后的帧继续轮询。未收到结果就遇到 `Disconnected` 时，可能已有部分地图写入成功，需重新打开日志并逐张核对。延迟统计中的 `completion` 按每个请求确定结果的时刻计，整组回执还要等最后一个结果。
+- 多个分片仍可使用不同提交端。不要为了组成一组而长时间持有分片锁、等待其他分片或推迟心跳。每次物理事务完成后，调度线程一起更新本笔事务的条数和字节占用，释放锁后再发出结果。
+
+[整组提交测试](../crates/infinite-cluster/src/scheduler/durable/writer/batch_tests.rs) 覆盖拒绝、重复、拆批、部分成功和关闭。[固定频率负载测试](../crates/infinite-cluster/src/scheduler/durable/writer/paced_load.rs) 对比逐张与整组提交。每帧保存 16 张地图，独立线程每 4 毫秒提交一对心跳和路由。下方命令每 20 毫秒安排一帧，共 256 帧。若上一帧未完成，保留原定的下一帧时间并记录延误。用 `paced_load::stress_` 可另跑每毫秒一帧的 4,096 帧压力测试，建议在隔离的临时内存盘中运行。结果中的 `missed` 表示越过下一帧计划时刻才完成的帧数，`recent_priority_p99_us` 只覆盖最后 256 次优先请求。
+
+~~~sh
+cargo test --locked --release -p infinite-cluster --features fault-injection --lib paced_load::paced_ -- --ignored --nocapture --test-threads=1
+~~~
+
 ### 自适应批量和延迟观测
 
 `MapWriter::start` 默认启用自动调整。首次按 `max_batch` 和 `max_pending` 中较小的上限取批。需要固定批量上限做对照时用 `MapWriter::start_fixed`。两种方式都不会等候凑批，均遵守日志容量、权威校验和管理操作的顺序。

@@ -52,14 +52,7 @@ impl MapSubmitter {
         make: impl FnOnce(mpsc::Sender<T>) -> Fast,
     ) -> std::result::Result<mpsc::Receiver<T>, MapSubmitError> {
         use MapSubmitError::*;
-        let mut state = match self.state.try_lock() {
-            Ok(s) => s,
-            Err(TryLockError::WouldBlock) => return Err(Busy),
-            Err(TryLockError::Poisoned(_)) => return Err(Closed),
-        };
-        if state.sender.is_none() {
-            return Err(Closed);
-        }
+        let mut state = self.admission_lock()?;
         if state.control.pending >= FAST_LIMIT {
             state.control.full = state.control.full.saturating_add(1);
             return Err(Full);
@@ -77,8 +70,13 @@ impl MapSubmitter {
             })?;
         state.control.pending += 1;
         state.control.peak_pending = state.control.peak_pending.max(state.control.pending);
+        let wake = state.control.pending == 1;
         drop(state);
-        let _ = self.wake.try_send(());
+        // During I/O the dispatcher drains queued commands before sleeping.
+        // Only the transition from no pending priority work needs a signal.
+        if wake {
+            let _ = self.wake.try_send(());
+        }
         Ok(ticket)
     }
 
@@ -226,7 +224,23 @@ impl Dispatch {
         stopped: bool,
     ) {
         match cmd {
-            Command::Write(job) => self.writes.push_back(job),
+            Command::Write(queued, write, reply) => self.writes.push_back(Job {
+                write,
+                reply: Reply::Single(reply),
+                queued,
+            }),
+            Command::Batch(queued, writes, reply) => {
+                let group = std::rc::Rc::new(Group {
+                    reply,
+                    results: (0..writes.len()).map(|_| Default::default()).collect(),
+                });
+                self.writes
+                    .extend(writes.into_iter().enumerate().map(|(index, write)| Job {
+                        write,
+                        reply: Reply::Batch(index, group.clone()),
+                        queued,
+                    }));
+            }
             Command::Control(queued, op) => self.fence = Some((queued, op)),
             Command::Fast(queued, request) => {
                 let delay = queued.elapsed();

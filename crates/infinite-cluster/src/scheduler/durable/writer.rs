@@ -141,10 +141,53 @@ pub enum MapSubmitError {
     Closed,
 }
 
+/// A confirmed revision or the error for one map.
+pub type MapOutcome = std::result::Result<ImageStamp, Arc<ControlError>>;
+
 /// Poll with try_recv on a simulation tick. Disconnection without a result
 /// means the outcome is unknown. Reopen and reconcile before retrying.
-pub type MapTicket = mpsc::Receiver<std::result::Result<ImageStamp, Arc<ControlError>>>;
-type Reply = mpsc::Sender<std::result::Result<ImageStamp, Arc<ControlError>>>;
+pub type MapTicket = mpsc::Receiver<MapOutcome>;
+/// One result per input, in input order, once all members are resolved.
+pub type MapBatchTicket = mpsc::Receiver<Vec<MapOutcome>>;
+
+type SingleReply = mpsc::Sender<MapOutcome>;
+type GroupReply = mpsc::Sender<Vec<MapOutcome>>;
+
+// A group lives only on the dispatch thread. A receipt is sent by the
+// last member, even if others finished in another transaction or failed
+// validation early. Unwinding drops the sender without a partial receipt.
+struct Group {
+    reply: GroupReply,
+    results: Vec<std::cell::OnceCell<MapOutcome>>,
+}
+
+enum Reply {
+    Single(SingleReply),
+    Batch(usize, std::rc::Rc<Group>),
+}
+
+impl Reply {
+    fn resolve(self, result: MapOutcome) {
+        match self {
+            Self::Single(reply) => {
+                let _ = reply.send(result);
+            }
+            Self::Batch(index, group) => {
+                assert!(group.results[index].set(result).is_ok());
+                if let Some(group) = std::rc::Rc::into_inner(group) {
+                    let results = group
+                        .results
+                        .into_iter()
+                        .map(|v| v.into_inner().unwrap())
+                        .collect();
+                    let _ = group.reply.send(results);
+                }
+            }
+        }
+    }
+}
+
+const MAX_BATCH: usize = 32;
 type Control = Box<dyn FnOnce(&mut DurableCluster, u64) + Send>;
 
 struct Job {
@@ -154,7 +197,8 @@ struct Job {
 }
 
 enum Command {
-    Write(Job),
+    Write(Instant, MapWrite, SingleReply),
+    Batch(Instant, Vec<MapWrite>, GroupReply),
     Fast(Instant, Fast),
     Control(Instant, Control),
 }
@@ -181,52 +225,95 @@ impl MapSubmitter {
     /// Nonblocking admission. On rejection nothing is queued and the caller
     /// retains the original request. Dropping a ticket does not cancel a write.
     pub fn try_submit(&self, write: &MapWrite) -> std::result::Result<MapTicket, MapSubmitError> {
-        use MapSubmitError::*;
-        let mut state = match self.state.try_lock() {
-            Ok(s) => s,
-            Err(TryLockError::WouldBlock) => return Err(Busy),
-            Err(TryLockError::Poisoned(_)) => return Err(Closed),
-        };
-        if state.sender.is_none() {
-            return Err(Closed);
+        self.admit(std::slice::from_ref(write), |queued| {
+            let (reply, ticket) = mpsc::channel();
+            (Command::Write(queued, write.clone(), reply), ticket)
+        })
+    }
+
+    /// Enqueue up to 32 distinct channels as one command, or enqueue none.
+    /// Wait for one vector of per-map outcomes in input order. The journal
+    /// may split the group, and individual maps can fail or be retries.
+    /// Reconcile the full group on disconnection without a receipt.
+    pub fn try_submit_batch(
+        &self,
+        writes: &[MapWrite],
+    ) -> std::result::Result<MapBatchTicket, MapSubmitError> {
+        if writes.is_empty() {
+            drop(self.admission_lock()?);
+            let (reply, ticket) = mpsc::channel();
+            let _ = reply.send(Vec::new());
+            return Ok(ticket);
         }
-        let len = write.bytes.len();
-        if len > self.options.max_pending_bytes {
+        self.admit(writes, |queued| {
+            let (reply, ticket) = mpsc::channel();
+            (Command::Batch(queued, writes.to_vec(), reply), ticket)
+        })
+    }
+
+    fn admission_lock(
+        &self,
+    ) -> std::result::Result<std::sync::MutexGuard<'_, State>, MapSubmitError> {
+        use MapSubmitError::*;
+        match self.state.try_lock() {
+            Ok(s) if s.sender.is_some() => Ok(s),
+            Err(TryLockError::WouldBlock) => Err(Busy),
+            _ => Err(Closed),
+        }
+    }
+
+    fn admit<T>(
+        &self,
+        writes: &[MapWrite],
+        make: impl FnOnce(Instant) -> (Command, T),
+    ) -> std::result::Result<T, MapSubmitError> {
+        use MapSubmitError::*;
+        let mut state = self.admission_lock()?;
+        if writes.len() > self.options.max_pending.min(MAX_BATCH) {
             return Err(Oversize);
         }
-        if state.active.contains(&write.owner.key) {
-            return Err(InFlight);
+        // The hard batch limit bounds both the duplicate scan and the cost
+        // of holding the admission lock. No queue credits change on rejection.
+        let mut bytes = 0;
+        for (index, write) in writes.iter().enumerate() {
+            if write.bytes.len() > self.options.max_pending_bytes - bytes {
+                return Err(Oversize);
+            }
+            bytes += write.bytes.len();
+            if state.active.contains(&write.owner.key)
+                || writes[..index]
+                    .iter()
+                    .any(|other| other.owner.key == write.owner.key)
+            {
+                return Err(InFlight);
+            }
         }
-        if state.stats.pending >= self.options.max_pending
-            || len > self.options.max_pending_bytes - state.stats.pending_bytes
+        if writes.len() > self.options.max_pending - state.stats.pending
+            || bytes > self.options.max_pending_bytes - state.stats.pending_bytes
         {
             state.stats.full = state.stats.full.saturating_add(1);
             return Err(Full);
         }
-        let (reply, ticket) = mpsc::channel();
-        let command = Command::Write(Job {
-            write: write.clone(),
-            reply,
-            queued: Instant::now(),
-        });
+        let (command, ticket) = make(Instant::now());
         state
             .sender
             .as_ref()
             .unwrap()
             .try_send(command)
-            .map_err(|e| match e {
+            .map_err(|err| match err {
                 mpsc::TrySendError::Disconnected(_) => Closed,
                 mpsc::TrySendError::Full(_) => Full,
             })?;
-        state.active.insert(write.owner.key);
+        for write in writes {
+            state.active.insert(write.owner.key);
+        }
         let stats = &mut state.stats;
-        stats.pending += 1;
-        stats.pending_bytes += len;
+        stats.pending += writes.len();
+        stats.pending_bytes += bytes;
         stats.peak_pending = stats.peak_pending.max(stats.pending);
         stats.peak_bytes = stats.peak_bytes.max(stats.pending_bytes);
         Ok(ticket)
     }
-
     /// Timestamp inbound heartbeats here, before any control queue delay.
     pub fn now_ms(&self) -> u64 {
         self.clock.now()
@@ -274,7 +361,7 @@ impl MapWriter {
     ) -> std::io::Result<Self> {
         if !(1..=4096).contains(&options.max_pending)
             || options.max_pending_bytes == 0
-            || !(1..=32).contains(&options.max_batch)
+            || !(1..=MAX_BATCH).contains(&options.max_batch)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -447,22 +534,16 @@ struct Ack {
     reply: Reply,
 }
 
-impl MapSubmitter {
-    fn finish(
-        &self,
-        ack: Ack,
-        result: std::result::Result<ImageStamp, Arc<ControlError>>,
-        retry: bool,
-    ) {
-        let mut state = self.state.lock().unwrap();
-        state.active.remove(&ack.key);
-        state.latencies.queue.push(ack.delay);
-        state.latencies.completion.push(ack.queued.elapsed());
-        let stats = &mut state.stats;
+impl State {
+    fn release(&mut self, ack: &Ack, failed: bool, retry: bool) {
+        self.active.remove(&ack.key);
+        self.latencies.queue.push(ack.delay);
+        self.latencies.completion.push(ack.queued.elapsed());
+        let stats = &mut self.stats;
         stats.pending -= 1;
         stats.pending_bytes -= ack.bytes;
         stats.max_queue_delay = stats.max_queue_delay.max(ack.delay);
-        let counter = if result.is_err() {
+        let counter = if failed {
             &mut stats.failed
         } else if retry {
             &mut stats.retries
@@ -470,8 +551,16 @@ impl MapSubmitter {
             &mut stats.committed
         };
         *counter = counter.saturating_add(1);
-        drop(state);
-        let _ = ack.reply.send(result);
+    }
+}
+
+impl MapSubmitter {
+    fn finish(&self, ack: Ack, result: MapOutcome, retry: bool) {
+        self.state
+            .lock()
+            .unwrap()
+            .release(&ack, result.is_err(), retry);
+        ack.reply.resolve(result);
     }
 }
 
@@ -574,9 +663,14 @@ impl Worker {
                 stats.transactions = stats.transactions.saturating_add(1);
             }
             stats.max_commit_time = stats.max_commit_time.max(elapsed);
+            // Release a completed transaction's credits with one lock. Wake
+            // consumers only after all counters reflect the committed group.
+            for (ack, _) in &acknowledgements {
+                state.release(ack, outcome.is_err(), false);
+            }
         }
         for (ack, stamp) in acknowledgements {
-            client.finish(ack, outcome.clone().map(|()| stamp), false);
+            ack.reply.resolve(outcome.clone().map(|()| stamp));
         }
         c
     }

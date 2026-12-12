@@ -179,3 +179,94 @@ fn storage_panic_disconnects_receipts_and_shutdown_does_not_hang() {
     ));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn group_waits_for_every_split_while_heartbeats_and_routes_keep_running() {
+    let dir = path("io-group");
+    let (mut c, owners) = maps(&dir, 4);
+    let (blocked, release) = stall(&mut c, FrameKind::Transaction, IoStage::AfterWrite);
+    let writer = MapWriter::start_fixed(
+        c,
+        0,
+        MapWriterOptions {
+            max_batch: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = writer.submitter();
+    let writes: Vec<_> = owners.iter().map(|&owner| initial(owner, b"x")).collect();
+    let ticket = client.try_submit_batch(&writes).unwrap();
+    wait(blocked);
+    let mut offline = heartbeat(1);
+    offline.lifecycle_code = NodeLifecycle::Offline as u8;
+    let hb = retry(|| client.try_heartbeat(offline));
+    let route = retry(|| client.try_route(MapId(1), None));
+    assert!(wait(hb));
+    assert!(wait(route).is_none());
+    assert_eq!(client.stats().pending, 4);
+    assert!(matches!(ticket.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    release.send(()).unwrap();
+    let results = wait(ticket);
+    assert_eq!(results.len(), 4);
+    for (index, result) in results.into_iter().enumerate() {
+        if index < 2 {
+            assert_eq!(result.unwrap().authority, owners[index]);
+        } else {
+            assert!(matches!(&*result.unwrap_err(), ControlError::StaleOwner));
+        }
+    }
+    let stats = client.stats();
+    assert_eq!(
+        (stats.committed, stats.failed, stats.pending_bytes),
+        (2, 2, 0)
+    );
+    drop(writer.shutdown().unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interrupted_group_returns_no_partial_vector_and_reopens_at_the_confirmed_split() {
+    let dir = path("io-group-panic");
+    let (mut c, owners) = maps(&dir, 3);
+    let fail = c.journal.mark().sequence + 2;
+    c.journal.set_fault_hook(Some(Arc::new(move |p| {
+        if p.kind == FrameKind::Transaction
+            && p.sequence == fail
+            && p.stage == IoStage::BeforeCreate
+        {
+            panic!("simulated interruption after first split");
+        }
+        Ok(())
+    })));
+    let writer = MapWriter::start_fixed(
+        c,
+        0,
+        MapWriterOptions {
+            max_batch: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = writer.submitter();
+    let writes: Vec<_> = owners.iter().map(|&owner| initial(owner, b"x")).collect();
+    let ticket = client.try_submit_batch(&writes).unwrap();
+    assert!(matches!(
+        ticket.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(writer.shutdown().is_err());
+    assert_eq!(
+        client.try_submit_batch(&writes).unwrap_err(),
+        MapSubmitError::Closed
+    );
+    let c = open(&dir);
+    assert_eq!(c.map_image(owners[0].key).unwrap().bytes, b"x");
+    assert_eq!(c.map_image(owners[1].key).unwrap().bytes, b"x");
+    assert!(matches!(
+        c.map_image(owners[2].key),
+        Err(ControlError::MissingImage)
+    ));
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}
