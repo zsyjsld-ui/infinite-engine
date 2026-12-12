@@ -96,7 +96,7 @@ struct ShardOwnerGate {
 }
 
 impl ShardOwnerGate {
-    fn due(&self, view: ActorView, owner: Owner) -> bool {
+    fn due(&self, view: ActorView, owner: Owner, delayed: bool) -> bool {
         let Some((old, old_owner)) = self.last else {
             return true;
         };
@@ -122,7 +122,9 @@ impl ShardOwnerGate {
         if comparable != old {
             return true;
         }
-        let stride = if active_motion { 2 } else { 20 };
+        // Only thin periodic samples after all semantic changes, input
+        // acknowledgements and expiring direction leases have been handled.
+        let stride = if !active_motion { 20 } else if delayed { 5 } else { 2 };
         view.tick.0.saturating_sub(old.tick.0) >= stride
     }
 
@@ -207,6 +209,7 @@ const PER_PEER_TICK_PACKET_CAP: usize = 16;
 const MAX_UNACKED_PRIVATE_DELTAS: usize = 64;
 const MAX_PENDING_PRIVATE_DELTAS: usize = 1024;
 const PRIVATE_RETRANSMIT_MS: u64 = 200;
+const MAX_PRIVATE_RETRANSMIT_MS: u64 = 1_000;
 pub const DEFAULT_SHARD_VIEW_HALF_WIDTH: i32 = 16_384;
 pub const DEFAULT_SHARD_VIEW_HALF_HEIGHT: i32 = 12_288;
 
@@ -218,6 +221,7 @@ enum PrivateQueueError {
 
 struct UnackedPrivateDelta {
     seq: u64,
+    first_sent_ms: Option<u64>,
     last_sent_ms: Option<u64>,
     wire: Vec<u8>,
 }
@@ -227,6 +231,7 @@ struct PeerPrivateStream {
     stream_id: u64,
     next_seq: u64,
     acked_seq: u64,
+    retry_ms: u64,
     unacked: VecDeque<UnackedPrivateDelta>,
     pending: VecDeque<PrivateDeltaEnvelope>,
 }
@@ -238,15 +243,26 @@ impl PeerPrivateStream {
             stream_id,
             next_seq: 1,
             acked_seq: 0,
+            retry_ms: PRIVATE_RETRANSMIT_MS,
             unacked: VecDeque::new(),
             pending: VecDeque::new(),
         }
     }
 
-    fn acknowledge(&mut self, stream_id: u64, seq: u64) {
+    fn acknowledge(&mut self, stream_id: u64, seq: u64, now_ms: u64) {
         if stream_id != self.stream_id || seq <= self.acked_seq || seq >= self.next_seq {
             return;
         }
+        // The tail may still be waiting for its first successful enqueue.
+        // Never retire it on an ACK for bytes the writer did not accept.
+        let offset = (seq - self.acked_seq - 1) as usize;
+        let Some(first) = self.unacked.get(offset).and_then(|f| f.first_sent_ms) else {
+            return;
+        };
+        // Measure delivery through the application queue, including any
+        // retries. Bound both the response to spikes and the recovery time.
+        self.retry_ms = now_ms.saturating_sub(first).saturating_mul(2)
+            .clamp(PRIVATE_RETRANSMIT_MS, MAX_PRIVATE_RETRANSMIT_MS);
         self.acked_seq = seq;
         while self.unacked.front().is_some_and(|f| f.seq <= seq) {
             self.unacked.pop_front();
@@ -270,12 +286,18 @@ impl PeerPrivateStream {
         visibility: &mut BattleVisibility,
         now_ms: u64,
     ) {
+        let retry_ms = if !self.unacked.is_empty() && visibility.motion_delayed(conn_id, now_ms) {
+            MAX_PRIVATE_RETRANSMIT_MS
+        } else {
+            self.retry_ms
+        };
         for unacked in self.unacked.iter_mut() {
             let due = unacked
                 .last_sent_ms
-                .is_none_or(|sent_ms| now_ms.saturating_sub(sent_ms) >= PRIVATE_RETRANSMIT_MS);
+                .is_none_or(|sent_ms| now_ms.saturating_sub(sent_ms) >= retry_ms);
             if due {
                 if visibility.send_frame(conn_id, unacked.wire.as_slice()) {
+                    unacked.first_sent_ms.get_or_insert(now_ms);
                     unacked.last_sent_ms = Some(now_ms);
                 } else {
                     return;
@@ -295,6 +317,7 @@ impl PeerPrivateStream {
             let sent = visibility.send_frame(conn_id, wire.as_slice());
             self.unacked.push_back(UnackedPrivateDelta {
                 seq,
+                first_sent_ms: sent.then_some(now_ms),
                 last_sent_ms: sent.then_some(now_ms),
                 wire,
             });
@@ -538,6 +561,7 @@ impl BattleWorldShard {
             .map_err(|e| format!("visibility init: {e:?}"))?;
         visibility.configure_bandwidth_v2(true, Some(MotionLodPolicy::default()));
         visibility.configure_motion_window(infinite_core::MAX_MOTION_WINDOW_PACKETS);
+        visibility.configure_ordered_delivery();
         let chan_cap = shared_inbound_capacity.clamp(4, 4096);
         let (inbound_tx, inbound_rx) = mpsc::channel(chan_cap);
         let (session_tx, session_rx) = mpsc::channel(chan_cap);
@@ -1187,7 +1211,7 @@ impl BattleWorldShard {
                     let _ = peer.state_encoder.acknowledge(epoch, tick);
                 }
                 if let Some(ib_seq) = cack.private_ib01_seq {
-                    peer.private_stream.acknowledge(cack.stream_id, ib_seq);
+                    peer.private_stream.acknowledge(cack.stream_id, ib_seq, now_ms);
                     peer.private_stream
                         .pump_outbound(peer.conn_id, &mut self.visibility, now_ms);
                 }
@@ -1196,7 +1220,7 @@ impl BattleWorldShard {
         }
         if bytes.starts_with(b"BA\x01\x00") {
             if let Ok((stream_id, seq)) = decode_private_ack(bytes) {
-                peer.private_stream.acknowledge(stream_id, seq);
+                peer.private_stream.acknowledge(stream_id, seq, now_ms);
                 peer.private_stream
                     .pump_outbound(peer.conn_id, &mut self.visibility, now_ms);
             }
@@ -1691,7 +1715,8 @@ impl ManagedWorldShard for BattleWorldShard {
                 }
 
                 let owner_meta: Owner = b_view.into();
-                if peer.owner_gate.due(mv_view, owner_meta) {
+                let delayed = self.visibility.motion_delayed(peer.conn_id, now_ms);
+                if peer.owner_gate.due(mv_view, owner_meta, delayed) {
                     if let Ok(cursor) = self.runtime.movement().checkpoint(peer.token.id) {
                         let full = wire::state(mv_view, cursor.as_ref(), sample_us);
                         if peer
@@ -2276,6 +2301,39 @@ impl Drop for MultiWorldWorkerPool {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+
+    #[test]
+    fn private_ack_only_retires_enqueued_frames_and_bounds_retry_delay() {
+        let mut stream = PeerPrivateStream::new(1, 7);
+        let mut visibility = BattleVisibility::new(7, 1).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let view = ViewRect {
+            min: GridPosition { x: 0, y: 0 },
+            max: GridPosition { x: 100, y: 100 },
+        };
+        let (conn, _) = visibility.attach(view, tx).unwrap();
+        for _ in 0..2 {
+            stream.queue_envelope(PrivateDeltaEnvelope {
+                channel: 2, flags: 0, payload: vec![1],
+            }).unwrap();
+        }
+        stream.pump_outbound(conn, &mut visibility, 50);
+        let first = rx.try_recv().unwrap();
+        stream.acknowledge(7, 2, 100);
+        assert_eq!(stream.unacked.len(), 2);
+        stream.pump_outbound(conn, &mut visibility, 100);
+        let second = rx.try_recv().unwrap();
+        assert_ne!(first, second);
+        stream.acknowledge(7, 1, 400);
+        assert_eq!(stream.retry_ms, 700);
+        stream.pump_outbound(conn, &mut visibility, 799);
+        assert!(rx.try_recv().is_err());
+        stream.pump_outbound(conn, &mut visibility, 800);
+        assert_eq!(rx.try_recv().unwrap(), second);
+        stream.acknowledge(7, 2, 900);
+        assert_eq!(stream.retry_ms, MAX_PRIVATE_RETRANSMIT_MS);
+        assert!(stream.unacked.is_empty());
+    }
 
     struct CountingShard {
         id: u64,

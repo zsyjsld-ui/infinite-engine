@@ -135,3 +135,6 @@ mod tests {
         assert_eq!(c.health.coordinate_stride, 1);
     }
 }
+
+#[cfg(test)]
+mod limited_link;

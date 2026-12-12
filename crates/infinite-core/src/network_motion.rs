@@ -15,6 +15,7 @@ struct MotionFlight {
 }
 
 pub(crate) struct MotionPeer {
+ pub(crate) ordered:bool,last_probe:Option<u64>,
  pub(crate) sender:SyncSender,pub(crate) view:ViewRect,view_dirty:bool,
  offset:usize,sent:bool,first:Option<u64>,last:Option<u64>,blocked:Option<u64>,
  confirmed:u64,deferred:Option<[u8;20]>,prepared:Option<Tick>,
@@ -23,7 +24,7 @@ pub(crate) struct MotionPeer {
 impl MotionPeer {
  pub(crate) fn new_configured(stream:u64,view:ViewRect,compact_v3:bool,lod:Option<crate::MotionLodPolicy>,window_packets:usize)->Self{
   let mut sender=SyncSender::new(stream);sender.configure_bandwidth_v2(compact_v3,lod);sender.set_window_capacity(window_packets);
-  Self{sender,view,view_dirty:true,offset:0,sent:false,first:None,last:None,blocked:None,confirmed:0,deferred:None,prepared:None,
+  Self{ordered:false,last_probe:None,sender,view,view_dirty:true,offset:0,sent:false,first:None,last:None,blocked:None,confirmed:0,deferred:None,prepared:None,
    flights:VecDeque::new(),writing_seq:None,highest_sent:0,deferred_seq:None}
  }
  pub(crate) fn configure_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<crate::MotionLodPolicy>){self.sender.configure_bandwidth_v2(compact_v3,lod);}
@@ -59,10 +60,25 @@ impl MotionPeer {
    MotionConnectionStatus{pending_bytes:self.total(),written_bytes:self.offset,waiting_ack:self.sent,last_prepared_tick:self.prepared}
   }
  }
+ pub(crate) fn delayed(&self,now:u64,c:NetworkConfig)->bool{
+  self.ordered && !self.sender.is_datagram_mode()
+   && self.flights.front().and_then(|f|f.first_sent).is_some_and(|t|now.saturating_sub(t)>=c.retry_ms)
+ }
+ fn retry_index(&self,now:u64,c:NetworkConfig)->Option<usize>{
+  if self.ordered && !self.sender.is_datagram_mode(){
+   // A single duplicate elicits a cumulative ACK. Replaying the entire
+   // window on a reliable stream would amplify the queue that delayed it.
+   let interval=c.ordered_retry_ms();
+   let last=self.flights.front()?.last_sent?;
+   let since=self.last_probe.map_or(last,|probe|probe.max(last));
+   return (now.saturating_sub(since)>=interval).then_some(0);
+  }
+  self.flights.iter().position(|f|f.last_sent.is_some_and(|t|now.saturating_sub(t)>=c.retry_interval(f.first_sent,f.last_sent)))
+ }
  pub(crate) fn ready(&self,frame:Option<&SpatialFrame>,now:u64,c:NetworkConfig)->bool{
   if self.pipelined(){
    if self.writing_seq.is_some(){return true;}
-   if self.flights.iter().any(|f|!f.ever_sent||f.resend||f.last_sent.is_some_and(|t|now.saturating_sub(t)>=c.retry_interval(f.first_sent,f.last_sent))){return true;}
+   if self.flights.iter().any(|f|!f.ever_sent||f.resend)||self.retry_index(now,c).is_some(){return true;}
    return !self.sender.window_full()&&frame.is_some_and(|f|f.tick().is_some_and(|tick|self.view_dirty||self.prepared.is_none_or(|old|tick!=old)));
   }
   if self.sender.pending_packet().is_some(){return self.offset<self.total()||self.last.is_none_or(|t|now.saturating_sub(t)>=c.retry_interval(self.first,self.last));}
@@ -107,6 +123,7 @@ impl MotionPeer {
   if let Some(ack)=self.deferred{self.commit(&ack);}
  }
  pub(crate) fn resume(&mut self){
+  self.last_probe=None;
   self.offset=0;self.first=None;self.last=None;self.blocked=None;
   if self.pipelined(){
    self.writing_seq=None;
@@ -129,7 +146,8 @@ impl MotionPeer {
    if self.writing_seq.is_none()&&!self.sender.window_full(){
     if let Some(frame)=frame.filter(|f|f.tick().is_some_and(|tick|self.view_dirty||self.prepared.is_none_or(|old|tick!=old))){
      r.prepared+=1;
-     match self.sender.prepare(frame,self.view){
+     let congested=self.delayed(now,c);
+     match self.sender.prepare_with_pressure(frame,self.view,congested){
       Ok(Some(_))=>{
        let seq=self.sender.last_issued_sequence();
        self.prepared=frame.tick();self.view_dirty=false;
@@ -146,7 +164,7 @@ impl MotionPeer {
    if self.writing_seq.is_none(){
     let idx=self.flights.iter().position(|f|f.resend)
      .or_else(||self.flights.iter().position(|f|!f.ever_sent))
-     .or_else(||self.flights.iter().position(|f|f.last_sent.is_some_and(|t|now.saturating_sub(t)>=c.retry_interval(f.first_sent,f.last_sent))));
+     .or_else(||self.retry_index(now,c));
     let Some(idx)=idx else{
      if !self.flights.is_empty(){r.waiting+=1;}
      return None;
@@ -168,6 +186,7 @@ impl MotionPeer {
      if self.offset==total{
       r.packets+=1;
       if let Some(f)=self.flights.iter_mut().find(|f|f.sequence==seq){
+       if self.ordered && f.ever_sent && !f.resend {self.last_probe=Some(now);}
        f.ever_sent=true;f.resend=false;f.first_sent.get_or_insert(now);f.last_sent=Some(now);
       }
       self.highest_sent=self.highest_sent.max(seq);

@@ -17,6 +17,9 @@ pub struct NetworkConfig {
 }
 impl Default for NetworkConfig {fn default()->Self{Self{connections:256,quantum_bytes:16*1024,retry_ms:200,ack_timeout_ms:5000,blocked_timeout_ms:5000,combat:CombatSyncConfig::default(),retry_backoff:false}}}
 impl NetworkConfig {
+    pub(crate) fn ordered_retry_ms(self) -> u64 {
+        self.retry_ms.max(self.ack_timeout_ms / 4)
+    }
     pub(crate) fn retry_interval(self,first:Option<u64>,last:Option<u64>)->u64{
         if !self.retry_backoff{return self.retry_ms;}
         let elapsed=first.zip(last).map_or(0,|(first,last)|last.saturating_sub(first));
@@ -73,12 +76,12 @@ struct Slot {generation:u32,peer:Option<Peer>}
 /// namespace after process restart and authenticates every connection/ACK.
 /// observe must admit every CombatFrame in order, including during disconnect;
 /// on backpressure the host retains/retries that frame or starts explicit recovery.
-pub struct CombatConnections {config:NetworkConfig,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,coordinate_stride:u8,motion_lod:Option<crate::MotionLodPolicy>}
+pub struct CombatConnections {config:NetworkConfig,ordered:bool,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,coordinate_stride:u8,motion_lod:Option<crate::MotionLodPolicy>}
 impl CombatConnections {
     pub fn new(first_stream:u64,config:NetworkConfig)->Result<Self,NetworkError>{
         if config.connections==0||config.connections>MAX_NETWORK_CONNECTIONS||config.quantum_bytes==0||config.quantum_bytes>crate::MAX_COMBAT_SYNC_PACKET_BYTES+4||config.retry_ms==0||config.ack_timeout_ms<config.retry_ms||config.blocked_timeout_ms==0{return Err(NetworkError::InvalidConfig);}
         if config.combat.pending_events==0||config.combat.pending_events>crate::MAX_PENDING_COMBAT_EVENTS||config.combat.events_per_packet==0||config.combat.events_per_packet>crate::MAX_COMBAT_EVENTS_PER_PACKET||config.combat.events_per_packet>config.combat.pending_events{return Err(NetworkError::InvalidConfig);}
-        Ok(Self{config,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,coordinate_stride:1,motion_lod:None})
+        Ok(Self{config,ordered:false,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,coordinate_stride:1,motion_lod:None})
     }
     /// Applied at the next motion poll, including connections opened after the change.
     pub fn set_coordinate_stride(&mut self, ticks: u8) {
@@ -87,6 +90,16 @@ impl CombatConnections {
     pub fn configure_motion_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<crate::MotionLodPolicy>){
         self.motion_v3=compact_v3;self.motion_lod=lod;
         for slot in &mut self.slots{if let Some(peer)=&mut slot.peer{if let Some(m)=&mut peer.motion{m.configure_bandwidth_v2(compact_v3,lod);}}}
+    }
+    /// Opt in for a reliable, ordered transport with cumulative motion ACKs.
+    /// Delays combat and component retries to at least a quarter of the ACK
+    /// deadline. Pipelined motion probes only the oldest outstanding frame.
+    /// Explicit motion datagrams retain their original loss recovery schedule.
+    pub fn configure_ordered_delivery(&mut self, enabled:bool) {
+        self.ordered=enabled;
+        for m in self.slots.iter_mut().filter_map(|slot|slot.peer.as_mut()?.motion.as_mut()) {
+            m.ordered=enabled;
+        }
     }
     pub fn configure_motion_window(&mut self,packets:usize){
         let cap=packets.clamp(1,crate::MAX_MOTION_WINDOW_PACKETS);
@@ -145,7 +158,11 @@ impl CombatConnections {
         Ok(())
     }
     pub fn set_motion_view(&mut self,id:ConnectionId,view:ViewRect)->Result<(),NetworkError>{
-        if view.min.x>view.max.x||view.min.y>view.max.y{return Err(CombatSyncError::from(crate::SyncError::InvalidView).into());}let v3=self.motion_v3;let lod=self.motion_lod;let mwin=self.motion_window_packets;let p=self.peer_mut(id)?;if let Some(m)=&mut p.motion{m.set_view(view);}else{let mut mp=MotionPeer::new_configured(p.stream,view,v3,lod,mwin);mp.set_datagram_mode(p.motion_datagram)?;p.motion=Some(mp);}Ok(())
+        if view.min.x>view.max.x||view.min.y>view.max.y{return Err(CombatSyncError::from(crate::SyncError::InvalidView).into());}let v3=self.motion_v3;let lod=self.motion_lod;let mwin=self.motion_window_packets;let ordered=self.ordered;let p=self.peer_mut(id)?;if let Some(m)=&mut p.motion{m.set_view(view);}else{let mut mp=MotionPeer::new_configured(p.stream,view,v3,lod,mwin);mp.ordered=ordered;mp.set_datagram_mode(p.motion_datagram)?;p.motion=Some(mp);}Ok(())
+    }
+    /// A reliable motion window is still waiting past the initial retry interval.
+    pub fn motion_delayed(&self,id:ConnectionId,now:u64)->bool {
+        self.peer(id).ok().and_then(|p|p.motion.as_ref()).is_some_and(|m|m.delayed(now,self.config))
     }
     pub fn motion_status(&self,id:ConnectionId)->Result<Option<crate::MotionConnectionStatus>,NetworkError>{Ok(self.peer(id)?.motion.as_ref().map(MotionPeer::status))}
     /// Explicit IP/IQ v2 opt-in. The authenticated owner is immutable for this
@@ -167,7 +184,7 @@ impl CombatConnections {
     pub fn reset_replica(&mut self,id:ConnectionId)->Result<u64,NetworkError>{
         let p=self.peer(id)?;if p.sender.pending_packet().is_some()||p.sender.queued_events()>0||p.window.as_ref().is_some_and(|w|w.len()>0){return Err(NetworkError::Unacknowledged);}if p.attached{return Err(NetworkError::StillAttached);}
         let stream=self.next_stream.ok_or(NetworkError::StreamExhausted)?;let sender=self.sender(stream)?;
-        let capacity=self.window_packets;let v3=self.motion_v3;let lod=self.motion_lod;let mwin=self.motion_window_packets;let p=self.peer_mut(id)?;p.sender=sender;p.stream=stream;p.confirmed=0;p.observed=false;p.dirty=false;p.reset_write();p.window=(capacity>1).then(||SendWindow::new(capacity));let dgram=p.motion_datagram;p.motion=p.motion.take().map(|m|{let mut mp=MotionPeer::new_configured(stream,m.view,v3,lod,mwin);mp.set_datagram_mode(dgram).expect("fresh motion stream");mp});p.prefer_motion=false;p.components=p.components.take().map(|c|ComponentPeer::new(stream,c.owner,c.view));p.next_channel=0;self.next_stream=stream.checked_add(1);Ok(stream)
+        let capacity=self.window_packets;let v3=self.motion_v3;let lod=self.motion_lod;let mwin=self.motion_window_packets;let ordered=self.ordered;let p=self.peer_mut(id)?;p.sender=sender;p.stream=stream;p.confirmed=0;p.observed=false;p.dirty=false;p.reset_write();p.window=(capacity>1).then(||SendWindow::new(capacity));let dgram=p.motion_datagram;p.motion=p.motion.take().map(|m|{let mut mp=MotionPeer::new_configured(stream,m.view,v3,lod,mwin);mp.ordered=ordered;mp.set_datagram_mode(dgram).expect("fresh motion stream");mp});p.prefer_motion=false;p.components=p.components.take().map(|c|ComponentPeer::new(stream,c.owner,c.view));p.next_channel=0;self.next_stream=stream.checked_add(1);Ok(stream)
     }
     pub fn acknowledge(&mut self,id:ConnectionId,bytes:&[u8])->Result<AckDisposition,NetworkError>{
         if bytes.starts_with(b"IQ"){let(_,stream,_)=crate::component_wire::decode_component_ack(bytes)?;let p=self.peer_mut(id)?;if stream!=p.stream{return Err(crate::ComponentError::State(crate::SyncError::WrongStream).into());}return p.components.as_mut().ok_or(NetworkError::InvalidConfig)?.acknowledge(bytes);}
@@ -207,6 +224,10 @@ impl CombatConnections {
     }
     fn poll_channels(&mut self,now:u64,frame:Option<&crate::SpatialFrame>,components:Option<&crate::ComponentFrame>,budget:&mut NetworkBudget,notices:&mut Vec<NetworkNotice>,write:&mut impl FnMut(ConnectionId,&[u8])->WriteProgress)->Result<NetworkReport,NetworkError>{
         if now<self.now{return Err(NetworkError::TimeReversed);}if budget.work>MAX_NETWORK_WORK{return Err(NetworkError::InvalidBudget);}self.now=now;notices.clear();let mut r=NetworkReport::default();
+        let mut reliable = self.config;
+        if self.ordered {
+            reliable.retry_ms = self.config.ordered_retry_ms();
+        }
         // One tour at most: repeated host polls share the same budget. The
         // persistent cursor prevents small budgets from restarting at slot zero.
         let visits=budget.work.min(self.slots.len());
@@ -220,20 +241,20 @@ impl CombatConnections {
             let component_timeout=p.components.as_ref().and_then(|c|c.timeout(now,self.config));
             let channel_timeout=component_timeout.or(motion_timeout).or_else(||combat_timeout.then_some(NetworkNoticeKind::AckTimeout)).or_else(||p.blocked_since.is_some_and(|t|now.saturating_sub(t)>=self.config.blocked_timeout_ms).then_some(NetworkNoticeKind::BlockedTimeout));
             if let Some(kind)=channel_timeout{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});continue;}
-            let combat_ready=p.window.as_ref().map_or_else(||if p.sender.pending_packet().is_some(){p.offset<p.total()||p.last_sent.is_none_or(|t|now.saturating_sub(t)>=self.config.retry_interval(p.first_sent,p.last_sent))}else{p.observed&&p.dirty},|w|w.ready(now,self.config)||(!w.is_full()&&p.observed&&(p.dirty||p.sender.queued_events()>0)));
+            let combat_ready=p.window.as_ref().map_or_else(||if p.sender.pending_packet().is_some(){p.offset<p.total()||p.last_sent.is_none_or(|t|now.saturating_sub(t)>=reliable.retry_interval(p.first_sent,p.last_sent))}else{p.observed&&p.dirty},|w|w.ready(now,reliable)||(!w.is_full()&&p.observed&&(p.dirty||p.sender.queued_events()>0)));
             let selected=if p.components.is_some(){
                 let motion_partial=p.motion.as_ref().is_some_and(MotionPeer::partial);let component_partial=p.components.as_ref().is_some_and(ComponentPeer::partial);
-                let ready=[combat_ready,p.motion.as_ref().is_some_and(|m|m.ready(frame,now,self.config)),p.components.as_ref().is_some_and(|c|c.ready(components,now,self.config))];
+                let ready=[combat_ready,p.motion.as_ref().is_some_and(|m|m.ready(frame,now,self.config)),p.components.as_ref().is_some_and(|c|c.ready(components,now,reliable))];
                 if combat_partial{Some(0)}else if motion_partial{Some(1)}else if component_partial{Some(2)}else{(0..3).map(|n|(p.next_channel+n)%3).find(|&channel|ready[channel as usize])}
             }else{None};
             if p.components.is_some()&&selected.is_none(){continue;}
-            if selected==Some(2){if let Some(kind)=p.components.as_mut().unwrap().poll(components,frame,now,self.config,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if !p.components.as_ref().unwrap().partial(){p.next_channel=0;}continue;}
+            if selected==Some(2){if let Some(kind)=p.components.as_mut().unwrap().poll(components,frame,now,reliable,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if !p.components.as_ref().unwrap().partial(){p.next_channel=0;}continue;}
             let motion_turn=if p.components.is_some(){selected==Some(1)}else{!combat_partial&&p.motion.as_ref().is_some_and(|m|m.partial()||(m.ready(frame,now,self.config)&&(p.prefer_motion||!combat_ready)))};
             if motion_turn{
                 p.motion.as_mut().unwrap().sender.set_coordinate_stride(self.coordinate_stride);
                 let before=r.packets;if let Some(kind)=p.motion.as_mut().unwrap().poll(frame,now,self.config,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if r.packets>before{p.prefer_motion=false;}if !p.motion.as_ref().unwrap().partial(){p.next_channel=2;}continue;}
             p.next_channel=1;
-            if p.window.is_some(){let before=r.packets;poll_window(p,id,now,self.config,budget,&mut r,notices,write);if r.packets>before{p.prefer_motion=true;}continue;}
+            if p.window.is_some(){let before=r.packets;poll_window(p,id,now,reliable,budget,&mut r,notices,write);if r.packets>before{p.prefer_motion=true;}continue;}
             let reason=if p.first_sent.is_some_and(|t|now.saturating_sub(t)>=self.config.ack_timeout_ms){Some(NetworkNoticeKind::AckTimeout)}
                 else if p.blocked_since.is_some_and(|t|now.saturating_sub(t)>=self.config.blocked_timeout_ms){Some(NetworkNoticeKind::BlockedTimeout)}else{None};
             if let Some(kind)=reason{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});continue;}
@@ -243,7 +264,7 @@ impl CombatConnections {
                 match p.sender.prepare(){Ok(Some(_))=>{p.dirty=false;p.reset_write();},Ok(None)=>{p.dirty=false;continue;},Err(error)=>{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind:NetworkNoticeKind::EncodeFailed(error)});continue;}}
             }
             let total=p.total();if p.offset==total{
-                if p.last_sent.is_some_and(|t|now.saturating_sub(t)<self.config.retry_interval(p.first_sent,p.last_sent)){r.waiting+=1;continue;}
+                if p.last_sent.is_some_and(|t|now.saturating_sub(t)<reliable.retry_interval(p.first_sent,p.last_sent)){r.waiting+=1;continue;}
                 p.offset=0;r.retries+=1;
             }
             let packet=p.sender.pending_packet().unwrap();let prefix=(packet.len()as u32).to_le_bytes();

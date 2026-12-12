@@ -688,6 +688,13 @@ impl SyncSender {
     pub fn is_compact_v3(&self) -> bool { self.compact_v3 }
     pub fn lod_policy(&self) -> Option<MotionLodPolicy> { self.lod }
     pub fn prepare(&mut self, frame: &SpatialFrame, view: ViewRect) -> Result<Option<&[u8]>,SyncError> {
+        self.prepare_with_pressure(frame, view, false)
+    }
+    /// Freeze only optional coordinates before advancing an ordered baseline.
+    /// An overdue window must still carry enters, exits, stops and relocations.
+    pub(crate) fn prepare_with_pressure(
+        &mut self, frame: &SpatialFrame, view: ViewRect, congested: bool,
+    ) -> Result<Option<&[u8]>, SyncError> {
         let datagram = self.datagram_mode;
         let pipelined = datagram || self.window_capacity > 1;
         if !datagram {
@@ -711,7 +718,7 @@ impl SyncSender {
         } else {
             self.initialized
         };
-        let allow_outer = self.lod.is_none_or(|lod| {
+        let allow_outer = !congested && self.lod.is_none_or(|lod| {
             let stride = u64::from(lod.outer_stride_ticks);
             !has_baseline
                 || stride < 2
@@ -729,7 +736,8 @@ impl SyncSender {
             match (a,b) {
                 (Some(a),Some(b)) if key(a.entity) == key(b.entity) => {
                     let outer = inner.is_some_and(|rect| !rect.contains(a.position) && !rect.contains(b.position));
-                    if (if outer { !allow_outer } else { defer_inner })
+                    let defer = congested || if outer { !allow_outer } else { defer_inner };
+                    if defer
                         && a.movement == b.movement && a.motion_revision == b.motion_revision
                     {
                         // Datagram deltas reference the last ACK. Reuse the last *issued*
