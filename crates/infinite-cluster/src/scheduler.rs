@@ -3,6 +3,9 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "persistence")]
+pub mod durable;
+
 use infinite_protocol::cluster::EdgeHeartbeatWire;
 
 use crate::telemetry::{NodeCapacity, NodeId, NodeLifecycle, NodeSnapshot};
@@ -120,6 +123,7 @@ pub struct ClusterUtilizationSummary {
     pub active_gateway_leases: usize,
 }
 
+#[derive(Clone)]
 struct NodeEntry {
     node_id: NodeId,
     ws_endpoint: String,
@@ -205,6 +209,7 @@ impl NodeEntry {
 }
 
 /// Multi-server complementary 2D `(CPU, Bandwidth)` scheduler & liquid gateway coordinator.
+#[derive(Clone)]
 pub struct ClusterDirector {
     nodes: BTreeMap<NodeId, NodeEntry>,
     lease_index: BTreeMap<LeaseId, NodeId>,

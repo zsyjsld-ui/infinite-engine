@@ -1245,6 +1245,35 @@ impl MultiRoomEdgeServer {
         Ok(shard_id)
     }
 
+    /// Restore application-defined state on the assigned node. The caller
+    /// returns the stamp to the director only after successful initialization.
+    pub fn restore_world_map(
+        &self,
+        image: &infinite_cluster::durable::MapImage,
+        demand: infinite_cluster::WorkloadDemand,
+        restore: impl FnOnce(&[u8]) -> Result<(
+            crate::world_worker_pool::WorldShardSpec,
+            Box<dyn crate::battle_application::BattleApplication>,
+        ), String>,
+    ) -> Result<infinite_cluster::durable::ImageStamp, String> {
+        let owner = image.stamp.authority;
+        if owner.node != self.node_id() || !image.verify() {
+            return Err("wrong recovery target or invalid map image".into());
+        }
+        let (spec, application) = restore(&image.bytes)?;
+        self.mount_application_world_shard(
+            HostedWorldMapShard {
+                map_id: owner.key.map,
+                channel_id: owner.key.channel,
+                map_epoch: owner.epoch,
+                demand,
+            },
+            spec,
+            application,
+        )?;
+        Ok(image.stamp)
+    }
+
     /// Batch-mount 1..N resident Open-World map shards (e.g. all 300 `IMAP v1.3` maps) in a single
     /// topology transaction! Constructs all `BattleWorldShard`s prior to acquiring pool/edge locks
     /// and rolls back cleanly if any `(MapId, ChannelId, map_epoch)` entry is invalid.
@@ -1311,6 +1340,11 @@ impl MultiRoomEdgeServer {
             mounted_metas.push((key, epoch, shard_id));
         }
         Ok(mounted_ids)
+    }
+
+    /// Capture the installed generation of every local room, gateway and map.
+    pub fn control_inventory(&self) -> Option<infinite_cluster::durable::Inventory> {
+        self.shared.edge.lock().ok()?.control_inventory()
     }
 
     pub fn mounted_world_map_count(&self) -> usize {

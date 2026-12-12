@@ -618,6 +618,7 @@ version = "0.2.0-dev.1"
 dependencies = [
  "infinite-core",
  "infinite-protocol",
+ "infinite-store",
  "sha2",
 ]
 

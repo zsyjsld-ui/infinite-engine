@@ -921,3 +921,226 @@ async fn live_liquid_gateway_displacement_and_map_cutover_perform_zero_drop_ws_h
     node1.shutdown().await;
     node2.shutdown().await;
 }
+
+#[tokio::test]
+async fn cold_director_restores_a_live_world_on_another_host_before_issuing_routes() {
+    use infinite_cluster::durable::{DurableCluster, Inventory};
+    use infinite_cluster::{ClusterDirector, MapScalingMode, WorldMapTopologyController};
+    use infinite_core::EntityId;
+    use infinite_runtime::{BattleRuntime, ControlToken, TargetedAttack};
+    use infinite_server::{
+        WorldShardSpec,
+        battle_application::{BattleApplication, OwnerProjection},
+    };
+
+    // Synthetic application state, captured under the world lock and persisted
+    // outside it. The new application initializes from these bytes.
+    struct SampleWorld {
+        position: GridPosition,
+        health: u32,
+        profile: TargetedAttack,
+    }
+    impl BattleApplication for SampleWorld {
+        fn can_spawn(&self, _: usize) -> bool {
+            true
+        }
+        fn born(&mut self, _: &[EntityId]) -> Result<(), String> {
+            Ok(())
+        }
+        fn joined(&mut self, _: u64, _: EntityId) -> Result<(), String> {
+            Ok(())
+        }
+        fn observe(&mut self, _: &BattleRuntime) -> Result<(), String> {
+            Ok(())
+        }
+        fn projections(&self) -> &[OwnerProjection] {
+            &[]
+        }
+        fn initialize(&mut self, runtime: &mut BattleRuntime) -> Result<(), String> {
+            runtime
+                .attach(
+                    ControlToken { id: 89, epoch: 1 },
+                    self.position,
+                    1000,
+                    self.health,
+                    std::num::NonZeroU32::new(500).unwrap(),
+                    self.profile,
+                )
+                .map_err(|e| format!("restore actor {e:?}"))?;
+            Ok(())
+        }
+    }
+    let config = |id| MultiRoomEdgeConfig::loopback_2c_5m(id, [0x47; 32]);
+    let src = NodeId(11);
+    let dst = NodeId(12);
+    let first = MultiRoomEdgeServer::start(config(src)).await.unwrap();
+    let second = MultiRoomEdgeServer::start(config(dst)).await.unwrap();
+    let dir = temp_dir("director");
+    let journal = dir.join("assignments");
+    let history = [0x48; 16];
+    let mut control = DurableCluster::create(
+        &journal,
+        history,
+        ClusterDirector::new(1000),
+        WorldMapTopologyController::default(),
+    )
+    .unwrap();
+    let manifest = GamePackManifest::parse_toml(OPEN_MEADOW_TOML).unwrap();
+    let app = |position, health| {
+        let spec = WorldShardSpec::new(manifest.build_map_asset().unwrap());
+        let profile = spec.default_attack;
+        let instance: Box<dyn BattleApplication> = Box::new(SampleWorld {
+            position,
+            health,
+            profile,
+        });
+        (spec, instance)
+    };
+    let map = MapId(18);
+    let channel = ChannelId::PRIMARY;
+    let owner = control
+        .register_map(
+            map,
+            "meadow",
+            MapScalingMode::default_dynamic_channels(),
+            src,
+            0,
+        )
+        .unwrap();
+    let (spec, instance) = app(GridPosition { x: 1280, y: 1280 }, 137);
+    first
+        .mount_application_world_shard(
+            HostedWorldMapShard {
+                map_id: map,
+                channel_id: channel,
+                map_epoch: owner.epoch,
+                demand: WorkloadDemand::dedicated_open_world_map(16, 0, 16),
+            },
+            spec,
+            instance,
+        )
+        .unwrap();
+    let live = first.control_inventory().unwrap();
+    control
+        .reconcile_node(
+            src,
+            first.ws_endpoint(),
+            config(src).capacity,
+            &live,
+            &[],
+            0,
+        )
+        .unwrap();
+    let capture = |host: &MultiRoomEdgeServer| {
+        host.with_world_map_shard_mut(map, channel, |shard| {
+            let movement = shard.runtime().movement();
+            let actor = movement.view(89).unwrap();
+            let hp = movement.world().health(actor.entity).unwrap().current;
+            [
+                actor.position.x.to_le_bytes(),
+                actor.position.y.to_le_bytes(),
+                hp.to_le_bytes(),
+            ]
+            .concat()
+        })
+        .unwrap()
+    };
+    let bytes = capture(&first);
+    control.save_map_image(owner, 36, &bytes, 1).unwrap();
+    let old_ticket = first
+        .issue_direct_map_entry_session(33, 500, map, channel, 60_000)
+        .unwrap();
+    first.shutdown().await;
+    drop(control);
+    let reopen = || DurableCluster::open(&journal, history, Duration::from_secs(1)).unwrap();
+    let mut control = reopen();
+    assert!(control.route(map, None, 0).is_none());
+    control
+        .reconcile_node(
+            dst,
+            second.ws_endpoint(),
+            config(dst).capacity,
+            &second.control_inventory().unwrap(),
+            &[],
+            0,
+        )
+        .unwrap();
+    let next = control.reassign_fenced_map(owner, Some(dst), 1).unwrap();
+    assert_eq!(next.stamp.authority.node, dst);
+    let demand = control.map_lease(owner.key).unwrap().demand;
+    assert!(
+        second
+            .restore_world_map(&next, demand, |_| Err("pack unavailable".into()))
+            .is_err()
+    );
+    assert!(control.route(map, None, 2).is_none());
+    assert_eq!(second.control_inventory().unwrap(), Inventory::empty(dst));
+    let restored = second
+        .restore_world_map(&next, demand, |b| {
+            let x = i32::from_le_bytes(b[..4].try_into().unwrap());
+            let y = i32::from_le_bytes(b[4..8].try_into().unwrap());
+            let hp = u32::from_le_bytes(b[8..12].try_into().unwrap());
+            Ok(app(GridPosition { x, y }, hp))
+        })
+        .unwrap();
+    assert_eq!(capture(&second), bytes);
+    drop(control);
+    let mut control = reopen();
+    assert!(control.route(map, None, 0).is_none());
+    let inventory = second.control_inventory().unwrap();
+    assert!(
+        control
+            .reconcile_node(
+                dst,
+                second.ws_endpoint(),
+                config(dst).capacity,
+                &inventory,
+                &[],
+                1
+            )
+            .is_err()
+    );
+    control
+        .reconcile_node(
+            dst,
+            second.ws_endpoint(),
+            config(dst).capacity,
+            &inventory,
+            &[restored],
+            2,
+        )
+        .unwrap();
+    let route = control.route(map, None, 3).unwrap();
+    assert_eq!(route.authority_node, dst);
+    assert!(route.map_epoch > owner.epoch);
+    let mut stale = dial_edge_ws(&route.ws_endpoint).await;
+    stale
+        .send(Message::Binary(old_ticket.token_bytes.into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), stale.next()).await.unwrap(),
+        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+    ));
+    let grant = second
+        .issue_direct_map_entry_session(33, 501, map, channel, 60_000)
+        .unwrap();
+    let mut fresh = dial_edge_ws(&route.ws_endpoint).await;
+    fresh
+        .send(Message::Binary(grant.token_bytes.into()))
+        .await
+        .unwrap();
+    let Some(Ok(Message::Binary(frame))) =
+        timeout(Duration::from_secs(2), fresh.next()).await.unwrap()
+    else {
+        panic!("no welcome after map recovery");
+    };
+    let mut client = BattleClient::new(manifest.build_map_asset().unwrap());
+    assert!(matches!(
+        client.receive(&frame, 10_000).unwrap(),
+        Update::Movement(Receipt::Welcome)
+    ));
+    second.shutdown().await;
+    drop(control);
+    fs::remove_dir_all(dir).unwrap();
+}

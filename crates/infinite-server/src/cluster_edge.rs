@@ -253,6 +253,22 @@ impl HybridEdgeNode {
         }
     }
 
+    /// Report only installed work. Retired generations and pending receipts
+    /// cannot make an empty edge look like a live room host.
+    pub fn control_inventory(&self) -> Option<infinite_cluster::durable::Inventory> {
+        use infinite_cluster::durable::{ChannelKey, Inventory};
+        if self.lifecycle != NodeLifecycle::Active { return None; }
+        let mut live = Inventory::empty(self.node_id);
+        for id in self.matches.keys().chain(self.gateway_leases.keys()) {
+            let (wire, _) = self.lease_versions.get(id)?;
+            live.leases.insert(*id, *wire);
+        }
+        for (&(map, channel), shard) in &self.world_map_shards {
+            live.maps.insert(ChannelKey { map, channel }, shard.map_epoch);
+        }
+        Some(live)
+    }
+
     pub fn active_match_count(&self) -> usize {
         self.matches.len()
     }

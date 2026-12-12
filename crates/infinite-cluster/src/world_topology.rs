@@ -219,21 +219,22 @@ pub enum TopologyControlError {
     ScheduleRejected(ScheduleRejectReason),
 }
 
-struct ManagedMapRecord {
-    name: String,
-    scaling_mode: MapScalingMode,
-    control_policy: MapControlPolicy,
-    colocated_home_node: NodeId,
-    next_channel_num: u16,
-    channels: BTreeMap<ChannelId, MapChannelInstance>,
+#[derive(Clone)]
+pub(crate) struct ManagedMapRecord {
+    pub(crate) name: String,
+    pub(crate) scaling_mode: MapScalingMode,
+    pub(crate) control_policy: MapControlPolicy,
+    pub(crate) colocated_home_node: NodeId,
+    pub(crate) next_channel_num: u16,
+    pub(crate) channels: BTreeMap<ChannelId, MapChannelInstance>,
 }
 
 /// Coordinates automatic & manual persistent Open-World map isolation, VPC bandwidth borrowing,
 /// and dynamic parallel channel splitting on top of `ClusterDirector`.
 pub struct WorldMapTopologyController {
-    thresholds: AutoMapThresholds,
-    maps: BTreeMap<MapId, ManagedMapRecord>,
-    next_map_epoch: u64,
+    pub(crate) thresholds: AutoMapThresholds,
+    pub(crate) maps: BTreeMap<MapId, ManagedMapRecord>,
+    pub(crate) next_map_epoch: u64,
     relay_rr_cursor: AtomicUsize,
 }
 
@@ -253,7 +254,17 @@ impl WorldMapTopologyController {
         }
     }
 
-    fn alloc_epoch(&mut self) -> u64 {
+    #[cfg(feature = "persistence")]
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            thresholds: self.thresholds,
+            maps: self.maps.clone(),
+            next_map_epoch: self.next_map_epoch,
+            relay_rr_cursor: AtomicUsize::new(self.relay_rr_cursor.load(Ordering::Relaxed)),
+        }
+    }
+
+    pub(crate) fn alloc_epoch(&mut self) -> u64 {
         let e = self.next_map_epoch;
         self.next_map_epoch += 1;
         e
@@ -441,14 +452,12 @@ impl WorldMapTopologyController {
     // Default Automatic Reconciler (`默认自动操作：单列剥离 + 内网借带宽 / 自动分线 + 低谷回收`)
     // ========================================================================
 
-    /// Ingest live per-map observations and automatically execute any needed hot-map splits,
-    /// VPC overflow bandwidth relays, parallel channel spawns/retirements, or off-peak remerges.
-    pub fn reconcile_auto(
+    pub(crate) fn apply_observations(
         &mut self,
         director: &mut ClusterDirector,
         observations: &[MapChannelObservation],
         now_ms: u64,
-    ) -> Vec<TopologyTransition> {
+    ) {
         // 1) Update live counters on tracked channels & sync their reservations on ClusterDirector.
         for obs in observations {
             let Some(map) = self.maps.get_mut(&obs.map_id) else {
@@ -490,6 +499,17 @@ impl WorldMapTopologyController {
                 }
             }
         }
+    }
+
+    /// Ingest live per-map observations and automatically execute any needed hot-map splits,
+    /// VPC overflow bandwidth relays, parallel channel spawns/retirements, or off-peak remerges.
+    pub fn reconcile_auto(
+        &mut self,
+        director: &mut ClusterDirector,
+        observations: &[MapChannelObservation],
+        now_ms: u64,
+    ) -> Vec<TopologyTransition> {
+        self.apply_observations(director, observations, now_ms);
 
         let mut transitions = Vec::new();
         let map_ids: Vec<MapId> = self.maps.keys().copied().collect();
@@ -742,6 +762,17 @@ impl WorldMapTopologyController {
         map_id: MapId,
         preferred_channel: Option<ChannelId>,
     ) -> Option<MapEntryRoute> {
+        self.route_confirmed(director, map_id, preferred_channel, |_| true, |_| true)
+    }
+
+    pub(crate) fn route_confirmed(
+        &self,
+        director: &ClusterDirector,
+        map_id: MapId,
+        preferred_channel: Option<ChannelId>,
+        ready: impl Fn(ChannelId) -> bool,
+        relay_ready: impl Fn(LeaseId) -> bool,
+    ) -> Option<MapEntryRoute> {
         let map = self.maps.get(&map_id)?;
         match map.scaling_mode {
             MapScalingMode::SingleWorldFanout {
@@ -749,6 +780,7 @@ impl WorldMapTopologyController {
                 ..
             } => {
                 let ch = map.channels.get(&ChannelId::PRIMARY)?;
+                if !ready(ch.channel_id) { return None; }
                 // A relay cannot replace an unavailable authoritative simulation.
                 director.ingress_pressure(ch.authority_node)?;
                 if ch.active_players < max_direct_public_players || ch.vpc_relays.is_empty() {
@@ -765,6 +797,7 @@ impl WorldMapTopologyController {
                 }
                 // Prefer healthy links, then balance load across equivalent slices.
                 let ranked = ch.vpc_relays.iter().filter_map(|relay| {
+                    if !relay_ready(relay.lease_id) { return None; }
                     let owner = director.current_lease(relay.lease_id)?.node_id;
                     if owner == ch.authority_node { return None; }
                     let busy = director.ingress_pressure(owner)?;
@@ -793,7 +826,7 @@ impl WorldMapTopologyController {
                 if let Some(pref_cid) = preferred_channel {
                     if let Some(ch) = map.channels.get(&pref_cid) {
                         // Keep explicit party affinity on an active, non-full channel.
-                        if !ch.draining && ch.active_players < hard_players_per_channel
+                        if ready(ch.channel_id) && !ch.draining && ch.active_players < hard_players_per_channel
                             && director.ingress_pressure(ch.authority_node).is_some()
                         {
                             let ep = director.node_endpoint(ch.authority_node)?.to_owned();
@@ -812,7 +845,7 @@ impl WorldMapTopologyController {
                 let ch = map
                     .channels
                     .values()
-                    .filter(|c| !c.draining && c.active_players < hard_players_per_channel)
+                    .filter(|c| ready(c.channel_id) && !c.draining && c.active_players < hard_players_per_channel)
                     .filter_map(|c| Some((director.ingress_pressure(c.authority_node)?, c)))
                     .min_by_key(|(busy, c)| (*busy, c.active_players, c.channel_id))?.1;
                 let ep = director.node_endpoint(ch.authority_node)?.to_owned();
@@ -981,7 +1014,7 @@ impl WorldMapTopologyController {
             else {
                 return Err(TopologyControlError::ModeDoesNotSupportChannels);
             };
-            if m.channels.len() as u16 >= max_channels {
+            if m.channels.len() as u16 >= max_channels || m.next_channel_num == u16::MAX {
                 return Err(TopologyControlError::MaxChannelsReached);
             }
             let mon = m

@@ -8,7 +8,11 @@ repository.workspace = true
 description = "Complementary 2D (CPU, Bandwidth) cluster scheduler, liquid gateway rebalancer, and War3 RPG workload coordinator for Infinite Engine"
 publish = false
 
+[features]
+persistence = ["dep:infinite-store"]
+
 [dependencies]
+infinite-store = { path = "../infinite-store", optional = true }
 infinite-core = { path = "../infinite-core" }
 infinite-protocol = { path = "../infinite-protocol" }
 sha2 = "=0.10.9"

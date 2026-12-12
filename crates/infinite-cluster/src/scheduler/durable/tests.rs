@@ -1,0 +1,463 @@
+use super::*;
+use crate::MapChannelObservation;
+use std::{fs, path::PathBuf, process::Command};
+
+const HISTORY: [u8; 16] = [37; 16];
+const A: NodeId = NodeId(1);
+const B: NodeId = NodeId(2);
+const C: NodeId = NodeId(3);
+const KEY: ChannelKey = ChannelKey {
+    map: MapId(42),
+    channel: ChannelId::PRIMARY,
+};
+
+fn path(tag: &str) -> PathBuf {
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/control-tests");
+    fs::create_dir_all(&parent).unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    parent.join(format!("{tag}-{}-{stamp}", std::process::id()))
+}
+fn create(path: &Path) -> DurableCluster {
+    DurableCluster::create(
+        path,
+        HISTORY,
+        ClusterDirector::new(1000),
+        WorldMapTopologyController::default(),
+    )
+    .unwrap()
+}
+fn open(path: &Path) -> DurableCluster {
+    DurableCluster::open(path, HISTORY, Duration::from_millis(1)).unwrap()
+}
+fn admit(c: &mut DurableCluster, live: &Inventory, images: &[ImageStamp], time: u64) -> Result<()> {
+    c.reconcile_node(
+        live.node,
+        format!("ws://node{}", live.node.0),
+        NodeCapacity::default(),
+        live,
+        images,
+        time,
+    )
+}
+fn registered(c: &mut DurableCluster, node: NodeId, time: u64) {
+    admit(c, &Inventory::empty(node), &[], time).unwrap();
+}
+fn install_primary(c: &mut DurableCluster) -> (Authority, Inventory) {
+    let owner = c
+        .register_map(
+            KEY.map,
+            "arena",
+            MapScalingMode::default_dynamic_channels(),
+            A,
+            4,
+        )
+        .unwrap();
+    let mut live = Inventory::empty(A);
+    live.maps.insert(KEY, owner.epoch);
+    admit(c, &live, &[], 0).unwrap();
+    (owner, live)
+}
+
+#[test]
+fn process_exit_after_dispatch_never_reuses_a_released_id_or_epoch() {
+    const CHILD: &str = "INFINITE_CONTROL_CRASH_DIR";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let mut cluster = create(Path::new(&dir));
+        registered(&mut cluster, A, 0);
+        let first = cluster
+            .schedule(WorkloadDemand::moba_arena(2), None, 1)
+            .unwrap();
+        let second = cluster
+            .schedule(WorkloadDemand::open_world_gateway_slice(5), None, 2)
+            .unwrap();
+        assert_eq!((first.lease_id, second.lease_id), (LeaseId(1), LeaseId(2)));
+        cluster
+            .release_if_current(second.lease_id, A, second.lease_epoch)
+            .unwrap();
+        // No graceful shutdown, no writer lock cleanup and no final checkpoint.
+        std::process::exit(73);
+    }
+    let dir = path("exit");
+    let status=Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","scheduler::durable::tests::process_exit_after_dispatch_never_reuses_a_released_id_or_epoch"])
+        .env(CHILD,&dir).status().unwrap();
+    assert_eq!(status.code(), Some(73));
+    std::thread::sleep(Duration::from_millis(25));
+    let mut cluster = open(&dir);
+    assert!(cluster.routable_lease(LeaseId(1), 0).is_none());
+    let first = cluster.lease(LeaseId(1)).unwrap().to_wire();
+    assert_eq!(first.lease_epoch, 1);
+    assert!(cluster.lease(LeaseId(2)).is_none());
+    let mut live = Inventory::empty(A);
+    assert!(admit(&mut cluster, &live, &[], 1).is_err());
+    live.leases.insert(LeaseId(1), first);
+    admit(&mut cluster, &live, &[], 2).unwrap();
+    assert!(cluster.routable_lease(LeaseId(1), 2).is_some());
+    let third = cluster
+        .schedule(WorkloadDemand::open_world_gateway_slice(5), Some(A), 3)
+        .unwrap();
+    assert_eq!((third.lease_id, third.lease_epoch), (LeaseId(3), 3));
+    assert!(cluster.routable_lease(third.lease_id, 4).is_none());
+    cluster
+        .release_if_current(LeaseId(first.lease_id), A, 1)
+        .unwrap();
+    cluster
+        .release_if_current(third.lease_id, A, third.lease_epoch)
+        .unwrap();
+    drop(cluster);
+    let mut cluster = open(&dir);
+    assert_eq!(cluster.retired_lease_prefix(), Some(LeaseId(3)));
+    registered(&mut cluster, B, 0);
+    assert_eq!(
+        cluster
+            .schedule(WorkloadDemand::moba_arena(2), None, 1)
+            .unwrap()
+            .lease_id,
+        LeaseId(4)
+    );
+    drop(cluster);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn image_survives_shrink_reassignment_and_restart_before_confirmation() {
+    let dir = path("image");
+    let mut cluster = create(&dir);
+    let (owner, old_live) = install_primary(&mut cluster);
+    let image = vec![35; 2 * 65536 + 1];
+    let original = cluster.save_map_image(owner, 7, &image, 1).unwrap();
+    let mark = cluster.journal.mark();
+    assert_eq!(
+        cluster.save_map_image(owner, 7, &image, 2).unwrap(),
+        original
+    );
+    assert_eq!(cluster.journal.mark(), mark);
+    assert!(cluster.save_map_image(owner, 6, &image, 2).is_err());
+    assert!(cluster.save_map_image(owner, 7, b"other", 2).is_err());
+    drop(cluster);
+    let mut cluster = open(&dir);
+    assert_eq!(cluster.map_image(KEY).unwrap().bytes, image);
+    assert!(cluster.route(KEY.map, None, 0).is_none());
+    assert!(admit(&mut cluster, &old_live, &[], 0).is_err());
+    admit(&mut cluster, &old_live, &[original], 0).unwrap();
+    cluster.save_map_image(owner, 8, b"final", 1).unwrap();
+    assert!(cluster.reassign_fenced_map(owner, None, 1).is_err());
+    assert!(cluster.route(KEY.map, None, 1001).is_none());
+    assert_eq!(cluster.expire_stale_nodes(1001), [A]);
+    assert!(cluster.reassign_fenced_map(owner, None, 1001).is_err());
+    assert_eq!(cluster.authority(KEY), Some(owner));
+    registered(&mut cluster, B, 1002);
+    let recovery = cluster.reassign_fenced_map(owner, Some(B), 1003).unwrap();
+    assert_eq!(recovery.bytes, b"final");
+    assert_eq!(recovery.stamp.revision, 8);
+    let new = recovery.stamp.authority;
+    assert!(new.epoch > owner.epoch);
+    let lease = cluster.map_lease(KEY).unwrap().clone();
+    assert!(
+        cluster
+            .release_if_current(lease.lease_id, B, lease.lease_epoch)
+            .is_err()
+    );
+    assert!(cluster.routable_lease(lease.lease_id, 1004).is_none());
+    assert!(cluster.route(KEY.map, None, 1004).is_none());
+    assert!(cluster.save_map_image(new, 9, b"premature", 1004).is_err());
+    drop(cluster);
+    let mut cluster = open(&dir);
+    assert_eq!(cluster.authority(KEY), Some(new));
+    assert_eq!(cluster.map_image(KEY).unwrap().stamp, recovery.stamp);
+    assert!(admit(&mut cluster, &old_live, &[original], 0).is_err());
+    assert!(cluster.save_map_image(owner, 99, b"late", 1).is_err());
+    let mut live = Inventory::empty(B);
+    live.maps.insert(KEY, new.epoch);
+    let mut wrong = recovery.stamp;
+    wrong.digest[0] ^= 1;
+    assert!(admit(&mut cluster, &live, &[wrong], 1).is_err());
+    assert!(cluster.route(KEY.map, None, 1).is_none());
+    admit(&mut cluster, &live, &[recovery.stamp], 2).unwrap();
+    assert_eq!(cluster.route(KEY.map, None, 3).unwrap().authority_node, B);
+    let sample = MapChannelObservation {
+        map_id: KEY.map,
+        channel_id: KEY.channel,
+        active_players: 151,
+        active_monsters: 1,
+        measured_cpu_mcpu: 250,
+    };
+    let before = cluster.journal.mark();
+    assert!(cluster.observe_map(owner, sample, 3).is_err());
+    assert!(cluster.route(KEY.map, None, 3).is_some());
+    cluster.observe_map(new, sample, 3).unwrap();
+    assert!(cluster.route(KEY.map, None, 3).is_none());
+    cluster
+        .observe_map(
+            new,
+            MapChannelObservation {
+                active_players: 10,
+                ..sample
+            },
+            4,
+        )
+        .unwrap();
+    assert!(cluster.route(KEY.map, None, 4).is_some());
+    assert_eq!(cluster.journal.mark(), before);
+    assert_eq!(
+        cluster.save_map_image(new, 9, b"new", 4).unwrap().revision,
+        9
+    );
+    let next = cluster
+        .register_map(
+            MapId(43),
+            "next",
+            MapScalingMode::default_dynamic_channels(),
+            B,
+            0,
+        )
+        .unwrap();
+    assert!(next.epoch > new.epoch);
+    assert!(cluster.route(next.key.map, None, 4).is_none());
+    assert!(cluster.route(KEY.map, None, 4).is_some());
+    drop(cluster);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovered_gateway_requires_exact_inventory_and_preserves_relay_exclusion() {
+    let dir = path("relay");
+    let mut d = ClusterDirector::new(1000);
+    d.register_node(A, "ws://a", NodeCapacity::default(), 0);
+    d.register_node(B, "ws://b", NodeCapacity::default(), 0);
+    let mut t = WorldMapTopologyController::default();
+    t.register_map(
+        KEY.map,
+        "relay",
+        MapScalingMode::default_single_world_siege(),
+        A,
+        1,
+    );
+    t.reconcile_auto(
+        &mut d,
+        &[MapChannelObservation {
+            map_id: KEY.map,
+            channel_id: KEY.channel,
+            active_players: 151,
+            active_monsters: 1,
+            measured_cpu_mcpu: 1,
+        }],
+        1,
+    );
+    let id = t.channel_snapshots(KEY.map).unwrap()[0].vpc_relays[0].lease_id;
+    let initial = d.current_lease(id).unwrap().clone();
+    drop(DurableCluster::create(&dir, HISTORY, d, t).unwrap());
+    let mut cluster = open(&dir);
+    let mut auth = Inventory::empty(A);
+    auth.maps.insert(KEY, cluster.authority(KEY).unwrap().epoch);
+    admit(&mut cluster, &auth, &[], 0).unwrap();
+    assert!(
+        cluster
+            .reassign_fenced_gateway(id, B, initial.lease_epoch, 0)
+            .is_err()
+    );
+    registered(&mut cluster, C, 1);
+    let moved = cluster
+        .reassign_fenced_gateway(id, B, initial.lease_epoch, 1)
+        .unwrap();
+    assert_eq!(moved.node_id, C);
+    assert!(moved.lease_epoch > initial.lease_epoch);
+    assert!(cluster.route(KEY.map, None, 2).is_none());
+    drop(cluster);
+    let mut cluster = open(&dir);
+    admit(&mut cluster, &auth, &[], 1).unwrap();
+    let mut live = Inventory::empty(C);
+    let mut bad = moved.to_wire();
+    bad.lease_epoch = initial.lease_epoch;
+    live.leases.insert(id, bad);
+    assert!(admit(&mut cluster, &live, &[], 1).is_err());
+    live.leases.insert(id, moved.to_wire());
+    admit(&mut cluster, &live, &[], 2).unwrap();
+    assert_eq!(
+        cluster
+            .route(KEY.map, None, 2)
+            .unwrap()
+            .ingress_gateway_node,
+        C
+    );
+    assert!(
+        cluster
+            .release_if_current(id, B, initial.lease_epoch)
+            .is_err()
+    );
+    live.leases.insert(LeaseId(77), bad);
+    assert!(admit(&mut cluster, &live, &[], 3).is_err());
+    assert!(cluster.route(KEY.map, None, 3).is_none());
+    drop(cluster);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mismatched_history_inconsistent_counters_and_truncated_images_fail_closed() {
+    let dir = path("malformed");
+    let mut cluster = create(&dir);
+    let (owner, _) = install_primary(&mut cluster);
+    cluster.save_map_image(owner, 1, b"snapshot", 1).unwrap();
+    let mut rows = cluster.journal.records().clone();
+    let key = RecordKey { table: 1, id: 0 };
+    let mut meta = rows[&key].to_vec();
+    meta[20..28].copy_from_slice(&1u64.to_le_bytes());
+    rows.insert(key, meta.into());
+    assert!(codec::decode(&rows).is_err());
+    let chunk = cluster
+        .journal
+        .records()
+        .keys()
+        .find(|k| k.table > codec::IMAGE)
+        .copied()
+        .unwrap();
+    cluster
+        .commit(&[Change {
+            key: chunk,
+            value: None,
+        }])
+        .unwrap();
+    drop(cluster);
+    assert!(matches!(
+        DurableCluster::open(&dir, [13; 16], Duration::ZERO),
+        Err(ControlError::InvalidHistory)
+    ));
+    assert!(matches!(
+        DurableCluster::open(&dir, HISTORY, Duration::ZERO),
+        Err(ControlError::InvalidImage)
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn capacity_failure_does_not_publish_or_advance_an_assignment() {
+    let dir = path("capacity");
+    drop(create(&dir));
+    let journal = Journal::open(
+        &dir,
+        JournalOptions {
+            max_live_bytes: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut cluster = DurableCluster::cold(codec::decode(journal.records()).unwrap(), journal);
+    registered(&mut cluster, A, 0);
+    assert!(matches!(
+        cluster.schedule(WorkloadDemand::moba_arena(2), None, 1),
+        Err(ControlError::Storage(JournalError::LiveLimit))
+    ));
+    assert!(cluster.lease(LeaseId(1)).is_none());
+    assert_eq!(cluster.layout.director.next_lease_id, 1);
+    drop(cluster);
+    let mut cluster = open(&dir);
+    registered(&mut cluster, A, 0);
+    assert_eq!(
+        cluster
+            .schedule(WorkloadDemand::moba_arena(2), None, 1)
+            .unwrap()
+            .lease_id,
+        LeaseId(1)
+    );
+    drop(cluster);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn channel_growth_keeps_old_routes_and_counters_across_checkpoints() {
+    let dir = path("channels");
+    let mut d = ClusterDirector::new(1000);
+    let mut t = WorldMapTopologyController::default();
+    d.register_node(A, "ws://a", NodeCapacity::default(), 0);
+    for i in 1..=300 {
+        t.register_map(
+            MapId(i),
+            format!("map{i}"),
+            MapScalingMode::default_dynamic_channels(),
+            A,
+            3,
+        );
+    }
+    let mut c = DurableCluster::create(&dir, HISTORY, d, t).unwrap();
+    let mut live = Inventory::empty(A);
+    for i in 1..=300 {
+        live.maps.insert(
+            ChannelKey {
+                map: MapId(i),
+                channel: ChannelId::PRIMARY,
+            },
+            u64::from(i),
+        );
+    }
+    admit(&mut c, &live, &[], 0).unwrap();
+    registered(&mut c, B, 0);
+    let extra = c.open_channel(KEY.map, Some(B), 1).unwrap();
+    assert_eq!(extra.key.channel, ChannelId(2));
+    assert_eq!(
+        c.route(KEY.map, Some(ChannelId(2)), 1)
+            .unwrap()
+            .authority_node,
+        A
+    );
+    let mut second = Inventory::empty(B);
+    second.maps.insert(extra.key, extra.epoch);
+    admit(&mut c, &second, &[], 2).unwrap();
+    assert_eq!(
+        c.route(KEY.map, Some(ChannelId(2)), 2)
+            .unwrap()
+            .authority_node,
+        B
+    );
+    for i in 1..=130 {
+        let lease = c
+            .schedule(WorkloadDemand::moba_arena(2), Some(A), i)
+            .unwrap();
+        assert_eq!(c.route(KEY.map, None, i).unwrap().authority_node, A);
+        c.release_if_current(lease.lease_id, A, lease.lease_epoch)
+            .unwrap();
+    }
+    assert!(c.journal.retained_log_files() < 256);
+    drop(c);
+    let mut c = open(&dir);
+    assert_eq!(c.expected_inventory(A), live);
+    assert_eq!(c.expected_inventory(B), second);
+    admit(&mut c, &live, &[], 0).unwrap();
+    admit(&mut c, &second, &[], 1).unwrap();
+    let later = c.open_channel(KEY.map, Some(B), 2).unwrap();
+    assert_eq!(later.key.channel, ChannelId(3));
+    assert!(later.epoch > extra.epoch);
+    assert_eq!(c.map_lease(later.key).unwrap().lease_id, LeaseId(132));
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exhausted_counters_return_errors_without_mutating_the_layout() {
+    let dir = path("exhausted");
+    let mut c = create(&dir);
+    registered(&mut c, A, 0);
+    let initial = c.journal.mark();
+    c.layout.director.next_epoch = u64::MAX;
+    assert!(matches!(
+        c.schedule(WorkloadDemand::moba_arena(2), None, 0),
+        Err(ControlError::SequenceExhausted)
+    ));
+    c.layout.director.next_epoch = 1;
+    c.layout.topology.next_map_epoch = u64::MAX;
+    assert!(matches!(
+        c.register_map(
+            KEY.map,
+            "full",
+            MapScalingMode::default_dynamic_channels(),
+            A,
+            1
+        ),
+        Err(ControlError::SequenceExhausted)
+    ));
+    assert_eq!(c.journal.mark(), initial);
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -6,6 +6,8 @@
 pub mod federation;
 pub mod pack_manifest;
 pub mod scheduler;
+#[cfg(feature = "persistence")]
+pub use scheduler::durable;
 pub mod telemetry;
 pub mod ticket;
 pub mod workload;

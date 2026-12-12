@@ -38,7 +38,7 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
 rand_core_06 = { package = "rand_core", version = "0.6", features = ["getrandom"], optional = true }
 infinite-protocol = { path = "../infinite-protocol" }
 infinite-guard = { path = "../infinite-guard" }
-infinite-cluster = { path = "../infinite-cluster" }
+infinite-cluster = { path = "../infinite-cluster", features = ["persistence"] }
 infinite-store = { path = "../infinite-store" }
 
 [dev-dependencies]
