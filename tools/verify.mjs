@@ -21,6 +21,7 @@ function cargo(subcommand, ...args) {
 
 cargo('check', '--workspace', '--all-targets');
 cargo('test', '-p', 'infinite-server', '--lib');
+cargo('test', '-p', 'infinite-server', '--example', 'deploy_check');
 cargo('check', '--workspace', '--all-targets', '--features', feature);
 cargo('test', '--workspace', '--features', feature, '--no-fail-fast');
 // Use the same location as the JS fixtures even if CARGO_TARGET_DIR is set.

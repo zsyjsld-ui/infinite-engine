@@ -18,6 +18,8 @@ pub mod edge_http;
 pub mod webtransport_gateway;
 mod adaptive;
 mod capacity;
+mod deployment;
+pub use deployment::DeploymentProfile;
 pub use capacity::{CapacityAssessment, CapacityPressure, QuicSummary};
 mod egress;
 pub use egress::{BandwidthNotice, BandwidthState, EgressHealth};

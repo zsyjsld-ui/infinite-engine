@@ -1,5 +1,6 @@
 /target/
 /.local/
+/infinite-deploy-*.toml
 /.tools/
 /.cargo-home/
 /.rustup-home/

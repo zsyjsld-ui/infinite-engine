@@ -44,6 +44,14 @@ cargo run -p infinite-core --example queued_navigation
 
 部分示例与集成测试会在本地创建被 Git 忽略的 `.local/` 临时目录，不写入仓库。
 
+## 部署前体检
+
+~~~sh
+cargo run --release --locked -p infinite-server --example deploy_check
+~~~
+
+默认仅在本机运行。工具使用合成地图和 64 个临时客户端，对比单线程与多线程表现，检查调度、TCP 和 UDP，生成含中文说明的 TOML 建议配置。可在命令末尾加 `-- --mbps 5` 指定购买带宽。已编译的可执行文件可单独复制到兼容服务器。详见[配置导入和跨机配对](docs/CORE.md#一键部署体检)。
+
 ## 网络接入
 
 默认服务使用 WebSocket。需要 HTTP/3 时，可为 `infinite-server` 启用实验性 `webtransport` 功能，再在宿主中设置 UDP 监听地址。此功能使用预发布的 `rustls-rustcrypto` 和项目内的 QUIC 适配层，尚未经过独立安全审计。

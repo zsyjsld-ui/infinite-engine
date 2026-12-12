@@ -42,4 +42,5 @@ infinite-cluster = { path = "../infinite-cluster", features = ["persistence"] }
 infinite-store = { path = "../infinite-store" }
 
 [dev-dependencies]
+getrandom = "=0.3.4"
 infinite-client = { path = "../infinite-client" }
