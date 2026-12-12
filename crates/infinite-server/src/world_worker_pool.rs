@@ -11,7 +11,7 @@
 
 use std::{
     any::Any,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Condvar, Mutex,
@@ -1811,6 +1811,8 @@ pub struct MultiWorldWorkerPool {
     tick: u64,
     under_pressure: bool,
     shards: BTreeMap<u64, Arc<ShardSlot>>,
+    last_shard: BTreeMap<ShardAccount, u64>,
+    shard_accounts: BTreeMap<u64, BTreeSet<ShardAccount>>,
     active_scratch: Vec<Arc<ShardSlot>>,
     sync: Arc<PoolSync>,
     helpers: Vec<JoinHandle<()>>,
@@ -1900,6 +1902,8 @@ impl MultiWorldWorkerPool {
         Self {
             tick: 0,
             shards: BTreeMap::new(),
+            last_shard: BTreeMap::new(),
+            shard_accounts: BTreeMap::new(),
             active_scratch: Vec::new(),
             under_pressure: false,
             sync,
@@ -1984,8 +1988,34 @@ impl MultiWorldWorkerPool {
             .sum()
     }
 
+    /// Called under the same pool lock as attachment and cutover. Keep an
+    /// inverse index so retiring one room never scans unrelated players.
+    pub(crate) fn record_attachment(
+        &mut self,
+        account: ShardAccount,
+        shard_id: u64,
+    ) -> Option<u64> {
+        debug_assert!(self.shards.contains_key(&shard_id));
+        let previous = self.last_shard.insert(account, shard_id);
+        if previous != Some(shard_id) {
+            if let Some(old) = previous.and_then(|id| self.shard_accounts.get_mut(&id)) {
+                old.remove(&account);
+            }
+            self.shard_accounts
+                .entry(shard_id)
+                .or_default()
+                .insert(account);
+        }
+        previous
+    }
+
     pub fn remove_shard(&mut self, shard_id: u64) -> Option<Box<dyn ManagedWorldShard>> {
         let slot = self.shards.remove(&shard_id)?;
+        if let Some(accounts) = self.shard_accounts.remove(&shard_id) {
+            for account in accounts {
+                self.last_shard.remove(&account);
+            }
+        }
         Arc::try_unwrap(slot)
             .ok()
             .and_then(|s| s.shard.into_inner().ok())
@@ -2174,6 +2204,37 @@ mod dispatch_tests {
             let elapsed_ns = if tick % 3 == 0 { 1 } else { 100_000 };
             Ok(ShardStepStats { shard_id: self.id, elapsed_ns, ..Default::default() })
         }
+    }
+
+    #[test]
+    fn room_churn_releases_locations_without_forgetting_transferred_players() {
+        let mut pool = MultiWorldWorkerPool::new(NonZeroUsize::MIN);
+        let shard = |id| {
+            Box::new(CountingShard {
+                id,
+                last: 0,
+                fail_at: None,
+            })
+        };
+        pool.insert_shard(shard(0), 1).unwrap();
+        let visitor = ShardAccount::from_parts(1, Some(7));
+        for id in 1..=1000 {
+            pool.insert_shard(shard(id), 1).unwrap();
+            for local in 1..=20 {
+                assert_eq!(
+                    pool.record_attachment(ShardAccount::Local(id * 20 + local), id),
+                    None
+                );
+            }
+            pool.record_attachment(visitor, id);
+            assert_eq!(pool.record_attachment(visitor, 0), Some(id));
+            pool.remove_shard(id).unwrap();
+            assert_eq!(pool.last_shard.len(), 1);
+            assert_eq!(pool.last_shard[&visitor], 0);
+            assert_eq!(pool.shard_accounts.len(), 1);
+        }
+        pool.remove_shard(0).unwrap();
+        assert!(pool.last_shard.is_empty() && pool.shard_accounts.is_empty());
     }
 
     #[test]

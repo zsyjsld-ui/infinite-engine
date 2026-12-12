@@ -20,6 +20,22 @@ pub struct HostedLease {
     pub placed_at_ms: u64,
 }
 
+impl HostedLease {
+    pub fn to_wire(&self) -> infinite_protocol::cluster::WorkloadLeaseWire {
+        infinite_protocol::cluster::WorkloadLeaseWire {
+            lease_id: self.lease_id.0,
+            lease_epoch: self.lease_epoch,
+            target_node_id: self.node_id.0,
+            archetype_code: self.demand.archetype.to_code(),
+            expected_players: self.demand.expected_players,
+            cpu_millicores: self.demand.cpu_millicores,
+            egress_kbps: self.demand.egress_kbps,
+            memory_mib: self.demand.memory_mib,
+            migratable: self.demand.migratable,
+        }
+    }
+}
+
 /// Detailed integer breakdown of how well a workload fits a candidate sub-server's residual vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComplementaryScore {
@@ -192,6 +208,9 @@ impl NodeEntry {
 pub struct ClusterDirector {
     nodes: BTreeMap<NodeId, NodeEntry>,
     lease_index: BTreeMap<LeaseId, NodeId>,
+    gateway_exclusions: BTreeMap<LeaseId, NodeId>,
+    recovery_cursor: LeaseId,
+    rejected_targets: BTreeMap<LeaseId, NodeId>,
     next_lease_id: u64,
     next_epoch: u64,
     heartbeat_timeout_ms: u64,
@@ -208,6 +227,9 @@ impl ClusterDirector {
         Self {
             nodes: BTreeMap::new(),
             lease_index: BTreeMap::new(),
+            gateway_exclusions: BTreeMap::new(),
+            recovery_cursor: LeaseId(0),
+            rejected_targets: BTreeMap::new(),
             next_lease_id: 1,
             next_epoch: 1,
             heartbeat_timeout_ms: heartbeat_timeout_ms.max(1000),
@@ -372,9 +394,38 @@ impl ClusterDirector {
         self.nodes.remove(&node_id).is_some()
     }
 
-    /// Release a completed RPG match room or closed gateway slice.
+    pub fn current_lease(&self, id: LeaseId) -> Option<&HostedLease> {
+        self.nodes.get(self.lease_index.get(&id)?)?.leases.get(&id)
+    }
+
+    /// Valid only within one continuous, non-reusing allocation history.
+    pub fn retired_lease_prefix(&self) -> Option<LeaseId> {
+        let next = self
+            .lease_index
+            .first_key_value()
+            .map_or(self.next_lease_id, |(id, _)| id.0);
+        (next > 1).then(|| LeaseId(next - 1))
+    }
+
+    /// Use this for completion messages that may arrive after a move.
+    pub fn release_lease_if_current(
+        &mut self,
+        id: LeaseId,
+        owner: NodeId,
+        epoch: u64,
+    ) -> Option<HostedLease> {
+        let lease = self.current_lease(id)?;
+        if lease.node_id != owner || lease.lease_epoch != epoch {
+            return None;
+        }
+        self.release_lease(id)
+    }
+
+    /// Unconditional administrative release of the current owner.
     pub fn release_lease(&mut self, lease_id: LeaseId) -> Option<HostedLease> {
         let node_id = self.lease_index.remove(&lease_id)?;
+        self.gateway_exclusions.remove(&lease_id);
+        self.rejected_targets.remove(&lease_id);
         let node = self.nodes.get_mut(&node_id)?;
         let removed = node.leases.remove(&lease_id);
         node.refresh_drain_completion();
@@ -493,7 +544,7 @@ impl ClusterDirector {
                 if let Some(pref_node) = self.nodes.get(&pref_id).filter(|node| self.active_at(node, now_ms)) {
                     let snap = pref_node.snapshot();
                     if let Some(score) = Self::score_candidate(&snap, &demand) {
-                        return Ok(self.commit_placement(pref_id, demand, score, Vec::new(), now_ms));
+                        return Ok(self.commit_placement(pref_id, demand, score, Vec::new(), exclude_node, now_ms));
                     }
                 }
             }
@@ -541,7 +592,7 @@ impl ClusterDirector {
         }
 
         if let Some((target_node, score)) = best {
-            let decision = self.commit_placement(target_node, demand, score, Vec::new(), now_ms);
+            let decision = self.commit_placement(target_node, demand, score, Vec::new(), exclude_node, now_ms);
             return Ok(decision);
         }
 
@@ -622,7 +673,7 @@ impl ClusterDirector {
                 // Find the best complementary recipient node `R != host_id` for `gw_lease`.
                 let mut best_recipient: Option<(NodeId, i64)> = None;
                 for (&other_id, other_snap) in &virtual_snaps {
-                    if other_id == host_id {
+                    if other_id == host_id || self.gateway_exclusions.get(&gw_lease.lease_id) == Some(&other_id) {
                         continue;
                     }
                     if let Some(sc) = Self::score_candidate(other_snap, &gw_lease.demand) {
@@ -681,10 +732,80 @@ impl ClusterDirector {
                         executed_moves.push(mv);
                     }
                 }
-                return Some(self.commit_placement(host_id, demand, score, executed_moves, now_ms));
+                return Some(self.commit_placement(host_id, demand, score, executed_moves, None, now_ms));
             }
         }
         None
+    }
+
+    /// Run after expiry and external fencing of the failed edges. Probe at
+    /// most `limit` stateless slices per pass. Only publish a new owner after
+    /// the target accepts the exact lease. Clients must obtain fresh tickets.
+    pub fn recover_offline_gateways(
+        &mut self,
+        limit: usize,
+        now_ms: u64,
+        mut install: impl FnMut(&HostedLease) -> bool,
+    ) -> Vec<GatewayMigrationMove> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let after = self.recovery_cursor;
+        let pending: Vec<_> = self
+            .lease_index
+            .range((Excluded(after), Unbounded))
+            .chain(self.lease_index.range(..=after))
+            .filter_map(|(&id, node_id)| {
+                let node = &self.nodes[node_id];
+                if node.lifecycle != NodeLifecycle::Offline {
+                    return None;
+                }
+                let lease = &node.leases[&id];
+                (lease.demand.migratable
+                    && lease.demand.archetype
+                        == crate::workload::GameArchetype::OpenWorldGatewayShard)
+                    .then(|| lease.clone())
+            })
+            .take(limit)
+            .collect();
+        let mut moved = Vec::new();
+        for mut lease in pending {
+            let id = lease.lease_id;
+            let source = lease.node_id;
+            self.recovery_cursor = id;
+            let dest = self
+                .nodes
+                .values()
+                .filter(|node| {
+                    self.active_at(node, now_ms)
+                        && self.gateway_exclusions.get(&id) != Some(&node.node_id)
+                })
+                .filter_map(|node| {
+                    let score = Self::score_candidate(&node.snapshot(), &lease.demand)?;
+                    // First attempt picks the best score. After a rejection
+                    // rotate through all eligible nodes, even when two high
+                    // scoring nodes are both missing the backing pack.
+                    let priority = match self.rejected_targets.get(&id) {
+                        None => (true, score.total_score),
+                        Some(last) => (node.node_id > *last, 0),
+                    };
+                    Some((priority, std::cmp::Reverse(node.node_id)))
+                })
+                .max();
+            let Some((_, std::cmp::Reverse(target))) = dest else {
+                continue;
+            };
+            lease.node_id = target;
+            lease.lease_epoch = self.alloc_epoch();
+            lease.placed_at_ms = now_ms;
+            if !install(&lease) {
+                self.rejected_targets.insert(id, target);
+                continue;
+            }
+            let change = self
+                .commit_gateway_move(id, source, target, now_ms, lease.lease_epoch)
+                .expect("source and confirmed target remain registered during recovery");
+            moved.push(change);
+        }
+        moved
     }
 
     /// Proactively shift liquid MMORPG gateway slices:
@@ -742,7 +863,8 @@ impl ClusterDirector {
             // Find the best CPU-skewed RPG server (`u_cpu - u_bw >= 2000 bps`) that welcomes this BW ballast!
             let mut receiver_pick: Option<(NodeId, i64)> = None;
             for node in self.nodes.values() {
-                if !self.active_at(node, now_ms) || node.node_id == donor_id {
+                if !self.active_at(node, now_ms) || node.node_id == donor_id
+                    || self.gateway_exclusions.get(&lease_id) == Some(&node.node_id) {
                     continue;
                 }
                 let snap = node.snapshot();
@@ -802,7 +924,8 @@ impl ClusterDirector {
         for (lease_id, demand) in gw_ids {
             let mut best_dest: Option<(NodeId, i64)> = None;
             for node in self.nodes.values() {
-                if !self.active_at(node, now_ms) || node.node_id == draining_id {
+                if !self.active_at(node, now_ms) || node.node_id == draining_id
+                    || self.gateway_exclusions.get(&lease_id) == Some(&node.node_id) {
                     continue;
                 }
                 let snap = node.snapshot();
@@ -832,7 +955,20 @@ impl ClusterDirector {
         to_node: NodeId,
         now_ms: u64,
     ) -> Option<GatewayMigrationMove> {
+        let epoch = self.alloc_epoch();
+        self.commit_gateway_move(lease_id, from_node, to_node, now_ms, epoch)
+    }
+
+    fn commit_gateway_move(
+        &mut self,
+        lease_id: LeaseId,
+        from_node: NodeId,
+        to_node: NodeId,
+        now_ms: u64,
+        new_epoch: u64,
+    ) -> Option<GatewayMigrationMove> {
         let mut lease = self.nodes.get_mut(&from_node)?.leases.remove(&lease_id)?;
+        self.rejected_targets.remove(&lease_id);
         if let Some(src) = self.nodes.get_mut(&from_node) {
             src.measured_cpu_mcpu = src
                 .measured_cpu_mcpu
@@ -842,7 +978,6 @@ impl ClusterDirector {
                 .saturating_sub(lease.demand.egress_kbps);
             src.refresh_drain_completion();
         }
-        let new_epoch = self.alloc_epoch();
         lease.lease_epoch = new_epoch;
         lease.node_id = to_node;
         lease.placed_at_ms = now_ms;
@@ -868,6 +1003,7 @@ impl ClusterDirector {
         demand: WorkloadDemand,
         score: ComplementaryScore,
         displaced_gateways: Vec<GatewayMigrationMove>,
+        exclude_node: Option<NodeId>,
         now_ms: u64,
     ) -> PlacementDecision {
         let lease_id = LeaseId(self.next_lease_id);
@@ -884,6 +1020,9 @@ impl ClusterDirector {
             node.leases.insert(lease_id, hosted);
         }
         self.lease_index.insert(lease_id, target_node);
+        if let Some(excluded) = exclude_node.filter(|_| demand.migratable) {
+            self.gateway_exclusions.insert(lease_id, excluded);
+        }
         PlacementDecision {
             lease_id,
             lease_epoch,
@@ -1091,6 +1230,91 @@ mod tests {
         assert_eq!(snapshot.reserved_cpu_millicores, hb.reserved_cpu_millicores);
         assert_eq!(snapshot.reserved_memory_mib, hb.used_memory_mib);
         assert!(d.schedule_workload(demand, 6).is_ok());
+    }
+
+    #[test]
+    fn recovery_tries_all_eligible_nodes_without_consuming_an_extra_slot() {
+        let mut d = ClusterDirector::new(1000);
+        let cap = NodeCapacity::standard_2c_5m();
+        d.register_node(NodeId(1), "ws://first", cap, 0);
+        d.schedule_workload(WorkloadDemand::open_world_gateway_slice(5), 1).unwrap();
+        for i in 2..=4 {
+            d.register_node(NodeId(i), format!("ws://node{i}"), cap, 1001);
+        }
+        d.expire_stale_nodes(1001);
+        let mut attempts = Vec::new();
+        for time in 1002..=1004 {
+            let moves = d.recover_offline_gateways(1, time, |lease| {
+                attempts.push(lease.node_id);
+                lease.node_id == NodeId(4)
+            });
+            assert_eq!(moves.len(), usize::from(time == 1004));
+        }
+        assert_eq!(attempts, [NodeId(2), NodeId(3), NodeId(4)]);
+    }
+
+    #[test]
+    fn offline_gateway_cutover_requires_confirmation_and_fences_late_release() {
+        let mut d = ClusterDirector::new(1000);
+        let cap = NodeCapacity::standard_2c_5m();
+        let source = NodeId(1);
+        d.register_node(source, "ws://first", cap, 0);
+        let slice = WorkloadDemand::open_world_gateway_slice(5);
+        let a = d.schedule_workload(slice, 1).unwrap();
+        let b = d.schedule_workload(slice, 2).unwrap();
+        let room = d
+            .schedule_workload(WorkloadDemand::moba_arena(2), 3)
+            .unwrap();
+        assert!(
+            d.recover_offline_gateways(2, 1001, |_| panic!("not expired"))
+                .is_empty()
+        );
+        assert_eq!(d.expire_stale_nodes(1001), [source]);
+        assert!(
+            d.recover_offline_gateways(2, 1001, |_| panic!("no targets"))
+                .is_empty()
+        );
+        d.register_node(NodeId(2), "ws://second", cap, 1001);
+        d.register_node(NodeId(3), "ws://third", cap, 1001);
+        assert!(
+            d.recover_offline_gateways(0, 1002, |_| panic!("zero budget"))
+                .is_empty()
+        );
+        let mut rejected = None;
+        assert!(
+            d.recover_offline_gateways(1, 1002, |proposed| {
+                rejected = Some(proposed.clone());
+                false
+            })
+            .is_empty()
+        );
+        let rejected = rejected.unwrap();
+        assert_eq!(rejected.lease_id, a.lease_id);
+        assert_eq!(d.current_lease(a.lease_id).unwrap().node_id, source);
+        let moved = d.recover_offline_gateways(1, 1003, |_| true);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].lease_id, b.lease_id);
+        let moved = d.recover_offline_gateways(2, 1004, |_| true);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].lease_id, a.lease_id);
+        assert_ne!(moved[0].to_node, rejected.node_id);
+        assert!(moved[0].new_lease_epoch > rejected.lease_epoch);
+        assert!(
+            d.release_lease_if_current(a.lease_id, source, a.lease_epoch)
+                .is_none()
+        );
+        assert!(
+            d.release_lease_if_current(a.lease_id, moved[0].to_node, a.lease_epoch)
+                .is_none()
+        );
+        assert_eq!(d.current_lease(room.lease_id).unwrap().node_id, source);
+        assert!(!d.remove_terminated_node(source));
+        d.register_node(source, "ws://returned", cap, 1005);
+        assert_eq!(d.node_snapshot(source).unwrap().active_gateway_slices, 0);
+        assert_eq!(d.retired_lease_prefix(), None);
+        d.release_lease_if_current(a.lease_id, moved[0].to_node, moved[0].new_lease_epoch)
+            .unwrap();
+        assert_eq!(d.retired_lease_prefix(), Some(a.lease_id));
     }
 
     #[test]

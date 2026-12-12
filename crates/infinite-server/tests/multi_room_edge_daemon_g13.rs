@@ -24,6 +24,7 @@ use infinite_server::{
     cluster_edge::HostedWorldMapShard,
     multi_room_daemon::{MultiRoomEdgeConfig, MultiRoomEdgeServer},
     pack_loader::PackMatchOutcome,
+    settlement_outbox::FederatedOutbox,
     sovereign_store::DurableSovereignLedger,
 };
 use tokio::{
@@ -211,8 +212,14 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
     // 1. Start single-port `MultiRoomEdgeServer` hosting BOTH `gem_td_fast` AND `athena_cohost`!
     let mut edge_cfg = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), cluster_secret);
     edge_cfg.tick_interval_ms = 20; // accelerate test wall-clock while keeping 50ms logical step
-    let server = MultiRoomEdgeServer::start(edge_cfg).await.unwrap();
-    server.configure_federation(host_peers, StatClampEnvelope::default());
+    let outbox_dir = store_dir.with_extension("host");
+    let outbox = FederatedOutbox::create(&outbox_dir, [0x14; 16], NodeId(1), host_realm).unwrap();
+    let reopen = || FederatedOutbox::open(
+        &outbox_dir, [0x14; 16], NodeId(1), host_realm, Duration::from_secs(1),
+    ).unwrap();
+    let grace = Duration::from_secs(30);
+    let server = MultiRoomEdgeServer::start_with_federated_outbox(edge_cfg.clone(), grace, outbox).await.unwrap();
+    server.try_configure_federation(host_peers, StatClampEnvelope::default()).unwrap();
     server
         .register_pack_toml("gem_td.toml", GEM_TD_FAST_TOML)
         .unwrap();
@@ -233,6 +240,9 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
         migratable: false,
         lease_epoch: 1,
     };
+    assert!(server.install_pack_room_lease(
+        WorkloadLeaseWire { expected_players: u16::MAX, ..gem_lease }, "gem_td_fast", 0,
+    ).is_err());
     server
         .install_pack_room_lease(
             gem_lease,
@@ -462,7 +472,10 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
         .unwrap();
     let _ = ledger.shutdown().unwrap();
 
-    let reopened = DurableSovereignLedger::open_or_create(
+    // Simulate a lost acknowledgement after the home ledger committed.
+    let _ = ws.close(None).await;
+    server.shutdown().await;
+    let mut reopened = DurableSovereignLedger::open_or_create(
         &store_dir,
         [0x13; 16],
         home_realm,
@@ -471,15 +484,141 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
     .unwrap();
     assert_eq!(reopened.confirmed_redeemed_count(), 1);
     assert!(reopened.confirmed_balance(77).total_currency > 0);
+    let balance = reopened.confirmed_balance(77);
+    let server = MultiRoomEdgeServer::start_with_federated_outbox(edge_cfg.clone(), grace, reopen()).await.unwrap();
+    assert_eq!(server.pending_federated_settlements().unwrap(), [(LeaseId(1001), 1)]);
+    assert!(!server.retire_lease_history_through(LeaseId(1001)).unwrap());
+    assert!(!server.acknowledge_federated_settlement(LeaseId(1001), 2));
+    assert!(server.try_configure_federation(
+        FederationPeerRegistry::new(home_realm, [0x10; 32]), StatClampEnvelope::default()
+    ).is_err());
+    let mut signing = FederationPeerRegistry::new(host_realm, [0x20; 32]);
+    signing.upsert_peer(home_realm, "home", pair_secret, RealmTrustTier::NormalizedMegaEvent);
+    let mut changed = attestations[0];
+    changed.raw_honor_points += 1;
+    signing.sign_outbound_attestation(&mut changed).unwrap();
+    assert!(!reopened.confirms_redemption(&home_peers, &changed));
+    server.try_configure_federation(signing, StatClampEnvelope::default()).unwrap();
+    assert_eq!(server.replay_federated_settlements(|_, _, receipts| {
+        assert_eq!(receipts, attestations);
+        assert!(reopened.stage_redeem_attestation(&home_peers, &receipts[0]).is_err());
+        false
+    }).unwrap(), 0);
+    assert_eq!(server.replay_federated_settlements(|_, _, receipts| {
+        receipts.iter().all(|r| reopened.confirms_redemption(&home_peers, r))
+    }).unwrap(), 1);
+    assert_eq!(reopened.confirmed_balance(77), balance);
     let _ = reopened.shutdown().unwrap();
-    assert!(server.acknowledge_federated_settlement(LeaseId(1001), 1));
+    server.shutdown().await;
+
+    let server = MultiRoomEdgeServer::start_with_federated_outbox(edge_cfg, grace, reopen()).await.unwrap();
+    assert!(server.pending_federated_settlements().unwrap().is_empty());
+    server.configure_federation(FederationPeerRegistry::new(host_realm, [0x20; 32]), StatClampEnvelope::default());
+    server.register_pack_toml("gem_td.toml", GEM_TD_FAST_TOML).unwrap();
+    assert!(server.install_pack_room_lease(gem_lease, "gem_td_fast", 61_400).is_err());
     server.install_pack_room_lease(WorkloadLeaseWire { lease_epoch: 2, ..gem_lease }, "gem_td_fast", 61_500).unwrap();
     assert!(server.complete_federated_room(LeaseId(1001), 1, 62_000).is_none());
     assert!(server.room_snapshot(1001).is_some(), "old federation retry retired the replacement");
 
-    let _ = ws.close(None).await;
     server.shutdown().await;
     let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&outbox_dir);
+}
+
+#[tokio::test]
+async fn offline_gateway_reissues_tickets_only_after_installing_the_new_generation() {
+    let secret = [0x39; 32];
+    let a = NodeId(1);
+    let b = NodeId(2);
+    let cfg = |id| MultiRoomEdgeConfig::loopback_2c_5m(id, secret);
+    let first = MultiRoomEdgeServer::start(cfg(a)).await.unwrap();
+    let second = MultiRoomEdgeServer::start(cfg(b)).await.unwrap();
+    let mut director = infinite_cluster::ClusterDirector::new(1_000);
+    director.register_node(a, first.ws_endpoint(), cfg(a).capacity, 0);
+    let original = director
+        .schedule_workload(WorkloadDemand::open_world_gateway_slice(5), 1)
+        .unwrap();
+    let id = original.lease_id;
+    let old = director.current_lease(id).unwrap().to_wire();
+    first
+        .register_pack_toml("meadow.toml", OPEN_MEADOW_TOML)
+        .unwrap();
+    first
+        .install_gateway_lease(old, Some("meadow_world"), 1)
+        .unwrap();
+    let ticket = |node, epoch| {
+        ClusterPlacementTicket::issue(
+            &secret,
+            id.0,
+            node,
+            77,
+            GameArchetype::OpenWorldGatewayShard,
+            epoch,
+            0,
+            60_000,
+        )
+        .to_wire()
+        .encode()
+        .to_vec()
+    };
+    let mut ws = dial_edge_ws(first.ws_endpoint()).await;
+    ws.send(Message::Binary(ticket(a, old.lease_epoch).into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), ws.next()).await.unwrap(),
+        Some(Ok(Message::Binary(_)))
+    ));
+    first.shutdown().await;
+    director.register_node(b, second.ws_endpoint(), cfg(b).capacity, 1_001);
+    assert_eq!(director.expire_stale_nodes(1_001), [a]);
+    let install = |lease: &infinite_cluster::HostedLease| {
+        second
+            .install_gateway_lease(lease.to_wire(), Some("meadow_world"), lease.placed_at_ms)
+            .is_ok()
+    };
+    // A missing backing pack must leave ownership untouched.
+    assert!(
+        director
+            .recover_offline_gateways(1, 1_002, install)
+            .is_empty()
+    );
+    assert_eq!(director.current_lease(id).unwrap().node_id, a);
+    second
+        .register_pack_toml("meadow.toml", OPEN_MEADOW_TOML)
+        .unwrap();
+    let moves = director.recover_offline_gateways(1, 1_003, install);
+    assert_eq!(moves.len(), 1);
+    assert!(moves[0].new_lease_epoch > old.lease_epoch);
+    let ep = director
+        .node_endpoint(director.current_lease(id).unwrap().node_id)
+        .unwrap();
+    let mut stale = dial_edge_ws(ep).await;
+    stale
+        .send(Message::Binary(ticket(b, old.lease_epoch).into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), stale.next()).await.unwrap(),
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
+    let mut fresh = dial_edge_ws(ep).await;
+    fresh
+        .send(Message::Binary(ticket(b, moves[0].new_lease_epoch).into()))
+        .await
+        .unwrap();
+    let Some(Ok(Message::Binary(msg))) =
+        timeout(Duration::from_secs(2), fresh.next()).await.unwrap()
+    else {
+        panic!("missing welcome after failover");
+    };
+    let manifest = GamePackManifest::parse_toml(OPEN_MEADOW_TOML).unwrap();
+    let mut client = BattleClient::new(manifest.build_map_asset().unwrap());
+    assert!(matches!(
+        client.receive(&msg, 10_000).unwrap(),
+        Update::Movement(Receipt::Welcome)
+    ));
+    second.shutdown().await;
 }
 
 #[tokio::test]

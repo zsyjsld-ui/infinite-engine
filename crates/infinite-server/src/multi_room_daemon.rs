@@ -64,6 +64,7 @@ use tokio_tungstenite::{
 
 use crate::{
     cluster_edge::{EdgeAdmissionError, HostedWorldMapShard, HybridEdgeNode, SettlementBacklog},
+    settlement_outbox::{FederatedOutbox, MAX_GUESTS, OutboxError},
     guard_session::{InboundFrameOutcome, ServerGuardConfig, SessionGuardContext},
     pack_loader::{PackInstanceHandle, PackLoaderError, PackMatchOutcome, PackMatchSnapshot, PackRegistry},
     world_worker_pool::{
@@ -422,7 +423,6 @@ struct EdgeDaemonShared {
     http_max_body_bytes: usize,
     next_shard_id: AtomicU64,
     next_session_epoch: AtomicU64,
-    next_attestation_id: AtomicU64,
     last_redirect_expires_ms: AtomicU64,
     consumed_handshakes: Mutex<ConsumedHandshakeRegistry>,
     bytes_sent_delta: AtomicU64,
@@ -446,7 +446,6 @@ struct EdgeDaemonShared {
     room_handles: Mutex<BTreeMap<u64, HostedPackRoom>>,
     gateway_backing_shards: Mutex<BTreeMap<u64, u64>>,
     world_map_backing_shards: Mutex<BTreeMap<(MapId, ChannelId), u64>>,
-    account_last_local_shard: Mutex<BTreeMap<ShardAccount, u64>>,
     live_clients: Mutex<BTreeMap<ShardAccount, LiveClientLink>>,
     vpc_peer_addrs: RwLock<BTreeMap<NodeId, SocketAddr>>,
     vpc_trunks: AsyncMutex<BTreeMap<NodeId, VpcTrunkClientHandle>>,
@@ -563,13 +562,7 @@ impl EdgeDaemonShared {
         if identity.home_realm().is_some() != guest.is_some() { return Err("guest profile required for guest attachment".into()); }
         let epoch = self.next_session_epoch.fetch_add(1, Ordering::Relaxed);
 
-        let prev_shard = self
-            .account_last_local_shard
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&identity).copied());
-
-        let pool = self.pool.lock().map_err(|_| "pool mutex poisoned".to_string())?;
+        let mut pool = self.pool.lock().map_err(|_| "pool mutex poisoned".to_string())?;
         let joined = pool
             .with_shard_mut(shard_id, |s| {
                 let bs = s
@@ -621,6 +614,7 @@ impl EdgeDaemonShared {
         // tab refresh / cross-map direct resume within `reconnect_grace`), atomically retire
         // their entity at `0s` on `prev_id` under the SAME `pool` lock so dual-live characters
         // across two maps are impossible and `prev_id` immediately returns to dormant sleep!
+        let prev_shard = pool.record_attachment(identity, shard_id);
         if let Some(prev_id) = prev_shard.filter(|&p| p != shard_id) {
             let _ = pool.with_shard_mut(prev_id, |s| {
                 if let Some(bs) = s.as_any_mut().downcast_mut::<BattleWorldShard>() {
@@ -628,11 +622,6 @@ impl EdgeDaemonShared {
                     let _ = bs.retire_player_for_cutover(prev_acc);
                 }
             });
-        }
-        drop(pool);
-
-        if let Ok(mut last) = self.account_last_local_shard.lock() {
-            last.insert(identity, shard_id);
         }
         Ok(joined)
     }
@@ -648,8 +637,15 @@ impl EdgeDaemonShared {
     }
 }
 
+struct SettlementWriter {
+    next: u64,
+    outbox: Option<FederatedOutbox>,
+}
+
 /// Live single-port multi-room & liquid-gateway edge sub-server handle.
 pub struct MultiRoomEdgeServer {
+    settlement_writer: Mutex<SettlementWriter>,
+    host_realm: Option<infinite_protocol::federation::RealmId>,
     local_addr: SocketAddr,
     #[cfg(feature = "webtransport")]
     wt_addr: Option<SocketAddr>,
@@ -673,6 +669,23 @@ impl MultiRoomEdgeServer {
 
     /// Configure how long disconnected players retain their live entity on hosted shards.
     pub async fn start_with_reconnect_grace(config: MultiRoomEdgeConfig, reconnect_grace: Duration) -> Result<Self, String> {
+        Self::start_inner(config, reconnect_grace, None).await
+    }
+
+    /// Restore all pending generations before admitting connections.
+    pub async fn start_with_federated_outbox(
+        config: MultiRoomEdgeConfig,
+        reconnect_grace: Duration,
+        outbox: FederatedOutbox,
+    ) -> Result<Self, String> {
+        Self::start_inner(config, reconnect_grace, Some(outbox)).await
+    }
+
+    async fn start_inner(
+        config: MultiRoomEdgeConfig,
+        reconnect_grace: Duration,
+        outbox: Option<FederatedOutbox>,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind(config.bind_addr)
             .await
             .map_err(|e| format!("bind {}: {e}", config.bind_addr))?;
@@ -707,12 +720,18 @@ impl MultiRoomEdgeServer {
         };
         let vpc_addr = opt_vpc_listener.as_ref().map(|(_, a)| *a);
 
-        let edge = HybridEdgeNode::new(
+        let mut edge = HybridEdgeNode::new(
             config.node_id,
             config.capacity,
             config.cluster_secret,
             config.base_memory_mib,
         );
+        let host_realm = outbox.as_ref().map(|store| store.host);
+        let next = match &outbox {
+            Some(store) => store.restore(config.node_id, &mut edge)
+                .map_err(|e| format!("restore federated outbox {e:?}"))?,
+            None => u64::from(config.node_id.0.max(1)) * 1_000_000,
+        };
         let pool = MultiWorldWorkerPool::new(config.worker_threads);
 
         let shared = Arc::new(EdgeDaemonShared {
@@ -738,7 +757,6 @@ impl MultiRoomEdgeServer {
             http_max_body_bytes: config.http_max_body_bytes.max(1024),
             next_shard_id: AtomicU64::new(1),
             next_session_epoch: AtomicU64::new(1),
-            next_attestation_id: AtomicU64::new(u64::from(config.node_id.0.max(1)) * 1_000_000),
             last_redirect_expires_ms: AtomicU64::new(0),
             consumed_handshakes: Mutex::new(ConsumedHandshakeRegistry::default()),
             bytes_sent_delta: AtomicU64::new(0),
@@ -762,7 +780,6 @@ impl MultiRoomEdgeServer {
             room_handles: Mutex::new(BTreeMap::new()),
             gateway_backing_shards: Mutex::new(BTreeMap::new()),
             world_map_backing_shards: Mutex::new(BTreeMap::new()),
-            account_last_local_shard: Mutex::new(BTreeMap::new()),
             live_clients: Mutex::new(BTreeMap::new()),
             vpc_peer_addrs: RwLock::new(BTreeMap::new()),
             vpc_trunks: AsyncMutex::new(BTreeMap::new()),
@@ -866,6 +883,8 @@ impl MultiRoomEdgeServer {
         });
 
         Ok(Self {
+            settlement_writer: Mutex::new(SettlementWriter { next, outbox }),
+            host_realm,
             local_addr,
             #[cfg(feature = "webtransport")]
             wt_addr,
@@ -1055,9 +1074,27 @@ impl MultiRoomEdgeServer {
         peer_registry: FederationPeerRegistry,
         clamp_envelope: StatClampEnvelope,
     ) {
-        if let Ok(mut fed) = self.shared.federation.write() {
-            *fed = Some((peer_registry, clamp_envelope));
+        let _ = self.try_configure_federation(peer_registry, clamp_envelope);
+    }
+
+    pub fn try_configure_federation(
+        &self,
+        peer_registry: FederationPeerRegistry,
+        clamp_envelope: StatClampEnvelope,
+    ) -> Result<(), OutboxError> {
+        if self
+            .host_realm
+            .is_some_and(|host| host != peer_registry.local_realm())
+        {
+            return Err(OutboxError::IdentityMismatch);
         }
+        let mut fed = self
+            .shared
+            .federation
+            .write()
+            .map_err(|_| OutboxError::LockPoisoned)?;
+        *fed = Some((peer_registry, clamp_envelope));
+        Ok(())
     }
 
     /// Register a declarative `.toml` pack string into this edge server's `PackRegistry`.
@@ -1095,6 +1132,9 @@ impl MultiRoomEdgeServer {
     ) -> Result<PackInstanceHandle, String> {
         if lease_wire.migratable {
             return Err("stateful RPG room lease must have migratable=false".into());
+        }
+        if self.host_realm.is_some() && usize::from(lease_wire.expected_players) > MAX_GUESTS {
+            return Err("room exceeds federated outbox transaction limit".into());
         }
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
@@ -1543,55 +1583,225 @@ impl MultiRoomEdgeServer {
             .map_or(NodeLifecycle::ReadyToTerminate, |e| e.lifecycle())
     }
 
-    /// Complete a cross-operator RPG room (`lease_id`), automatically deriving objective honor & MMR
-    /// from its live `PackMatchSnapshot`, signing `NF01` `FederatedAttestationWire`s, and retiring
-    /// the finished room shard from `MultiWorldWorkerPool`!
+    /// Complete or replay a room. Use the fallible variant to distinguish I/O
+    /// failures from a stale epoch or missing signing peer.
     pub fn complete_federated_room(
         &self,
         lease_id: LeaseId,
         expected_epoch: u64,
         now_ms: u64,
     ) -> Option<Vec<FederatedAttestationWire>> {
-        let _change=self.shared.topology.lock().ok()?;
-        let fed_guard=self.shared.federation.read().ok()?;
-        let (peer_reg,_)=fed_guard.as_ref()?;
-        let mut edge=self.shared.edge.lock().ok()?;
-        let mut pool=self.shared.pool.lock().ok()?;
-        let mut handles=self.shared.room_handles.lock().ok()?;
-        let snap = handles.get(&lease_id.0).filter(|room| room.epoch == expected_epoch).map(|room| room.handle.snapshot());
-        if snap.is_none() && !edge.has_settlement(lease_id, expected_epoch){return None;}
-
-        let (placement_rank, cleared, raw_honor, mmr_delta) = match snap {
-            Some(ref s) if s.outcome == PackMatchOutcome::Victory => (
-                1u16,
-                s.current_wave.max(1),
-                150u32.saturating_add(s.creeps_slain * 5),
-                25i16,
-            ),
-            Some(ref s) => (
-                2u16,
-                s.current_wave,
-                40u32.saturating_add(s.creeps_slain * 2),
-                -10i16,
-            ),
-            None => (1u16, 1u16, 100u32, 15i16),
-        };
-
-        let count=edge.federated_guest_count(lease_id, expected_epoch).unwrap_or(0) as u64;
-        let first_id=self.shared.next_attestation_id.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(count)).ok()?;
-        let result=edge.complete_federated_match_attestations(peer_reg,lease_id,expected_epoch,first_id,now_ms,|_|{
-            (placement_rank,cleared,raw_honor,mmr_delta)
-        });
-        if snap.is_some() && edge.has_settlement(lease_id, expected_epoch) {
-            if let Some(room) = handles.remove(&lease_id.0) {
-                pool.remove_shard(room.shard_id);
-            }
-        }
-        result
+        self.try_complete_federated_room(lease_id, expected_epoch, now_ms)
+            .ok()
+            .flatten()
     }
 
-    pub fn acknowledge_federated_settlement(&self,lease_id:LeaseId,epoch:u64)->bool{
-        self.shared.edge.lock().is_ok_and(|mut edge|edge.acknowledge_federated_settlement(lease_id,epoch))
+    /// Blocking control operation. A result is released only after the outbox
+    /// commits. Pending rooms retain their original scores, IDs and signing state.
+    pub fn try_complete_federated_room(
+        &self,
+        lease_id: LeaseId,
+        expected_epoch: u64,
+        now_ms: u64,
+    ) -> Result<Option<Vec<FederatedAttestationWire>>, OutboxError> {
+        let mut writer = self
+            .settlement_writer
+            .lock()
+            .map_err(|_| OutboxError::LockPoisoned)?;
+        let (result, frozen) = {
+            let _change = self
+                .shared
+                .topology
+                .lock()
+                .map_err(|_| OutboxError::LockPoisoned)?;
+            let fed = self
+                .shared
+                .federation
+                .read()
+                .map_err(|_| OutboxError::LockPoisoned)?;
+            let Some((peers, _)) = fed.as_ref() else {
+                return Ok(None);
+            };
+            let mut edge = self
+                .shared
+                .edge
+                .lock()
+                .map_err(|_| OutboxError::LockPoisoned)?;
+            let mut rooms = self
+                .shared
+                .room_handles
+                .lock()
+                .map_err(|_| OutboxError::LockPoisoned)?;
+            let mut pool = self
+                .shared
+                .pool
+                .lock()
+                .map_err(|_| OutboxError::LockPoisoned)?;
+            let first = writer.next;
+            let snap = if edge.has_settlement(lease_id, expected_epoch) {
+                None
+            } else {
+                let Some(room) = rooms
+                    .get(&lease_id.0)
+                    .filter(|room| room.epoch == expected_epoch)
+                else {
+                    return Ok(None);
+                };
+                let Some(count) = edge.federated_guest_count(lease_id, expected_epoch) else {
+                    return Ok(None);
+                };
+                if writer.outbox.is_some() && count > MAX_GUESTS {
+                    return Err(OutboxError::RoomTooLarge);
+                }
+                let next = first
+                    .checked_add(count as u64)
+                    .ok_or(OutboxError::SequenceExhausted)?;
+                if writer.outbox.is_some() && first >> 32 != next >> 32 {
+                    return Err(OutboxError::SequenceExhausted);
+                }
+                writer.next = next;
+                Some(room.handle.snapshot())
+            };
+            let result = edge.complete_federated_match_attestations(
+                peers,
+                lease_id,
+                expected_epoch,
+                first,
+                now_ms,
+                |_| {
+                    let s = snap.as_ref().expect("only live rooms calculate scores");
+                    if s.outcome == PackMatchOutcome::Victory {
+                        (
+                            1,
+                            s.current_wave.max(1),
+                            150u32.saturating_add(s.creeps_slain.saturating_mul(5)),
+                            25,
+                        )
+                    } else {
+                        (
+                            2,
+                            s.current_wave,
+                            40u32.saturating_add(s.creeps_slain.saturating_mul(2)),
+                            -10,
+                        )
+                    }
+                },
+            );
+            let Some(room) = edge
+                .settlements
+                .get(&lease_id)
+                .filter(|s| s.epoch == expected_epoch)
+            else {
+                return Ok(None);
+            };
+            if snap.is_some() {
+                let retired = rooms.remove(&lease_id.0).expect("matched room generation");
+                pool.remove_shard(retired.shard_id);
+            }
+            (result, writer.outbox.as_ref().map(|_| room.clone()))
+        };
+        // No topology, federation, edge, room or worker locks across an fsync.
+        let next = writer.next;
+        if let (Some(outbox), Some(room)) = (&mut writer.outbox, frozen) {
+            outbox.persist(lease_id, &room, next)?;
+        }
+        Ok(result)
+    }
+
+    /// Includes partially signed rooms. Retry each generation after peer setup.
+    pub fn pending_federated_settlements(&self) -> Result<Vec<(LeaseId, u64)>, OutboxError> {
+        let edge = self
+            .shared
+            .edge
+            .lock()
+            .map_err(|_| OutboxError::LockPoisoned)?;
+        Ok(edge
+            .settlements
+            .iter()
+            .map(|(&id, room)| (id, room.epoch))
+            .collect())
+    }
+
+    /// Retry a snapshot of the backlog, skipping unavailable peers. The
+    /// callback runs without server locks and must return true only for a
+    /// whole room whose home credits have all been durably confirmed.
+    pub fn replay_federated_settlements(
+        &self,
+        mut deliver: impl FnMut(LeaseId, u64, &[FederatedAttestationWire]) -> bool,
+    ) -> Result<usize, OutboxError> {
+        let mut confirmed = 0;
+        for (id, epoch) in self.pending_federated_settlements()? {
+            if let Some(receipts) = self.try_complete_federated_room(id, epoch, self.now_ms())? {
+                if deliver(id, epoch, &receipts)
+                    && self.try_acknowledge_federated_settlement(id, epoch)?
+                {
+                    confirmed += 1;
+                }
+            }
+        }
+        Ok(confirmed)
+    }
+
+    pub fn acknowledge_federated_settlement(&self, id: LeaseId, epoch: u64) -> bool {
+        self.try_acknowledge_federated_settlement(id, epoch)
+            .unwrap_or(false)
+    }
+
+    /// Call only after every home realm has confirmed its durable credit.
+    pub fn try_acknowledge_federated_settlement(
+        &self,
+        id: LeaseId,
+        epoch: u64,
+    ) -> Result<bool, OutboxError> {
+        let mut writer = self
+            .settlement_writer
+            .lock()
+            .map_err(|_| OutboxError::LockPoisoned)?;
+        if let Some(outbox) = &mut writer.outbox {
+            let frozen = self
+                .shared
+                .edge
+                .lock()
+                .map_err(|_| OutboxError::LockPoisoned)?
+                .settlements
+                .get(&id)
+                .filter(|room| room.epoch == epoch)
+                .cloned();
+            let Some(room) = frozen else {
+                return Ok(false);
+            };
+            if !outbox.acknowledge(id, &room)? {
+                return Ok(false);
+            }
+        }
+        let mut edge = self
+            .shared
+            .edge
+            .lock()
+            .map_err(|_| OutboxError::LockPoisoned)?;
+        Ok(edge.acknowledge_federated_settlement(id, epoch))
+    }
+
+    /// Permanently fence a director-retired prefix. On I/O error the live
+    /// fence stays in place. Retry the same watermark after recovery.
+    pub fn retire_lease_history_through(&self, last: LeaseId) -> Result<bool, OutboxError> {
+        let mut writer = self
+            .settlement_writer
+            .lock()
+            .map_err(|_| OutboxError::LockPoisoned)?;
+        if !self
+            .shared
+            .edge
+            .lock()
+            .map_err(|_| OutboxError::LockPoisoned)?
+            .retire_lease_history_through(last)
+        {
+            return Ok(false);
+        }
+        if let Some(outbox) = &mut writer.outbox {
+            outbox.compact(last)?;
+        }
+        Ok(true)
     }
 
     /// Complete a local/cluster RPG room (`lease_id`), retiring its worker-pool shard and signing

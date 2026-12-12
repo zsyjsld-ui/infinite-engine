@@ -615,10 +615,10 @@ impl WorldMapTopologyController {
                             .unwrap();
                         while ch.vpc_relays.len() > needed_relays {
                             let removed = ch.vpc_relays.pop().unwrap();
-                            let _ = director.release_lease(removed.lease_id);
+                            let Some(owner) = director.release_lease(removed.lease_id) else { continue; };
                             transitions.push(TopologyTransition::VpcOverflowRelayReleased {
                                 map_id,
-                                relay_node: removed.relay_node,
+                                relay_node: owner.node_id,
                                 relay_lease_id: removed.lease_id,
                             });
                         }
@@ -634,6 +634,9 @@ impl WorldMapTopologyController {
                         .unwrap();
                     let mut rem = overflow_players;
                     for relay in &mut ch.vpc_relays {
+                        if let Some(owner) = director.current_lease(relay.lease_id) {
+                            relay.relay_node = owner.node_id;
+                        }
                         let take = rem.min(relay.slice_capacity_players);
                         relay.assigned_players = take;
                         rem -= take;
@@ -762,21 +765,23 @@ impl WorldMapTopologyController {
                 }
                 // Prefer healthy links, then balance load across equivalent slices.
                 let ranked = ch.vpc_relays.iter().filter_map(|relay| {
-                    let busy = director.ingress_pressure(relay.relay_node)?;
-                    Some(((busy, relay.assigned_players), relay))
+                    let owner = director.current_lease(relay.lease_id)?.node_id;
+                    if owner == ch.authority_node { return None; }
+                    let busy = director.ingress_pressure(owner)?;
+                    Some(((busy, relay.assigned_players), owner))
                 });
                 let best = ranked.clone().map(|(key, _)| key).min()?;
                 let mut tied = ranked.filter(|(key, _)| *key == best);
                 let tied_count = tied.clone().count();
                 let pick = self.relay_rr_cursor.fetch_add(1, Ordering::Relaxed) % tied_count;
-                let (_, relay) = tied.nth(pick)?;
-                let ep = director.node_endpoint(relay.relay_node)?.to_owned();
+                let (_, owner) = tied.nth(pick)?;
+                let ep = director.node_endpoint(owner)?.to_owned();
                 Some(MapEntryRoute {
                     map_id,
                     channel_id: ChannelId::PRIMARY,
                     map_epoch: ch.map_epoch,
                     authority_node: ch.authority_node,
-                    ingress_gateway_node: relay.relay_node,
+                    ingress_gateway_node: owner,
                     ws_endpoint: ep,
                     via_vpc_overflow_relay: true,
                 })
@@ -1045,6 +1050,59 @@ mod tests {
             reserved_egress_kbps: 0,
         };
         assert!(director.ingest_heartbeat(hb));
+    }
+
+    #[test]
+    fn relay_failover_preserves_the_authority_and_routes_only_to_the_new_owner() {
+        let mut director = ClusterDirector::new(1000);
+        let cap = NodeCapacity::standard_2c_5m();
+        let map = MapId(11);
+        let mut topo = WorldMapTopologyController::default();
+        director.register_node(NodeId(1), "ws://authority", cap, 0);
+        director.register_node(NodeId(2), "ws://relay", cap, 0);
+        topo.register_map(
+            map,
+            "test",
+            MapScalingMode::default_single_world_siege(),
+            NodeId(1),
+            20,
+        );
+        let mut obs = MapChannelObservation {
+            map_id: map,
+            channel_id: ChannelId::PRIMARY,
+            active_players: 151,
+            active_monsters: 1,
+            measured_cpu_mcpu: 1,
+        };
+        topo.reconcile_auto(&mut director, std::slice::from_ref(&obs), 1);
+        let route = |director: &ClusterDirector| topo.route_player_to_map(director, map, None);
+        let original = route(&director).unwrap();
+        assert_eq!(original.ingress_gateway_node, NodeId(2));
+        report_load(&mut director, NodeId(1), 900, false);
+        assert_eq!(director.expire_stale_nodes(1001), [NodeId(2)]);
+        assert!(route(&director).is_none());
+        assert!(
+            director
+                .recover_offline_gateways(1, 1002, |_| panic!("authority excluded"))
+                .is_empty()
+        );
+        director.register_node(NodeId(3), "ws://new", cap, 1002);
+        let moves = director.recover_offline_gateways(1, 1003, |_| true);
+        assert_eq!(moves.len(), 1);
+        director.register_node(NodeId(2), "ws://old", cap, 1004);
+        let new = route(&director).unwrap();
+        assert_eq!(new.authority_node, original.authority_node);
+        assert_eq!(new.map_epoch, original.map_epoch);
+        assert_eq!(new.ws_endpoint, "ws://new");
+        obs.active_players = 10;
+        let events = topo.reconcile_auto(&mut director, &[obs], 1005);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TopologyTransition::VpcOverflowRelayReleased {
+                relay_node: NodeId(3),
+                ..
+            }
+        )));
     }
 
     #[test]

@@ -84,9 +84,10 @@ impl HostedMatch {
     }
 }
 
-struct FrozenSettlement {
-    epoch: u64,
-    receipts: Vec<(FederatedAttestationWire, bool)>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrozenSettlement {
+    pub(crate) epoch: u64,
+    pub(crate) receipts: Vec<(FederatedAttestationWire, bool)>,
 }
 
 struct PendingGatewayMigration {
@@ -174,7 +175,9 @@ pub struct HybridEdgeNode {
     matches: BTreeMap<LeaseId, HostedMatch>,
     settlement_room_limit: usize,
     local_receipts: BTreeMap<(LeaseId, u64), MatchSettlementReceipt>,
-    settlements:BTreeMap<LeaseId,FrozenSettlement>,
+    pub(crate) settlements: BTreeMap<LeaseId, FrozenSettlement>,
+    pub(crate) retired_matches: BTreeMap<LeaseId, u64>,
+    pub(crate) retired_through: Option<LeaseId>,
     lease_versions:BTreeMap<LeaseId,(WorkloadLeaseWire,Option<String>)>,
     world_map_shards: BTreeMap<(MapId, ChannelId), HostedWorldMapShard>,
     retired_map_epochs: BTreeMap<(MapId, ChannelId), u64>,
@@ -200,7 +203,9 @@ impl HybridEdgeNode {
             drain_epoch: 0,
             meter: SlidingBandwidthMeter::new(),
             matches: BTreeMap::new(),
-            settlements:BTreeMap::new(),
+            settlements: BTreeMap::new(),
+            retired_matches: BTreeMap::new(),
+            retired_through: None,
             settlement_room_limit: DEFAULT_SETTLEMENT_ROOM_LIMIT,
             local_receipts: BTreeMap::new(),
             lease_versions:BTreeMap::new(),
@@ -285,6 +290,11 @@ impl HybridEdgeNode {
         if wire.target_node_id != self.node_id.0 || self.settlements.contains_key(&id) || self.migrating.contains_key(&id) {
             return Err("lease unavailable".into());
         }
+        if self.retired_through.is_some_and(|last| id <= last)
+            || self.retired_matches.get(&id).is_some_and(|epoch| wire.migratable || wire.lease_epoch <= *epoch)
+        {
+            return Err("retired lease".into());
+        }
         if let Some((old, old_pack)) = self.lease_versions.get(&id) {
             if wire.lease_epoch < old.lease_epoch || wire.migratable != old.migratable {
                 return Err("stale or conflicting lease".into());
@@ -307,6 +317,7 @@ impl HybridEdgeNode {
     }
 
     pub(crate) fn install_prepared_lease(&mut self, wire: WorkloadLeaseWire, pack: Option<&str>, now_ms: u64) {
+        self.retired_matches.remove(&LeaseId(wire.lease_id));
         self.lease_versions.insert(LeaseId(wire.lease_id), (wire, pack.map(str::to_owned)));
         let demand = WorkloadDemand {
             archetype: GameArchetype::from_code(wire.archetype_code),
@@ -513,6 +524,7 @@ impl HybridEdgeNode {
                 next_id = next_id.saturating_add(1);
                 out.push((att,false));
             }
+            self.retire_match(lease_id, epoch);
             self.settlements.insert(lease_id, FrozenSettlement { epoch, receipts: out });
         }
         let settlement = self.settlements.get_mut(&lease_id)?;
@@ -660,8 +672,48 @@ impl HybridEdgeNode {
             now_ms.saturating_sub(room.started_ms),
             rewards,
         );
+        self.retire_match(lease_id, expected_epoch);
         self.local_receipts.insert(key, receipt.clone());
         Some(receipt)
+    }
+
+    fn retire_match(&mut self, id: LeaseId, epoch: u64) {
+        self.lease_versions.remove(&id);
+        self.retired_matches.insert(id, epoch);
+    }
+
+    /// Compact only a prefix permanently retired by the issuing director. Even
+    /// a higher epoch cannot reopen a lease in this prefix.
+    pub fn retire_lease_history_through(&mut self, last: LeaseId) -> bool {
+        if self.retired_through.is_some_and(|old| last < old)
+            || self.matches.range(..=last).next().is_some()
+            || self.gateway_leases.range(..=last).next().is_some()
+            || self.migrating.range(..=last).next().is_some()
+            || self.settlements.range(..=last).next().is_some()
+            || self
+                .local_receipts
+                .range(..=(last, u64::MAX))
+                .next()
+                .is_some()
+        {
+            return false;
+        }
+        self.retired_through = Some(last);
+        while self
+            .retired_matches
+            .first_key_value()
+            .is_some_and(|(id, _)| *id <= last)
+        {
+            self.retired_matches.pop_first();
+        }
+        while self
+            .lease_versions
+            .first_key_value()
+            .is_some_and(|(id, _)| *id <= last)
+        {
+            self.lease_versions.pop_first();
+        }
+        true
     }
 
     /// After the application commits a receipt, it can release this generation's replay state.
@@ -919,6 +971,47 @@ impl HybridEdgeNode {
 mod tests {
     use super::*;
     use infinite_cluster::{SettlementDisposition, SettlementLedger};
+
+    #[test]
+    fn long_running_matches_release_pack_names_and_bound_retired_history() {
+        let mut edge = HybridEdgeNode::new(NodeId(1), NodeCapacity::standard_2c_5m(), [1; 32], 64);
+        let room = |lease_id| WorkloadLeaseWire {
+            lease_id,
+            target_node_id: 1,
+            archetype_code: GameArchetype::MobaArena.to_code(),
+            expected_players: 2,
+            cpu_millicores: 1,
+            egress_kbps: 1,
+            memory_mib: 1,
+            migratable: false,
+            lease_epoch: 7,
+        };
+        for i in 1..=20_000 {
+            let id = LeaseId(i);
+            assert_eq!(edge.lease_is_replay(room(i), Some("arena")), Ok(false));
+            edge.install_prepared_lease(room(i), Some("arena"), 0);
+            assert!(!edge.retire_lease_history_through(id));
+            edge.complete_match_room(id, 7, 10, vec![]).unwrap();
+            assert!(edge.lease_versions.is_empty());
+            assert!(!edge.retire_lease_history_through(id));
+            assert!(edge.acknowledge_local_settlement(id, 7));
+            assert!(!edge.install_workload_lease(room(i), 11));
+            assert!(edge.retired_matches.len() <= 100);
+            if i % 100 == 0 {
+                assert!(edge.retire_lease_history_through(id));
+                assert!(edge.retired_matches.is_empty());
+            }
+        }
+        assert!(!edge.retire_lease_history_through(LeaseId(1)));
+        assert!(!edge.install_workload_lease(
+            WorkloadLeaseWire {
+                lease_epoch: 9,
+                ..room(1)
+            },
+            20
+        ));
+        assert!(edge.install_workload_lease(room(20_001), 20));
+    }
 
     #[test]
     fn settlement_slots_survive_backlog_retransmits_and_out_of_order_acks() {

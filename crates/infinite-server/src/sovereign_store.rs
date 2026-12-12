@@ -123,17 +123,25 @@ impl DurableRedeemedRecord {
         Arc::from(b)
     }
 
-    fn decode(grant_id: u64, b: &[u8]) -> Result<Self, StoreLedgerError> {
-        if b.len() != 28 {
-            return Err(StoreLedgerError::CorruptRecord);
-        }
-        Ok(Self {
+    fn signed_record(self, mac: [u8; 32]) -> Arc<[u8]> {
+        let mut bytes = self.encode().to_vec();
+        bytes.extend(mac);
+        bytes.into()
+    }
+
+    fn decode(grant_id: u64, b: &[u8]) -> Result<(Self, Option<[u8; 32]>), StoreLedgerError> {
+        let mac = match b.len() {
+            28 => None,
+            60 => Some(b[28..].try_into().unwrap()),
+            _ => return Err(StoreLedgerError::CorruptRecord),
+        };
+        Ok((Self {
             grant_id,
             attestation_id: u64::from_le_bytes(b[0..8].try_into().unwrap()),
             local_account_id: u64::from_le_bytes(b[8..16].try_into().unwrap()),
             accepted_honor: u32::from_le_bytes(b[16..20].try_into().unwrap()),
             completed_ms: u64::from_le_bytes(b[20..28].try_into().unwrap()),
-        })
+        }, mac))
     }
 }
 
@@ -198,6 +206,7 @@ pub enum StoreLedgerError {
     Auth(FederationAuthError),
     Redeem(SovereignRedeemError),
     GrantAlreadyInFlight,
+    GrantIdExhausted,
     AccountSettlementBusy,
     CorruptRecord,
     CommitFailures {
@@ -219,6 +228,7 @@ enum PendingOp {
     },
     AttestationRedeemed {
         redeemed: DurableRedeemedRecord,
+        mac: [u8; 32],
         credit: SovereignHomeCredit,
         updated_balance: SovereignPlayerBalance,
         daily: DailyHonor,
@@ -324,7 +334,7 @@ pub struct DurableSovereignLedger {
     backend: LedgerStoreBackend,
     next_grant_id: u64,
     confirmed_open_visas: HashMap<u64, DurableVisaEntry>,
-    confirmed_redeemed: HashMap<u64, DurableRedeemedRecord>,
+    confirmed_redeemed: HashMap<u64, (DurableRedeemedRecord, Option<[u8; 32]>)>,
     confirmed_balances: HashMap<u64, SovereignPlayerBalance>,
     days: HashMap<(u64, u64), DailyHonor>,
     next_day_id: u64,
@@ -413,9 +423,9 @@ impl DurableSovereignLedger {
                     confirmed_open_visas.insert(v.grant_id, v);
                 }
                 TABLE_REDEEMED_GRANT => {
-                    let r = DurableRedeemedRecord::decode(key.id, val)?;
+                    let (r, mac) = DurableRedeemedRecord::decode(key.id, val)?;
                     max_grant_id = max_grant_id.max(r.grant_id);
-                    confirmed_redeemed.insert(r.grant_id, r);
+                    confirmed_redeemed.insert(r.grant_id, (r, mac));
                 }
                 TABLE_SOVEREIGN_ACCOUNT => {
                     let b = SovereignPlayerBalance::decode(key.id, val)?;
@@ -439,7 +449,7 @@ impl DurableSovereignLedger {
 
         if !legacy.is_empty() {
             let mut totals = HashMap::<u64, BTreeMap<u64, u32>>::new();
-            for receipt in confirmed_redeemed.values().filter(|r| legacy.contains(&r.local_account_id)) {
+            for receipt in confirmed_redeemed.values().map(|(r, _)| r).filter(|r| legacy.contains(&r.local_account_id)) {
                 let used = totals.entry(receipt.local_account_id).or_default()
                     .entry(receipt.completed_ms / MILLIS_PER_DAY).or_default();
                 *used = used.saturating_add(receipt.accepted_honor);
@@ -552,9 +562,9 @@ impl DurableSovereignLedger {
                     confirmed_open_visas.insert(v.grant_id, v);
                 }
                 TABLE_REDEEMED_GRANT => {
-                    let r = DurableRedeemedRecord::decode(key.id, val)?;
+                    let (r, mac) = DurableRedeemedRecord::decode(key.id, val)?;
                     max_grant_id = max_grant_id.max(r.grant_id);
-                    confirmed_redeemed.insert(r.grant_id, r);
+                    confirmed_redeemed.insert(r.grant_id, (r, mac));
                 }
                 TABLE_SOVEREIGN_ACCOUNT => {
                     let b = SovereignPlayerBalance::decode(key.id, val)?;
@@ -586,6 +596,7 @@ impl DurableSovereignLedger {
             let mut totals = HashMap::<u64, BTreeMap<u64, u32>>::new();
             for receipt in confirmed_redeemed
                 .values()
+                .map(|(r, _)| r)
                 .filter(|r| legacy.contains(&r.local_account_id))
             {
                 let used = totals
@@ -693,6 +704,26 @@ impl DurableSovereignLedger {
         self.confirmed_open_visas.len()
     }
 
+    /// A lost delivery ACK can be reissued only for the exact authenticated
+    /// receipt already committed. Legacy or pruned rows cannot prove a match.
+    pub fn confirms_redemption(
+        &self,
+        registry: &FederationPeerRegistry,
+        receipt: &FederatedAttestationWire,
+    ) -> bool {
+        registry.local_realm() == self.home_realm
+            && registry.verify_inbound_attestation(receipt).is_ok()
+            && self
+                .confirmed_redeemed
+                .get(&receipt.outbound_grant_id)
+                .is_some_and(|(r, mac)| {
+                    r.local_account_id == receipt.player.local_account_id
+                        && r.attestation_id == receipt.attestation_id
+                        && r.completed_ms == receipt.completed_ms
+                        && *mac == Some(receipt.host_to_home_mac)
+                })
+    }
+
     pub fn confirmed_redeemed_count(&self) -> usize {
         self.confirmed_redeemed.len()
     }
@@ -722,7 +753,11 @@ impl DurableSovereignLedger {
         now_ms: u64,
         ttl_ms: u64,
     ) -> Result<(LogicalTxId, RealmPassportWire), StoreLedgerError> {
+        if registry.local_realm() != self.home_realm {
+            return Err(StoreLedgerError::Auth(FederationAuthError::WrongHostRealm));
+        }
         let grant_id = self.next_grant_id;
+        let next_id = grant_id.checked_add(1).ok_or(StoreLedgerError::GrantIdExhausted)?;
         let mmr_rating = self.confirmed_balance(local_account_id).mmr_rating;
         let mut passport = RealmPassportWire {
             outbound_grant_id: grant_id,
@@ -763,7 +798,7 @@ impl DurableSovereignLedger {
             value: Some(visa.encode()),
         }])?;
 
-        self.next_grant_id += 1;
+        self.next_grant_id = next_id;
         self.in_flight_visas.insert(grant_id);
         self.pending_ops.insert(
             tx_id,
@@ -783,6 +818,9 @@ impl DurableSovereignLedger {
         registry: &FederationPeerRegistry,
         attestation: &FederatedAttestationWire,
     ) -> Result<LogicalTxId, StoreLedgerError> {
+        if registry.local_realm() != self.home_realm {
+            return Err(StoreLedgerError::Auth(FederationAuthError::WrongHostRealm));
+        }
         registry
             .verify_inbound_attestation(attestation)
             .map_err(|e| StoreLedgerError::Redeem(SovereignRedeemError::Auth(e)))?;
@@ -878,7 +916,7 @@ impl DurableSovereignLedger {
                     table: TABLE_REDEEMED_GRANT,
                     id: grant_id,
                 },
-                value: Some(redeemed.encode()),
+                value: Some(redeemed.signed_record(attestation.host_to_home_mac)),
             },
             Change {
                 key: RecordKey {
@@ -896,6 +934,7 @@ impl DurableSovereignLedger {
             tx_id,
             PendingOp::AttestationRedeemed {
                 redeemed,
+                mac: attestation.host_to_home_mac,
                 credit,
                 updated_balance: bal,
                 daily,
@@ -925,7 +964,7 @@ impl DurableSovereignLedger {
 
     /// Stage bounded pruning of historical `TABLE_REDEEMED_GRANT` rows completed strictly before
     /// `before_completed_ms` (capped at `max_batch` rows per call), ALWAYS retaining the highest
-    /// `grant_id` watermark tomb (`32B`) so `next_grant_id` monotonicity and replay immunity
+    /// `grant_id` watermark so `next_grant_id` monotonicity and replay immunity
     /// (`confirmed_open_visas` positive allowlist) remain 100% preserved across cold restarts!
     pub fn stage_prune_redeemed_before(
         &mut self,
@@ -937,7 +976,7 @@ impl DurableSovereignLedger {
         };
         let cap = max_batch.clamp(1, 1024);
         let mut to_prune = Vec::new();
-        for (&gid, rec) in &self.confirmed_redeemed {
+        for (&gid, (rec, _)) in &self.confirmed_redeemed {
             if gid == highest_grant_id || self.in_flight_redemptions.contains(&gid) {
                 continue;
             }
@@ -1012,6 +1051,7 @@ impl DurableSovereignLedger {
                     (
                         PendingOp::AttestationRedeemed {
                             redeemed,
+                            mac,
                             credit,
                             updated_balance,
                             daily,
@@ -1022,7 +1062,9 @@ impl DurableSovereignLedger {
                         self.in_flight_redemptions.remove(&redeemed.grant_id);
                         self.in_flight_accounts.remove(&redeemed.local_account_id);
                         self.confirmed_open_visas.remove(&redeemed.grant_id);
-                        self.confirmed_redeemed.insert(redeemed.grant_id, redeemed);
+                        // A published-but-uncertain commit must be reopened before ACK.
+                        let verified_mac = raw_res.is_ok().then_some(mac);
+                        self.confirmed_redeemed.insert(redeemed.grant_id, (redeemed, verified_mac));
                         self.days.insert((daily.account, daily.day), daily);
                         self.confirmed_balances
                             .insert(updated_balance.local_account_id, updated_balance);
