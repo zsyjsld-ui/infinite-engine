@@ -23,6 +23,11 @@ impl GuestProfile {
     }
 }
 pub trait BattleApplication:Send{
+    /// Return true only when this session's client and relays can read
+    /// packed ITB2 records. Legacy deployments keep the original format.
+    fn supports_packed_records(&self, _account: u64, _token: infinite_runtime::ControlToken) -> bool {
+        false
+    }
     fn guest_profile(&self, stats: infinite_cluster::NormalizedGuestStats) -> GuestProfile {
         GuestProfile::from_approved(stats, 3200)
     }

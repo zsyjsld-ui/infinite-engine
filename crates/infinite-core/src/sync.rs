@@ -80,6 +80,9 @@ pub struct SpatialFrame {
     entries: Vec<Entry>,
     buckets: HashMap<(i64,i64),Bucket>,
     geometry_source:Arc<()>,geometry_revision:u64,
+    // A conservative bound. Incremental captures may widen it, never shrink
+    // past an entity omitted from the motion journal.
+    bounds: Option<ViewRect>,
     crossing_base:u64,layout_changed:bool,in_cell_moved:bool,
     crossings:Vec<CellCrossing>,crossing_blocks:Vec<CrossingBlock>,
     world_source:Option<Arc<()>>,
@@ -99,8 +102,16 @@ impl SpatialFrame {
     }
     // Only for immutable retained frames. Two mutable forks must never share
     // geometry identity/revision, so SpatialFrame deliberately does not Clone.
-    pub(crate) fn frozen_copy(&self)->Self{Self{cell_size:self.cell_size,tick:self.tick,entries:self.entries.clone(),buckets:self.buckets.clone(),geometry_source:self.geometry_source.clone(),geometry_revision:self.geometry_revision,crossing_base:self.crossing_base,layout_changed:self.layout_changed,in_cell_moved:self.in_cell_moved,crossings:self.crossings.clone(),crossing_blocks:self.crossing_blocks.clone(),world_source:self.world_source.clone(),structural_revision:self.structural_revision,motion_cursor:self.motion_cursor,dirty_rows:Vec::new()}}
-    pub fn new(cell_size: NonZeroU32) -> Self { Self { cell_size, tick: None, entries: Vec::new(), buckets: HashMap::new(),geometry_source:Arc::new(()),geometry_revision:0,crossing_base:0,layout_changed:false,in_cell_moved:false,crossings:Vec::new(),crossing_blocks:Vec::new(),world_source:None,structural_revision:0,motion_cursor:0,dirty_rows:Vec::new() } }
+    pub(crate) fn frozen_copy(&self)->Self{Self{cell_size:self.cell_size,tick:self.tick,entries:self.entries.clone(),buckets:self.buckets.clone(),geometry_source:self.geometry_source.clone(),geometry_revision:self.geometry_revision,bounds:self.bounds,crossing_base:self.crossing_base,layout_changed:self.layout_changed,in_cell_moved:self.in_cell_moved,crossings:self.crossings.clone(),crossing_blocks:self.crossing_blocks.clone(),world_source:self.world_source.clone(),structural_revision:self.structural_revision,motion_cursor:self.motion_cursor,dirty_rows:Vec::new()}}
+    pub fn new(cell_size: NonZeroU32) -> Self { Self { cell_size, tick: None, entries: Vec::new(), buckets: HashMap::new(),geometry_source:Arc::new(()),geometry_revision:0,bounds:None,crossing_base:0,layout_changed:false,in_cell_moved:false,crossings:Vec::new(),crossing_blocks:Vec::new(),world_source:None,structural_revision:0,motion_cursor:0,dirty_rows:Vec::new() } }
+    fn include_position(&mut self, p: GridPosition) {
+        let bounds = self.bounds.get_or_insert(ViewRect { min: p, max: p });
+        bounds.min.x = bounds.min.x.min(p.x);
+        bounds.min.y = bounds.min.y.min(p.y);
+        bounds.max.x = bounds.max.x.max(p.x);
+        bounds.max.y = bounds.max.y.max(p.y);
+    }
+
     pub fn capture(&mut self, world: &World) -> Result<(),SyncError> {
         if world.len() > MAX_SYNC_ENTITIES { return Err(SyncError::LimitExceeded); }
         self.crossing_base=self.geometry_revision;self.layout_changed=false;self.in_cell_moved=false;
@@ -112,7 +123,9 @@ impl SpatialFrame {
         // identical for this entire pass. Membership still needs its own write
         // for each change of entity identity.
         let mut stamped_cell = None;
+        self.bounds = None;
         for (row,state) in world.motion_states().enumerate() {
+            self.include_position(state.position);
             if let Some(old) = self.entries.get(row) {
                 if old.state == state { continue; }
                 // Even movement inside one bucket can cross a view boundary.
@@ -227,6 +240,7 @@ impl SpatialFrame {
         for idx in 0..self.dirty_rows.len() {
             let row = self.dirty_rows[idx];
             let state = world.motion_state_at(row);
+            self.include_position(state.position);
             let old = self.entries[row];
             if old.state == state { continue; }
             geometry_changed |= old.state.entity != state.entity || old.state.position != state.position;
@@ -325,6 +339,20 @@ impl SpatialFrame {
             return Ok(true);
         }
         let cells=match self.view_cells(view){Ok(cells)=>cells,Err(error)=>{cache.source=None;return Err(error)}};
+        // When the exact view contains everyone, sorted identities survive
+        // any movement since the preceding geometry revision. Discard old
+        // bucket stamps so a partial view always rebuilds before reusing them.
+        if same_source && cache.rows.len() == self.entries.len()
+            && (cache.revision == self.geometry_revision
+                || (!self.layout_changed && cache.revision == self.crossing_base))
+            && self.bounds.is_some_and(|b| view.contains(b.min) && view.contains(b.max))
+        {
+            cache.view = Some(view);
+            cache.revision = self.geometry_revision;
+            cache.cells = None;
+            cache.cell_revisions.clear();
+            return Ok(false);
+        }
         if same_source&&cache.cells==Some(cells){
             // A complete, contiguous crossing-only journal can prove both the
             // cell union and exact visible membership unchanged. Keep the rows,
@@ -1007,6 +1035,33 @@ mod visibility_cache_tests {
         let mut expected:Vec<_>=w.motion_states().filter(|s|v.contains(s.position)).collect();expected.sort_unstable_by_key(|s|key(s.entity));
         let mut actual=Vec::new();f.collect_cached(v,c,&mut actual).unwrap();assert_eq!(actual,expected);
     }
+    #[test]
+    fn full_view_reuse_survives_camera_changes_but_never_hides_a_departure_or_slot_reuse() {
+        let mut world = World::default();
+        let ids: Vec<_> = (0..64).map(|x| world.spawn(p(x)).unwrap()).collect();
+        let mut frame = SpatialFrame::new(NonZeroU32::new(8).unwrap());
+        let mut cache = VisibleRows::default();
+        frame.capture(&world).unwrap();
+        check(&world, &frame, &mut cache, rect(-16, 70), false);
+        world.set_position(ids[0], p(69)).unwrap();
+        frame.capture_incremental(&world).unwrap();
+        check(&world, &frame, &mut cache, rect(-8, 72), false);
+        assert!(cache.cells.is_none());
+        check(&world, &frame, &mut cache, rect(8, 60), false);
+        check(&world, &frame, &mut cache, rect(-8, 72), false);
+        world.set_position(ids[2], p(73)).unwrap();
+        frame.capture_incremental(&world).unwrap();
+        check(&world, &frame, &mut cache, rect(-8, 72), false);
+        assert_eq!(cache.rows.len(), 63);
+        check(&world, &frame, &mut cache, rect(-8, 80), false);
+        world.despawn(ids[7]).unwrap();
+        let replacement = world.spawn(p(7)).unwrap();
+        frame.capture_incremental(&world).unwrap();
+        check(&world, &frame, &mut cache, rect(-8, 80), false);
+        assert!(cache.rows.iter().any(|&(id, _)| id == replacement));
+        assert!(!cache.rows.iter().any(|&(id, _)| id == ids[7]));
+    }
+
     #[test]
     fn crossing_proof_retains_rows_and_reads_current_positions(){
         let mut w=World::default();let ids:Vec<_>=(0..96).map(|i|w.spawn(p(i*2)).unwrap()).collect();

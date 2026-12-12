@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::VecDeque, num::NonZeroU32};
 use infinite_core::{CombatConnections,ConnectionId,NetworkConfig,NetworkBudget,NetworkError,NetworkNotice,NetworkReport,SpatialFrame,ViewRect,World,WriteProgress,MAX_SYNC_PACKET_BYTES};
 use infinite_protocol::{
  battle::{self, Owner},
- bundle::{MAX_BUNDLE_SUBFRAMES, MAX_BUNDLE_TOTAL_BYTES, encode_coalesced_or_single_owned},
+ bundle::{MAX_BUNDLE_SUBFRAMES, MAX_BUNDLE_TOTAL_BYTES, encode_for_peer},
 };
 use tokio::sync::mpsc;
 
@@ -20,6 +20,7 @@ struct Writer{
  length:Option<usize>,
  dirty_queued:bool,
  map_pending:bool,
+ packed_records:bool,
  faulted:bool,
  staged:VecDeque<Vec<u8>>,
  encode_batch:Vec<Vec<u8>>,
@@ -35,6 +36,7 @@ impl Writer{
    length:None,
    dirty_queued:false,
    map_pending:false,
+   packed_records:false,
    faulted:false,
    staged:if coalesce{VecDeque::with_capacity(8)}else{VecDeque::new()},
    encode_batch:if coalesce{Vec::with_capacity(6)}else{Vec::new()},
@@ -93,11 +95,12 @@ impl Writer{
     bundle_bytes+=next_cost;
     self.encode_batch.push(self.staged.pop_front().unwrap());
    }
-   let Ok(out_pkt)=encode_coalesced_or_single_owned(
+   let Ok(out_pkt)=encode_for_peer(
     &mut self.encode_batch,
     &mut self.recycle,
     MAX_WRITER_RECYCLE_LEN,
     MAX_WRITER_RECYCLE_CAP,
+    self.packed_records,
    )else{
     self.faulted=true;
     self.staged.clear();
@@ -302,6 +305,9 @@ impl BattleVisibility{
   self.slot_mut(id).is_some_and(|s|s.writer.can_stage())
  }
  #[inline]
+ pub(crate) fn set_packed_records(&mut self,id:ConnectionId,enabled:bool){
+  if let Some(slot)=self.slot_mut(id){slot.writer.packed_records=enabled;}
+ }
  pub fn set_map_pending(&mut self,id:ConnectionId,pending:bool){
   if let Some(slot)=self.slot_mut(id){slot.writer.map_pending=pending;}
  }

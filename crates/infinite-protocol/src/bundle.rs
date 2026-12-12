@@ -5,6 +5,8 @@
 //! `NB01` (`Owner`) fire on the same simulation tick.
 //! Pure byte codecs — WASM-clean, `#![forbid(unsafe_code)]`, zero heap allocation on unpack.
 
+mod packed;
+
 pub const BUNDLE_MAGIC: [u8; 4] = *b"ITB1";
 pub const BUNDLE_V2_MAGIC: [u8; 4] = *b"ITB2";
 pub const COMBINED_ACK_MAGIC: [u8; 4] = *b"IACK";
@@ -128,7 +130,7 @@ fn detect_stream_subframe(s: &[u8]) -> Option<u64> {
     None
 }
 
-fn encode_itb2<S: AsRef<[u8]>>(subframes: &[S]) -> Result<Vec<u8>, BundleError> {
+fn encode_itb2<S: AsRef<[u8]>>(subframes: &[S], pack: bool) -> Result<Vec<u8>, BundleError> {
     let mut shared_stream: Option<u64> = None;
     let mut total_est = 8usize;
     for s in subframes {
@@ -156,19 +158,21 @@ fn encode_itb2<S: AsRef<[u8]>>(subframes: &[S]) -> Result<Vec<u8>, BundleError> 
     }
 
     for s in subframes {
-        append_subframe(&mut out, shared_stream, s.as_ref());
+        append_subframe(&mut out, shared_stream, s.as_ref(), pack);
     }
     Ok(out)
 }
 
-fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8]) {
+// Return the byte savings so rewrites can check the expanded bundle limit.
+fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack: bool) -> usize {
+    let tag = out.len();
     if f.len() >= 22 && &f[..3] == b"IS\x03" && Some(u64_at(f, 4)) == shared_stream {
         out.push(1);
         out.push(f[3]);
         put_var_u64(out, u64_at(f, 12));
         let rest = &f[20..];
         put_var_u32(out, rest.len() as u32);
-        out.extend_from_slice(rest);
+        return packed::append(out, tag, rest, pack);
     } else if f.len() >= 40
         && &f[..2] == b"IC"
         && (1..=9).contains(&f[2])
@@ -187,7 +191,7 @@ fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8]) {
         out.extend_from_slice(&f[36..40]);
         let body = &f[40..];
         put_var_u32(out, body.len() as u32);
-        out.extend_from_slice(body);
+        return packed::append(out, tag, body, pack);
     } else if f.len() >= 40
         && &f[..2] == b"IP"
         && (1..=2).contains(&f[2])
@@ -205,7 +209,7 @@ fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8]) {
         out.extend_from_slice(&f[36..40]);
         let body = &f[40..];
         put_var_u32(out, body.len() as u32);
-        out.extend_from_slice(body);
+        return packed::append(out, tag, body, pack);
     } else if f.len() >= PRIVATE_DELTA_HEADER_BYTES
         && f.len() <= MAX_PRIVATE_DELTA_FRAME_BYTES
         && &f[..4] == &PRIVATE_DELTA_MAGIC
@@ -226,6 +230,7 @@ fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8]) {
         put_var_u32(out, f.len() as u32);
         out.extend_from_slice(f);
     }
+    0
 }
 
 /// Stream each transformed frame into caller-owned storage. ITB2 already carries
@@ -251,10 +256,12 @@ where
     out.extend_from_slice(&BUNDLE_V2_MAGIC);
     out.push(count | if shared.is_some() { 128 } else { 0 });
     if let Some(id) = shared { put_var_u64(out, id); }
-    visit_coalesced_subframes(bytes, |frame| {
+    let mut savings = 0;
+    visit_with_ranges(bytes, |frame, start, _| {
         let frame = transform(frame)?;
-        append_subframe(out, shared, &frame);
-        if out.len() > MAX_BUNDLE_TOTAL_BYTES { return Err(BundleError::PayloadTooLarge.into()); }
+        let pack = bytes.starts_with(&BUNDLE_V2_MAGIC) && bytes[start] & packed::FLAG != 0;
+        savings += append_subframe(out, shared, &frame, pack);
+        if out.len() + savings > MAX_BUNDLE_TOTAL_BYTES { return Err(BundleError::PayloadTooLarge.into()); }
         Ok(())
     })
 }
@@ -288,14 +295,14 @@ pub fn encode_coalesced_or_single<S: AsRef<[u8]>>(
             return Err(BundleError::PayloadTooLarge);
         }
         if detect_stream_subframe(single).is_some() {
-            let compressed = encode_itb2(subframes)?;
+            let compressed = encode_itb2(subframes, false)?;
             if compressed.len() < single.len() {
                 return Ok(compressed);
             }
         }
         return Ok(single.to_vec());
     }
-    encode_itb2(subframes)
+    encode_itb2(subframes, false)
 }
 
 /// Worker-local owned coalescing helper (`G17`):
@@ -308,6 +315,17 @@ pub fn encode_coalesced_or_single_owned(
     recycle: &mut Vec<Vec<u8>>,
     max_recycle_len: usize,
     max_recycle_cap: usize,
+) -> Result<Vec<u8>, BundleError> {
+    encode_for_peer(staged, recycle, max_recycle_len, max_recycle_cap, false)
+}
+
+/// Use packed record runs only for a peer known to support the extension.
+pub fn encode_for_peer(
+    staged: &mut Vec<Vec<u8>>,
+    recycle: &mut Vec<Vec<u8>>,
+    max_recycle_len: usize,
+    max_recycle_cap: usize,
+    pack: bool,
 ) -> Result<Vec<u8>, BundleError> {
     #[inline]
     fn recycle_one(
@@ -343,6 +361,13 @@ pub fn encode_coalesced_or_single_owned(
             recycle_one(bad, recycle, max_recycle_len, max_recycle_cap);
             return Err(BundleError::PayloadTooLarge);
         }
+        if pack && packed::eligible(single) && detect_stream_subframe(single).is_some() {
+            let encoded = encode_itb2(staged, true)?;
+            if encoded.len() < single.len() {
+                recycle_one(staged.pop().unwrap(), recycle, max_recycle_len, max_recycle_cap);
+                return Ok(encoded);
+            }
+        }
         // Single-frame fastpath: move the owned frame directly over `mpsc` with ZERO second
         // allocation or copy on the Worker thread (I/O socket loop handles optional header shrink).
         let buf = staged.pop().unwrap();
@@ -353,7 +378,7 @@ pub fn encode_coalesced_or_single_owned(
         }
         return Ok(buf);
     }
-    let res = encode_itb2(staged);
+    let res = encode_itb2(staged, pack);
     for buf in staged.drain(..) {
         recycle_one(buf, recycle, max_recycle_len, max_recycle_cap);
     }
@@ -482,10 +507,15 @@ where
         };
         let mut stack_buf = [0u8; 2048];
         let mut spill_buf: Vec<u8> = Vec::new();
+        let mut unpacked = Vec::new();
+        let mut remaining = MAX_BUNDLE_TOTAL_BYTES - bytes.len();
 
         for _ in 0..count {
             let start = r.at;
-            let tag = r.byte()?;
+            let raw_tag = r.byte()?;
+            let tag = raw_tag & !packed::FLAG;
+            let packed = raw_tag != tag;
+            if packed && !(1..=4).contains(&tag) { return Err(BundleError::Malformed.into()); }
             match tag {
                 0 => {
                     let sub_len = r.var_u32()? as usize;
@@ -507,7 +537,7 @@ where
                     if total < 22 || total > MAX_BUNDLE_TOTAL_BYTES {
                         return Err(BundleError::Malformed.into());
                     }
-                    let rest = r.take(rest_len)?;
+                    let rest = packed::read(&mut r, rest_len, raw_tag, &mut unpacked, &mut remaining)?;
                     if total <= stack_buf.len() {
                         stack_buf[0..3].copy_from_slice(b"IS\x03");
                         stack_buf[3] = flags;
@@ -545,7 +575,7 @@ where
                     if total > MAX_BUNDLE_TOTAL_BYTES {
                         return Err(BundleError::Malformed.into());
                     }
-                    let body = r.take(body_len)?;
+                    let body = packed::read(&mut r, body_len, raw_tag, &mut unpacked, &mut remaining)?;
                     if total <= stack_buf.len() {
                         stack_buf[0..2].copy_from_slice(&magic_two);
                         stack_buf[2..4].copy_from_slice(ver_flags);

@@ -56,6 +56,24 @@ function buildWelcome(mapBuf, epoch = 1n) {
   return b;
 }
 
+test('WASM receives a packed ITB2 combat subframe and acknowledges the original sequence', async () => {
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMapBin();
+  const client = new NativeBattleClient(instance, map);
+  client.receive(buildWelcome(map), 1000);
+  const hit = [2, 0, 1, 1, 2, 1, 7, 93];
+  // One common-HP byte, then twenty IC v9 events. Seed two hits literally
+  // and reproduce the next 144 bytes in two runs with stride eight.
+  const wire = Uint8Array.of(...Buffer.from('ITB2'), 0x81, 1,
+    0x82, 9, 1, 1, 1, 0, 0, 0, 20, 0, 0xa1, 1, 22, 0,
+    16, 0, ...hit, ...hit, 0xff, 8, 0x81, 8);
+  const { updates, ack } = client.receive(wire, 1100);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].events.length, 20);
+  assert.ok(updates[0].events.every(e => e.a === 7));
+  assert.deepEqual([...ack], [...Buffer.from('IACK'), 2, 1, 1]);
+});
+
 test('WASM goal selection follows a single passage closing and reopening at a block seam', async () => {
   const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
   const map = buildMapBin(96, 64);
