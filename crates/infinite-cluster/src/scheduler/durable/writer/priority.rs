@@ -252,7 +252,7 @@ impl Dispatch {
                 let delay = queued.elapsed();
                 match request {
                     Fast::Heartbeat(report, received, reply) => {
-                        let ok = !stopped && layout.ingest_heartbeat_at(report, received);
+                        let ok = !stopped && layout.ingest_heartbeat_at(report, received, leases);
                         client.finish_priority(Some(ok), delay);
                         let _ = reply.send(ok);
                     }

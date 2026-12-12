@@ -500,3 +500,152 @@ fn exhausted_counters_return_errors_without_mutating_the_layout() {
     drop(c);
     fs::remove_dir_all(dir).unwrap();
 }
+
+fn pressure_report(node: NodeId, stamp: u64, cpu: u32, egress: u32) -> EdgeHeartbeatWire {
+    EdgeHeartbeatWire {
+        node_id: node.0,
+        timestamp_ms: stamp,
+        lifecycle_code: NodeLifecycle::Active as u8,
+        measured_cpu_millicores: cpu,
+        measured_egress_kbps: egress,
+        measured_ingress_kbps: 0,
+        used_memory_mib: 0,
+        active_match_rooms: 0,
+        active_gateway_conns: 0,
+        reserved_cpu_millicores: 0,
+        reserved_egress_kbps: 0,
+    }
+}
+
+#[test]
+fn capacity_window_heartbeat_does_not_confirm_pending_channels() {
+    let dir = path("capacity-window");
+    let mut c = create(&dir);
+    let (owner, _) = install_primary(&mut c);
+    registered(&mut c, B, 0);
+    registered(&mut c, C, 0);
+    for hb in [
+        pressure_report(A, 1, 2000, 0),
+        pressure_report(B, 1, 0, 5000),
+        pressure_report(C, 1, 0, 3000),
+    ] {
+        assert!(c.ingest_heartbeat_at(hb, 1));
+    }
+    c.observe_map(owner, MapChannelObservation {
+        map_id: KEY.map, channel_id: KEY.channel, active_players: 40,
+        active_monsters: 4, measured_cpu_mcpu: 200,
+    }, 1).unwrap();
+    let extra = c.open_channel_if_needed(KEY.map, 2).unwrap().unwrap();
+    assert_eq!(extra.node, C);
+    let demand = c.map_lease(extra.key).unwrap().demand;
+    assert_eq!(demand.egress_kbps, 1025);
+    let before = c.journal.mark();
+    for stamp in 2..=4 {
+        assert!(c.ingest_heartbeat_at(pressure_report(C, stamp, 0, 3000), stamp));
+        assert!(matches!(c.schedule(demand, Some(C), stamp), Err(ControlError::Unavailable)),
+            "two 1025 kbps leases plus the existing 3000 exceed the 4400 kbps ceiling");
+        assert_eq!(c.journal.mark(), before);
+    }
+    let mut live = Inventory::empty(C);
+    live.maps.insert(extra.key, extra.epoch);
+    admit(&mut c, &live, &[], 5).unwrap();
+    assert_eq!(c.route(KEY.map, None, 5).unwrap().authority_node, C);
+    // A fresh report after inventory confirmation can include the new line.
+    assert!(c.ingest_heartbeat_at(pressure_report(C, 6, 0, 3000), 6));
+    assert_eq!(c.schedule(demand, None, 6).unwrap().node_id, C);
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn capacity_window_rechecks_pressure_until_activation_but_never_replans_a_live_owner() {
+    let dir = path("capacity-activation");
+    let mut c = create(&dir);
+    let (old, _) = install_primary(&mut c);
+    registered(&mut c, B, 0);
+    registered(&mut c, C, 0);
+    c.save_map_image(old, 1, b"state", 1).unwrap();
+    c.fence_map(old).unwrap();
+    let image = c.plan_map_recovery(old, 2, |id, _| id == B).unwrap();
+    let target = image.stamp.authority;
+    let before = c.journal.mark();
+    for hb in [pressure_report(B, 3, 2000, 0), pressure_report(B, 4, 0, 5000)] {
+        assert!(c.ingest_heartbeat_at(hb, hb.timestamp_ms));
+        assert!(matches!(c.authorize_map_activation(image.stamp, "ws://node2", 4),
+            Err(ControlError::Unavailable)));
+        assert_eq!(c.journal.mark(), before);
+        assert_eq!(c.map_recoveries().unwrap(), [(target, RecoveryPhase::Restoring)]);
+        assert!(c.route(KEY.map, None, 4).is_none());
+    }
+    assert!(c.ingest_heartbeat_at(pressure_report(B, 5, 0, 0), 5));
+    c.authorize_map_activation(image.stamp, "ws://node2", 5).unwrap();
+    // Activation can have succeeded even if the acknowledgement was lost.
+    assert!(c.ingest_heartbeat_at(pressure_report(B, 6, 0, 5000), 6));
+    c.authorize_map_activation(image.stamp, "ws://node2", 6).unwrap();
+    assert!(c.plan_map_recovery(target, 6, |_, _| true).is_err());
+    let mut live = Inventory::empty(B);
+    live.maps.insert(KEY, target.epoch);
+    c.confirm_map_recovery(image.stamp, &live, "ws://node2", 6).unwrap();
+    assert_eq!(c.route(KEY.map, None, 6).unwrap().authority_node, B);
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn capacity_window_counts_a_parked_map_once_and_budgets_its_future_traffic() {
+    let dir = path("capacity-parked");
+    let mut c = create(&dir);
+    let (old, _) = install_primary(&mut c);
+    registered(&mut c, B, 0);
+    c.observe_map(
+        old,
+        MapChannelObservation {
+            map_id: KEY.map,
+            channel_id: KEY.channel,
+            active_players: 96,
+            active_monsters: 4,
+            measured_cpu_mcpu: 200,
+        },
+        1,
+    ).unwrap();
+    c.save_map_image(old, 1, b"state", 1).unwrap();
+    c.fence_map(old).unwrap();
+    let stamp = c.plan_map_recovery(old, 2, |_, _| true).unwrap().stamp;
+    let demand = c.map_lease(KEY).unwrap().demand;
+    assert_eq!(demand.egress_kbps, 2425);
+    let cap = NodeCapacity::default();
+    let ceiling = cap.safe_egress_ceiling_kbps();
+    let mut report = pressure_report(B, 3, 0, 0);
+    report.reserved_egress_kbps = demand.egress_kbps;
+    report.reserved_cpu_millicores = demand.cpu_millicores;
+    report.used_memory_mib = demand.memory_mib;
+
+    // The sample predates mounting: these reservations are unrelated.
+    assert!(c.ingest_heartbeat_at(report, 3));
+    assert!(matches!(
+        c.authorize_map_activation(stamp, "ws://node2", 3),
+        Err(ControlError::Unavailable)
+    ));
+    report.active_match_rooms = 1;
+    report.timestamp_ms = 4;
+    report.measured_egress_kbps = ceiling - demand.egress_kbps + 1;
+    assert!(c.ingest_heartbeat_at(report, 4));
+    assert!(matches!(
+        c.authorize_map_activation(stamp, "ws://node2", 4),
+        Err(ControlError::Unavailable)
+    ));
+    report.timestamp_ms = 5;
+    report.measured_egress_kbps -= 1;
+    report.used_memory_mib = cap.safe_memory_ceiling_mib() + 1;
+    assert!(c.ingest_heartbeat_at(report, 5));
+    assert!(matches!(
+        c.authorize_map_activation(stamp, "ws://node2", 5),
+        Err(ControlError::Unavailable)
+    ));
+    report.timestamp_ms = 6;
+    report.used_memory_mib -= 1;
+    assert!(c.ingest_heartbeat_at(report, 6));
+    c.authorize_map_activation(stamp, "ws://node2", 6).unwrap();
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}

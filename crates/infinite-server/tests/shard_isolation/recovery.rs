@@ -98,7 +98,7 @@ fn load(
     Ok((world_spec(), Box::new(LocalApp(app.clone()))))
 }
 
-async fn fail(host: &UnifiedEdgeHost, app: &App) {
+pub(super) async fn fail(host: &UnifiedEdgeHost, app: &App) {
     app.fail.store(true, Ordering::SeqCst);
     timeout(Duration::from_secs(3), async {
         while host.failed_world_maps().is_empty() {

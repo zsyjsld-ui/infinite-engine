@@ -139,7 +139,9 @@ impl SlidingBandwidthMeter {
         if target_id > self.latest_bucket_id {
             let gap = (target_id - self.latest_bucket_id).min(BUCKET_COUNT as u64);
             for step in 1..=gap {
-                let bid = self.latest_bucket_id + step;
+                // A long gap discards the whole ring. End the replacement
+                // range at the current bucket so new deltas remain visible.
+                let bid = target_id - gap + step;
                 let slot = (bid as usize) % BUCKET_COUNT;
                 self.buckets[slot] = MeterBucket {
                     bucket_id: bid,
@@ -248,6 +250,32 @@ impl NodeSnapshot {
             active_matches: hb.active_match_rooms as usize,
             active_gateway_slices: hb.active_gateway_conns as usize,
             last_heartbeat_ms: hb.timestamp_ms,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_window_keeps_first_measurement_after_a_long_pause() {
+        for gap in [15, 16, 17, 21, 32, 97, 1_000_000] {
+            let mut meter = SlidingBandwidthMeter::new();
+            let start = 7 * BUCKET_DURATION_MS;
+            let now = start + gap * BUCKET_DURATION_MS;
+            meter.record_traffic(start, 500_000, 50_000);
+            meter.record_tick_cpu(start, 400_000);
+            meter.record_tick_cpu(now, 800_000);
+            meter.record_traffic(now, 1_500_000, 100_000);
+            let expected = if gap < BUCKET_COUNT as u64 {
+                (300, 4000, 300)
+            } else {
+                (200, 3000, 200)
+            };
+            assert_eq!(meter.sample(now), expected, "gap of {gap} buckets");
+            assert_eq!(meter.sample(now + WINDOW_DURATION_MS - 1), (200, 3000, 200));
+            assert_eq!(meter.sample(now + WINDOW_DURATION_MS), (0, 0, 0));
         }
     }
 }

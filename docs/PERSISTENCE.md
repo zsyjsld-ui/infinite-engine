@@ -108,10 +108,12 @@ cargo run -p infinite-store --example background
 - **故障来源。** 宿主通过 `failed_world_maps()` 返回工作池已停止的地图、分线、节点及代次。控制端核对登记地址和归属后记录隔离，再卸载该代次。此方法只处理权威地图。整机失联时，部署端必须先可靠隔离原进程，再逐条调用 `fence_map`。CPU 抢占、心跳超时、清单缺项或本轮未提供宿主都不能单独证明旧进程已经停止。
 - **选择备用节点。** `plan_map_recovery` 排除原节点、本分线的转发节点、无法联络的目标以及资源不足的节点。对剩余节点分别估算接管后 CPU、出口和内存占各自安全上限的比例，优先选择三项中最高占比最小的节点。占比相同时再用原调度评分。每次预留立即计入下一次选址，防止批量故障集中到同一台备用机。常规工作分配仍沿用原评分。
 - **结算与加载。** 两个回调都会收到带当前权威凭据的 `MapImage`，都可能再次执行。先只读核对快照关联的业务凭据。跨服回执可使用 `DurableSovereignLedger::confirms_redemption` 核验完整签名和已提交记录。无法证明已入账时返回错误，交给原业务流程处理。核验通过后再创建 `WorldShardSpec` 和 `BattleApplication`。加载时不要发奖、重放外部写入或把确认不明的操作视为成功。引擎无法解读应用自定义账本。
-- **安装与重试。** 目标分片初始化后暂不运行。控制端检查登记地址、节点活性、实际挂载代次、存档修订号和摘要。启动决定成功提交后才允许模拟。若授权前目标过期且撤销挂载成功，则隔离该代次，再次接管需要新代次。逐项处理 `RecoveryOutcome`。遇到日志错误应停止派发，重开原日志并对账。
+- **安装与重试。** 目标分片初始化后暂不运行。控制端检查登记地址、节点活性、实际挂载代次、存档修订号和摘要。启动决定成功提交后才允许模拟。首次调用 `authorize_map_activation` 时，控制端会按最新收到的心跳重新估算启动后的 CPU、出口和内存。超过安全上限或节点发出全额预留保护信号时，返回 `ControlError::Unavailable`。判断已挂载的暂停分片是否计入预留时，控制端核对上报房间数和三项资源。分片启动后增加的 CPU 和流量仍需另计。若授权前目标过期或容量不足，`recover_world_maps` 会尝试撤销挂载，确认撤销成功后才隔离该代次。再次接管需要新代次。逐项处理 `RecoveryOutcome`。遇到日志错误应停止派发，重开原日志并对账。
 - **冷启动。** 通过 `map_recoveries()` 读取未完成的计划。先对账正常运行的工作，`expected_inventory` 不要求挂载隔离或恢复中的分线。重新登记节点不会解除这些分线的限制。恢复标记作为分线记录的可选尾字节持久化。正常分线沿用原编码。旧版本可能无法读取带恢复标记的记录，回退版本前需用新版本完成恢复并确认没有未完成计划。对 `RecoveryPhase` 做穷尽匹配的调用方需补充 `Activating` 分支。
 
 [双节点测试](../crates/infinite-server/tests/shard_isolation/recovery.rs)演示真实 WebSocket 重连、持久化结算核验、重复故障和目标过期。可运行 `cargo test -p infinite-server --test shard_isolation recovery::` 和 `cargo test -p infinite-cluster --features persistence --lib durable::recovery` 复测。
+
+[三节点测试](../crates/infinite-server/tests/shard_isolation/pressure.rs)使用同一进程中的三个本机宿主和真实 WebSocket 连接，在心跳中注入 CPU 保护、出口保护与背景流量。运行 `cargo test -p infinite-server --test shard_isolation three_nodes -- --nocapture`，可复测提前开线、无可用目标时等待、加载后压力升高、撤销与重新接管，并核对旧票拒绝结果、健康分线人数以及原连接的 WebSocket Pong 回应。这项测试不测量公网性能。
 
 ### 独立进程接管
 
@@ -124,6 +126,7 @@ cargo run -p infinite-store --example background
 
 | 中断位置 | 恢复方式 |
 |---|---|
+| 首次启动授权因资源不足被拒绝 | 处于 `Restoring` 时可以等待新心跳后重试。若需重新选址，先确认目标撤销成功，再调用 `fence_map`。若已进入 `Activating`，新出现的压力不能证明原目标没有启动 |
 | 准备回执丢失 | 处于 `Restoring` 时重发原计划。若决定撤回，只有 `cancel_world_recovery` 返回 `true` 才能据此确认该代次未启动并已撤销，然后调用 `fence_map` |
 | 启动命令或回执丢失 | 处于 `Activating` 时重新核对登记地址和存档凭据，重试授权和启动。目标已运行时直接返回原结果。目标没有对应实例时保持关闭，先查明并隔离旧实例，再发新代次 |
 | 控制端重启 | 重新打开日志，读取 `map_recoveries()` 并取得真实清单。处于 `Activating` 的地图可以尚未启动。若已启动，清单必须包含该代次和准确的存档凭据。`reconcile_node` 允许同机健康分线恢复，待确认分线仍须完成步骤 4 |

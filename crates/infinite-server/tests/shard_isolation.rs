@@ -285,3 +285,6 @@ mod recovery;
 
 #[path = "shard_isolation/process.rs"]
 mod process;
+
+#[path = "shard_isolation/pressure.rs"]
+mod pressure;

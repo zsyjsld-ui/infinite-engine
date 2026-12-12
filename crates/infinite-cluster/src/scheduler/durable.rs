@@ -108,14 +108,19 @@ struct Layout {
 }
 
 impl Layout {
-    fn ingest_heartbeat_at(&mut self, report: EdgeHeartbeatWire, received_ms: u64) -> bool {
+    fn ingest_heartbeat_at(
+        &mut self,
+        report: EdgeHeartbeatWire,
+        received_ms: u64,
+        pending: &BTreeSet<LeaseId>,
+    ) -> bool {
         // A queued report from before reconciliation must not roll back
         // the new registration's local clock or affect its lifecycle.
         self.director
             .nodes
             .get(&NodeId(report.node_id))
             .is_some_and(|node| received_ms >= node.last_heartbeat_ms)
-            && self.director.ingest_heartbeat_at(report, received_ms)
+            && self.director.ingest_with_inventory(report, received_ms, |id| !pending.contains(&id))
     }
 
     fn routable_lease(
@@ -430,7 +435,8 @@ impl DurableCluster {
     }
 
     pub fn ingest_heartbeat_at(&mut self, report: EdgeHeartbeatWire, received_ms: u64) -> bool {
-        self.ready().is_ok() && self.layout.ingest_heartbeat_at(report, received_ms)
+        self.ready().is_ok()
+            && self.layout.ingest_heartbeat_at(report, received_ms, &self.pending_leases)
     }
 
     pub fn expire_stale_nodes(&mut self, now_ms: u64) -> Vec<NodeId> {

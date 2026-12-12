@@ -130,6 +130,16 @@ enum ChannelPressure {
     Saturated,
 }
 
+/// One known installed generation at the time of a resource report.
+#[derive(Clone, Copy)]
+struct LeaseSample {
+    id: LeaseId,
+    epoch: u64,
+    cpu: u32,
+    egress: u32,
+    memory: u32,
+}
+
 #[derive(Clone)]
 struct NodeEntry {
     node_id: NodeId,
@@ -137,10 +147,11 @@ struct NodeEntry {
     capacity: NodeCapacity,
     lifecycle: NodeLifecycle,
     measured_cpu_mcpu: u32,
+    reported_rooms: u16,
     reported_cpu_reservation: u32,
     reported_egress_reservation: u32,
-    // Lease totals already accounted for when the last heartbeat arrived.
-    leases_at_report: (u32, u32, u32),
+    // In lease ID order. Reuse the allocation across heartbeats.
+    leases_at_report: Vec<LeaseSample>,
     last_report_ms: Option<u64>,
     edge_ready_to_terminate: bool,
     measured_egress_kbps: u32,
@@ -162,50 +173,73 @@ impl NodeEntry {
         }
     }
 
-    fn recompute_reservations(&self) -> (u32, u32, u32, u32, u32, usize, usize) {
+    fn snapshot(&self) -> NodeSnapshot {
+        self.projected(None)
+    }
+
+    // When a heartbeat includes a parked map's reservation, discount it
+    // only from the reservation floor. CPU and traffic still grow on start.
+    fn projected(&self, prepared: Option<WorkloadDemand>) -> NodeSnapshot {
         let mut r_cpu = 0u32;
         let mut r_bw = 0u32;
         let mut r_mem = 0u32;
+        let mut added_cpu = 0u32;
+        let mut added_bw = 0u32;
+        let mut added_mem = 0u32;
         let mut mig_cpu = 0u32;
         let mut mig_bw = 0u32;
         let mut matches = 0usize;
         let mut gateways = 0usize;
+        let mut sampled = self.leases_at_report.iter().peekable();
         for lease in self.leases.values() {
-            r_cpu = r_cpu.saturating_add(lease.demand.cpu_millicores);
-            r_bw = r_bw.saturating_add(lease.demand.egress_kbps);
-            r_mem = r_mem.saturating_add(lease.demand.memory_mib);
-            if lease.demand.migratable {
-                mig_cpu = mig_cpu.saturating_add(lease.demand.cpu_millicores);
-                mig_bw = mig_bw.saturating_add(lease.demand.egress_kbps);
+            // A smaller or released lease must not hide growth elsewhere.
+            // Match one generation at a time in a single ordered scan.
+            while sampled.peek().is_some_and(|old| old.id < lease.lease_id) {
+                sampled.next();
+            }
+            let old = sampled
+                .next_if(|old| old.id == lease.lease_id)
+                .filter(|old| old.epoch == lease.lease_epoch);
+            let demand = lease.demand;
+            r_cpu = r_cpu.saturating_add(demand.cpu_millicores);
+            r_bw = r_bw.saturating_add(demand.egress_kbps);
+            r_mem = r_mem.saturating_add(demand.memory_mib);
+            added_cpu = added_cpu
+                .saturating_add(demand.cpu_millicores.saturating_sub(old.map_or(0, |s| s.cpu)));
+            added_bw = added_bw
+                .saturating_add(demand.egress_kbps.saturating_sub(old.map_or(0, |s| s.egress)));
+            added_mem = added_mem
+                .saturating_add(demand.memory_mib.saturating_sub(old.map_or(0, |s| s.memory)));
+            if demand.migratable {
+                mig_cpu = mig_cpu.saturating_add(demand.cpu_millicores);
+                mig_bw = mig_bw.saturating_add(demand.egress_kbps);
                 gateways += 1;
             } else {
                 matches += 1;
             }
         }
-        (r_cpu, r_bw, r_mem, mig_cpu, mig_bw, matches, gateways)
-    }
-
-    fn snapshot(&self) -> NodeSnapshot {
-        let (r_cpu, r_bw, r_mem, mig_cpu, mig_bw, matches, gateways) =
-            self.recompute_reservations();
-        // A heartbeat may include edge-local workloads. New placements must
-        // consume the remaining headroom even when the director's own leases
-        // are still smaller than the last observation.
-        let budget = |current: u32, previous: u32, reported: u32, measured: u32| {
-            let added = current.saturating_sub(previous);
-            let floor = if added == 0 { reported } else { reported.max(measured) };
-            current.max(floor.saturating_add(added))
+        let budget = |current: u32, added: u32, reported: u32, measured: u32, mounted: u32| {
+            let reserved = reported.saturating_add(added.saturating_sub(mounted));
+            let projected = if added == 0 { 0 } else { measured.saturating_add(added) };
+            current.max(reserved).max(projected)
         };
-        let (cpu, bw, memory) = self.leases_at_report;
         NodeSnapshot {
             node_id: self.node_id,
             lifecycle: self.lifecycle,
             capacity: self.capacity,
             measured_cpu_millicores: self.measured_cpu_mcpu,
             measured_egress_kbps: self.measured_egress_kbps,
-            reserved_cpu_millicores: budget(r_cpu, cpu, self.reported_cpu_reservation, self.measured_cpu_mcpu),
-            reserved_egress_kbps: budget(r_bw, bw, self.reported_egress_reservation, self.measured_egress_kbps),
-            reserved_memory_mib: budget(r_mem, memory, self.measured_memory_mib, 0),
+            reserved_cpu_millicores: budget(
+                r_cpu, added_cpu, self.reported_cpu_reservation, self.measured_cpu_mcpu,
+                prepared.map_or(0, |d| d.cpu_millicores),
+            ),
+            reserved_egress_kbps: budget(
+                r_bw, added_bw, self.reported_egress_reservation, self.measured_egress_kbps,
+                prepared.map_or(0, |d| d.egress_kbps),
+            ),
+            reserved_memory_mib: budget(
+                r_mem, added_mem, self.measured_memory_mib, 0, prepared.map_or(0, |d| d.memory_mib),
+            ),
             migratable_cpu_millicores: mig_cpu,
             migratable_egress_kbps: mig_bw,
             active_matches: matches,
@@ -263,12 +297,13 @@ impl ClusterDirector {
             existing.last_heartbeat_ms = now_ms;
             existing.last_report_ms = None;
             existing.edge_ready_to_terminate = false;
+            existing.reported_rooms = 0;
             existing.reported_cpu_reservation = 0;
             existing.reported_egress_reservation = 0;
             existing.measured_cpu_mcpu = 0;
             existing.measured_egress_kbps = 0;
             existing.measured_memory_mib = 0;
-            existing.leases_at_report = (0, 0, 0);
+            existing.leases_at_report.clear();
             return;
         }
         self.nodes.insert(
@@ -279,9 +314,10 @@ impl ClusterDirector {
                 capacity,
                 lifecycle: NodeLifecycle::Active,
                 measured_cpu_mcpu: 0,
+                reported_rooms: 0,
                 reported_cpu_reservation: 0,
                 reported_egress_reservation: 0,
-                leases_at_report: (0, 0, 0),
+                leases_at_report: Vec::new(),
                 last_report_ms: None,
                 edge_ready_to_terminate: false,
                 measured_egress_kbps: 0,
@@ -365,6 +401,15 @@ impl ClusterDirector {
     /// Use the director's clock for expiry when nodes have independent uptime clocks.
     /// Re-register a restarted node before accepting its new timestamp sequence.
     pub fn ingest_heartbeat_at(&mut self, hb: EdgeHeartbeatWire, received_ms: u64) -> bool {
+        self.ingest_with_inventory(hb, received_ms, |_| true)
+    }
+
+    fn ingest_with_inventory(
+        &mut self,
+        hb: EdgeHeartbeatWire,
+        received_ms: u64,
+        installed: impl Fn(LeaseId) -> bool,
+    ) -> bool {
         let Some(node) = self.nodes.get_mut(&NodeId(hb.node_id)) else {
             return false;
         };
@@ -384,8 +429,21 @@ impl ClusterDirector {
             node.lifecycle = NodeLifecycle::Draining;
         }
         node.last_report_ms = Some(hb.timestamp_ms);
-        let (cpu, egress, memory, ..) = node.recompute_reservations();
-        node.leases_at_report = (cpu, egress, memory);
+        // The durable controller may have committed an assignment while
+        // its installation is still pending. A heartbeat is not a receipt.
+        node.leases_at_report.clear();
+        node.leases_at_report.extend(
+            node.leases.values()
+                .filter(|lease| installed(lease.lease_id))
+                .map(|lease| LeaseSample {
+                    id: lease.lease_id,
+                    epoch: lease.lease_epoch,
+                    cpu: lease.demand.cpu_millicores,
+                    egress: lease.demand.egress_kbps,
+                    memory: lease.demand.memory_mib,
+                }),
+        );
+        node.reported_rooms = hb.active_match_rooms;
         node.reported_cpu_reservation = hb.reserved_cpu_millicores;
         node.reported_egress_reservation = hb.reserved_egress_kbps;
         node.measured_cpu_mcpu = hb.measured_cpu_millicores;
@@ -1256,6 +1314,31 @@ mod tests {
         hb.reserved_egress_kbps = 0;
         assert!(d.ingest_heartbeat(hb));
         assert!(d.schedule_workload(slice, 4).is_ok());
+    }
+
+    #[test]
+    fn capacity_window_released_lease_cannot_offset_new_or_growing_work() {
+        let mut d = ClusterDirector::new(1000);
+        let id = NodeId(1);
+        d.register_node(id, "ws://node", NodeCapacity::standard_2c_5m(), 0);
+        let slice = WorkloadDemand::open_world_gateway_slice(5);
+        let first = d.schedule_workload(slice, 1).unwrap();
+        let second = d.schedule_workload(slice, 1).unwrap();
+        let mut hb = heartbeat(id, 2);
+        hb.measured_cpu_millicores = 1000;
+        hb.measured_egress_kbps = 2500;
+        hb.used_memory_mib = 1000;
+        assert!(d.ingest_heartbeat(hb));
+
+        d.release_lease(first.lease_id).unwrap();
+        d.schedule_workload(slice, 3).unwrap();
+        let larger = WorkloadDemand::open_world_gateway_slice(12);
+        assert!(d.update_lease_demand(second.lease_id, larger));
+        // The new slice plus the second slice's growth equals one larger slice.
+        let snap = d.node_snapshot(id).unwrap();
+        assert_eq!(snap.effective_cpu_mcpu(), 1000 + larger.cpu_millicores);
+        assert_eq!(snap.effective_egress_kbps(), 2500 + larger.egress_kbps);
+        assert_eq!(snap.reserved_memory_mib, 1000 + larger.memory_mib);
     }
 
     #[test]

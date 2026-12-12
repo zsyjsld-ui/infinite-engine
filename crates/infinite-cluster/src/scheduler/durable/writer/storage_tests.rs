@@ -327,3 +327,36 @@ fn blocked_snapshot_keeps_one_successor_and_uses_only_confirmed_predecessors() {
     assert_eq!(image.stamp, buffer.confirmed());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn capacity_window_priority_heartbeat_keeps_pending_demand_during_sync() {
+    let dir = path("io-capacity");
+    let (mut c, owners) = maps(&dir, 1);
+    let demand = WorkloadDemand::dedicated_open_world_map(40, 0, 40);
+    let pending = c.schedule(demand, Some(A), 0).unwrap();
+    let (blocked, release) = stall(&mut c, FrameKind::Transaction, IoStage::BeforePublish);
+    let writer = MapWriter::start(c, 0, Default::default()).unwrap();
+    let sender = writer.submitter();
+    let active = sender.try_submit(&initial(owners[0], b"saved")).unwrap();
+    wait(blocked);
+
+    let mut report = heartbeat(1);
+    report.measured_egress_kbps = 3000;
+    let accepted = wait(retry(|| sender.try_heartbeat(report)));
+    let route = wait(retry(|| sender.try_route(owners[0].key.map, None)));
+    assert!(matches!(active.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    release.send(()).unwrap();
+    assert!(accepted);
+    assert_eq!(route.unwrap().authority_node, A);
+    assert_eq!(outcome(active).unwrap().revision, 1);
+
+    let mut c = writer.shutdown().unwrap();
+    let now = sender.now_ms();
+    assert!(c.routable_lease(pending.lease_id, now).is_none());
+    assert!(matches!(
+        c.schedule(demand, None, now),
+        Err(ControlError::Unavailable)
+    ));
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}

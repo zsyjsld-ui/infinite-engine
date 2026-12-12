@@ -164,6 +164,41 @@ impl DurableCluster {
         if self.check_installation(prepared, endpoint, now_ms)? == RecoveryPhase::Activating {
             return Ok(());
         }
+        // A destination can enter protection while loading. Only gate
+        // the first authorization: after a lost reply it may already run.
+        let owner = prepared.authority;
+        let demand = self
+            .map_lease(owner.key)
+            .ok_or(ControlError::InvalidLayout)?
+            .demand;
+        let node = self
+            .layout
+            .director
+            .nodes
+            .get(&owner.node)
+            .ok_or(ControlError::Unavailable)?;
+        // A sample taken before mounting can contain unrelated reservations.
+        // Allow overlap only when the edge reports an additional room and
+        // enough of every resource. This never serves as installation proof.
+        let included = node.reported_rooms > 0
+            && node.reported_cpu_reservation >= demand.cpu_millicores
+            && node.reported_egress_reservation >= demand.egress_kbps
+            && node.measured_memory_mib >= demand.memory_mib
+            && {
+                let inventory = self.expected_inventory(owner.node);
+                let rooms = inventory.leases.values().filter(|l| !l.migratable).count();
+                usize::from(node.reported_rooms) > rooms + inventory.maps.len()
+            };
+        let projected = node.projected(included.then_some(demand));
+        let cap = projected.capacity;
+        if node.reported_cpu_reservation >= cap.total_cpu_millicores
+            || node.reported_egress_reservation >= cap.total_egress_kbps
+            || projected.effective_cpu_mcpu() > cap.safe_cpu_ceiling_mcpu()
+            || projected.effective_egress_kbps() > cap.safe_egress_ceiling_kbps()
+            || projected.reserved_memory_mib > cap.safe_memory_ceiling_mib()
+        {
+            return Err(ControlError::Unavailable);
+        }
         let mut next = self.layout.fork();
         next.recovery
             .insert(prepared.authority.key, RecoveryPhase::Activating);

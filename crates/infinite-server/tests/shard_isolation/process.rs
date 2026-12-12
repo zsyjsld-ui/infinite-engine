@@ -325,7 +325,11 @@ fn crash_after_save() {
 
 type Socket = WebSocketStream<TcpStream>;
 
-async fn connect(endpoint: &str, token: Vec<u8>, accept: bool) -> Socket {
+pub(super) async fn connect(
+    endpoint: &str,
+    token: Vec<u8>,
+    accept: bool,
+) -> (Socket, Option<BattleClient>) {
     let tcp = TcpStream::connect(
         endpoint
             .strip_prefix("ws://")
@@ -340,7 +344,7 @@ async fn connect(endpoint: &str, token: Vec<u8>, accept: bool) -> Socket {
     let first = ws.next().await.unwrap().unwrap();
     if !accept {
         assert!(first.is_close());
-        return ws;
+        return (ws, None);
     }
     let mut client = BattleClient::new(world_spec().map);
     let Message::Binary(data) = first else {
@@ -360,11 +364,13 @@ async fn connect(endpoint: &str, token: Vec<u8>, accept: bool) -> Socket {
             ws.send(Message::Binary(ack.into())).await.unwrap();
         }
     }
-    ws
+    (ws, Some(client))
 }
 
-async fn burst(endpoint: &str, tokens: Vec<Vec<u8>>, accept: bool) -> Vec<Socket> {
-    let jobs = tokens.into_iter().map(|t| connect(endpoint, t, accept));
+pub(super) async fn burst(endpoint: &str, tokens: Vec<Vec<u8>>, accept: bool) -> Vec<Socket> {
+    let jobs = tokens.into_iter().map(|t| async move {
+        connect(endpoint, t, accept).await.0
+    });
     timeout(TIMEOUT, futures_util::future::join_all(jobs))
         .await
         .expect("reconnection burst timed out")
