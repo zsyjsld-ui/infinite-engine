@@ -6,18 +6,25 @@
 
 | Crate | 职责 |
 |---|---|
-| `infinite-core` | 整数实体、正方/交错网格碰撞、动态阻挡与共享流场寻路、移动、战斗/属性/效果/护盾/弹道/AI、L1 空间桶查询、增量同步（`IS\x03`）与发送预算 |
-| `infinite-runtime` | 单一权威 `World` 的移动调度（`MovementRuntime`）与完整战斗/施法/蓄力/组件/区域生命周期运行时（`BattleRuntime`） |
+| `infinite-core` | 整数实体、正方/交错网格碰撞、动态阻挡与共享流场寻路、移动、战斗/属性/效果/护盾/弹道/AI、L1 空间桶查询、滑动窗口增量同步（`IS\x03`）与发送预算 |
+| `infinite-runtime` | 单一权威 `World` 的移动调度、按空闲时间补偿延迟、历史位置回溯（`MovementRuntime`）与完整战斗/施法/蓄力/组件/区域生命周期运行时（`BattleRuntime`） |
 | `infinite-protocol` | `IMAP` 地图校验、移动与战斗线缆（`NM02`/`NM04`/`NB01`/`NA01`/`IB01`/`ITB2`/`IACK`/`IM01`）、ACK 差分与集群票据（`NC01`/`NF01`/`IVPC`） |
-| `infinite-guard` | 边缘会话流加密（`ISG1`）、操作码置换、行为见证校验与蜜罐诱饵框架 |
+| `infinite-guard` | 会话流与数据报信封（`ISG1` / `ISD1`）、实体标识映射、模拟见证、诱饵与异常信号 |
 | `infinite-cluster` | 声明式 `.toml` 玩法包/RPG 地图清单解析与预检、二维 `(CPU, 带宽)` 互补调度、大世界地图拓扑控制与跨服公证单 |
-| `infinite-server` | 有界多核世界工作池（`MultiWorldWorkerPool`）、单端口 HTTP + WebSocket 多路复用边缘宿主（`UnifiedEdgeHost`）、空图休眠、`PackRegistry` 与持久主权账本 |
+| `infinite-server` | 有界多核世界工作池（`MultiWorldWorkerPool`）、单端口 HTTP + WebSocket 多路复用边缘宿主（`UnifiedEdgeHost`）、可选的 WebTransport 网关、空图休眠、`PackRegistry` 与持久主权账本 |
 | `infinite-store` | 二进制 WAL 事务日志、`GroupCommitCoordinator` 合并组提交、高水位自动后台检查点（`AutoCheckpointPolicy`）、租约锁与崩溃恢复 |
 | `infinite-client` | 共享 Rust 客户端预测/对账核心、WASM 导出（`wasm32-unknown-unknown`）与 `web/` 零拷贝 WebGL2 渲染、调色板 LUT、触摸/键鼠交互及 `WorldInteraction` 扩展接口 |
 
 ## 构建与测试
 
-需要 Rust / Cargo **1.85 或更高版本**（edition 2024）。
+需要 Rust / Cargo **1.85 或更高版本**（edition 2024）。完整验证还需要 Node.js 22+ 和 Rust 的 `wasm32-unknown-unknown` 编译目标。
+
+~~~sh
+# 依次检查默认配置、WebTransport、Rust 工作区、Release WASM 和网页客户端测试
+node tools/verify.mjs
+~~~
+
+也可以按需运行单项检查。
 
 ~~~sh
 # 检查全部 8 个工作区 crate 与示例
@@ -36,6 +43,16 @@ cargo run -p infinite-core --example queued_navigation
 ~~~
 
 部分示例与集成测试会在本地创建被 Git 忽略的 `.local/` 临时目录，不写入仓库。
+
+## 网络接入
+
+默认服务使用 WebSocket。需要 HTTP/3 时，可为 `infinite-server` 启用实验性 `webtransport` 功能，再在宿主中设置 UDP 监听地址。此功能使用预发布的 `rustls-rustcrypto` 和项目内的 QUIC 适配层，尚未经过独立安全审计。
+
+~~~sh
+cargo test --locked -p infinite-server --features webtransport --lib
+~~~
+
+移动时间戳和快照头使用了旧版保留字段。升级时请配套更新服务端、WASM 和 JS。接入示例、兼容性与证书生命周期见[协议说明](docs/PROTOCOL.md)。
 
 ## 启动独立合成参考服务
 

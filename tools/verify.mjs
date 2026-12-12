@@ -1,0 +1,32 @@
+// Run from any directory with Rust 1.85+, the wasm32 target and Node.js 22+.
+// Set CARGO_NET_OFFLINE=true to use a populated local Cargo cache.
+import { spawnSync } from 'node:child_process';
+import { readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const webTests = 'crates/infinite-client/web/tests';
+const feature = 'infinite-server/webtransport';
+
+function run(command, ...args) {
+  console.log('\n>', command, ...args);
+  const result = spawnSync(command, args, { cwd: root, stdio: 'inherit' });
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
+function cargo(subcommand, ...args) {
+  run('cargo', subcommand, '--locked', ...args);
+}
+
+cargo('check', '--workspace', '--all-targets');
+cargo('test', '-p', 'infinite-server', '--lib');
+cargo('check', '--workspace', '--all-targets', '--features', feature);
+cargo('test', '--workspace', '--features', feature, '--no-fail-fast');
+// Use the same location as the JS fixtures even if CARGO_TARGET_DIR is set.
+cargo('build', '--release', '-p', 'infinite-client', '--target', 'wasm32-unknown-unknown', '--target-dir', 'target');
+
+const tests = readdirSync(new URL('../' + webTests + '/', import.meta.url))
+  .filter(name => name.endsWith('.test.mjs')).sort().map(name => webTests + '/' + name);
+if (!tests.length) throw new Error('No browser bridge tests found');
+run(process.execPath, '--test', ...tests);
