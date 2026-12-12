@@ -230,7 +230,11 @@ if let Some(report) = host.capacity_assessment() {
 
 ## 可达落点与交互
 
-在加载地图时调用 `CollisionMap::prepare_target_selection()`。需要精确点的旧调用继续用 `select_nearby_target`。新接口 `select_reachable_target(start, target, radius, shoreline)` 先检查起点与目标的连通分区，精确目标不通时在指定格数内选择同区格心。距离按逻辑坐标计算，等距按行、列顺序确定。只有移动点选可开启 `shoreline`，附近无解时遍历已准备的分区与边缘。全图回退的最坏耗时仍随格数线性增长。批量更改后重新准备导航，增量封路使分区失效，首次查询会重建分区。超大图可提前在加载线程准备。
+在加载地图时调用 `CollisionMap::prepare_target_selection()`。需要精确点的旧调用继续用 `select_nearby_target`。`select_reachable_target(start, target, radius, shoreline)` 先检查起点与目标的连通分区，精确目标不通时在指定格数内选择同区格心。距离按逻辑坐标计算，等距按行、列顺序确定。只有移动点选可开启 `shoreline`，附近无解时再找同区最近的边缘格心。
+
+导航按 32×32 格分块。运行时用 `set_blocked_incremental` 开关障碍，可连续修改多格。下次查询连通性时只重算受影响的块和相邻接缝，再合并全图的块内分区。即使只封闭一格，也能识别长通道两端已经断开。用 `set_blocked` 批量配置完地形后需重新调用 `prepare_target_selection()`。超大图可在加载线程提前准备。分区高度破碎或全图搜索边缘时，最坏情况下仍需处理与总格数成正比的数据。
+
+运行 `cargo run --locked --release -p infinite-core --example target_selection_bench`，可在合成的开阔地、单通道和分散障碍场景中测量初始化、开关障碍及首次选点耗时。`navigation_cache_bytes()` 统计导航边、分块与连通表保留的堆内存，具体用量随地形变化。
 
 浏览器 `NativeClient.selectGoal(point, radius, shoreline = false)` 使用 1/16 像素的整数位置。搜索半径按格计，默认 24，加载时限制到 0 到 32。新的 `select_route_goal` WASM 导出只为移动启用全图回退。配套更新 JS 与 WASM 才能使用完整的连通性检查。导航受理后才保留交互动作，换代、改点、失败、离场或超时要取消旧动作。
 

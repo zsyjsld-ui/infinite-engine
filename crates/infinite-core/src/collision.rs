@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 
 use crate::{GridPosition, NavigationBudget, PathError};
+mod components;
 mod staggered;
 use staggered::StaggeredScan;
 mod connected;
@@ -49,7 +50,7 @@ pub struct CollisionMap {
     blocked: Vec<u8>,
     edge_costs: [u64; 3],
     navigation_edges: Option<Vec<u8>>,
-    target_components: Option<std::sync::OnceLock<Vec<u32>>>,
+    target_components: Option<components::Components>,
     geometry_epoch: u64,
 }
 
@@ -284,12 +285,16 @@ impl CollisionMap {
             for x in 0..self.width {
                 if !self.cell_is_open(i64::from(x), i64::from(y)) { continue; }
                 let cell = y * self.width + x;
-                for (direction, &(dx, dy, _)) in NAV_STEPS.iter().enumerate() {
+                // These are geometric centre-to-centre segments. Test each
+                // pair once and store both directions of the same edge.
+                for (direction, reverse) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+                    let (dx, dy, _) = NAV_STEPS[direction];
                     let (nx, ny) = (i64::from(x) + dx, i64::from(y) + dy);
                     if !self.cell_is_open(nx, ny) { continue; }
                     let next = ny as u32 * self.width + nx as u32;
                     if self.nav_edge_is_clear_uncached(cell, next) {
                         edges[cell as usize] |= 1 << direction;
+                        edges[next as usize] |= 1 << reverse;
                     }
                 }
             }
@@ -298,39 +303,26 @@ impl CollisionMap {
     }
 
     pub fn navigation_cache_bytes(&self) -> usize {
-        self.navigation_edges.as_ref().map_or(0, Vec::len)+self.target_components.as_ref().and_then(|cache|cache.get()).map_or(0,|v|v.len()*4)
+        self.navigation_edges.as_ref().map_or(0, Vec::len)
+            + self.target_components.as_ref().map_or(0, components::Components::bytes)
     }
 
-    /// Optional immutable-map preparation for nearest reachable click targets.
-    /// Uses the exact same centre edges as navigation, not geometric proximity.
-    /// Load-time O(cells+edges), four extra bytes/cell; edits invalidate it.
-    pub fn prepare_target_selection(&mut self){
-        if self.navigation_edges.is_none(){self.prepare_navigation();}
-        self.target_components.get_or_insert_with(Default::default);
+    /// Prepare connectivity from the exact centre edges used for navigation.
+    /// Local labels use two bytes per cell plus region and seam tables.
+    pub fn prepare_target_selection(&mut self) {
+        if self.navigation_edges.is_none() { self.prepare_navigation(); }
+        self.target_components.get_or_insert_with(|| components::Components::new(self.width, self.height));
         self.target_labels();
     }
 
-    fn target_labels(&self) -> Option<&[u32]> {
-        Some(self.target_components.as_ref()?.get_or_init(|| {
-            let edges=self.navigation_edges.as_ref().unwrap();let mut labels=vec![u32::MAX;edges.len()];let mut queue=Vec::new();
-            for cell in 0..edges.len(){
-                if labels[cell]!=u32::MAX||!self.cell_is_open((cell as u32%self.width)as i64,(cell as u32/self.width)as i64){continue;}
-                queue.clear();queue.push(cell as u32);labels[cell]=cell as u32;let mut read=0;
-                while read<queue.len(){let from=queue[read];read+=1;
-                    for(direction,&(dx,dy,_))in NAV_STEPS.iter().enumerate(){if edges[from as usize]&(1<<direction)==0{continue;}
-                        let next=(i64::from(from)+dy*i64::from(self.width)+dx)as usize;
-                        if labels[next]==u32::MAX{labels[next]=cell as u32;queue.push(next as u32);}
-                    }
-                }
-            }
-            labels
-        }))
+    fn target_labels(&self) -> Option<components::Labels<'_>> {
+        Some(self.target_components.as_ref()?.labels(self, self.navigation_edges.as_deref()?))
     }
 
     /// Preserve a legal exact target. For a blocked target, select the closest
     /// reachable centre inside an application-chosen cell-radius (maximum32).
     /// Equal distances use row-major order. Requires prepare_target_selection
-    /// for blocked targets. After incremental edits the first blocked click rebuilds labels.
+    /// for blocked targets. Incremental edits invalidate only affected blocks and their links.
     pub fn select_nearby_target(&self,start:GridPosition,target:GridPosition,radius:u8)->Option<GridPosition>{
         if radius > 32 || !self.is_walkable(start) { return None; }
         if self.is_walkable(target) { return Some(target); }
@@ -348,10 +340,10 @@ impl CollisionMap {
         let source = self.nav_cell(start)?;
         if !self.segment_is_clear(start, self.nav_center(source)) { return None; }
         let labels = self.target_labels()?;
-        let component = labels[source as usize];
+        let component = labels.component(source);
         if component == u32::MAX { return None; }
         if let Some(cell) = self.nav_cell(target) {
-            if labels[cell as usize] == component && self.is_walkable(target)
+            if labels.component(cell) == component && self.is_walkable(target)
                 && self.segment_is_clear(self.nav_center(cell), target)
             {
                 return Some(target);
@@ -381,16 +373,32 @@ impl CollisionMap {
         for y in (gy - r).max(0)..=(gy + r).min(i64::from(self.height) - 1) {
             for x in (gx - r).max(0)..=(gx + r).min(i64::from(self.width) - 1) {
                 let cell = (y * i64::from(self.width) + x) as u32;
-                if labels[cell as usize] == component { consider(cell, &mut best); }
+                if labels.component(cell) == component { consider(cell, &mut best); }
             }
         }
         if shoreline && best.is_none() {
             // A missing edge marks a boundary. Reuse the already validated
             // navigation stencil instead of flooding every edge again in JS.
             let edges = self.navigation_edges.as_ref()?;
-            for (cell, &label) in labels.iter().enumerate() {
-                if label == component && edges[cell] != u8::MAX {
-                    consider(cell as u32, &mut best);
+            for (left, top, right, bottom) in labels.shoreline_blocks(component) {
+                if let Some((limit, _, _)) = best {
+                    // Block rows start even. A staggered odd row may extend
+                    // half a cell farther right than the final row.
+                    let lo = self.nav_center(top * self.width + left);
+                    let hi = self.nav_center((bottom - 1) * self.width + right - 1);
+                    let pad = if self.row_height.is_some() { size / 2 } else { 0 };
+                    let x = i64::from(target.x);
+                    let dx = i128::from(x - x.clamp(i64::from(lo.x), i64::from(hi.x) + pad));
+                    let dy = i128::from(target.y) - i128::from(target.y.clamp(lo.y, hi.y));
+                    // Keep ties: block iteration is not row-major cell order.
+                    if (dx * dx + dy * dy) as u128 > limit { continue; }
+                }
+                for y in top..bottom {
+                    for cell in y * self.width + left..y * self.width + right {
+                        if edges[cell as usize] != u8::MAX && labels.component(cell) == component {
+                            consider(cell, &mut best);
+                        }
+                    }
                 }
             }
         }
@@ -503,7 +511,7 @@ impl CollisionMap {
         }
         self.blocked.copy_from_slice(baseline);
         self.geometry_epoch = self.geometry_epoch.wrapping_add(1).max(1);
-        if let Some(cache) = &mut self.target_components { cache.take(); }
+        if let Some(cache) = &mut self.target_components { cache.invalidate(0, 0, self.width - 1, self.height - 1); }
         if self.navigation_edges.is_some() {
             self.prepare_navigation();
         }
@@ -562,14 +570,19 @@ impl CollisionMap {
             self.blocked[index >> 3] &= !mask;
         }
         self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
-        if let Some(cache) = &mut self.target_components { cache.take(); }
         if let Some(mut edges) = self.navigation_edges.take() {
-            let pure_square = self.row_height.is_none() && !self.connected_boundaries;
+            // Odd sizes round centres toward the top left. A diagonal can
+            // miss a corner, or start on it for size one. Use the full scan.
+            let pure_square = self.row_height.is_none() && !self.connected_boundaries
+                && self.cell_size % 2 == 0;
             let radius = if pure_square { 1 } else { 2 };
             let min_x = x.saturating_sub(radius);
             let max_x = (x + radius).min(self.width - 1);
             let min_y = y.saturating_sub(radius);
             let max_y = (y + radius).min(self.height - 1);
+            if let Some(cache) = &mut self.target_components {
+                cache.invalidate(min_x, min_y, max_x, max_y);
+            }
             for cy in min_y..=max_y {
                 for cx in min_x..=max_x {
                     let cell = cy * self.width + cx;

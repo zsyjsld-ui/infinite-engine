@@ -56,6 +56,38 @@ function buildWelcome(mapBuf, epoch = 1n) {
   return b;
 }
 
+test('WASM goal selection follows a single passage closing and reopening at a block seam', async () => {
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMapBin(96, 64);
+  map.writeUInt32LE(768, 16);
+  map.writeUInt32LE(192, 20);
+  // A solid column except for (32, 0). The owner and goal are on opposite sides.
+  for (let y = 1; y < 64; y++) map[32 + (y * 96 + 32) / 8] |= 1;
+  const client = new NativeBattleClient(instance, map);
+  client.receive(buildWelcome(map), 1000);
+  const owner = Buffer.alloc(48 + 116);
+  owner.write('NB01');
+  owner[4] = 129;
+  owner.writeUInt32LE(116, 44);
+  const movement = owner.subarray(48);
+  movement.write('NM04');
+  movement[4] = 129;
+  movement.writeBigUInt64LE(1n, 8);
+  movement.writeBigUInt64LE(1n, 16);
+  movement.writeInt32LE(8 * 768, 48);
+  movement.writeUInt16LE(120, 56);
+  client.receive(owner, 1100);
+  const goal = { x: 88 * 768, y: 0 };
+  assert.deepEqual(client.selectGoal(goal, 24), goal);
+  // IM v1, epoch, width, count, (linear index << 1) | blocked.
+  client.receive(Uint8Array.of(73, 77, 1, 0, 2, 96, 1, 65), 1200);
+  assert.equal(client.selectGoal(goal, 24), null);
+  const shore = client.selectGoal(goal, 24, true);
+  assert.ok(shore && shore.x < 32 * 768);
+  client.receive(Uint8Array.of(73, 77, 1, 0, 3, 96, 1, 64), 1300);
+  assert.deepEqual(client.selectGoal(goal, 24), goal);
+});
+
 function makeDomNode(tag = 'div') {
   const node = {
     tagName: tag.toUpperCase(),
