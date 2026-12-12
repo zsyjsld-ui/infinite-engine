@@ -105,6 +105,29 @@ if updated < 2 {
 
 ### 按负载开线
 
+先在控制进程更新节点心跳、各分线人数和实际清单。用 `cluster.channel_advice(map_id, now_ms)?` 查看当前建议，参数时间沿用控制进程的单调时钟。这项查询与实际自动开线共用门槛和候选节点检查，不占用租约、递增代次或写日志。可把变化后的建议展示到运维面板。
+
+~~~rust
+use infinite_cluster::durable::ChannelAdvice;
+
+let advice = cluster.channel_advice(map_id, now_ms)?;
+match advice {
+    ChannelAdvice::Open { .. } => println!("{advice}"),
+    ChannelAdvice::NeedCapacity { .. } => eprintln!("{advice}"),
+    _ => {}
+}
+~~~
+
+| 返回值 | 处理建议 |
+|---|---|
+| `Hold` | 返回一条尚未达到门槛的分线、当前人数和触发人数。所有活动分线都达到各自门槛后才会尝试开线 |
+| `AwaitAuthority` | 等待安装对账，或先恢复失联的权威节点 |
+| `Policy`、`AtLimit` | 检查地图模式、固定策略、排空状态或分线上限 |
+| `Open` | 返回预选节点，`early` 表明是否提前开线。提交前会重新检查 |
+| `NeedCapacity` | 当前找不到可用目标，查看同一候选机的 CPU、内存、本机出口与共享出口缺口 |
+
+缺口基于当前实测、保护预留和新分线预留。提前开线优先考虑未受压的活动节点，然后选最严重的相对缺口最小的一台作为例子。即使各项缺口为零，若 `requires_cool_node` 为真，仍需等待恢复或使用其他未受压节点。本机与共享出口缺口分别对应两道限制，不应相加。例如同组两台各占 2,200 kbps，安全总量 4,400 kbps，新线还需 1,025 kbps 时，增加同一出口下的进程无法弥补这项缺口。宿主[建议人数](CORE.md#宿主承载人数估算)是整机估计，不能直接当作某张地图的开线门槛。
+
 持久化控制进程可在更新心跳和人数后，在模拟线程外调用 `DurableCluster::open_channel_if_needed(map_id, now_ms)`。参数时间沿用控制进程的单调时钟。调用前需更新各分线的实际人数。开线判断使用最近一次 `observe_map` 的结果，见[动态地图提前开线](CORE.md#动态地图提前开线)。
 
 - `Ok(None)` 表示本次没有开线。例如未达到门槛、没有可用于提前开线的节点，或已有分线尚未完成安装、恢复或对账。

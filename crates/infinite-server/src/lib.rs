@@ -17,6 +17,8 @@ pub mod edge_http;
 #[cfg(feature = "webtransport")]
 pub mod webtransport_gateway;
 mod adaptive;
+mod capacity;
+pub use capacity::{CapacityAssessment, CapacityPressure, QuicSummary};
 mod egress;
 pub use egress::{BandwidthNotice, BandwidthState, EgressHealth};
 mod edge_outbox;

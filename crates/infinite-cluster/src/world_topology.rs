@@ -229,8 +229,15 @@ pub(crate) struct ManagedMapRecord {
     pub(crate) channels: BTreeMap<ChannelId, MapChannelInstance>,
 }
 
-pub(crate) struct ChannelPlan {
-    pub(crate) preferred: Option<NodeId>,
+/// Read-only result of the same threshold check used by reconcile_auto.
+/// A normal opening still needs placement. An early opening needs a cool target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelPlan {
+    Policy,
+    AtLimit,
+    Hold { channel: ChannelId, players: u16, open_at: u16 },
+    NoSpare { demand: WorkloadDemand },
+    Open { preferred: Option<NodeId>, demand: WorkloadDemand },
 }
 
 /// Coordinates automatic & manual persistent Open-World map isolation, VPC bandwidth borrowing,
@@ -505,9 +512,8 @@ impl WorldMapTopologyController {
         }
     }
 
-    /// Returns a normal placement or a specific cool host for an early split.
-    /// The configured hard cap and the live authority never change here.
-    pub(crate) fn plan_channel_open(
+    /// Returns None for an unknown map. No leases or channels are created.
+    pub fn plan_channel_open(
         &self,
         director: &ClusterDirector,
         map_id: MapId,
@@ -516,11 +522,12 @@ impl WorldMapTopologyController {
         let map = self.maps.get(&map_id)?;
         let MapScalingMode::DynamicChannelSplit {
             soft_players_per_channel: soft, max_channels, ..
-        } = map.scaling_mode else { return None; };
-        if map.control_policy == MapControlPolicy::ManualPinnedColocated
-            || map.channels.len() >= usize::from(max_channels) || map.next_channel_num == u16::MAX
-        {
-            return None;
+        } = map.scaling_mode else { return Some(ChannelPlan::Policy); };
+        if map.control_policy == MapControlPolicy::ManualPinnedColocated {
+            return Some(ChannelPlan::Policy);
+        }
+        if map.channels.len() >= usize::from(max_channels) || map.next_channel_num == u16::MAX {
+            return Some(ChannelPlan::AtLimit);
         }
         let mut any = false;
         let mut early = false;
@@ -528,19 +535,26 @@ impl WorldMapTopologyController {
             any = true;
             if channel.active_players < soft {
                 let limit = director.channel_soft_limit(channel.authority_node, soft, now_ms);
-                if channel.active_players < limit { return None; }
+                if channel.active_players < limit {
+                    return Some(ChannelPlan::Hold {
+                        channel: channel.channel_id, players: channel.active_players, open_at: limit,
+                    });
+                }
                 early = true;
             }
         }
-        if !any { return None; }
+        if !any { return Some(ChannelPlan::Policy); }
+        let monsters = map.channels.get(&ChannelId::PRIMARY)?.active_monsters;
+        let demand = WorkloadDemand::dedicated_open_world_map(soft / 2, monsters, soft / 2);
         let preferred = if early {
-            let monsters = map.channels.get(&ChannelId::PRIMARY)?.active_monsters;
-            let demand = WorkloadDemand::dedicated_open_world_map(soft / 2, monsters, soft / 2);
-            Some(director.spare_channel_target(demand, now_ms)?)
+            let Some(target) = director.spare_channel_target(demand, now_ms) else {
+                return Some(ChannelPlan::NoSpare { demand });
+            };
+            Some(target)
         } else {
             None
         };
-        Some(ChannelPlan { preferred })
+        Some(ChannelPlan::Open { preferred, demand })
     }
 
     /// Ingest live per-map observations and automatically execute any needed hot-map splits,
@@ -705,8 +719,8 @@ impl WorldMapTopologyController {
                     }
                 }
                 MapScalingMode::DynamicChannelSplit { empty_retire_ms, .. } => {
-                    if let Some(plan) = self.plan_channel_open(director, map_id, now_ms) {
-                        if let Ok(tr) = self.spawn_extra_channel(director, map_id, plan.preferred, now_ms) {
+                    if let Some(ChannelPlan::Open { preferred, .. }) = self.plan_channel_open(director, map_id, now_ms) {
+                        if let Ok(tr) = self.spawn_extra_channel(director, map_id, preferred, now_ms) {
                             transitions.push(tr);
                         }
                     }

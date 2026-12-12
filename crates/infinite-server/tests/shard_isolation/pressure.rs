@@ -4,7 +4,7 @@ use super::*;
 use infinite_cluster::{
     ClusterDirector, MapChannelObservation, MapScalingMode, NodeCapacity,
     WorldMapTopologyController,
-    durable::{Authority, ControlError, DurableCluster, ImageStamp, MapImage, RecoveryPhase},
+    durable::{Authority, ChannelAdvice, ControlError, DurableCluster, ImageStamp, MapImage, RecoveryPhase},
 };
 use infinite_protocol::cluster::EdgeHeartbeatWire;
 use infinite_server::multi_room_daemon::recovery::{RecoveryError, recover_world_maps};
@@ -116,7 +116,12 @@ async fn three_nodes(shared: bool) {
     }
     // C has space for precisely one more 40-player reservation at 3 Mbps.
     report(&mut control, &c, 2, Load::Traffic(3000));
+    assert_eq!(
+        control.channel_advice(map, 2).unwrap(),
+        ChannelAdvice::Open { node: c.node_id(), early: true },
+    );
     let extra = control.open_channel_if_needed(map, 2).unwrap().unwrap();
+    assert_eq!(control.channel_advice(map, 2).unwrap(), ChannelAdvice::AwaitAuthority);
     assert_eq!(extra.node, c.node_id());
     let demand = control.map_lease(extra.key).unwrap().demand;
     report(&mut control, &c, 3, Load::Traffic(3000));
@@ -229,4 +234,49 @@ async fn three_nodes(shared: bool) {
     }
     drop(control);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn capacity_tracks_live_players_without_control_polling_or_invented_quic_data() {
+    let mut config = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [8; 32]);
+    config.max_connections = 12;
+    let host = UnifiedEdgeHost::start(config).await.unwrap();
+    mount(&host, 3, 1, &Arc::new(App::default())).unwrap();
+    assert!(host.capacity_assessment().is_none());
+    let mut sessions = tokio::task::JoinSet::new();
+    for id in 1..=12 {
+        let token = host.issue_direct_map_entry_session(
+            id, 1000 + id, MapId(3), ChannelId::PRIMARY, 60_000,
+        ).unwrap().token_bytes;
+        let endpoint = host.ws_endpoint().to_owned();
+        sessions.spawn(async move {
+            let (mut ws, client) = process::connect(&endpoint, token, true).await;
+            let mut client = client.unwrap();
+            let mut now = 1_000_000;
+            while let Some(Ok(Message::Binary(data))) = ws.next().await {
+                now += 50_000;
+                if let Some(ack) = client.receive_coalesced(&data, now).unwrap().1 {
+                    ws.send(Message::Binary(ack.into())).await.unwrap();
+                }
+            }
+        });
+    }
+    let report = timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(a) = host.capacity_assessment().filter(|a| {
+                a.players == 12 && a.recommended_players.is_some()
+                    && a.pressure == Some(infinite_server::CapacityPressure::Connections)
+            }) {
+                break a;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(report.additional_players(), Some(0));
+    assert!(report.recommended_players.unwrap() <= 9);
+    assert_eq!(report.quic, None);
+    assert!(report.to_string().contains("连接数上限"));
+    assert_eq!(sessions.len(), 12);
+    sessions.shutdown().await;
+    host.shutdown().await;
 }

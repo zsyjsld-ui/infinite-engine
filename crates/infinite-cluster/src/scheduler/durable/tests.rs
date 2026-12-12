@@ -767,3 +767,87 @@ fn shared_egress_codec_requires_unique_canonical_membership() {
     drop(c);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn channel_advice_tracks_thresholds_and_placement_without_consuming_a_lease() {
+    let dir = path("capacity-advice");
+    let mut c = create(&dir);
+    let (primary, _) = install_primary(&mut c);
+    let observe = |c: &mut DurableCluster, players, now| {
+        c.observe_map(primary, MapChannelObservation {
+            map_id: KEY.map, channel_id: KEY.channel, active_players: players,
+            active_monsters: 4, measured_cpu_mcpu: 100,
+        }, now).unwrap();
+    };
+    observe(&mut c, 40, 1);
+    let next = c.layout.director.next_lease_id;
+    let peek = |c: &DurableCluster, now| c.channel_advice(KEY.map, now).unwrap();
+    for (stamp, load, threshold) in [(1, 0, 80), (2, 1400, 60)] {
+        assert!(c.ingest_heartbeat_at(pressure_report(A, stamp, load, 0), stamp));
+        assert_eq!(peek(&c, stamp), ChannelAdvice::Hold {
+            channel: KEY.channel, players: 40, open_at: threshold,
+        });
+    }
+    assert!(c.ingest_heartbeat_at(pressure_report(A, 3, 1700, 0), 3));
+    let ChannelAdvice::NeedCapacity { early: true, gap } = peek(&c, 3) else { panic!() };
+    assert_eq!(gap.node, A);
+    assert!(gap.requires_cool_node);
+    assert_eq!(gap.cpu_millicores, 109);
+    assert!(peek(&c, 3).to_string().contains("CPU"));
+    assert_eq!(peek(&c, 1004), ChannelAdvice::AwaitAuthority);
+    registered(&mut c, B, 1004);
+    assert!(c.ingest_heartbeat_at(pressure_report(A, 4, 1700, 0), 1005));
+    assert_eq!(peek(&c, 1005), ChannelAdvice::Open { node: B, early: true });
+    // A fresh heartbeat can invalidate a previous recommendation.
+    let mut report = pressure_report(B, 1, 0, 0);
+    report.used_memory_mib = NodeCapacity::default().safe_memory_ceiling_mib();
+    assert!(c.ingest_heartbeat_at(report, 1006));
+    let ChannelAdvice::NeedCapacity { gap, .. } = peek(&c, 1006) else { panic!() };
+    assert_eq!(gap.node, B);
+    assert_eq!(gap.memory_mib, 53);
+    assert!(c.open_channel_if_needed(KEY.map, 1006).unwrap().is_none());
+    assert_eq!(c.layout.director.next_lease_id, next);
+    assert!(c.ingest_heartbeat_at(pressure_report(B, 2, 0, 0), 1007));
+    observe(&mut c, 80, 1007);
+    assert_eq!(peek(&c, 1007), ChannelAdvice::Open { node: B, early: false });
+    let extra = c.open_channel_if_needed(KEY.map, 1007).unwrap().unwrap();
+    assert_eq!(extra.node, B);
+    assert_eq!(peek(&c, 1007), ChannelAdvice::AwaitAuthority);
+    assert_eq!(c.layout.director.next_lease_id, next + 1);
+    assert_eq!(c.authority(KEY), Some(primary));
+}
+
+#[test]
+fn channel_advice_distinguishes_shared_shortfall_from_local_egress_and_policy() {
+    let dir = path("capacity-shared");
+    let mut c = create(&dir);
+    let (primary, _) = install_primary(&mut c);
+    registered(&mut c, B, 0);
+    c.set_shared_egress_mbps(9, 5, &[A, B]).unwrap();
+    c.observe_map(primary, MapChannelObservation {
+        map_id: KEY.map, channel_id: KEY.channel, active_players: 80,
+        active_monsters: 0, measured_cpu_mcpu: 100,
+    }, 1).unwrap();
+    for node in [A, B] {
+        assert!(c.ingest_heartbeat_at(pressure_report(node, 1, 0, 2200), 2));
+    }
+    let advice = c.channel_advice(KEY.map, 2).unwrap();
+    let ChannelAdvice::NeedCapacity { early: false, gap } = advice else { panic!() };
+    assert_eq!(gap.shared_group, Some(9));
+    assert_eq!(gap.shared_kbps, 1025);
+    assert_eq!(gap.egress_kbps, 0);
+    assert!(advice.to_string().contains("共享出口组 9 缺 1025 kbps"));
+    c.remove_shared_egress(9).unwrap();
+    for node in [A, B] {
+        assert!(c.ingest_heartbeat_at(pressure_report(node, 2, 0, 3800), 3));
+    }
+    let ChannelAdvice::NeedCapacity { gap, .. } = c.channel_advice(KEY.map, 3).unwrap() else { panic!() };
+    assert_eq!(gap.egress_kbps, 425);
+    assert_eq!(gap.shared_group, None);
+    let map = c.layout.topology.maps.get_mut(&KEY.map).unwrap();
+    map.next_channel_num = u16::MAX;
+    assert_eq!(c.channel_advice(KEY.map, 4).unwrap(), ChannelAdvice::AtLimit);
+    c.layout.topology.maps.get_mut(&KEY.map).unwrap().control_policy =
+        crate::world_topology::MapControlPolicy::ManualPinnedColocated;
+    assert_eq!(c.channel_advice(KEY.map, 4).unwrap(), ChannelAdvice::Policy);
+}

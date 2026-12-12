@@ -176,6 +176,16 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
     let mut gaps = Vec::new();
     let (mut departure, mut arrival, mut peak) = (0u64, 0u64, 0u64);
     let mut bytes = [0u64; HOSTS];
+    // Hold the CPU input constant to isolate the effect of the FIFO on
+    // capacity advice. Transport counters are not available in this model.
+    let mut monitors: [_; HOSTS] = std::array::from_fn(|h| {
+        crate::capacity::Monitor::new(ids[h], 50, NodeCapacity::default(), 512)
+    });
+    let reports: [_; HOSTS] = std::array::from_fn(|_| {
+        let telemetry = crate::capacity::Telemetry::default();
+        telemetry.set_logging(false);
+        telemetry
+    });
     let mut ages = Vec::new();
     let mut times = [0; LAST as usize + 1];
     for tick in 1..=end {
@@ -284,6 +294,30 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
             if mixed {
                 meter.record_motion(shard.player_count(), shard.delayed_motion_players());
             }
+            if share && tick <= LAST {
+                let active = shard.player_count();
+                let t = crate::capacity::Turn {
+                    now: now / 1000,
+                    tick: crate::TickHealth {
+                        last_work_us: 5000,
+                        last_lateness_ms: if matches!(tick, 101..=103 | 211..=213) { 150 } else { 0 },
+                        ..Default::default()
+                    },
+                    worker_us: 5000,
+                    players: active,
+                    delayed: shard.delayed_motion_players(),
+                    bytes: bytes[h],
+                    egress: health,
+                    share: meter.current_share(),
+                };
+                monitors[h].observe(t, &reports[h]);
+                if let Some(r) = reports[h].latest(now / 1000) {
+                    if r.observed_ms == now / 1000 && health.coordinate_stride > 1 {
+                        assert!(r.motion_thinned);
+                        assert!(r.additional_players().is_none_or(|extra| extra == 0));
+                    }
+                }
+            }
         }
         assert_eq!(shards.iter().map(|s| s.player_count()).sum::<usize>(), peers.len());
         for offset in 0..peers.len() {
@@ -335,6 +369,16 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
         assert!(p99 < 550_000, "owner P99 gap {p99} us");
     }
     if share {
+        for report in reports {
+            let r = report.latest(times[LAST as usize] / 1000).unwrap();
+            eprintln!("{link} kbps, {r}");
+            assert_eq!(r.players, 64);
+            assert_eq!(r.additional_players(), Some(0));
+            assert!(r.quic.is_none());
+            if link == 2000 {
+                assert!(r.recommended_players.unwrap() < r.players);
+            }
+        }
         ages.sort_unstable();
         let p99 = ages[(ages.len() * 99).div_ceil(100) - 1];
         let gap = gaps[(gaps.len() * 99).div_ceil(100) - 1];

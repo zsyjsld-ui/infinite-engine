@@ -1,0 +1,349 @@
+//! Short-horizon estimates for a similar workload. Never admission guarantees.
+//! One observation per primary turn, one fixed-size summary per second.
+mod paths;
+#[cfg(test)]
+mod tests;
+
+use crate::{EgressHealth, TickHealth};
+use infinite_cluster::{EgressShare, NodeCapacity, NodeId};
+use paths::Paths;
+#[cfg(feature = "webtransport")]
+pub(crate) use paths::PathSampler;
+use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+
+const WINDOWS: usize = 5;
+const MIN_PLAYERS: u32 = 8;
+const STALE_MS: u64 = 2500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuicSummary {
+    /// Session observations, not distinct users, over five windows.
+    pub samples: u32,
+    pub impaired: u32,
+    pub loss_bps: u32,
+    pub mean_rtt_ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityPressure {
+    Cpu,
+    Scheduling,
+    Egress,
+    SharedEgress,
+    Network,
+    Connections,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapacityAssessment {
+    pub observed_ms: u64,
+    /// Active worker players, not every socket on the listener.
+    pub players: u32,
+    /// Estimated total at 80% of the binding budget, including current players.
+    /// None means insufficient evidence. Never used to evict a player.
+    pub recommended_players: Option<u32>,
+    pub pressure: Option<CapacityPressure>,
+    /// Maximum of coordinator duty and worker time against safe CPU capacity.
+    pub compute_bps: u32,
+    /// Reduced cadence can hide the cost of additional players.
+    pub motion_thinned: bool,
+    pub late_turns_bps: u32,
+    pub payload_kbps: u32,
+    pub target_kbps: u32,
+    pub delayed_players_bps: u32,
+    pub quic: Option<QuicSummary>,
+}
+
+impl CapacityAssessment {
+    pub fn additional_players(&self) -> Option<u32> {
+        self.recommended_players.map(|limit| limit.saturating_sub(self.players))
+    }
+}
+
+impl std::fmt::Display for CapacityAssessment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.pressure {
+            Some(CapacityPressure::Cpu) => "模拟耗时偏高，优先在空闲节点分线或增加计算资源",
+            Some(CapacityPressure::Scheduling) => "调度持续迟到，请检查宿主机争用并评估迁移",
+            Some(CapacityPressure::Egress) => "本机出口余量不足，请检查带宽额度或分流",
+            Some(CapacityPressure::SharedEgress) => "共享出口余量不足，优先使用独立出口",
+            Some(CapacityPressure::Network) => "多人网络质量下降，请检查丢包、时延和线路",
+            Some(CapacityPressure::Connections) => "接近连接数上限，请检查连接配置或分流",
+            None if self.motion_thinned => "移动更新正在降频，暂缓新增玩家",
+            None => "当前未发现持续压力",
+        };
+        write!(f, "{reason}，活跃 {} 人，", self.players)?;
+        match self.recommended_players {
+            Some(total) => write!(f, "按当前负载建议总计约 {total} 人")?,
+            None => write!(f, "人数估算样本不足")?,
+        }
+        write!(f, "，计算占比 {}%，出口 {}/{} kbps", self.compute_bps / 100,
+            self.payload_kbps, self.target_kbps)?;
+        if self.delayed_players_bps > 0 {
+            write!(f, "，确认延迟占比 {}%", self.delayed_players_bps / 100)?;
+        }
+        if let Some(q) = self.quic {
+            write!(f, "，QUIC 估算丢包 {}‰，平均往返 {} ms", q.loss_bps / 10, q.mean_rtt_ms)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Telemetry {
+    paths: Mutex<Paths>,
+    latest: Mutex<Option<CapacityAssessment>>,
+    muted: AtomicBool,
+}
+
+impl Telemetry {
+    #[cfg(feature = "webtransport")]
+    pub fn record(&self, sampler: &mut PathSampler, now: u64, path: quinn_proto::PathStats) {
+        let rtt = path.rtt.as_millis().min(u128::from(u32::MAX)) as u32;
+        if let Some(sample) = sampler.sample(now, path.sent_packets, path.lost_packets, rtt) {
+            self.paths.lock().expect("path counters").merge(sample);
+        }
+    }
+
+    pub fn latest(&self, now: u64) -> Option<CapacityAssessment> {
+        self.latest.lock().expect("capacity").filter(|r| now.saturating_sub(r.observed_ms) <= STALE_MS)
+    }
+
+    pub fn set_logging(&self, enabled: bool) {
+        self.muted.store(!enabled, Ordering::Relaxed);
+    }
+
+    fn publish(&self, node: NodeId, report: CapacityAssessment) {
+        let old = self.latest.lock().expect("capacity").replace(report);
+        if old.and_then(|r| r.pressure) == report.pressure || self.muted.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "[infinite] 节点 {} {report}", node.0);
+        });
+    }
+}
+
+fn ratio(used: u64, budget: u64) -> u32 {
+    (used.saturating_mul(10_000) / budget.max(1)).min(u64::from(u32::MAX)) as u32
+}
+
+#[derive(Default, Clone, Copy)]
+struct Window {
+    players: u32,
+    compute: u32,
+    late: u32,
+    kbps: u32,
+    target: u32,
+    shared: u32,
+    group_growth_kbps: Option<u32>,
+    delayed: u32,
+    paths: Paths,
+    thinned: bool,
+}
+
+impl Window {
+    fn egress(self) -> u32 {
+        if self.target == 0 { 0 } else { ratio(self.kbps.into(), self.target.into()) }
+    }
+
+    fn group_growth(link: EgressShare) -> u32 {
+        // Count only this member's fraction of the remaining group headroom.
+        // Two hosts estimating at the same instant must not both spend it all.
+        let safe = u64::from(link.group_safe_kbps);
+        let spare = (safe * 8 / 10).saturating_sub(link.group_measured_kbps);
+        (spare * u64::from(link.fair_kbps) / safe.max(1)) as u32
+    }
+
+    fn projected_players(self) -> u32 {
+        let load = u64::from(self.compute.max(self.egress()).max(1));
+        let n = u64::from(self.players);
+        let mut total = (n * 8000 / load).min(n + n / 2);
+        if let Some(extra) = self.group_growth_kbps {
+            total = total.min(n + n * u64::from(extra) / u64::from(self.kbps.max(1)));
+        }
+        total.min(u64::from(u32::MAX)) as u32
+    }
+
+    fn impaired(self) -> bool {
+        self.players >= MIN_PLAYERS && (self.delayed >= 5000
+            || (self.paths.count >= MIN_PLAYERS
+                && self.paths.impaired >= self.paths.count.div_ceil(2)
+                && self.paths.impaired >= self.players.div_ceil(2)))
+    }
+}
+
+#[derive(Default)]
+struct Totals {
+    turns: u64,
+    late: u64,
+    work_us: u64,
+    worker_us: u64,
+    players: u64,
+    delayed: u64,
+    thinned: u64,
+}
+
+pub(crate) struct Turn {
+    pub now: u64,
+    pub tick: TickHealth,
+    pub worker_us: u64,
+    pub players: usize,
+    pub delayed: usize,
+    pub bytes: u64,
+    pub egress: EgressHealth,
+    pub share: Option<EgressShare>,
+}
+
+pub(crate) struct Monitor {
+    node: NodeId,
+    period_ms: u64,
+    cpu_mcpu: u32,
+    connections: u32,
+    since: u64,
+    bytes: u64,
+    totals: Totals,
+    history: [Window; WINDOWS],
+    count: usize,
+    pressure: Option<CapacityPressure>,
+}
+
+impl Monitor {
+    pub fn new(node: NodeId, period_ms: u64, cap: NodeCapacity, connections: usize) -> Self {
+        Self {
+            node,
+            period_ms: period_ms.max(10),
+            cpu_mcpu: cap.safe_cpu_ceiling_mcpu(),
+            connections: connections.clamp(8, u32::MAX as usize) as u32,
+            since: 0,
+            bytes: 0,
+            totals: Totals::default(),
+            history: [Window::default(); WINDOWS],
+            count: 0,
+            pressure: None,
+        }
+    }
+
+    pub fn observe(&mut self, t: Turn, telemetry: &Telemetry) {
+        let a = &mut self.totals;
+        a.turns += 1;
+        a.late += u64::from(t.tick.last_lateness_ms >= self.period_ms / 2);
+        a.work_us = a.work_us.saturating_add(t.tick.last_work_us);
+        a.worker_us = a.worker_us.saturating_add(t.worker_us);
+        a.players = a.players.saturating_add(t.players as u64);
+        a.delayed = a.delayed.saturating_add(t.delayed.min(t.players) as u64);
+        a.thinned += u64::from(t.egress.coordinate_stride > 1);
+        let elapsed = t.now.saturating_sub(self.since);
+        if elapsed < 1000 {
+            return;
+        }
+        self.since = t.now;
+        let bytes = t.bytes.wrapping_sub(std::mem::replace(&mut self.bytes, t.bytes));
+        let a = std::mem::take(&mut self.totals);
+        let paths = std::mem::take(&mut *telemetry.paths.lock().expect("path counters"));
+        if elapsed > STALE_MS {
+            self.count = 0;
+            self.pressure = None;
+            *telemetry.latest.lock().expect("capacity") = None;
+            return;
+        }
+        let worker = ratio(a.worker_us, elapsed * u64::from(self.cpu_mcpu.max(1)));
+        let window = Window {
+            players: (a.players / a.turns).min(u64::from(u32::MAX)) as u32,
+            compute: worker.max(ratio(a.work_us, elapsed * 1000)),
+            late: ratio(a.late, a.turns),
+            kbps: (bytes.saturating_mul(8) / elapsed).min(u64::from(u32::MAX)) as u32,
+            target: t.egress.target_kbps,
+            shared: t.share.map_or(0, |s| ratio(s.group_measured_kbps, s.group_safe_kbps.into())),
+            group_growth_kbps: t.share.map(Window::group_growth),
+            delayed: ratio(a.delayed, a.players),
+            paths,
+            thinned: t.egress.coordinate_stride > 1 || a.thinned >= a.turns.div_ceil(2),
+        };
+        if let Some(report) = self.assess(t.now, window) {
+            telemetry.publish(self.node, report);
+        }
+    }
+
+    fn assess(&mut self, now: u64, window: Window) -> Option<CapacityAssessment> {
+        self.history.rotate_left(1);
+        self.history[WINDOWS - 1] = window;
+        self.count = (self.count + 1).min(WINDOWS);
+        if self.count < WINDOWS {
+            return None;
+        }
+        // Median load rejects one-off downloads, pauses and retransmission spikes.
+        let median = |f: fn(Window) -> u32| {
+            let mut values = self.history.map(f);
+            values.sort_unstable();
+            values[WINDOWS / 2]
+        };
+        let compute = median(|w| w.compute);
+        let late = median(|w| w.late);
+        let egress = median(Window::egress);
+        let shared = median(|w| w.shared);
+        let delayed = median(|w| w.delayed);
+        let impaired = median(|w| u32::from(w.impaired())) != 0;
+        // Freeze growth immediately, then wait for a majority of normal windows.
+        let thinned = window.thinned || median(|w| u32::from(w.thinned)) != 0;
+        let typical = median(|w| w.players);
+        let connections = ratio(typical.into(), self.connections.into());
+        let active = |cause, load, high, low| {
+            load >= if self.pressure == Some(cause) { low } else { high }
+        };
+        use CapacityPressure::*;
+        self.pressure = if active(Connections, connections, 8000, 7000) {
+            Some(Connections)
+        } else if active(Cpu, compute, 8000, 7000) {
+            Some(Cpu)
+        } else if active(Scheduling, late, 2500, 1000) {
+            Some(Scheduling)
+        } else if active(SharedEgress, shared, 8000, 7000) {
+            Some(SharedEgress)
+        } else if active(Egress, egress, 8000, 7000) {
+            Some(Egress)
+        } else if impaired {
+            Some(Network)
+        } else {
+            None
+        };
+
+        let usable = |w: &Window| w.players >= MIN_PLAYERS && w.target > 0 && w.kbps > 0
+            && w.compute > 0 && w.players.abs_diff(window.players) <= w.players.min(window.players) / 4;
+        let recommended_players = if self.cpu_mcpu == 0 || !usable(&window)
+            || self.history.iter().filter(|w| usable(w)).count() < 4
+        {
+            None
+        } else {
+            // Scale each window with its own player count, then take the median.
+            // Never infer more than 50% growth from sparse or idle traffic.
+            let estimate = median(Window::projected_players);
+            let cap = (u64::from(self.connections) * 8 / 10) as u32;
+            let mut total = estimate.min(cap).min(window.players.saturating_add(window.players / 2));
+            // Throttled traffic understates demand. Late wakeups and poor paths
+            // are not evidence that adding CPU or bandwidth would help.
+            if self.pressure.is_some() || thinned {
+                total = total.min(window.players);
+            }
+            Some(total)
+        };
+        let mut paths = Paths::default();
+        for w in &self.history {
+            paths.merge(w.paths);
+        }
+        Some(CapacityAssessment {
+            observed_ms: now,
+            players: window.players,
+            recommended_players,
+            pressure: self.pressure,
+            compute_bps: compute,
+            motion_thinned: thinned,
+            late_turns_bps: late,
+            payload_kbps: median(|w| w.kbps),
+            target_kbps: window.target,
+            delayed_players_bps: delayed,
+            quic: paths.summary(),
+        })
+    }
+}

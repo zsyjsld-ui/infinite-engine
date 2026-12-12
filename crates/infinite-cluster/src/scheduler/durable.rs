@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 
+mod advice;
+pub use advice::{CapacityGap, ChannelAdvice};
+use crate::world_topology::ChannelPlan;
 mod codec;
 mod events;
 mod recovery;
@@ -673,6 +676,13 @@ impl DurableCluster {
     /// Like open_channel, this commits before dispatch. The caller must install
     /// the returned authority and reconcile inventory before it can be routed.
     pub fn open_channel_if_needed(&mut self, map: MapId, now_ms: u64) -> Result<Option<Authority>> {
+        let Some(ChannelPlan::Open { preferred, .. }) = self.checked_plan(map, now_ms)? else {
+            return Ok(None);
+        };
+        self.open_channel(map, preferred, now_ms).map(Some)
+    }
+
+    fn checked_plan(&self, map: MapId, now_ms: u64) -> Result<Option<ChannelPlan>> {
         self.ready()?;
         let record = self.layout.topology.maps.get(&map).ok_or(ControlError::InvalidLayout)?;
         let director = &self.layout.director;
@@ -684,10 +694,7 @@ impl DurableCluster {
                 return Ok(None);
             }
         }
-        let Some(plan) = self.layout.topology.plan_channel_open(director, map, now_ms) else {
-            return Ok(None);
-        };
-        self.open_channel(map, plan.preferred, now_ms).map(Some)
+        Ok(self.layout.topology.plan_channel_open(director, map, now_ms))
     }
 
     /// Add a parallel channel without displacing existing gateways. An

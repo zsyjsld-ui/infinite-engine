@@ -432,6 +432,7 @@ struct EdgeDaemonShared {
     last_heartbeat_bytes: AtomicU64,
     egress_health: Mutex<crate::EgressHealth>,
     bandwidth: bandwidth::Bandwidth,
+    assessment: crate::capacity::Telemetry,
     bytes_rcvd_delta: AtomicU64,
     sim_busy_us_delta: AtomicU64,
     tick_health: Mutex<crate::TickHealth>,
@@ -777,6 +778,7 @@ impl MultiRoomEdgeServer {
             last_heartbeat_bytes: AtomicU64::new(0),
             egress_health: Mutex::new(egress.health),
             bandwidth: bandwidth::Bandwidth::default(),
+            assessment: crate::capacity::Telemetry::default(),
             bytes_rcvd_delta: AtomicU64::new(0),
             sim_busy_us_delta: AtomicU64::new(0),
             tick_health: Mutex::new(crate::TickHealth::default()),
@@ -805,6 +807,9 @@ impl MultiRoomEdgeServer {
         });
 
         let tick_ms = config.tick_interval_ms.max(10);
+        let mut monitor = crate::capacity::Monitor::new(
+            config.node_id, tick_ms, config.capacity, config.max_connections,
+        );
         let tick_shared = Arc::clone(&shared);
         let runtime = tokio::runtime::Handle::current();
         // One fixed coordinator participates in the worker batch. Neither an inline
@@ -827,7 +832,8 @@ impl MultiRoomEdgeServer {
                     let wake = pacer.wake(now_ms);
                     let share = tick_shared.bandwidth.current_share();
                     egress.set_share(share, now_ms);
-                    let event = egress.sample(now_ms, tick_shared.bytes_sent_total.load(Ordering::Relaxed));
+                    let bytes = tick_shared.bytes_sent_total.load(Ordering::Relaxed);
+                    let event = egress.sample(now_ms, bytes);
                     let health = egress.effective_health();
                     *tick_shared.egress_health.lock().expect("egress health") = health;
                     if let Some(state) = event {
@@ -840,12 +846,13 @@ impl MultiRoomEdgeServer {
                     }
                     tick_shared.retire_migrations();
                     let mut busy_ns;
+                    let (active, delayed);
                     {
                         let Ok(mut pool) = tick_shared.pool.lock() else { break };
                         pool.set_tick_pressure(pacer.health.under_pressure);
                         pool.set_coordinate_stride(health.coordinate_stride);
                         busy_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
-                        let (active, delayed) = pool.motion_feedback();
+                        (active, delayed) = pool.motion_feedback();
                         egress.record_motion(active, delayed);
                         if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
                             busy_ns = busy_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
@@ -854,6 +861,17 @@ impl MultiRoomEdgeServer {
                     tick_shared.sim_busy_us_delta.fetch_add(busy_ns.div_ceil(1000), Ordering::Relaxed);
                     pacer.finish(tick_shared.now_ms(), started.elapsed().as_micros() as u64);
                     *tick_shared.tick_health.lock().expect("tick health") = pacer.health;
+                    drop(_turn);
+                    monitor.observe(crate::capacity::Turn {
+                        now: now_ms,
+                        tick: pacer.health,
+                        worker_us: busy_ns.div_ceil(1000),
+                        players: active,
+                        delayed,
+                        bytes,
+                        egress: health,
+                        share: egress.current_share(),
+                    }, &tick_shared.assessment);
                 }
             })
             .map_err(|e| format!("spawn world coordinator: {e}"))?;
@@ -1952,6 +1970,16 @@ impl MultiRoomEdgeServer {
         *self.shared.egress_health.lock().expect("egress health")
     }
 
+    /// Five recent measurement windows. No heartbeat polling is required.
+    pub fn capacity_assessment(&self) -> Option<crate::CapacityAssessment> {
+        self.shared.assessment.latest(self.now_ms())
+    }
+
+    /// Capacity transitions are logged independently from bandwidth incidents.
+    pub fn set_capacity_logging(&self, enabled: bool) {
+        self.shared.assessment.set_logging(enabled);
+    }
+
     pub fn tick_health(&self) -> crate::TickHealth {
         *self.shared.tick_health.lock().expect("tick health")
     }
@@ -2745,6 +2773,7 @@ async fn handle_edge_wt_connection(
     let bi_frames = crate::webtransport_gateway::bistream_frames(bi_rx, 2048);
     tokio::pin!(bi_frames);
     let mut datagram_health = crate::datagram_health::DatagramHealth::default();
+    let mut sampler = crate::capacity::PathSampler::default();
     let mut consecutive_dgram_bad_mac: u8 = 0;
     let mut invalid_dgram_channel_probes: u8 = 0;
 
@@ -2794,13 +2823,17 @@ async fn handle_edge_wt_connection(
             }
             maybe_out = outbox.recv(&mut pkt_rx) => {
                 let Some(Ok(packet)) = maybe_out else { break };
+                let now = shared.now_ms();
+                if sampler.due(now) && matches!(inbound_route, InboundRoute::LocalShard { .. }) {
+                    shared.assessment.record(&mut sampler, now, quinn_conn.stats().path);
+                }
                 // Relay authorities use chained deltas. Never reorder those.
                 let (reliable, datagram) = if matches!(inbound_route, InboundRoute::LocalShard { .. })
                     && !packet.starts_with(b"NC01")
                 {
                     let max_dgram = quinn_conn.max_datagram_size().unwrap_or(0)
                         .saturating_sub(16).min(SAFE_WT_DATAGRAM_PAYLOAD_BYTES);
-                    let Ok((parts, fallback)) = datagram_health.split(packet, max_dgram, shared.now_ms()) else { break };
+                    let Ok((parts, fallback)) = datagram_health.split(packet, max_dgram, now) else { break };
                     if fallback {
                         shared.motion_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
                     }

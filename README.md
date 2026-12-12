@@ -56,6 +56,8 @@ cargo test --locked -p infinite-server --features webtransport --lib
 
 宿主默认启用[出口调速和带宽不足提示](docs/CORE.md#整机出口自适应)。单机可直接填写标称 Mbps。多台服务器确实共用同一条出口时，配置一次带宽和成员，在[心跳循环](docs/PERSISTENCE.md#共享出口配置)中自动分配在线额度。
 
+`host.capacity_assessment()` 可查询[近期负载下的建议人数](docs/CORE.md#宿主承载人数估算)。控制端用 `cluster.channel_advice(map_id, now_ms)` 查看[开线时机和扩容缺口](docs/PERSISTENCE.md#按负载开线)。
+
 移动时间戳和快照头使用了旧版保留字段。升级时请配套更新服务端、WASM 和 JS。接入示例、兼容性与证书生命周期见[协议说明](docs/PROTOCOL.md)。
 
 ## 启动独立合成参考服务
