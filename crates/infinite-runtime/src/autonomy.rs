@@ -59,9 +59,11 @@ pub(super) fn react<P:infinite_core::InteractionPolicy+?Sized>(
 }
 impl BattleRuntime{
     pub(super) fn adopt_monster(&mut self,token:ControlToken,senses:AiSenses){
+        if let Some(a)=self.movement.actors.get_mut(&token.id){a.is_autonomous=true;}
         self.autonomy.as_mut().expect("autonomy preflight").monsters.insert(token.id,Monster{token,senses});
     }
     pub(super) fn forget_monster(&mut self,token:ControlToken,entity:EntityId){
+        if let Some(a)=self.movement.actors.get_mut(&token.id){a.is_autonomous=false;}
         if let Some(ai)=&mut self.autonomy{ai.monsters.remove(&token.id);ai.targets.remove(&key(entity));}
     }
     pub fn enable_autonomy(&mut self,config:AutonomyConfig)->Result<(),BattleError>{
@@ -73,6 +75,7 @@ impl BattleRuntime{
         let entity=self.bound_entity(token)?;let f=self.fighters.get(&token.id).ok_or(BattleError::Unknown)?;
         if f.target.is_some()||f.profile.range!=senses.attack_range||self.autonomy.is_none(){return Err(BattleError::Configuration);}
         self.movement.world.register_ai_decision_actor(entity,senses)?;
+        if let Some(a)=self.movement.actors.get_mut(&token.id){a.is_autonomous=true;}
         self.autonomy.as_mut().unwrap().monsters.insert(token.id,Monster{token,senses});Ok(())
     }
     /// Trusted application seed, accepted only before this actor's first AI
@@ -193,6 +196,7 @@ impl BattleRuntime{
         if !self.is_autonomous(token.id){return Err(BattleError::Configuration);}
         if self.fighters[&token.id].target.is_some(){self.submit_monster(token,BattleInput::CancelAttack)?;}
         self.movement.world.unregister_ai_actor(entity)?;
+        if let Some(a)=self.movement.actors.get_mut(&token.id){a.is_autonomous=false;}
         self.autonomy.as_mut().unwrap().monsters.remove(&token.id);Ok(())
     }
     pub(super) fn disable_autonomy_identity(&mut self,token:ControlToken)->Result<(),BattleError>{

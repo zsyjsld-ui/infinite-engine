@@ -312,8 +312,19 @@ impl AttackActions{
                 if runtime.control_for(target).is_none(){return Err(ImpactError::TargetUnavailable.into());}
                 if world.health(target).map_err(ImpactError::from)?.is_depleted(){return Err(ImpactError::TargetUnavailable.into());}
                 let to=world.position(target).map_err(RuntimeError::from)?;
-                if !within_attack_range(from,to,profile.range){return Err(ImpactError::OutOfRange.into());}
-                if profile.require_sight&&!world.collision_map().expect("runtime map").segment_is_clear(from,to){return Err(ImpactError::Occluded.into());}
+                let map=world.collision_map().expect("runtime map");
+                let now_ms=runtime.tick().0.saturating_mul(50);
+                let live_range=within_attack_range(from,to,profile.range);
+                let live_sight=!profile.require_sight||map.segment_is_clear(from,to);
+                if !(live_range&&live_sight){
+                    let rewound=runtime.historical_target_matches(token.id,target,now_ms,|hist_pos|{
+                        within_attack_range(from,hist_pos,profile.range)
+                            &&(!profile.require_sight||map.segment_is_clear(from,hist_pos))
+                    });
+                    if rewound.is_none(){
+                        return Err((if !live_range{ImpactError::OutOfRange}else{ImpactError::Occluded}).into());
+                    }
+                }
                 let snap=if let Some(formula)=skill.and_then(|s|s.physical){
                     let s=DamageSnapshot::new(world.combat_attributes(actor.entity).map_err(ImpactError::from)?,formula)?;
                     s.resolve(world.combat_attributes(target).map_err(ImpactError::from)?)?;Some(s)

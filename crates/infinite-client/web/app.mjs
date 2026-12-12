@@ -490,7 +490,7 @@ async function connect(handover = null) {
               send(3);
             }
           }, 250);
-          ping = setInterval(() => {
+          const calibrate = () => {
             if (ws.readyState === 1 && !hidden) {
               try {
                 const p = client.ping(us());
@@ -500,7 +500,9 @@ async function connect(handover = null) {
                 error(e);
               }
             }
-          }, 500);
+          };
+          calibrate();
+          ping = setInterval(calibrate, 500);
         }
       }
     } catch (e) {

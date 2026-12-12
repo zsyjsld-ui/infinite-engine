@@ -48,7 +48,7 @@ struct Peer {
     offset:usize,sent_once:bool,first_sent:Option<u64>,last_sent:Option<u64>,
     blocked_since:Option<u64>,confirmed:u64,deferred_ack:Option<[u8;20]>,
     window:Option<SendWindow>,
-    motion:Option<MotionPeer>,prefer_motion:bool,
+    motion:Option<MotionPeer>,motion_datagram:bool,prefer_motion:bool,
     components:Option<ComponentPeer>,next_channel:u8,
 }
 impl Peer {
@@ -73,16 +73,21 @@ struct Slot {generation:u32,peer:Option<Peer>}
 /// namespace after process restart and authenticates every connection/ACK.
 /// observe must admit every CombatFrame in order, including during disconnect;
 /// on backpressure the host retains/retries that frame or starts explicit recovery.
-pub struct CombatConnections {config:NetworkConfig,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,motion_lod:Option<crate::MotionLodPolicy>}
+pub struct CombatConnections {config:NetworkConfig,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,motion_lod:Option<crate::MotionLodPolicy>}
 impl CombatConnections {
     pub fn new(first_stream:u64,config:NetworkConfig)->Result<Self,NetworkError>{
         if config.connections==0||config.connections>MAX_NETWORK_CONNECTIONS||config.quantum_bytes==0||config.quantum_bytes>crate::MAX_COMBAT_SYNC_PACKET_BYTES+4||config.retry_ms==0||config.ack_timeout_ms<config.retry_ms||config.blocked_timeout_ms==0{return Err(NetworkError::InvalidConfig);}
         if config.combat.pending_events==0||config.combat.pending_events>crate::MAX_PENDING_COMBAT_EVENTS||config.combat.events_per_packet==0||config.combat.events_per_packet>crate::MAX_COMBAT_EVENTS_PER_PACKET||config.combat.events_per_packet>config.combat.pending_events{return Err(NetworkError::InvalidConfig);}
-        Ok(Self{config,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,motion_lod:None})
+        Ok(Self{config,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,motion_lod:None})
     }
     pub fn configure_motion_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<crate::MotionLodPolicy>){
         self.motion_v3=compact_v3;self.motion_lod=lod;
         for slot in &mut self.slots{if let Some(peer)=&mut slot.peer{if let Some(m)=&mut peer.motion{m.configure_bandwidth_v2(compact_v3,lod);}}}
+    }
+    pub fn configure_motion_window(&mut self,packets:usize){
+        let cap=packets.clamp(1,crate::MAX_MOTION_WINDOW_PACKETS);
+        self.motion_window_packets=cap;
+        for slot in &mut self.slots{if let Some(peer)=&mut slot.peer{if let Some(m)=&mut peer.motion{m.configure_window(cap);}}}
     }
     /// Explicit IC v6 elapsed-millisecond combat channel. Motion retains IS
     /// ticks; ACKs, fairness, retry and bounded backpressure are unchanged.
@@ -117,7 +122,7 @@ impl CombatConnections {
         let stream=self.next_stream.ok_or(NetworkError::StreamExhausted)?;
         let sender=self.sender(stream)?;
         let index=if let Some(i)=self.free.pop(){i}else{let i=self.slots.len()as u32;self.slots.push(Slot{generation:0,peer:None});i};
-        self.slots[index as usize].peer=Some(Peer{stream,sender,attached:true,observed:false,dirty:false,offset:0,sent_once:false,first_sent:None,last_sent:None,blocked_since:None,confirmed:0,deferred_ack:None,window:(self.window_packets>1).then(||SendWindow::new(self.window_packets)),motion:None,prefer_motion:false,components:None,next_channel:0});
+        self.slots[index as usize].peer=Some(Peer{stream,sender,attached:true,observed:false,dirty:false,offset:0,sent_once:false,first_sent:None,last_sent:None,blocked_since:None,confirmed:0,deferred_ack:None,window:(self.window_packets>1).then(||SendWindow::new(self.window_packets)),motion:None,motion_datagram:false,prefer_motion:false,components:None,next_channel:0});
         self.next_stream=stream.checked_add(1);self.len+=1;Ok(ConnectionId{index,generation:self.slots[index as usize].generation})
     }
     /// Hand ownership of undelivered events to the host; never silently discard.
@@ -129,8 +134,14 @@ impl CombatConnections {
     pub fn observe(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect)->Result<(),NetworkError>{let p=self.peer_mut(id)?;p.sender.observe_with_inflight(frame,view,p.window.as_ref().map_or(0,SendWindow::events))?;p.observed=true;p.dirty=true;Ok(())}
     /// Enable/update the replaceable movement channel on the same transport.
     /// It uses the existing IS/IA wire format and this connection's stream ID.
+    pub fn set_motion_datagram_mode(&mut self,id:ConnectionId,enabled:bool)->Result<(),NetworkError>{
+        let p=self.peer_mut(id)?;
+        if let Some(m)=&mut p.motion{m.set_datagram_mode(enabled)?;}
+        p.motion_datagram=enabled;
+        Ok(())
+    }
     pub fn set_motion_view(&mut self,id:ConnectionId,view:ViewRect)->Result<(),NetworkError>{
-        if view.min.x>view.max.x||view.min.y>view.max.y{return Err(CombatSyncError::from(crate::SyncError::InvalidView).into());}let v3=self.motion_v3;let lod=self.motion_lod;let p=self.peer_mut(id)?;if let Some(m)=&mut p.motion{m.set_view(view);}else{p.motion=Some(MotionPeer::new_configured(p.stream,view,v3,lod));}Ok(())
+        if view.min.x>view.max.x||view.min.y>view.max.y{return Err(CombatSyncError::from(crate::SyncError::InvalidView).into());}let v3=self.motion_v3;let lod=self.motion_lod;let mwin=self.motion_window_packets;let p=self.peer_mut(id)?;if let Some(m)=&mut p.motion{m.set_view(view);}else{let mut mp=MotionPeer::new_configured(p.stream,view,v3,lod,mwin);mp.set_datagram_mode(p.motion_datagram)?;p.motion=Some(mp);}Ok(())
     }
     pub fn motion_status(&self,id:ConnectionId)->Result<Option<crate::MotionConnectionStatus>,NetworkError>{Ok(self.peer(id)?.motion.as_ref().map(MotionPeer::status))}
     /// Explicit IP/IQ v2 opt-in. The authenticated owner is immutable for this
@@ -152,7 +163,7 @@ impl CombatConnections {
     pub fn reset_replica(&mut self,id:ConnectionId)->Result<u64,NetworkError>{
         let p=self.peer(id)?;if p.sender.pending_packet().is_some()||p.sender.queued_events()>0||p.window.as_ref().is_some_and(|w|w.len()>0){return Err(NetworkError::Unacknowledged);}if p.attached{return Err(NetworkError::StillAttached);}
         let stream=self.next_stream.ok_or(NetworkError::StreamExhausted)?;let sender=self.sender(stream)?;
-        let capacity=self.window_packets;let v3=self.motion_v3;let lod=self.motion_lod;let p=self.peer_mut(id)?;p.sender=sender;p.stream=stream;p.confirmed=0;p.observed=false;p.dirty=false;p.reset_write();p.window=(capacity>1).then(||SendWindow::new(capacity));p.motion=p.motion.take().map(|m|MotionPeer::new_configured(stream,m.view,v3,lod));p.prefer_motion=false;p.components=p.components.take().map(|c|ComponentPeer::new(stream,c.owner,c.view));p.next_channel=0;self.next_stream=stream.checked_add(1);Ok(stream)
+        let capacity=self.window_packets;let v3=self.motion_v3;let lod=self.motion_lod;let mwin=self.motion_window_packets;let p=self.peer_mut(id)?;p.sender=sender;p.stream=stream;p.confirmed=0;p.observed=false;p.dirty=false;p.reset_write();p.window=(capacity>1).then(||SendWindow::new(capacity));let dgram=p.motion_datagram;p.motion=p.motion.take().map(|m|{let mut mp=MotionPeer::new_configured(stream,m.view,v3,lod,mwin);mp.set_datagram_mode(dgram).expect("fresh motion stream");mp});p.prefer_motion=false;p.components=p.components.take().map(|c|ComponentPeer::new(stream,c.owner,c.view));p.next_channel=0;self.next_stream=stream.checked_add(1);Ok(stream)
     }
     pub fn acknowledge(&mut self,id:ConnectionId,bytes:&[u8])->Result<AckDisposition,NetworkError>{
         if bytes.starts_with(b"IQ"){let(_,stream,_)=crate::component_wire::decode_component_ack(bytes)?;let p=self.peer_mut(id)?;if stream!=p.stream{return Err(crate::ComponentError::State(crate::SyncError::WrongStream).into());}return p.components.as_mut().ok_or(NetworkError::InvalidConfig)?.acknowledge(bytes);}

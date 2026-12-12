@@ -74,3 +74,50 @@ fn repeated_zero_budget_polls_do_not_move_through_an_obstacle(){
  for i in 1..=100{let s=d.update(&map,P{x:2048,y:512},i*1000,3200,0);assert_eq!(s.position,start);assert_eq!(s.work,0);assert!(s.waiting);}
  let mut end=start;for i in 1..=500{let s=d.update(&map,P{x:2048,y:512},100_000+i*16_000,3200,8192);assert!(map.segment_is_clear(end,s.position));end=s.position;if end==(P{x:2048,y:512}){break;}}assert_eq!(end,P{x:2048,y:512});
 }
+#[test]
+fn stationary_hold_suppresses_small_stop_creep_but_recovers_large_and_obstructed_desyncs(){
+ let mut map=CollisionMap::new(P{x:0,y:0},n(64),n(64),n(256)).unwrap();
+ let mut d=DisplayTrack::default();
+ let start=P{x:2000,y:2000};
+ d.update_local_with_hold(&map,start,0,3200,8192,None,0);
+ let mut moved=start;
+ for step in 1..=5{
+  moved=P{x:2000+step*48,y:2000};
+  assert_eq!(d.update_local_with_hold(&map,moved,step as u64*16_000,3200,8192,None,0).position,moved);
+ }
+ // Small stop-timing offset (240 <= 640) on a clear walkable segment holds steady.
+ d.rebase_prediction(moved,start);
+ for i in 6..=60{
+  let s=d.update_local_with_hold(&map,start,i*16_000,3200,8192,None,640);
+  assert_eq!(s.position,moved,"small unobstructed stop offset must not drift while stationary");
+ }
+ // Large stationary desync (> 640) recovers all the way to exact target without halting at the hold radius.
+ let far=P{x:900,y:2000};
+ d.rebase_prediction(start,far);
+ let mut last=moved;
+ for i in 61..=600{
+  let s=d.update_local_with_hold(&map,far,i*16_000,3200,8192,None,640);
+  assert!(s.position.x<=last.x);
+  last=s.position;
+  if last==far{break;}
+ }
+ assert_eq!(last,far,"large stationary desync must converge completely to target");
+ // Dynamic obstacle placed between a held position (cell 5) and target (cell 3) immediately triggers safe path recovery.
+ let mut held_pos=far;
+ for step in 1..=10{
+  held_pos=P{x:900+step*50,y:2000};
+  assert_eq!(d.update_local_with_hold(&map,held_pos,10_000_000+step as u64*16_000,3200,8192,None,0).position,held_pos);
+ }
+ d.rebase_prediction(held_pos,far);
+ assert_eq!(d.update_local_with_hold(&map,far,10_176_000,3200,8192,None,640).position,held_pos);
+ map.set_blocked(4,7,true).unwrap();map.prepare_navigation();
+ assert!(map.is_walkable(held_pos)&&!map.segment_is_clear(held_pos,far));
+ let mut cur=held_pos;
+ for i in 12..=700{
+  let s=d.update_local_with_hold(&map,far,10_000_000+i*16_000,3200,8192,None,640);
+  assert!(map.segment_is_clear(cur,s.position));
+  cur=s.position;
+  if cur==far{break;}
+ }
+ assert_eq!(cur,far,"obstructed held offset must route safely to target");
+}

@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use crate::{
-    AxisChange, EntityId, GridPosition, MAX_VISIBLE_ENTITIES, MotionState, MovementStatus,
-    SyncChange, SyncError, SyncHeader, Tick,
+    AxisChange, EntityId, GridPosition, MAX_DATAGRAM_BASELINES, MAX_MOTION_WINDOW_PACKETS,
+    MAX_VISIBLE_ENTITIES, MotionState, MovementStatus, SyncChange, SyncError, SyncHeader, Tick,
 };
 use crate::sync::key;
 
@@ -399,6 +400,10 @@ pub struct Replica {
     stream: u64,
     sequence: u64,
     tick: Tick,
+    windowed: bool,
+    datagram_mode: bool,
+    recent: VecDeque<(u64, Vec<u8>)>,
+    baselines: VecDeque<(u64, Vec<MotionState>)>,
     states: Vec<MotionState>,
     scratch: Vec<MotionState>,
     last_packet: Vec<u8>,
@@ -409,15 +414,82 @@ impl Replica {
     pub fn retained_payload_capacity_bytes(&self) -> usize {
         (self.states.capacity() + self.scratch.capacity()) * std::mem::size_of::<MotionState>()
             + self.last_packet.capacity()
+            + self.recent.capacity() * std::mem::size_of::<(u64, Vec<u8>)>()
+            + self.recent.iter().map(|(_, p)| p.capacity()).sum::<usize>()
+            + self.baselines.capacity() * std::mem::size_of::<(u64, Vec<MotionState>)>()
+            + self
+                .baselines
+                .iter()
+                .map(|(_, s)| s.capacity() * std::mem::size_of::<MotionState>())
+                .sum::<usize>()
     }
     pub fn new(stream: u64) -> Self {
         Self {
             stream,
             sequence: 0,
             tick: Tick(0),
+            windowed: false,
+            datagram_mode: false,
+            recent: VecDeque::new(),
+            baselines: VecDeque::new(),
             states: Vec::new(),
             scratch: Vec::new(),
             last_packet: Vec::new(),
+        }
+    }
+    /// Windowed/pipelined receiver with bounded exact-packet replay history and cumulative ACKs.
+    pub fn new_windowed(stream: u64) -> Self {
+        let mut r = Self::new(stream);
+        r.windowed = true;
+        r
+    }
+    pub fn set_windowed(&mut self, windowed: bool) {
+        self.windowed = windowed;
+        if !windowed {
+            self.recent.clear();
+            if !self.datagram_mode {
+                self.baselines.clear();
+            }
+        }
+    }
+    /// Enable loss-tolerant Quake-3 confirmed-baseline snapshot delta decoding & out-of-order
+    /// UDP datagram suppression (`MAX_DATAGRAM_BASELINES = 32` retained historical baselines).
+    pub fn set_datagram_mode(&mut self, enabled: bool) {
+        self.datagram_mode = enabled;
+        if enabled {
+            self.windowed = true;
+            if self.sequence > 0
+                && !self.baselines.iter().any(|(seq, _)| *seq == self.sequence)
+            {
+                self.baselines
+                    .push_back((self.sequence, self.states.clone()));
+            }
+        } else {
+            self.baselines.clear();
+        }
+    }
+    pub fn is_datagram_mode(&self) -> bool {
+        self.datagram_mode
+    }
+    fn record_recent(&mut self, reset: bool, sequence: u64, bytes: &[u8]) {
+        if !self.windowed && !self.datagram_mode {
+            return;
+        }
+        if reset {
+            self.recent.clear();
+            self.baselines.clear();
+        }
+        if self.windowed {
+            if self.recent.len() >= MAX_MOTION_WINDOW_PACKETS {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((sequence, bytes.to_vec()));
+        }
+        if self.datagram_mode {
+            if self.baselines.len() >= MAX_DATAGRAM_BASELINES {
+                self.baselines.pop_front();
+            }
+            self.baselines.push_back((sequence, self.states.clone()));
         }
     }
     pub fn states(&self) -> &[MotionState] {
@@ -429,6 +501,18 @@ impl Replica {
     pub fn apply(&mut self, bytes: &[u8]) -> Result<ApplyReport, SyncError> {
         if bytes.len() > MAX_SYNC_PACKET_BYTES || bytes.len() < 4 || &bytes[..2] != b"IS" {
             return Err(SyncError::Malformed);
+        }
+        if self.windowed
+            && !self.last_packet.is_empty()
+            && (bytes == self.last_packet.as_slice()
+                || self.recent.iter().any(|(_, pkt)| pkt.as_slice() == bytes))
+        {
+            return Ok(ApplyReport {
+                stream: self.stream,
+                sequence: self.sequence,
+                tick: self.tick,
+                duplicate: true,
+            });
         }
         match bytes[2] {
             2 => self.apply_v2(bytes),
@@ -466,16 +550,49 @@ impl Replica {
                 duplicate: true,
             });
         }
-        if sequence <= self.sequence
-            || (!reset && (self.sequence == 0 || base != self.sequence))
-            || (reset && base != 0)
-        {
+        if reset && base != 0 {
+            return Err(SyncError::Malformed);
+        }
+        if self.datagram_mode && !reset && sequence <= self.sequence {
+            return Ok(ApplyReport {
+                stream,
+                sequence: self.sequence,
+                tick: self.tick,
+                duplicate: true,
+            });
+        }
+        let baseline_idx = if reset {
+            None
+        } else if base == self.sequence && self.sequence > 0 {
+            None
+        } else if self.datagram_mode && sequence > self.sequence {
+            match self.baselines.iter().rposition(|(s, _)| *s == base) {
+                Some(idx) => Some(idx),
+                None => {
+                    return Ok(ApplyReport {
+                        stream,
+                        sequence: self.sequence,
+                        tick: self.tick,
+                        duplicate: true,
+                    });
+                }
+            }
+        } else {
+            return Err(SyncError::OutOfOrder);
+        };
+        if sequence <= self.sequence {
             return Err(SyncError::OutOfOrder);
         }
         if tick.0 < self.tick.0 {
             return Err(SyncError::StaleTick);
         }
-        let old: &[MotionState] = if reset { &[] } else { &self.states };
+        let old: &[MotionState] = if reset {
+            &[]
+        } else if let Some(idx) = baseline_idx {
+            self.baselines[idx].1.as_slice()
+        } else {
+            &self.states
+        };
         let mut cursor = 0;
         let mut previous = None;
         self.scratch.clear();
@@ -585,6 +702,7 @@ impl Replica {
         self.tick = tick;
         self.last_packet.clear();
         self.last_packet.extend_from_slice(bytes);
+        self.record_recent(reset, sequence, bytes);
         Ok(ApplyReport {
             stream,
             sequence,
@@ -630,14 +748,47 @@ impl Replica {
                 duplicate: true,
             });
         }
-        if sequence <= self.sequence || (!reset && (self.sequence == 0 || base != self.sequence)) {
+        if self.datagram_mode && !reset && sequence <= self.sequence {
+            return Ok(ApplyReport {
+                stream,
+                sequence: self.sequence,
+                tick: self.tick,
+                duplicate: true,
+            });
+        }
+        let baseline_idx = if reset {
+            None
+        } else if base == self.sequence && self.sequence > 0 {
+            None
+        } else if self.datagram_mode && sequence > self.sequence {
+            match self.baselines.iter().rposition(|(s, _)| *s == base) {
+                Some(idx) => Some(idx),
+                None => {
+                    return Ok(ApplyReport {
+                        stream,
+                        sequence: self.sequence,
+                        tick: self.tick,
+                        duplicate: true,
+                    });
+                }
+            }
+        } else {
+            return Err(SyncError::OutOfOrder);
+        };
+        if sequence <= self.sequence {
             return Err(SyncError::OutOfOrder);
         }
         if tick.0 < self.tick.0 {
             return Err(SyncError::StaleTick);
         }
 
-        let old: &[MotionState] = if reset { &[] } else { &self.states };
+        let old: &[MotionState] = if reset {
+            &[]
+        } else if let Some(idx) = baseline_idx {
+            self.baselines[idx].1.as_slice()
+        } else {
+            &self.states
+        };
         let mut cursor = 0usize;
         let mut previous_change_key: Option<(u32, u32)> = None;
         self.scratch.clear();
@@ -804,6 +955,7 @@ impl Replica {
         self.tick = tick;
         self.last_packet.clear();
         self.last_packet.extend_from_slice(bytes);
+        self.record_recent(reset, sequence, bytes);
         Ok(ApplyReport {
             stream,
             sequence,

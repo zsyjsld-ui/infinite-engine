@@ -9,8 +9,11 @@
 //!    transform statelessly without needing historical component state!
 
 use std::collections::BTreeMap;
-use infinite_core::EntityId;
-use crate::SessionKeyMaterial;
+use infinite_core::{EntityId, MAX_COMPONENT_PACKET_BYTES};
+use crate::{
+    DecoyKind, HoneypotDecoy, SessionKeyMaterial, DEFAULT_DECOY_LOOT_EXCLUSIVE_UNTIL_MS,
+    DEFAULT_DECOY_LOOT_HANDLE_FLOOR, DEFAULT_DECOY_LOOT_OWNER_BASE, MAX_OCCLUDED_LOOT_Y_UNITS,
+};
 
 /// Default phantom decoy index floor (`2^24 = 16,777,216`), leaving `0..16,777,215`
 /// (`> 16.7M` world entity slots) completely collision-free on large persistent maps.
@@ -517,6 +520,19 @@ pub fn unscramble_application_request(
     Ok((req_bytes.to_vec(), None))
 }
 
+/// Inspect a fixed `NA01` (`kind = 1 | 2`) application command header and return `(cmd_kind, argument)`.
+#[inline]
+pub fn inspect_fixed_application_command(req_bytes: &[u8]) -> Option<(u16, u32)> {
+    if req_bytes.len() == 32 && &req_bytes[..4] == b"NA01" && matches!(req_bytes[4], 1 | 2) {
+        let kind = u16::from_le_bytes([req_bytes[24], req_bytes[25]]);
+        let argument =
+            u32::from_le_bytes([req_bytes[28], req_bytes[29], req_bytes[30], req_bytes[31]]);
+        Some((kind, argument))
+    } else {
+        None
+    }
+}
+
 /// In-place scramble of `IS\x02` motion stream packets (`O(N)`, zero allocations!).
 pub fn scramble_is_in_place(
     scrambler: &OrderPreservingScrambler,
@@ -870,18 +886,25 @@ pub const fn entity_key(e: EntityId) -> u64 {
     (e.index as u64) << 32 | (e.generation as u64)
 }
 
-/// Per-connection lightweight `IP` component state tracking `Skill` target-mode schemas
-/// and `GroundItem` `(from_monster, index, generation)` tuples across `op == 2` delta updates.
+/// Per-connection lightweight `IP` component state tracking `Skill` target-mode schemas,
+/// `GroundItem` `(from_monster, index, generation)` tuples across `op == 2` delta updates,
+/// and replicated phantom honeypot decoys for lossless runtime rotation & retransmission.
 #[derive(Clone, Debug, Default)]
 pub struct ComponentScrambleState {
     skill_modes: BTreeMap<(u64, u32), SkillTargetSchema>,
     ground_sources: BTreeMap<(u64, u32), (u32, u32, u32)>,
+    replicated_decoys: Vec<HoneypotDecoy>,
+    last_ip_sequence: u64,
+    last_ip_decoy_ops: Vec<(bool, HoneypotDecoy)>,
 }
 
 impl ComponentScrambleState {
     pub fn clear(&mut self) {
         self.skill_modes.clear();
         self.ground_sources.clear();
+        self.replicated_decoys.clear();
+        self.last_ip_sequence = 0;
+        self.last_ip_decoy_ops.clear();
     }
 }
 
@@ -1103,11 +1126,54 @@ pub fn scramble_ip_packet_with_decoys(
 }
 
 /// Stateful `IP` scrambler preserving `Skill` target-mode and embedded `(0, 0)` sentinels
-/// across `op == 2` field-level delta updates.
+/// across `op == 2` field-level delta updates (legacy `EntityId`-only decoy wrapper).
 pub fn scramble_ip_packet_with_state(
     scrambler: &OrderPreservingScrambler,
     bytes: &[u8],
     decoys: &[EntityId],
+    state: &mut ComponentScrambleState,
+) -> Result<Vec<u8>, ScrambleError> {
+    let wrapped: Vec<HoneypotDecoy> = decoys
+        .iter()
+        .copied()
+        .map(|entity| HoneypotDecoy {
+            entity,
+            kind: DecoyKind::InvisibleMonster,
+            position: infinite_core::GridPosition::default(),
+            issued_at_ms: 0,
+            loot_handle: None,
+            loot_definition: 0,
+        })
+        .collect();
+    scramble_ip_packet_with_honeypots(scrambler, bytes, &wrapped, state)
+}
+
+#[inline]
+fn decoy_wire_kind_and_instance(decoy: HoneypotDecoy) -> (u8, u32) {
+    match decoy.kind {
+        DecoyKind::InvisibleMonster => (9, 0),
+        DecoyKind::OccludedGroundLoot => (
+            4,
+            decoy
+                .loot_handle
+                .unwrap_or(DEFAULT_DECOY_LOOT_HANDLE_FLOOR + 1),
+        ),
+    }
+}
+
+#[inline]
+fn same_decoy_identity(a: HoneypotDecoy, b: HoneypotDecoy) -> bool {
+    a.entity == b.entity && a.kind == b.kind && a.loot_handle == b.loot_handle
+}
+
+/// Stateful `IP` scrambler supporting both `InvisibleMonster` (`ComponentKind::Actor`,
+/// non-selectable `Summon::Appearing`) and `OccludedGroundLoot` (`ComponentKind::GroundItem`,
+/// strictly off-viewport negative Y + reserved owner lock), including runtime delta
+/// `Remove`/`Enter` rotation and lossless idempotent retransmission.
+pub fn scramble_ip_packet_with_honeypots(
+    scrambler: &OrderPreservingScrambler,
+    bytes: &[u8],
+    active_decoys: &[HoneypotDecoy],
     state: &mut ComponentScrambleState,
 ) -> Result<Vec<u8>, ScrambleError> {
     if bytes.len() < 40 || &bytes[..2] != b"IP" {
@@ -1118,18 +1184,19 @@ pub fn scramble_ip_packet_with_state(
         return Err(ScrambleError::MalformedPacket);
     }
     let is_reset = (bytes[3] & 1) != 0;
-    if is_reset {
+    let sequence = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+    let is_retransmit = sequence != 0 && sequence == state.last_ip_sequence;
+
+    if is_reset && !is_retransmit {
         state.clear();
     }
+
     let mut r = VarReader { b: bytes, at: 40 };
     let count = u16::from_le_bytes([bytes[36], bytes[37]]) as usize;
     let def_count = u16::from_le_bytes([bytes[38], bytes[39]]) as usize;
-    let extra = if is_reset { decoys.len() } else { 0 };
-    let total_count = u16::try_from(count + extra).map_err(|_| ScrambleError::MalformedPacket)?;
 
-    let mut out = Vec::with_capacity(bytes.len() + 32 + extra * 24);
+    let mut out = Vec::with_capacity(bytes.len() + 64 + active_decoys.len() * 64);
     out.extend_from_slice(&bytes[..40]);
-    out[36..38].copy_from_slice(&total_count.to_le_bytes());
 
     for _ in 0..def_count {
         let id = r.var_u32()?;
@@ -1166,10 +1233,12 @@ pub fn scramble_ip_packet_with_state(
 
         let real_key = entity_key(real_ent);
         if op == 0 {
-            if kind == 3 {
-                state.skill_modes.remove(&(real_key, instance));
-            } else if kind == 4 {
-                state.ground_sources.remove(&(real_key, instance));
+            if !is_retransmit {
+                if kind == 3 {
+                    state.skill_modes.remove(&(real_key, instance));
+                } else if kind == 4 {
+                    state.ground_sources.remove(&(real_key, instance));
+                }
             }
             continue;
         }
@@ -1225,7 +1294,9 @@ pub fn scramble_ip_packet_with_state(
                     prev
                 }
             };
-            state.skill_modes.insert((real_key, instance), schema);
+            if !is_retransmit {
+                state.skill_modes.insert((real_key, instance), schema);
+            }
             if schema == SkillTargetSchema::EntityTarget {
                 if (set & (1 << 13)) != 0 {
                     field_vals[13] = scrambler
@@ -1277,9 +1348,11 @@ pub fn scramble_ip_packet_with_state(
             } else {
                 prev_gen
             };
-            state
-                .ground_sources
-                .insert((real_key, instance), (new_fm, new_idx, new_gen));
+            if !is_retransmit {
+                state
+                    .ground_sources
+                    .insert((real_key, instance), (new_fm, new_idx, new_gen));
+            }
 
             let prev_sentinel = prev_fm == 0 && prev_idx == 0 && prev_gen == 0;
             let new_sentinel = new_fm == 0 && new_idx == 0 && new_gen == 0;
@@ -1331,29 +1404,137 @@ pub fn scramble_ip_packet_with_state(
         return Err(ScrambleError::MalformedPacket);
     }
 
-    if is_reset {
-        let mut prev_decoy_wire = max_wire_idx;
-        for &decoy in decoys {
-            let s_ent = scrambler
-                .try_scramble(decoy)
-                .ok_or(ScrambleError::MalformedPacket)?;
-            if s_ent.index <= prev_decoy_wire {
-                return Err(ScrambleError::MalformedPacket);
+    // Build deterministic, strictly-ordered phantom decoy operations for this IP packet.
+    let mut planned_ops: Vec<(bool, HoneypotDecoy)> = if is_retransmit {
+        state.last_ip_decoy_ops.clone()
+    } else if is_reset {
+        active_decoys.iter().copied().map(|d| (true, d)).collect()
+    } else if sequence > state.last_ip_sequence || state.last_ip_sequence == 0 {
+        let mut ops = Vec::new();
+        for &old in &state.replicated_decoys {
+            if !active_decoys
+                .iter()
+                .any(|&cur| same_decoy_identity(old, cur))
+            {
+                ops.push((false, old));
             }
-            prev_decoy_wire = s_ent.index;
-            put_var_u32(&mut out, s_ent.index);
-            put_var_u32(&mut out, s_ent.generation);
-            out.push(9); // ComponentKind::Actor
-            put_var_u32(&mut out, 0); // instance = 0
-            out.push(1); // op = 1 (Enter)
-            out.push(2); // ComponentScope::Nearby
-            out.extend_from_slice(&0x003fu16.to_le_bytes()); // set = fields 0..=5
-            out.extend_from_slice(&0u16.to_le_bytes()); // unset = 0
-            if version == 2 {
-                out.extend_from_slice(&0u16.to_le_bytes()); // references = 0
+        }
+        for &cur in active_decoys {
+            if !state
+                .replicated_decoys
+                .iter()
+                .any(|&old| same_decoy_identity(old, cur))
+            {
+                ops.push((true, cur));
             }
-            for word in [3u32, 999, 0, 0, 0, 1] {
-                put_var_u32(&mut out, word);
+        }
+        ops
+    } else {
+        Vec::new()
+    };
+
+    // Resolve wire ordering and verify strict monotonicity above all real world entities.
+    let mut sorted_ops: Vec<((u32, u32, u8, u32), bool, EntityId, HoneypotDecoy)> =
+        Vec::with_capacity(planned_ops.len());
+    for &(is_enter, decoy) in &planned_ops {
+        let s_ent = scrambler
+            .try_scramble(decoy.entity)
+            .ok_or(ScrambleError::MalformedPacket)?;
+        if s_ent.index <= max_wire_idx {
+            return Err(ScrambleError::MalformedPacket);
+        }
+        let (kind_code, instance) = decoy_wire_kind_and_instance(decoy);
+        sorted_ops.push(((s_ent.index, s_ent.generation, kind_code, instance), is_enter, s_ent, decoy));
+    }
+    sorted_ops.sort_by_key(|row| row.0);
+
+    // Ensure no duplicate wire keys in the decoy batch and verify packet byte cap.
+    let mut decoy_buf = Vec::with_capacity(sorted_ops.len() * 64);
+    let mut prev_key: Option<(u32, u32, u8, u32)> = None;
+    let mut emitted_ops: Vec<(bool, HoneypotDecoy)> = Vec::with_capacity(sorted_ops.len());
+    for (order_key, is_enter, s_ent, decoy) in sorted_ops {
+        if prev_key.is_some_and(|pk| pk >= order_key) {
+            return Err(ScrambleError::MalformedPacket);
+        }
+        prev_key = Some(order_key);
+        let (_, _, kind_code, instance) = order_key;
+        put_var_u32(&mut decoy_buf, s_ent.index);
+        put_var_u32(&mut decoy_buf, s_ent.generation);
+        decoy_buf.push(kind_code);
+        put_var_u32(&mut decoy_buf, instance);
+        if !is_enter {
+            decoy_buf.push(0); // op = 0 (Remove)
+        } else {
+            decoy_buf.push(1); // op = 1 (Enter)
+            match decoy.kind {
+                DecoyKind::InvisibleMonster => {
+                    decoy_buf.push(2); // ComponentScope::Nearby
+                    decoy_buf.extend_from_slice(&0x003Fu16.to_le_bytes()); // fields 0..=5
+                    decoy_buf.extend_from_slice(&0u16.to_le_bytes());
+                    if version == 2 {
+                        decoy_buf.extend_from_slice(&0u16.to_le_bytes());
+                    }
+                    // ActorState::Summon { species: 999, phase: Appearing } -> selectable() == false
+                    for word in [3u32, 999, 0, 0, 0, 1] {
+                        put_var_u32(&mut decoy_buf, word);
+                    }
+                }
+                DecoyKind::OccludedGroundLoot => {
+                    decoy_buf.push(3); // ComponentScope::Map
+                    decoy_buf.extend_from_slice(&0x7FFFu16.to_le_bytes()); // fields 0..=14
+                    decoy_buf.extend_from_slice(&0u16.to_le_bytes());
+                    if version == 2 {
+                        decoy_buf.extend_from_slice(&0u16.to_le_bytes());
+                    }
+                    let safe_y = decoy.position.y.min(MAX_OCCLUDED_LOOT_Y_UNITS);
+                    let owner = DEFAULT_DECOY_LOOT_OWNER_BASE | u64::from(instance & 0xFF);
+                    let exclusive_until = DEFAULT_DECOY_LOOT_EXCLUSIVE_UNTIL_MS;
+                    let expires_at = exclusive_until + 180_000;
+                    let words: [u32; 15] = [
+                        decoy.loot_definition.max(1),
+                        1, // count = 1
+                        decoy.position.x as u32,
+                        safe_y as u32,
+                        0, // height = 0
+                        1, // from_monster = true
+                        s_ent.index,
+                        s_ent.generation,
+                        1, // has_exclusive_owner = true
+                        owner as u32,
+                        (owner >> 32) as u32,
+                        exclusive_until as u32,
+                        (exclusive_until >> 32) as u32,
+                        expires_at as u32,
+                        (expires_at >> 32) as u32,
+                    ];
+                    for word in words {
+                        put_var_u32(&mut decoy_buf, word);
+                    }
+                }
+            }
+        }
+        emitted_ops.push((is_enter, decoy));
+    }
+
+    let fits_packet = out.len() + decoy_buf.len() <= MAX_COMPONENT_PACKET_BYTES
+        && count.checked_add(emitted_ops.len()).is_some_and(|n| n <= usize::from(u16::MAX));
+
+    if fits_packet && !emitted_ops.is_empty() {
+        let total_count = (count + emitted_ops.len()) as u16;
+        out[36..38].copy_from_slice(&total_count.to_le_bytes());
+        out.extend_from_slice(&decoy_buf);
+        if !is_retransmit {
+            state.replicated_decoys = active_decoys.to_vec();
+            state.last_ip_sequence = sequence;
+            state.last_ip_decoy_ops = emitted_ops;
+        }
+    } else if !is_retransmit {
+        planned_ops.clear();
+        if sequence > state.last_ip_sequence || is_reset {
+            state.last_ip_sequence = sequence;
+            state.last_ip_decoy_ops = planned_ops;
+            if is_reset {
+                state.replicated_decoys.clear();
             }
         }
     }
@@ -1408,6 +1589,47 @@ pub fn scramble_outbound_cow<'a>(
 ) -> Result<std::borrow::Cow<'a, [u8]>, ScrambleError> {
     let mut temp_state = ComponentScrambleState::default();
     scramble_outbound_cow_with_state(scrambler, packet, ip_decoys, &mut temp_state)
+}
+
+pub fn scramble_outbound_packet_with_honeypots(
+    scrambler: &OrderPreservingScrambler,
+    packet: Vec<u8>,
+    active_decoys: &[HoneypotDecoy],
+    ip_state: &mut ComponentScrambleState,
+) -> Result<Vec<u8>, ScrambleError> {
+    scramble_outbound_cow_with_honeypots(
+        scrambler,
+        std::borrow::Cow::Owned(packet),
+        active_decoys,
+        ip_state,
+    )
+    .map(std::borrow::Cow::into_owned)
+}
+
+pub fn scramble_outbound_cow_with_honeypots<'a>(
+    scrambler: &OrderPreservingScrambler,
+    mut packet: std::borrow::Cow<'a, [u8]>,
+    active_decoys: &[HoneypotDecoy],
+    ip_state: &mut ComponentScrambleState,
+) -> Result<std::borrow::Cow<'a, [u8]>, ScrambleError> {
+    if packet.starts_with(b"IS\x02") {
+        let buf = packet.to_mut();
+        scramble_is_in_place(scrambler, buf)?;
+        Ok(packet)
+    } else if packet.starts_with(b"IS\x03") {
+        scramble_is_v3_packet(scrambler, &packet).map(std::borrow::Cow::Owned)
+    } else if packet.starts_with(b"IC") {
+        scramble_ic_packet(scrambler, &packet).map(std::borrow::Cow::Owned)
+    } else if packet.starts_with(b"IP") {
+        scramble_ip_packet_with_honeypots(scrambler, &packet, active_decoys, ip_state)
+            .map(std::borrow::Cow::Owned)
+    } else if packet.starts_with(b"NB01") && matches!(packet.get(4), Some(&129 | &131)) {
+        let buf = packet.to_mut();
+        scramble_owner_in_place(scrambler, buf)?;
+        Ok(packet)
+    } else {
+        Ok(packet)
+    }
 }
 
 pub fn scramble_outbound_cow_with_state<'a>(
@@ -1660,5 +1882,212 @@ mod tests {
         .encode()
         .unwrap();
         assert!(unscramble_application_request(&sc, &forged_app).is_err());
+    }
+
+    #[test]
+    fn ip_honeypot_dynamic_rotation_emits_clean_remove_enter_deltas_and_idempotent_retransmits() {
+        let keys = SessionKeyMaterial::derive(&[0x77; 32], [0x33; 16], 9, 1, &[0xAB; 16]);
+        let sc = OrderPreservingScrambler::from_session_keys(&keys);
+        let nz = |v| NonZeroU32::new(v).unwrap();
+        let map = CollisionMap::new(GridPosition::default(), nz(16), nz(16), nz(256)).unwrap();
+        let mut world = World::with_map(nz(50), map);
+        let caster = world.spawn(GridPosition { x: 1024, y: 1024 }).unwrap();
+        let mut frame = ComponentFrame::new(nz(256));
+        let mut sender = ComponentSender::new_with_definitions(88, Some(caster));
+        let mut replica = ComponentReplica::new_with_definitions(88);
+        let mut state = ComponentScrambleState::default();
+        let view = ViewRect {
+            min: GridPosition { x: 0, y: 0 },
+            max: GridPosition { x: 4096, y: 4096 },
+        };
+
+        let mut book = crate::HoneypotDecoyBook::new(RECOMMENDED_DECOY_INDEX_FLOOR, 33, 16).unwrap();
+        let policy = crate::DecoyRotationPolicy::default();
+
+        // Tick 1 (reset): initial 2 InvisibleMonster + 1 OccludedGroundLoot decoys.
+        world
+            .set_component(
+                caster,
+                ComponentRecord {
+                    key: ComponentKey {
+                        kind: ComponentKind::Appearance,
+                        instance: 0,
+                    },
+                    scope: ComponentScope::Nearby,
+                    fields: ComponentFields::from_words(&[1, 0, 0, 0, 0]).unwrap(),
+                },
+            )
+            .unwrap();
+        world.step(&[], &mut [], &[], &mut []).unwrap();
+        frame.capture(&world).unwrap();
+
+        let round1 = book.rotate_around(
+            GridPosition { x: 1024, y: 1024 },
+            1_000,
+            2,
+            1,
+            &[101, 202],
+            policy,
+        );
+        let pkt1 = sender.prepare(&frame, view).unwrap().unwrap().to_vec();
+        let wire1 = scramble_ip_packet_with_honeypots(&sc, &pkt1, &round1, &mut state).unwrap();
+        let rep1 = replica.apply(&wire1).unwrap();
+        assert!(!rep1.duplicate);
+
+        // Retransmitting pkt1 AFTER round2 rotation happens must still be 100% byte-identical!
+        let round2 = book.rotate_around(
+            GridPosition { x: 8000, y: 2048 },
+            50_000,
+            2,
+            1,
+            &[101, 202],
+            policy,
+        );
+        let wire1_retransmit =
+            scramble_ip_packet_with_honeypots(&sc, &pkt1, &round2, &mut state).unwrap();
+        assert_eq!(wire1_retransmit, wire1);
+        let rep1_dup = replica.apply(&wire1_retransmit).unwrap();
+        assert!(rep1_dup.duplicate);
+        sender.acknowledge_packet(&rep1.acknowledgement()).unwrap();
+
+        // Verify Round 1 decoys in ComponentReplica:
+        // - InvisibleMonster decoys decode as non-selectable Summon::Appearing;
+        // - OccludedGroundLoot decoys carry count=1, strictly negative Y <= -4096, reserved owner & far-future exclusive_until.
+        for d in &round1 {
+            let s_ent = sc.scramble(d.entity);
+            match d.kind {
+                DecoyKind::InvisibleMonster => {
+                    let rec = replica
+                        .states()
+                        .iter()
+                        .find(|c| c.entity == s_ent && c.record.key.kind == ComponentKind::Actor)
+                        .expect("round1 monster decoy must exist in ComponentReplica");
+                    let actor = infinite_core::ActorState::decode(&rec.record).unwrap();
+                    assert!(!actor.selectable(), "monster decoy must NEVER be selectable");
+                }
+                DecoyKind::OccludedGroundLoot => {
+                    let handle = d.loot_handle.unwrap();
+                    let rec = replica
+                        .states()
+                        .iter()
+                        .find(|c| {
+                            c.entity == s_ent
+                                && c.record.key.kind == ComponentKind::GroundItem
+                                && c.record.key.instance == handle
+                        })
+                        .expect("round1 loot decoy must exist in ComponentReplica");
+                    assert_eq!(rec.record.fields.get(1), Some(1)); // count == 1
+                    let y_units = rec.record.fields.get(3).unwrap() as i32;
+                    assert!(y_units <= MAX_OCCLUDED_LOOT_Y_UNITS);
+                    assert_eq!(rec.record.fields.get(8), Some(1)); // has_exclusive_owner
+                    let owner = u64::from(rec.record.fields.get(9).unwrap())
+                        | (u64::from(rec.record.fields.get(10).unwrap()) << 32);
+                    assert!(owner >= DEFAULT_DECOY_LOOT_OWNER_BASE);
+                    let until = u64::from(rec.record.fields.get(11).unwrap())
+                        | (u64::from(rec.record.fields.get(12).unwrap()) << 32);
+                    assert_eq!(until, DEFAULT_DECOY_LOOT_EXCLUSIVE_UNTIL_MS);
+                }
+            }
+        }
+
+        // Tick 2 (delta): change a real component so `ComponentSender` emits seq=2 delta ->
+        // Round 1 decoys must be cleanly Removed (`op=0`) and Round 2 decoys Entered (`op=1`)!
+        world
+            .set_component(
+                caster,
+                ComponentRecord {
+                    key: ComponentKey {
+                        kind: ComponentKind::Appearance,
+                        instance: 0,
+                    },
+                    scope: ComponentScope::Nearby,
+                    fields: ComponentFields::from_words(&[2, 0, 0, 0, 0]).unwrap(),
+                },
+            )
+            .unwrap();
+        world.step(&[], &mut [], &[], &mut []).unwrap();
+        frame.capture(&world).unwrap();
+
+        let pkt2 = sender.prepare(&frame, view).unwrap().unwrap().to_vec();
+        let wire2 = scramble_ip_packet_with_honeypots(&sc, &pkt2, &round2, &mut state).unwrap();
+        let rep2 = replica.apply(&wire2).unwrap();
+        assert!(!rep2.duplicate);
+        sender.acknowledge_packet(&rep2.acknowledgement()).unwrap();
+
+        // All Round 1 decoys must be gone from ComponentReplica, and all Round 2 decoys present!
+        for d1 in &round1 {
+            let s1 = sc.scramble(d1.entity);
+            assert!(
+                !replica.states().iter().any(|c| c.entity == s1),
+                "retired round1 decoy must be smoothly removed from ComponentReplica"
+            );
+        }
+        for d2 in &round2 {
+            let s2 = sc.scramble(d2.entity);
+            assert!(
+                replica.states().iter().any(|c| c.entity == s2),
+                "fresh round2 decoy must be entered in ComponentReplica"
+            );
+        }
+    }
+
+    #[test]
+    fn pipelined_is_v3_sliding_window_roundtrips_through_order_preserving_scrambler() {
+        use infinite_core::{
+            GridPosition, MAX_MOTION_WINDOW_PACKETS, Replica, SpatialFrame, SyncSender, ViewRect,
+            World,
+        };
+        use std::num::{NonZeroU16, NonZeroU32};
+
+        let keys = SessionKeyMaterial::derive(&[0x77; 32], [0x33; 16], 9, 1, &[0xAB; 16]);
+        let sc = OrderPreservingScrambler::from_session_keys(&keys);
+        let mut world = World::default();
+        let e1 = world.spawn(GridPosition { x: 100, y: 200 }).unwrap();
+        let e2 = world.spawn(GridPosition { x: 500, y: 600 }).unwrap();
+        world
+            .move_to(e1, GridPosition { x: 4000, y: 200 }, NonZeroU16::new(3200).unwrap())
+            .unwrap();
+        world
+            .move_to(e2, GridPosition { x: 500, y: 4000 }, NonZeroU16::new(2400).unwrap())
+            .unwrap();
+
+        let mut frame = SpatialFrame::new(NonZeroU32::new(256).unwrap());
+        let mut sender = SyncSender::new_compact_v3(777, None);
+        sender.set_window_capacity(MAX_MOTION_WINDOW_PACKETS);
+        let mut replica = Replica::new_windowed(777);
+        let view = ViewRect {
+            min: GridPosition { x: 0, y: 0 },
+            max: GridPosition { x: 8000, y: 8000 },
+        };
+
+        let mut last_ack = [0u8; 20];
+        for step in 1..=12 {
+            if step == 6 {
+                let e3 = world.spawn(GridPosition { x: 900, y: 900 }).unwrap();
+                world
+                    .move_to(e3, GridPosition { x: 3000, y: 3000 }, NonZeroU16::new(2000).unwrap())
+                    .unwrap();
+            }
+            if step == 9 {
+                world.despawn(e2).unwrap();
+            }
+            world.advance_tick().unwrap();
+            frame.capture(&world).unwrap();
+            let raw = sender.prepare(&frame, view).unwrap().unwrap().to_vec();
+            let scrambled = scramble_is_v3_packet(&sc, &raw).unwrap();
+            let rep = replica.apply(&scrambled).unwrap();
+            assert!(!rep.duplicate);
+            assert_eq!(rep.sequence, step as u64);
+            last_ack = rep.acknowledgement();
+        }
+        // Single cumulative ACK at step 12 retires all 12 in-flight pipelined baselines!
+        sender.acknowledge_packet(&last_ack).unwrap();
+        assert_eq!(sender.in_flight_count(), 0);
+        assert!(
+            replica
+                .states()
+                .iter()
+                .any(|s| s.entity == sc.scramble(e1) && s.position == world.position(e1).unwrap())
+        );
     }
 }

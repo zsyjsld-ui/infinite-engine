@@ -138,8 +138,19 @@ impl MovementFrame<'_>{
         if self.runtime.world.health(attacker)?.is_depleted(){return Err(ImpactError::AttackerUnavailable);}
         if self.runtime.world.health(hit.target)?.is_depleted(){return Err(ImpactError::TargetUnavailable);}
         let from=self.position(hit.attacker)?;let to=self.position(target)?;
-        if !within_attack_range(from,to,hit.range){return Err(ImpactError::OutOfRange);}
-        if hit.require_sight&&!self.runtime.world.collision_map().expect("runtime map").segment_is_clear(from,to){return Err(ImpactError::Occluded);}
+        let map=self.runtime.world.collision_map().expect("runtime map");
+        let live_range=within_attack_range(from,to,hit.range);
+        let live_sight=!hit.require_sight||map.segment_is_clear(from,to);
+        if !(live_range&&live_sight){
+            let now_ms=(tick.0-1)*50+u64::from(offset/1000);
+            let rewound=self.runtime.historical_target_matches(hit.attacker.id,hit.target,now_ms,|hist_pos|{
+                within_attack_range(from,hist_pos,hit.range)
+                    &&(!hit.require_sight||map.segment_is_clear(from,hist_pos))
+            });
+            if rewound.is_none(){
+                return Err(if !live_range{ImpactError::OutOfRange}else{ImpactError::Occluded});
+            }
+        }
         let interaction=self.interaction(attacker,hit.target,InteractionKind::Direct{skill});
         if !policy.permits(self.runtime.world(),interaction){return Err(ImpactError::PolicyDenied);}
         let (quote,breakdown)=policy.resolve_hit_damage(self.runtime.world(),interaction,cast,hit.damage).map_err(|_|ImpactError::DamageRejected)?;

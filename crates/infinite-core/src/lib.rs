@@ -98,7 +98,7 @@ pub use world::{
 };
 pub use movement::ControlledPresentation;
 pub use sync::{MotionState, MotionLodPolicy, ViewRect, SpatialFrame, SyncSender, SyncChange, AxisChange, SyncHeader,
-    SyncError, MAX_SYNC_ENTITIES, MAX_VISIBLE_ENTITIES};
+    SyncError, MAX_SYNC_ENTITIES, MAX_VISIBLE_ENTITIES, MAX_MOTION_WINDOW_PACKETS, MAX_DATAGRAM_BASELINES};
 pub use sync_wire::{Replica, ApplyReport, SYNC_HEADER_BYTES, MIN_SYNC_V3_PACKET_BYTES, MAX_SYNC_PACKET_BYTES};
 pub use combat_sync::{CombatTimebase,CombatFrame,CombatSyncSender,CombatSyncConfig,CombatSyncError,CombatObserveReport,VitalState,
     WindupView,CombatFeedback,CombatFeedbackKind,MAX_COMBAT_EVENTS_PER_PACKET,MAX_PENDING_COMBAT_EVENTS};

@@ -89,17 +89,56 @@ fn relocation_marker_survives_ack_delta_and_invalid_markers_cannot_clear_predict
  r.step().unwrap();let mut regression=packet(&r);regression[64..72].fill(0);assert!(c.receive(&regression,100_000).is_err());assert_eq!(c.motion_revision(),1);assert_eq!(c.sample(100_000).unwrap().presentation,P{x:11000,y:2000});
 }
 #[test]
-fn authority_stop_updates_logic_immediately_without_snapping_the_display(){
+fn authority_stop_updates_logic_immediately_without_snapping_or_creeping_stationary_display(){
  let(mut r,mut c)=setup(3200);let origin=c.sample(0).unwrap().presentation;
  send(&mut r,&mut c,1,Input::Direction{x:32767,y:0},0);
  let before=c.sample(16_000).unwrap();assert_eq!(before.presentation,before.predicted_presentation);
  send(&mut r,&mut c,2,Input::Stop,16_000);
  r.step().unwrap();receive(&r,&mut c,50_000);
  let corrected=c.sample(50_000).unwrap();assert_eq!(corrected.logical,origin);assert_eq!(corrected.authoritative,origin);
- assert!(corrected.presentation.x>origin.x);assert!(before.presentation.x-corrected.presentation.x<=28);assert!(!corrected.moving);
- assert_eq!(c.sample(50_000).unwrap().presentation,corrected.presentation);
- let mut last=corrected.presentation;for i in 1..=150{let s=c.sample(50_000+i*16_000).unwrap();assert_eq!(s.logical,origin);assert!(!s.moving);assert!(s.presentation.x<=last.x);assert!(last.x-s.presentation.x<=13);last=s.presentation;}
- assert_eq!(last,origin);
+ assert_eq!(corrected.presentation,before.presentation,"small unobstructed stop offset must stay rock-steady instead of snapping or gliding backward");
+ assert!(!corrected.moving);
+ for i in 1..=150{let s=c.sample(50_000+i*16_000).unwrap();assert_eq!(s.logical,origin);assert!(!s.moving);assert_eq!(s.presentation,before.presentation);}
+ // Resuming movement after a fresh server tick moves responsively and smoothly dissolves the held offset.
+ let resume_t=50_000+151*16_000;
+ r.step().unwrap();receive(&r,&mut c,resume_t);
+ send(&mut r,&mut c,3,Input::Direction{x:0,y:32767},resume_t);
+ let resumed=c.sample(resume_t+16_000).unwrap();
+ assert!(resumed.moving);assert!(resumed.presentation.y>before.presentation.y);
+ assert!(resumed.presentation.x<before.presentation.x&&before.presentation.x-resumed.presentation.x<=13);
+}
+
+#[test]
+fn mid_route_stop_holds_stationary_display_without_backward_creep_and_blends_on_resume(){
+ let(mut r,mut c)=setup(3200);let _=c.sample(0).unwrap();
+ send(&mut r,&mut c,1,Input::RouteGoal(P{x:11000,y:2000}),0);
+ for i in 1..=4{r.step().unwrap();receive(&r,&mut c,i*50_000);let _=c.sample(i*50_000).unwrap();}
+ // Client predicts 40ms into the next tick, then cancels movement mid-stride.
+ let before=c.sample(240_000).unwrap();
+ assert!(before.moving&&before.presentation.x>before.authoritative.x);
+ send(&mut r,&mut c,2,Input::Stop,240_000);
+ // Server processes Stop at the start of tick 5, halting at tick 4's position.
+ r.step().unwrap();receive(&r,&mut c,250_000);
+ let stopped=c.sample(250_000).unwrap();
+ assert_eq!(stopped.logical,r.view(1).unwrap().position);
+ assert!(!stopped.moving);
+ assert_eq!(stopped.presentation,before.presentation,"mid-route stop must not creep backward while stationary");
+ for i in 1..=60{
+  let s=c.sample(250_000+i*16_000).unwrap();
+  assert!(!s.moving);
+  assert_eq!(s.presentation,before.presentation,"frame {i} drifted while stationary");
+ }
+ // Once the actor walks again, the small residual offset reconciles smoothly.
+ let t0=250_000+61*16_000;
+ send(&mut r,&mut c,3,Input::RouteGoal(P{x:11000,y:2000}),t0);
+ let mut converged=false;
+ for step in 1..=30{
+  let ts=t0+step*50_000;
+  r.step().unwrap();receive(&r,&mut c,ts);
+  let s=c.sample(ts).unwrap();
+  if s.presentation==s.predicted_presentation{converged=true;break;}
+ }
+ assert!(converged,"resumed locomotion must smoothly absorb the held stop offset");
 }
 
 #[test]
@@ -362,4 +401,18 @@ fn windowed_clock_decay_and_positive_drift_never_freeze_local_prediction() {
     c.commit_sent(2, Input::Direction { x: 0, y: 32767 }, skew_now + 5_000).unwrap();
     let after = c.sample(skew_now + 55_000).unwrap();
     assert!(after.logical.y > before.y, "bounded auth_age must prevent deadline <= anchor freeze");
+}
+
+#[test]
+fn first_clock_sample_corrects_movement_stamps_between_sparse_owner_updates() {
+    let (mut runtime, mut client) = setup(3200);
+    client.set_catchup_mode(true);
+    runtime.step().unwrap();
+    // Server tick 1 (50 ms) arrives after 250 ms. No RTT estimate yet.
+    receive(&runtime, &mut client, 300_000);
+    assert_eq!(client.movement_stamp16(300_000), 51);
+    client.ping(300_000).unwrap();
+    client.receive(&wire::pong(300_000, 550_000), 800_000).unwrap();
+    // The owner is stationary, so no further state packet is required.
+    assert_eq!(client.movement_stamp16(900_000), 901);
 }

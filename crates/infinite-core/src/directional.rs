@@ -19,6 +19,21 @@ impl DirectionRemainder {
         if x<=-DENOMINATOR||x>=DENOMINATOR||y<=-DENOMINATOR||y>=DENOMINATOR{return Err(DirectionError::InvalidDirection);}
         Ok(Self{x,y})
     }
+    /// Project existing fractional sub-unit carry onto a new non-zero heading
+    /// when turning `< 90°` (`dot > 0`). Eliminates sub-unit rounding loss during
+    /// continuous curved steering with 100% deterministic integer arithmetic.
+    pub fn rotate_towards(&mut self,new_x:i16,new_y:i16){
+        let (nx,ny)=(i128::from(new_x),i128::from(new_y));
+        let n_sq=nx*nx+ny*ny;
+        if n_sq<=0{*self=Self::default();return;}
+        let dot=i128::from(self.x)*nx+i128::from(self.y)*ny;
+        if dot<=0{*self=Self::default();return;}
+        let cap=DENOMINATOR-1;
+        self.x=((dot*nx)/n_sq)as i64;
+        self.y=((dot*ny)/n_sq)as i64;
+        self.x=self.x.clamp(-cap,cap);
+        self.y=self.y.clamp(-cap,cap);
+    }
     /// Trusted server elapsed time only. The application owns lease/cast gates.
     /// Fractional units are carried; rejected input does not change the carry.
     pub fn displacement(&mut self,x:i32,y:i32,speed:u16,micros:u32)->Result<GridPosition,DirectionError>{

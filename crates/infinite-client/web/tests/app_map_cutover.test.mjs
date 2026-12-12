@@ -38,7 +38,7 @@ test('page accepts different destination geometry and restores the ticket issuer
   const moveToken=Buffer.alloc(32, 7);
   let sessionPayload = {ws:'ws://localhost/home', token:token.toString('base64')};
   const assets = {
-    '/client.wasm': readFileSync(new URL('../../../../.local/native-movement/target/wasm32-unknown-unknown/release/infinite_client.wasm',import.meta.url)),
+    '/client.wasm': readFileSync(new URL('../../../../target/wasm32-unknown-unknown/release/infinite_client.wasm',import.meta.url)),
     '/scene.json': JSON.stringify({name:'Meadow', mapId:1, mode:'battle'}), '/map.bin':a,
     '/maps/2/scene.json': JSON.stringify({name:'Castle', mapId:2, mode:'battle'}), '/maps/2/map.bin':b,
     '/maps/3/scene.json': JSON.stringify({name:'Lobby', mapId:3, mode:'movement'}), '/maps/3/map.bin':c,

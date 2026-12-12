@@ -408,7 +408,40 @@ pub extern "C" fn retry_application_input() -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn set_catchup_mode(enabled: u32) -> i32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(c) = s.client.as_mut() else {
+            return failure(&mut s, "map missing");
+        };
+        c.set_catchup_mode(enabled != 0);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn catchup_backlog_us() -> u32 {
+    STATE.with(|s| {
+        s.borrow()
+            .client
+            .as_ref()
+            .map_or(0, |c| c.catchup_backlog_us())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn make_input(seq: u64, kind: u32, x: i32, y: i32) -> i32 {
+    let fallback_now = STATE.with(|s| {
+        s.borrow()
+            .client
+            .as_ref()
+            .map_or(0, |c| c.last_now_us())
+    });
+    make_input_at(seq, kind, x, y, fallback_now)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn make_input_at(seq: u64, kind: u32, x: i32, y: i32, now_us: u64) -> i32 {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(c) = s.client.as_ref() else {
@@ -438,7 +471,7 @@ pub extern "C" fn make_input(seq: u64, kind: u32, x: i32, y: i32) -> i32 {
                 } else {
                     return failure(&mut s, "cancel payload");
                 };
-                return match b.command(seq, input) {
+                return match b.command_at(seq, input, now_us) {
                     Ok(bytes) => {
                         s.output = bytes;
                         s.output.len() as i32
@@ -462,7 +495,7 @@ pub extern "C" fn make_input(seq: u64, kind: u32, x: i32, y: i32) -> i32 {
         };
         let result = match c {
             Replica::Battle(b) => b
-                .command(seq, infinite_runtime::BattleInput::Move(input))
+                .command_at(seq, infinite_runtime::BattleInput::Move(input), now_us)
                 .map_err(|e| format!("{e:?}")),
             Replica::Movement(c) => {
                 wire::command_at_revision(c.epoch(), c.motion_revision(), seq, input)
@@ -1034,6 +1067,15 @@ pub extern "C" fn simulation_witness() -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn received_sequence() -> u64 {
+    STATE.with(|s| match s.borrow().client.as_ref() {
+        Some(Replica::Battle(client)) => client.metadata().map_or(0, |owner| owner.received),
+        Some(Replica::Movement(client)) => client.received_sequence(),
+        None => 0,
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn configure_wire_security(enabled: u32, length: u32) -> i32 {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -1202,5 +1244,67 @@ pub extern "C" fn open_wire_packet(length: u32) -> i32 {
             }
             Err(e) => failure(&mut s, e),
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn seal_wire_datagram(length: u32) -> i32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if length as usize > s.input.len() {
+            return failure(&mut s, "input capacity");
+        }
+        let witness = s.client.as_ref().map_or(0, |c| c.simulation_witness());
+        let Boundary {
+            input,
+            output,
+            security,
+            ..
+        } = &mut *s;
+        match security.seal_datagram(&input[..length as usize], witness) {
+            Ok(v) => {
+                *output = v;
+                output.len() as i32
+            }
+            Err(e) => failure(&mut s, e),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn open_wire_datagram(length: u32) -> i32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if length as usize > s.input.len() {
+            return failure(&mut s, "input capacity");
+        }
+        let Boundary {
+            input,
+            output,
+            security,
+            ..
+        } = &mut *s;
+        match security.open_datagram(&input[..length as usize]) {
+            Ok(opened) => {
+                *output = opened.payload;
+                output.len() as i32
+            }
+            Err(e) => failure(&mut s, e),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn set_datagram_mode(enabled: u32) -> i32 {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(c) = s.client.as_mut() else {
+            return failure(&mut s, "map missing");
+        };
+        match c {
+            Replica::Movement(mc) => mc.set_datagram_mode(enabled != 0),
+            Replica::Battle(bc) => bc.set_datagram_mode(enabled != 0),
+        }
+        0
     })
 }

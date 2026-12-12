@@ -18,7 +18,7 @@ import { NativeBattleClient } from '../battle-client.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.resolve(
   __dirname,
-  '../../../../.local/native-movement/target/wasm32-unknown-unknown/release/infinite_client.wasm',
+  '../../../../target/wasm32-unknown-unknown/release/infinite_client.wasm',
 );
 
 function makeWebGL2Mock(width = 1280, height = 720) {

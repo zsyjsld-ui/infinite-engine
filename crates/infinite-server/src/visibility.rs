@@ -261,6 +261,7 @@ impl BattleVisibility{
   (s.id.generation==id.generation).then_some(s)
  }
  pub fn configure_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<infinite_core::MotionLodPolicy>){self.net.configure_motion_bandwidth_v2(compact_v3,lod);}
+ pub fn configure_motion_window(&mut self,packets:usize){self.net.configure_motion_window(packets);}
  /// On disable, flush accepted frames and let subsequent polls retry full queues.
  pub fn set_worker_coalesce(&mut self, enabled: bool) {
   if self.worker_coalesce && !enabled { self.flush_coalesced(); }
@@ -340,6 +341,9 @@ impl BattleVisibility{
   if let Some(s)=self.slot_mut(id){s.owner=Some(owner);}
   self.components.get_or_insert_with(||infinite_core::ComponentFrame::new(NonZeroU32::new(4096).unwrap()));
   Ok((id,stream))
+ }
+ pub fn set_motion_datagram_mode(&mut self,id:ConnectionId,enabled:bool)->Result<(),NetworkError>{
+  self.net.set_motion_datagram_mode(id,enabled)
  }
  /// Host explicitly owns undelivered events after removal. A fresh stream must
  /// recover from current state rather than pretending these events were ACKed.
@@ -423,6 +427,7 @@ impl Visibility{
   Ok(Self{frame:SpatialFrame::new(NonZeroU32::new(4096).unwrap()),net,slots,active_indices:Vec::with_capacity(connections),dirty_unused:Vec::new(),notices:Vec::new()})
  }
  pub fn configure_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<infinite_core::MotionLodPolicy>){self.net.configure_motion_bandwidth_v2(compact_v3,lod);}
+ pub fn configure_motion_window(&mut self,packets:usize){self.net.configure_motion_window(packets);}
  pub fn attach(&mut self,view:ViewRect,tx:mpsc::Sender<Vec<u8>>)->Result<(ConnectionId,u64),NetworkError>{
   let id=self.net.connect()?;self.net.set_motion_view(id,view)?;let stream=self.net.status(id)?.stream;
   let idx=id.index as usize;

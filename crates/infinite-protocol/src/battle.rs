@@ -7,6 +7,10 @@ pub const OWNER_HEADER:usize=48;
 pub const MAX_OWNER:usize=OWNER_HEADER+wire::MAX_STATE;
 pub const MAX_TARGETS:usize=32;
 pub const COMMAND_BYTES:usize=40;
+/// Optional 1-based modular client movement timestamp (`1 + (est_server_ms % 60_000)`)
+/// carried in `b[25..27]` of `NB01` movement commands (`b[24] in 0, 1, 2, 4`).
+/// `0` denotes unstamped/legacy input. Server Time Bank strictly enforces speed conservation.
+pub const MAX_CLIENT_STAMP_MOD_MS:u16=60_000;
 pub const CMD_KIND_ATTACK:u8=5;
 pub const CMD_KIND_CANCEL_ATTACK:u8=6;
 pub const CMD_KIND_SKILL:u8=7;
@@ -57,15 +61,42 @@ pub fn decode_hello(b:&[u8])->Result<[u8;32],&'static str>{if header(b)?!=1||b.l
 pub fn acknowledge(epoch:u64,tick:u64,received:u64)->Vec<u8>{let mut b=base(3,32);putq(&mut b,8,epoch);putq(&mut b,16,tick);putq(&mut b,24,received);b}
 pub fn decode_ack(b:&[u8])->Result<(u64,u64,u64),&'static str>{if header(b)?!=3||b.len()!=32||q(b,8)==0{return Err("battle ACK");}Ok((q(b,8),q(b,16),q(b,24)))}
 pub fn command(c:Command)->Result<Vec<u8>,&'static str>{
- let mut b=match c.input{BattleInput::Move(input)=>wire::command_at_revision(c.epoch,c.revision,c.sequence,input)?,BattleInput::Attack(target)=>{if c.epoch==0||c.sequence==0{return Err("battle command");}let mut b=base(2,40);b[24]=5;putd(&mut b,28,target.index);putd(&mut b,32,target.generation);b},BattleInput::Skill(id)=>{if c.epoch==0||c.sequence==0{return Err("battle command");}let mut b=base(2,40);b[24]=7;putd(&mut b,28,u32::from(id));b},BattleInput::CancelBuff(id)=>{if c.epoch==0||c.sequence==0{return Err("battle command");}let mut b=base(2,40);b[24]=8;putd(&mut b,28,id.0.index);putd(&mut b,32,id.0.generation);b},BattleInput::CancelAttack=>{if c.epoch==0||c.sequence==0{return Err("battle command");}let mut b=base(2,40);b[24]=6;b}};
+ command_stamped(c,0)
+}
+pub fn command_stamped(c:Command,stamp16:u16)->Result<Vec<u8>,&'static str>{
+ if stamp16>MAX_CLIENT_STAMP_MOD_MS{return Err("battle command stamp");}
+ let mut b=match c.input{
+  BattleInput::Move(input)=>{
+   if input==infinite_runtime::Input::KeepAlive&&stamp16!=0{return Err("battle command stamp");}
+   let mut b=wire::command_at_revision(c.epoch,c.revision,c.sequence,input)?;
+   b[25..27].copy_from_slice(&stamp16.to_le_bytes());
+   b[27]=0;
+   b
+  }
+  BattleInput::Attack(target)=>{if stamp16!=0||c.epoch==0||c.sequence==0{return Err("battle command");}let mut b=base(2,40);b[24]=5;putd(&mut b,28,target.index);putd(&mut b,32,target.generation);b}
+  BattleInput::Skill(id)=>{if stamp16!=0||c.epoch==0||c.sequence==0{return Err("battle command");}let mut b=base(2,40);b[24]=7;putd(&mut b,28,u32::from(id));b}
+  BattleInput::CancelBuff(id)=>{if stamp16!=0||c.epoch==0||c.sequence==0{return Err("battle command");}let mut b=base(2,40);b[24]=8;putd(&mut b,28,id.0.index);putd(&mut b,32,id.0.generation);b}
+  BattleInput::CancelAttack=>{if stamp16!=0||c.epoch==0||c.sequence==0{return Err("battle command");}let mut b=base(2,40);b[24]=6;b}
+ };
  b[..4].copy_from_slice(b"NB01");putq(&mut b,8,c.epoch);putq(&mut b,16,c.sequence);putd(&mut b,36,c.revision);
  #[cfg(debug_assertions)]
- { decode_command(&b)?; }
+ { decode_command_stamped(&b)?; }
  Ok(b)
 }
 pub fn decode_command(b:&[u8])->Result<Command,&'static str>{
- if header(b)?!=2||b.len()!=40||b[25..28]!=[0;3]||q(b,8)==0||q(b,16)==0{return Err("battle command");}
- let input=match b[24]{0..=4=>BattleInput::Move(wire::decode_input_fields(b)?.2),5=>BattleInput::Attack(entity(b,28)),6 if b[28..36]==[0;8]=>BattleInput::CancelAttack,7 if d(b,28)<=u16::MAX as u32&&d(b,32)==0=>BattleInput::Skill(d(b,28)as u16),8=>BattleInput::CancelBuff(infinite_core::EffectId(infinite_core::TickTaskId{index:d(b,28),generation:d(b,32)})),_=>return Err("battle command kind")};Ok(Command{epoch:q(b,8),sequence:q(b,16),revision:d(b,36),input})
+ decode_command_stamped(b).map(|(c,_)|c)
+}
+pub fn decode_command_stamped(b:&[u8])->Result<(Command,u16),&'static str>{
+ if header(b)?!=2||b.len()!=40||q(b,8)==0||q(b,16)==0{return Err("battle command");}
+ if b[24]<=4{
+  let stamp16=u16::from_le_bytes([b[25],b[26]]);
+  if b[27]!=0||stamp16>MAX_CLIENT_STAMP_MOD_MS||(b[24]==3&&stamp16!=0){return Err("battle command");}
+  let mv=wire::decode_input_payload(b)?.2;
+  return Ok((Command{epoch:q(b,8),sequence:q(b,16),revision:d(b,36),input:BattleInput::Move(mv)},stamp16));
+ }
+ if b[25..28]!=[0;3]{return Err("battle command");}
+ let input=match b[24]{5=>BattleInput::Attack(entity(b,28)),6 if b[28..36]==[0;8]=>BattleInput::CancelAttack,7 if d(b,28)<=u16::MAX as u32&&d(b,32)==0=>BattleInput::Skill(d(b,28)as u16),8=>BattleInput::CancelBuff(infinite_core::EffectId(infinite_core::TickTaskId{index:d(b,28),generation:d(b,32)})),_=>return Err("battle command kind")};
+ Ok((Command{epoch:q(b,8),sequence:q(b,16),revision:d(b,36),input},0))
 }
 /// Zero-bloat 40-byte `NB01` command encoder supporting both legacy `BattleInput` (`0..=8`)
 /// and extended cast/charge subcommands (`9..=14`) via the `b[25..28]` header extension slot.
@@ -115,10 +146,13 @@ pub fn extended_command(c:ExtendedCommand)->Result<Vec<u8>,&'static str>{
  Ok(b)
 }
 pub fn decode_extended_command(b:&[u8])->Result<ExtendedCommand,&'static str>{
+ decode_extended_command_stamped(b).map(|(c,_)|c)
+}
+pub fn decode_extended_command_stamped(b:&[u8])->Result<(ExtendedCommand,u16),&'static str>{
  if header(b)?!=2||b.len()!=COMMAND_BYTES||q(b,8)==0||q(b,16)==0{return Err("battle command");}
  if b[24]<=8{
-  let legacy=decode_command(b)?;
-  return Ok(ExtendedCommand{epoch:legacy.epoch,sequence:legacy.sequence,revision:legacy.revision,input:ExtendedBattleInput::Runtime(legacy.input)});
+  let (legacy,stamp16)=decode_command_stamped(b)?;
+  return Ok((ExtendedCommand{epoch:legacy.epoch,sequence:legacy.sequence,revision:legacy.revision,input:ExtendedBattleInput::Runtime(legacy.input)},stamp16));
  }
  let skill_id=u16::from_le_bytes([b[25],b[26]]);
  let flags=b[27];
@@ -137,7 +171,7 @@ pub fn decode_extended_command(b:&[u8])->Result<ExtendedCommand,&'static str>{
   CMD_KIND_CHARGE_FIRE=>ExtendedBattleInput::Charge{skill_id,flags,action:ChargeAction::Fire,aim_x:d(b,28)as i32,aim_y:d(b,32)as i32},
   _=>return Err("battle command kind"),
  };
- Ok(ExtendedCommand{epoch:q(b,8),sequence:q(b,16),revision:d(b,36),input})
+ Ok((ExtendedCommand{epoch:q(b,8),sequence:q(b,16),revision:d(b,36),input},0))
 }
 pub fn welcome(w:&Welcome)->Result<Vec<u8>,&'static str>{
  if w.epoch==0||w.actor==0||w.instance==0||w.stream==0||w.targets.len()>MAX_TARGETS{return Err("battle welcome identity");}

@@ -1,4 +1,5 @@
 import { NativeClient } from './client.mjs';
+export { HybridWebTransportSocket, connectWebTransportSocket } from './client.mjs';
 // Socket/presentation bridge. Rust owns command validation, state replication,
 // event deduplication, IB01 reliable private delta ordering, variable NA01 framing,
 // 40B NB01 extended cast/charge encoding, and all movement prediction.
@@ -106,7 +107,7 @@ export class NativeBattleClient extends NativeClient {
   }
 
   static async create(url, map) {
-    const response = await fetch(url);
+    const response = await fetch(url, { cache: 'no-cache' });
     if (!response.ok) throw new Error(`WASM HTTP ${response.status}`);
     const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
     return new NativeBattleClient(instance, map);
@@ -149,8 +150,16 @@ export class NativeBattleClient extends NativeClient {
     return { hello, ws: new TextDecoder().decode(data.subarray(end)), mapId };
   }
 
-  receive(bytes, nowUs) {
-    const plain = this.openWire(bytes);
+  receive(bytes, nowUs, { isDatagram = false } = {}) {
+    let plain;
+    try {
+      if (isDatagram) this.setDatagramMode(true);
+      plain = this.openWire(bytes, isDatagram);
+    } catch (err) {
+      if (isDatagram) return null;
+      throw err;
+    }
+    const sealAck = pkt => (isDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
     if (
       plain[0] === 73 &&
       plain[1] === 84 &&
@@ -158,10 +167,16 @@ export class NativeBattleClient extends NativeClient {
       (plain[3] === 49 || plain[3] === 50)
     ) {
       this.load(plain);
-      const batch = this.output(this.e.receive_battle_bundle(plain.length, BigInt(nowUs)));
+      let batch;
+      try {
+        batch = this.output(this.e.receive_battle_bundle(plain.length, BigInt(nowUs)));
+      } catch (err) {
+        if (isDatagram) return null;
+        throw err;
+      }
       const view = new DataView(batch.buffer);
       const ackLength = view.getUint32(0, true);
-      const ack = ackLength ? this.sealWire(batch.slice(4, 4 + ackLength)) : null;
+      const ack = ackLength ? sealAck(batch.slice(4, 4 + ackLength)) : null;
       const updates = [];
       for (let at = 4 + ackLength; at < batch.length; ) {
         const result = batch[at];
@@ -172,15 +187,21 @@ export class NativeBattleClient extends NativeClient {
           this.seq = 0n;
         }
         if ([2, 3, 4, 8].includes(result)) this.ready = true;
-        updates.push(this.decorate({ result, ack: null }, batch.slice(at, at + size)));
+        updates.push(this.decorate({ result, ack: null, ackUnreliable: isDatagram }, batch.slice(at, at + size), isDatagram));
         at += size;
       }
-      return { ...updates.at(-1), updates, ack };
+      return { ...updates.at(-1), updates, ack, ackUnreliable: isDatagram };
     }
-    return this.decorate(super.receivePlain(plain, nowUs));
+    try {
+      return this.decorate(super.receivePlain(plain, nowUs, isDatagram), undefined, isDatagram);
+    } catch (err) {
+      if (isDatagram) return null;
+      throw err;
+    }
   }
 
-  decorate(update, data) {
+  decorate(update, data, isDatagram = false) {
+    const sealAck = pkt => (isDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
     if (update.result === 1) {
       this.applicationSeq = 0n;
       this.applicationPending = false;
@@ -206,7 +227,7 @@ export class NativeBattleClient extends NativeClient {
       };
     }
     if (update.result === 11 && !data) {
-      return { ...update, ack: this.sealWire(this.output(20)) };
+      return { ...update, ack: sealAck(this.output(20)), ackUnreliable: isDatagram };
     }
     if (update.result === 9) {
       const events = this.readEvents(data);
@@ -219,7 +240,9 @@ export class NativeBattleClient extends NativeClient {
     if (update.result === 10) {
       const b = data ?? this.output(9);
       const d = new DataView(b.buffer, b.byteOffset, b.byteLength);
-      return { ...update, rejected: { sequence: d.getBigUint64(0, true), reason: b[8] } };
+      const sequence = d.getBigUint64(0, true);
+      if (sequence > this.lastAckedServerSeq) this.lastAckedServerSeq = sequence;
+      return { ...update, rejected: { sequence, reason: b[8] } };
     }
     if (update.result === 14) {
       const b = data ?? (this.e.output_len ? this.output(this.e.output_len()) : null);
@@ -318,12 +341,16 @@ export class NativeBattleClient extends NativeClient {
           : null,
       });
     }
+    const received = d.getBigUint64(32, true);
+    if (received > this.lastAckedServerSeq) {
+      this.lastAckedServerSeq = received;
+    }
     return {
       owner: entity(0),
       targets,
       phase: d.getUint32(12, true),
       target: d.getUint32(16, true) ? entity(20) : null,
-      received: d.getBigUint64(32, true),
+      received,
       retired: d.getBigUint64(40, true),
       vitals,
     };
@@ -391,7 +418,7 @@ export class NativeBattleClient extends NativeClient {
     const packet = this.output(
       this.e.make_cast_input(seq, subkind, skillId, flags & 0xff, a | 0, b | 0),
     );
-    socket.send(this.sealWire(packet));
+    this._dispatchInput(socket, seq, subkind, packet);
     this.load(packet);
     try {
       this.checked(this.e.commit_input(packet.length, BigInt(nowUs)));

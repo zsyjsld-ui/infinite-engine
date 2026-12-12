@@ -6,6 +6,7 @@ use crate::display::DisplayTrack;
 use infinite_protocol::state_delta::StateHistory;
 
 pub const PREDICTION_US:u64=200_000;
+pub const CATCHUP_PREDICTION_US:u64=1_150_000;
 pub const INPUT_HISTORY:usize=64;
 #[derive(Debug)]
 pub enum Error{Protocol(&'static str),World(WorldError),Session,Sequence,Capacity,Clock}
@@ -85,6 +86,8 @@ pub struct Client{
     budget_slot:Option<u64>,work_in_slot:u32,total_work:u64,
     raw_error:u128,replay_error:u128,
     display:DisplayTrack,
+    catchup_mode:bool,
+    datagram_mode:bool,
     state_history:StateHistory,
     remotes:Option<crate::visibility::RemoteSet>,remote_ack:Option<[u8;20]>,
 }
@@ -93,17 +96,51 @@ impl Client{
     pub fn new(mut map:MapAsset)->Self{let initial_blocked_bitset=map.map.blocked_bitset().to_vec();map.map.prepare_target_selection();Self{world:World::with_motion_map(DEFAULT_TICK_MS,map.map),map_hash:map.hash,initial_blocked_bitset,local_geometry_epoch:1,confirmed:None,predicted:None,
         epoch:0,actor:0,instance:0,connected:false,auth:None,sent_seq:0,retired_seq:0,history:VecDeque::new(),clock:Clock::default(),last_now:0,
         auth_received:0,auth_age:0,anchor:0,anchor_age:0,advanced:0,waiting_for_walkable_owner:false,input:Input::Stop,phase:Phase::Idle,speed:0,carry:DirectionRemainder::default(),
-        budget_slot:None,work_in_slot:0,total_work:0,raw_error:0,replay_error:0,display:DisplayTrack::default(),state_history:StateHistory::default(),remotes:None,remote_ack:None}}
+        budget_slot:None,work_in_slot:0,total_work:0,raw_error:0,replay_error:0,display:DisplayTrack::default(),catchup_mode:false,datagram_mode:false,state_history:StateHistory::default(),remotes:None,remote_ack:None}}
+    pub fn set_catchup_mode(&mut self,enabled:bool){
+        self.catchup_mode=enabled;
+        self.display.set_damped_mode(enabled);
+    }
+    pub fn catchup_mode(&self)->bool{self.catchup_mode}
+    pub fn set_datagram_mode(&mut self,enabled:bool){
+        self.datagram_mode=enabled;
+        if let Some(r)=&mut self.remotes{r.set_datagram_mode(enabled);}
+    }
+    pub fn datagram_mode(&self)->bool{self.datagram_mode}
+    pub fn prediction_horizon_us(&self)->u64{if self.catchup_mode{CATCHUP_PREDICTION_US}else{PREDICTION_US}}
+    pub fn catchup_backlog_us(&self)->u32{self.auth.as_ref().map_or(0,|a|a.catchup_backlog_us)}
+    pub fn last_now_us(&self)->u64{self.last_now}
+    pub fn movement_stamp16(&self,now:u64)->u16{
+        if !self.catchup_mode||!self.connected{return 0;}
+        let Some(a)=&self.auth else{return 0;};
+        let ref_now=now.max(self.auth_received);
+        // Idle owners may not get a fresh snapshot for several seconds. Use
+        // clock samples received since that snapshot, including the first pong.
+        let elapsed = ref_now.saturating_sub(self.auth_received);
+        let local_elapsed_us = self.clock.age(a.sample_us, ref_now).max(elapsed);
+        let est_server_ms=a.tick.saturating_mul(50).saturating_add(local_elapsed_us/1_000);
+        ((est_server_ms%60_000)as u16)+1
+    }
     pub fn local_geometry_epoch(&self)->u64{self.local_geometry_epoch}
     pub fn is_map_cell_blocked(&self,cell_x:u32,cell_y:u32)->Option<bool>{self.world.collision_map()?.is_cell_blocked(cell_x,cell_y).ok()}
     pub fn epoch(&self)->u64{self.epoch}
     pub fn sent_sequence(&self)->u64{self.sent_seq}
+    pub fn received_sequence(&self)->u64{self.auth.as_ref().map_or(0,|a|a.received_seq)}
     /// A non-movement intent was accepted by the local transport. No damage or
     /// route is predicted here; server retirement will supersede old movement.
     pub fn commit_control(&mut self,seq:u64,now:u64)->Result<(),Error>{self.time(now)?;if !self.connected||self.auth.is_none(){return Err(Error::Session);}if seq<=self.sent_seq{return Err(Error::Sequence);}self.sent_seq=seq;Ok(())}
     pub fn receive_owned(&mut self,bytes:&[u8],retired:u64,received:u64,now:u64)->Result<Receipt,Error>{
-        self.time(now)?;let full=self.state_history.expand(bytes)?;let ServerFrame::State(state)=wire::decode_server(&full)?else{return Err(Error::Protocol("owned state"));};
+        self.time(now)?;
+        let full=match self.state_history.expand(bytes){
+            Ok(f)=>f,
+            Err(_) if self.datagram_mode => return Ok(Receipt::Ignored),
+            Err(e)=>return Err(Error::Protocol(e)),
+        };
+        let ServerFrame::State(state)=wire::decode_server(&full)?else{return Err(Error::Protocol("owned state"));};
         if state.received_seq>received{return Err(Error::Sequence);}
+        if self.datagram_mode&&self.auth.as_ref().is_some_and(|a|state.tick<=a.tick){
+            return Ok(Receipt::Ignored);
+        }
         let receipt=self.accept_scoped(state,now,Some(retired))?;if receipt!=Receipt::Ignored{self.state_history.commit(full)?;}Ok(receipt)
     }
     pub fn motion_revision(&self)->u32{self.auth.as_ref().map_or(0,|s|s.motion_revision)}
@@ -143,7 +180,21 @@ impl Client{
             // Use the same integer route/slide rules and existing time horizon;
             // this does not grant another world tick or navigation allowance.
             if fraction>0{self.advance_motion(id,fraction)?;}
-            self.world.stop_moving(id)?;self.input=input;self.carry=DirectionRemainder::default();
+            let prev_input=self.input;
+            self.world.stop_moving(id)?;self.input=input;
+            if self.catchup_mode{
+                if let (Input::Direction{x:ox,y:oy},Input::Direction{x:nx,y:ny})=(prev_input,input){
+                    if (ox!=0||oy!=0)&&(nx!=0||ny!=0){
+                        self.carry.rotate_towards(nx,ny);
+                    }else{
+                        self.carry=DirectionRemainder::default();
+                    }
+                }else{
+                    self.carry=DirectionRemainder::default();
+                }
+            }else{
+                self.carry=DirectionRemainder::default();
+            }
             self.anchor=now;self.anchor_age=0;self.advanced=0;
             self.phase=match input{Input::Stop=>Phase::Cancelled,Input::Direction{x:0,y:0}=>Phase::Idle,Input::Direction{..}=>Phase::Running,Input::Goal(_)|Input::RouteGoal(_)=>Phase::Waiting,Input::KeepAlive=>unreachable!()};
             if let(Some(goal),Some(speed))=(input.goal(),NonZeroU16::new(self.speed)){
@@ -155,11 +206,14 @@ impl Client{
         self.time(now)?;
         if bytes.starts_with(b"IS"){
             if !self.connected{return Err(Error::Session);}let r=self.remotes.as_mut().ok_or(Error::Session)?;
-            self.remote_ack=Some(r.apply(bytes,self.world.collision_map().unwrap(),now).map_err(|_|Error::Protocol("visible state"))?);return Ok(Receipt::Visibility);
+            let ack=r.apply(bytes,self.world.collision_map().unwrap(),now).map_err(|_|Error::Protocol("visible state"))?;
+            let ack_seq=u64::from_le_bytes(ack[12..20].try_into().unwrap());
+            if ack_seq>0{self.remote_ack=Some(ack);}
+            return Ok(Receipt::Visibility);
         }
         if bytes.get(4)==Some(&132){
             if !self.connected||self.remotes.is_some(){return Err(Error::Session);}let(stream,owner)=infinite_protocol::visibility::decode_welcome(bytes)?;
-            self.remotes=Some(crate::visibility::RemoteSet::new(stream,owner));return Ok(Receipt::VisibilityWelcome);
+            self.remotes=Some(crate::visibility::RemoteSet::new_with_mode(stream,owner,self.datagram_mode));return Ok(Receipt::VisibilityWelcome);
         }
         if bytes.get(4).is_some_and(|&kind|matches!(kind,129|131|133)){
             let full=self.state_history.expand(bytes)?;
@@ -206,6 +260,7 @@ impl Client{
             if state.intent_seq<last.seq||(state.intent_seq==last.seq&&state.input!=last.input&&!authority_cancelled){return Err(Error::Protocol("intent acknowledgement"));}
         }
         let previous=if self.predicted.is_some()&&!relocated{self.prediction_sample(now)?.presentation}else{state.position};
+        let pre_accept_rem_us=self.elapsed(now).saturating_sub(self.advanced);
         let confirmed=match self.confirmed{Some(id)=>id,None=>{let id=self.world.spawn(state.position)?;self.confirmed=Some(id);id}};
         self.restore(confirmed,&state)?; // Full geometric/cursor validation before authority commit.
         // Only an explicit, validated server discontinuity retires all pending
@@ -220,10 +275,36 @@ impl Client{
             self.restart_prediction(id, state.position, state.arrival_radius)?;
         }
         self.waiting_for_walkable_owner=false;
-        if !preserve{
+        let mut held_catchup_prediction=false;
+        if !preserve&&self.catchup_mode&&!relocated&&state.catchup_backlog_us>0&&state.speed>0&&state.phase!=Phase::Paused{
+            let age_for_lead=if self.clock.best_rtt.is_some(){self.auth_age}else{250_000};
+            let lead_budget_us=u64::from(state.catchup_backlog_us)
+                .saturating_add(age_for_lead)
+                .saturating_add(95_000);
+            let allowable_lead=((u64::from(state.speed.max(160))*lead_budget_us)/1_000_000)+64;
+            let dist_sq=squared(previous,state.position);
+            let walkable=self.world.collision_map().unwrap().is_walkable(previous);
+            let input_compatible=self.input.same_motion(state.input)
+                ||(state.input==Input::Stop&&matches!(self.input,Input::Stop|Input::Direction{x:0,y:0}));
+            if walkable&&input_compatible&&dist_sq<=u128::from(allowable_lead).pow(2){
+                self.anchor=now;
+                self.anchor_age=pre_accept_rem_us;
+                self.advanced=0;
+                held_catchup_prediction=true;
+            }
+        }
+        if !preserve&&!held_catchup_prediction{
             if state.cursor.is_some(){self.world.copy_route_checkpoint(confirmed,id)?;}else{self.restore(id,&state)?;}
             self.input=state.input;self.phase=state.phase;self.carry=state.direction_remainder;
             self.anchor=now;self.anchor_age=self.auth_age;self.advanced=0;
+            if self.catchup_mode&&!relocated&&state.catchup_backlog_us>0&&state.speed>0&&state.phase!=Phase::Paused{
+                let mut left=state.catchup_backlog_us;
+                while left>0{
+                    let slice=left.min(50_000);
+                    self.advance_motion(id,slice)?;
+                    left-=slice;
+                }
+            }
         }
         self.auth=Some(state);
         let replayed=self.prediction_sample(now)?.presentation;
@@ -248,20 +329,31 @@ impl Client{
     }
     fn elapsed(&self,now:u64)->u64{
         if !self.connected{return self.advanced;}
-        let mut target=self.anchor_age.saturating_add(now.saturating_sub(self.anchor)).min(PREDICTION_US);
+        let horizon=self.prediction_horizon_us();
+        let mut target=self.anchor_age.saturating_add(now.saturating_sub(self.anchor)).min(horizon);
         if !self.history.is_empty(){
             // A stream of new inputs cannot renew the unconfirmed time budget,
             // while positive clock drift on a newly received snapshot must still
             // leave at least one simulation tick of responsive local prediction.
-            let bounded_age=self.auth_age.min(PREDICTION_US/2);
-            let deadline=self.history.front().unwrap().at.saturating_add(PREDICTION_US)
-                .min(self.auth_received.saturating_add(PREDICTION_US.saturating_sub(bounded_age)));
-            target=target.min(deadline.saturating_sub(self.anchor));
+            if self.catchup_mode{
+                // ShardOwnerGate elides stationary heartbeats for up to 20 ticks (1,000ms),
+                // so `auth_received` may legitimately be up to 1s old when the first key is pressed;
+                // `history.front().at + horizon` still enforces the strict 750ms unconfirmed budget.
+                let auth_silence_cap=1_100_000u64.saturating_add(horizon);
+                let deadline=self.history.front().unwrap().at.saturating_add(horizon)
+                    .min(self.auth_received.saturating_add(auth_silence_cap));
+                target=target.min(deadline.saturating_sub(self.anchor));
+            }else{
+                let bounded_age=self.auth_age.min(horizon/2);
+                let deadline=self.history.front().unwrap().at.saturating_add(horizon)
+                    .min(self.auth_received.saturating_add(horizon.saturating_sub(bounded_age)));
+                target=target.min(deadline.saturating_sub(self.anchor));
+            }
         }else if let Some(a)=&self.auth{target=target.min(u64::from(a.lease_left)*50_000);}
         target
     }
     fn advance(&mut self,now:u64)->Result<(),Error>{
-        if self.waiting_for_walkable_owner{return Ok(());}let Some(id)=self.predicted else{return Ok(());};let target=self.elapsed(now);
+        if self.waiting_for_walkable_owner{return Ok(());}let Some(id)=self.predicted else{return Ok(());};let target=self.elapsed(now);let horizon=self.prediction_horizon_us();
         if self.budget_slot!=Some(now/50_000){self.budget_slot=Some(now/50_000);self.work_in_slot=0;}
         while self.advanced.saturating_add(50_000)<=target{
             let prepaid=self.world.navigation_budget().used();
@@ -274,7 +366,7 @@ impl Client{
         // input/render slot instead of waiting for the first full 50ms step.
         // The same allowance is shared with replay, display and remote tracks;
         // polling or replacing an input cannot replenish it.
-        if self.connected&&self.phase==Phase::Waiting&&self.speed>0&&target<PREDICTION_US{
+        if self.connected&&self.phase==Phase::Waiting&&self.speed>0&&target<horizon{
             let prepaid=self.world.navigation_budget().used();
             self.world.restrict_navigation_work(8192-self.work_in_slot);
             self.world.plan_pending_navigation();
@@ -345,9 +437,20 @@ impl Client{
             &&matches!(self.input,Input::Stop|Input::Direction{x:0,y:0})
             &&matches!(sample.authority_phase,Phase::Waiting|Phase::Blocked|Phase::Arrived|Phase::Cancelled|Phase::Idle)
             &&self.history.iter().all(|s|matches!(s.input,Input::Stop|Input::Direction{x:0,y:0}));
+        // Hold small, unobstructed stop-timing prediction offsets while the
+        // local actor is confirmed stationary so stopping mid-stride never
+        // glides a standing/attacking actor backward; any residual offset
+        // blends smoothly into the next movement.
+        let stationary_hold_radius=if self.connected&&self.history.is_empty()&&!self.waiting_for_walkable_owner
+            &&!sample.moving&&self.speed>0
+            &&matches!(self.input,Input::Stop|Input::Direction{x:0,y:0})
+            &&matches!(sample.phase,Phase::Cancelled|Phase::Idle|Phase::Arrived)
+        {
+            (u64::from(self.speed)*PREDICTION_US)/1_000_000
+        }else{0};
         let shown=if waiting_stop{
             self.display.settle_stationary(self.world.collision_map().unwrap(),sample.presentation,sample.authoritative,now,self.speed,8192-self.work_in_slot)
-        }else{self.display.update_local(self.world.collision_map().unwrap(),sample.presentation,now,self.speed,8192-self.work_in_slot,heading)};
+        }else{self.display.update_local_with_hold(self.world.collision_map().unwrap(),sample.presentation,now,self.speed,8192-self.work_in_slot,heading,stationary_hold_radius)};
         if continuation&&shown.normal_motion{sample.moving=sample.motion_from!=sample.motion_to;}
         self.work_in_slot+=shown.work;self.total_work+=u64::from(shown.work);sample.presentation=shown.position;sample.navigation_work=self.work_in_slot;
         sample.display_work=shown.work;sample.display_waiting=shown.waiting;sample.display_failures=shown.failures;Ok(sample)

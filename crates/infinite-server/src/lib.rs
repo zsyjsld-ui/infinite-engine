@@ -13,6 +13,8 @@ pub mod sovereign_store;
 pub mod world_worker_pool;
 pub mod pack_loader;
 pub mod edge_http;
+#[cfg(feature = "webtransport")]
+pub mod webtransport_gateway;
 pub mod multi_room_daemon;
 mod application_requests;
 

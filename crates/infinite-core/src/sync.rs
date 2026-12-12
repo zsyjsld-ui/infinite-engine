@@ -1,10 +1,12 @@
 use std::num::NonZeroU32;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use crate::{EntityId, GridPosition, MovementStatus, Tick, World};
 
 pub const MAX_SYNC_ENTITIES: usize = 65_536;
 pub const MAX_VISIBLE_ENTITIES: usize = 4096;
+pub const MAX_MOTION_WINDOW_PACKETS: usize = 16;
+pub const MAX_DATAGRAM_BASELINES: usize = 32;
 const MAX_VIEW_CELLS: i64 = 4096;
 pub(crate) fn key(id: EntityId) -> (u32,u32) { (id.index,id.generation) }
 
@@ -564,7 +566,8 @@ impl MotionLodPolicy {
 
 /// One sender per recipient/world subscription. stream must identify that
 /// subscription uniquely. Acknowledgements come from the bound recipient only.
-/// One outstanding packet: retry its exact bytes, or request a full resync.
+/// Supports both 1-packet Stop-and-Wait (`window_capacity == 1`, default) and
+/// bounded sliding-window delta pipelining (`2..=MAX_MOTION_WINDOW_PACKETS`).
 pub struct SyncSender {
     stream: u64, issued: u64, confirmed: u64, last_tick: Tick, initialized: bool,
     baseline: Vec<MotionState>, staged: Vec<MotionState>,
@@ -574,27 +577,77 @@ pub struct SyncSender {
     lod: Option<MotionLodPolicy>,
     last_outer_tick: Option<Tick>,
     pending_outer_tick: Option<Tick>,
+    window_capacity: usize,
+    in_flight: VecDeque<(SyncHeader, Vec<u8>)>,
+    datagram_mode: bool,
+    datagram_base_seq: u64,
+    last_issued_staged: Vec<MotionState>,
+    sent_states: VecDeque<(u64, Option<Tick>, Vec<MotionState>)>,
 }
 impl SyncSender {
     /// Sender baselines, change buffers and spatial membership cache payload.
     /// This is capacity accounting, not total process/allocator memory.
     pub fn retained_payload_capacity_bytes(&self)->usize{
         let v=&self.visible;
-        (self.baseline.capacity()+self.staged.capacity())*std::mem::size_of::<MotionState>()
+        (self.baseline.capacity()+self.staged.capacity()+self.last_issued_staged.capacity())*std::mem::size_of::<MotionState>()
         +self.changes.capacity()*std::mem::size_of::<SyncChange>()+self.packet.capacity()
         +(v.rows.capacity()+v.candidates.capacity()+v.entering.capacity())*std::mem::size_of::<(EntityId,usize)>()
         +v.cell_revisions.capacity()*std::mem::size_of::<CellRevision>()
+        +self.in_flight.capacity()*std::mem::size_of::<(SyncHeader, Vec<u8>)>()
+        +self.in_flight.iter().map(|(_,b)|b.capacity()).sum::<usize>()
+        +self.sent_states.capacity()*std::mem::size_of::<(u64, Option<Tick>, Vec<MotionState>)>()
+        +self.sent_states.iter().map(|(_,_,s)|s.capacity()*std::mem::size_of::<MotionState>()).sum::<usize>()
     }
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
             baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default(),
-            compact_v3:false,lod:None,last_outer_tick:None,pending_outer_tick:None }
+            compact_v3:false,lod:None,last_outer_tick:None,pending_outer_tick:None,
+            window_capacity:1,in_flight:VecDeque::new(),
+            datagram_mode:false,datagram_base_seq:0,last_issued_staged:Vec::new(),sent_states:VecDeque::new() }
     }
     pub fn new_compact_v3(stream: u64, lod: Option<MotionLodPolicy>) -> Self {
         let mut s = Self::new(stream);
         s.compact_v3 = true;
         s.lod = lod;
         s
+    }
+    pub fn set_window_capacity(&mut self, packets: usize) {
+        let cap = packets.clamp(if self.datagram_mode { 2 } else { 1 }, MAX_MOTION_WINDOW_PACKETS);
+        if cap == self.window_capacity {
+            return;
+        }
+        if self.pending.is_none() && self.in_flight.is_empty() {
+            self.window_capacity = cap;
+        }
+    }
+    pub fn window_capacity(&self) -> usize { self.window_capacity }
+    pub fn set_datagram_mode(&mut self, enabled: bool) {
+        if self.issued == 0 && self.pending.is_none() && self.in_flight.is_empty() {
+            self.datagram_mode = enabled;
+            if enabled && self.window_capacity < 2 {
+                self.window_capacity = MAX_MOTION_WINDOW_PACKETS;
+            }
+        }
+    }
+    pub fn is_datagram_mode(&self) -> bool { self.datagram_mode }
+    pub fn is_initialized(&self) -> bool { self.initialized }
+    pub(crate) fn in_flight_is_reset(&self, sequence: u64) -> bool {
+        self.in_flight.iter().any(|(h, _)| h.sequence == sequence && h.reset)
+    }
+    pub fn in_flight_count(&self) -> usize {
+        if self.datagram_mode || self.window_capacity > 1 { self.in_flight.len() } else { usize::from(self.pending.is_some()) }
+    }
+    pub fn window_full(&self) -> bool {
+        if self.datagram_mode {
+            false
+        } else {
+            self.in_flight_count() >= self.window_capacity
+        }
+    }
+    pub fn stream(&self) -> u64 { self.stream }
+    pub fn last_issued_sequence(&self) -> u64 { self.issued }
+    pub(crate) fn in_flight_packet(&self, sequence: u64) -> Option<&[u8]> {
+        self.in_flight.iter().find(|(h, _)| h.sequence == sequence).map(|(_, b)| b.as_slice())
     }
     pub fn configure_bandwidth_v2(&mut self, compact_v3: bool, lod: Option<MotionLodPolicy>) {
         if self.lod != lod {
@@ -607,15 +660,32 @@ impl SyncSender {
     pub fn is_compact_v3(&self) -> bool { self.compact_v3 }
     pub fn lod_policy(&self) -> Option<MotionLodPolicy> { self.lod }
     pub fn prepare(&mut self, frame: &SpatialFrame, view: ViewRect) -> Result<Option<&[u8]>,SyncError> {
-        if self.pending.is_some() { return Err(SyncError::WaitingForAck); }
+        let datagram = self.datagram_mode;
+        let pipelined = datagram || self.window_capacity > 1;
+        if !datagram {
+            if pipelined {
+                if self.in_flight.len() >= self.window_capacity {
+                    return Err(SyncError::WaitingForAck);
+                }
+            } else if self.pending.is_some() {
+                return Err(SyncError::WaitingForAck);
+            }
+        }
         let tick = frame.tick.ok_or(SyncError::NoFrame)?;
         if tick.0 < self.last_tick.0 { return Err(SyncError::StaleTick); }
         let sequence = self.issued.checked_add(1).ok_or(SyncError::LimitExceeded)?;
         frame.collect_cached(view,&mut self.visible,&mut self.staged)?;
         self.changes.clear();
+        let has_baseline = if datagram {
+            self.datagram_base_seq > 0
+        } else if pipelined {
+            self.initialized || !self.in_flight.is_empty()
+        } else {
+            self.initialized
+        };
         let allow_outer = self.lod.is_none_or(|lod| {
             let stride = u64::from(lod.outer_stride_ticks);
-            !self.initialized
+            !has_baseline
                 || stride < 2
                 || self.last_outer_tick.is_none_or(|last| tick.0.saturating_sub(last.0) >= stride)
         });
@@ -654,28 +724,93 @@ impl SyncSender {
                 _ => unreachable!(),
             }
         }
-        if self.initialized && self.changes.is_empty() {
+        // A return to the confirmed position may still undo a delivered, unacked
+        // excursion. In that case even a zero-change delta is meaningful.
+        let unchanged = if datagram {
+            self.staged == self.last_issued_staged
+        } else {
+            self.changes.is_empty()
+        };
+        if has_baseline && unchanged {
             self.last_tick = tick;
-            if allow_outer {
+            if allow_outer && !datagram {
                 self.last_outer_tick = Some(tick);
             }
             return Ok(None);
         }
-        let header = SyncHeader {stream:self.stream,sequence,base:if self.initialized {self.confirmed}else{0},tick,reset:!self.initialized};
+        // Once the ACK path has been silent for a full history window, the
+        // receiver may evict the base. Re-anchor with one reliable snapshot.
+        let refresh = datagram && has_baseline
+            && sequence - self.datagram_base_seq >= MAX_DATAGRAM_BASELINES as u64;
+        if refresh {
+            self.changes.clear();
+            self.changes.extend(self.staged.iter().copied().map(SyncChange::Enter));
+        }
+        let base_seq = if has_baseline && !refresh {
+            if datagram {
+                self.datagram_base_seq
+            } else if pipelined {
+                self.issued
+            } else {
+                self.confirmed
+            }
+        } else {
+            0
+        };
+        let header = SyncHeader {stream:self.stream,sequence,base:base_seq,tick,reset:!has_baseline || refresh};
         if self.compact_v3 {
             crate::sync_wire::encode_v3(header,&self.baseline,&self.changes,&mut self.packet);
         } else {
             crate::sync_wire::encode(header,&self.changes,&mut self.packet);
         }
-        self.issued=sequence;self.last_tick=tick;self.pending=Some(header);
-        self.pending_outer_tick = allow_outer.then_some(tick);
+        self.issued=sequence;self.last_tick=tick;
+        if datagram {
+            self.last_issued_staged.clone_from(&self.staged);
+            if header.reset {
+                self.in_flight.clear();
+                self.sent_states.clear();
+                self.baseline.clone_from(&self.staged);
+                self.datagram_base_seq = sequence;
+            }
+            debug_assert!(self.sent_states.len() < MAX_DATAGRAM_BASELINES);
+            self.sent_states.push_back((sequence, allow_outer.then_some(tick), self.staged.clone()));
+            self.in_flight.retain(|(h, _)| h.reset);
+            self.in_flight.push_back((header, self.packet.clone()));
+        } else if pipelined {
+            std::mem::swap(&mut self.baseline, &mut self.staged);
+            if allow_outer {
+                self.last_outer_tick = Some(tick);
+            }
+            self.in_flight.push_back((header, self.packet.clone()));
+        } else {
+            self.pending=Some(header);
+            self.pending_outer_tick = allow_outer.then_some(tick);
+        }
         Ok(Some(&self.packet))
     }
-    pub fn pending_packet(&self) -> Option<&[u8]> { self.pending.map(|_| self.packet.as_slice()) }
-    pub fn pending_header(&self) -> Option<SyncHeader> { self.pending }
+    pub fn pending_packet(&self) -> Option<&[u8]> {
+        if self.window_capacity > 1 {
+            self.in_flight.front().map(|(_, pkt)| pkt.as_slice())
+        } else {
+            self.pending.map(|_| self.packet.as_slice())
+        }
+    }
+    pub fn pending_header(&self) -> Option<SyncHeader> {
+        if self.window_capacity > 1 {
+            self.in_flight.front().map(|(h, _)| *h)
+        } else {
+            self.pending
+        }
+    }
     pub fn pending_changes(&self) -> &[SyncChange] { if self.pending.is_some() { &self.changes } else { &[] } }
     /// Re-encode the pending logical message for transports with their own buffer.
     pub fn encode_pending_into(&self, out: &mut Vec<u8>) -> Result<(),SyncError> {
+        if self.window_capacity > 1 {
+            let (_, pkt) = self.in_flight.front().ok_or(SyncError::NoFrame)?;
+            out.clear();
+            out.extend_from_slice(pkt);
+            return Ok(());
+        }
         let header=self.pending.ok_or(SyncError::NoFrame)?;
         if self.compact_v3 {
             crate::sync_wire::encode_v3(header,&self.baseline,&self.changes,out);
@@ -686,6 +821,53 @@ impl SyncSender {
     }
     pub fn acknowledge(&mut self, stream:u64, sequence:u64) -> Result<(),SyncError> {
         if stream!=self.stream {return Err(SyncError::WrongStream);}
+        if self.datagram_mode {
+            if sequence != 0 && sequence <= self.confirmed && self.initialized {
+                return Ok(());
+            }
+            if sequence == 0 || sequence > self.issued {
+                return Err(SyncError::OutOfOrder);
+            }
+            // Delayed ACKs from before a refresh cannot select an obsolete base.
+            if sequence < self.datagram_base_seq {
+                return Ok(());
+            }
+            if self.sent_states.iter().any(|(s, _, _)| *s == sequence) {
+                while let Some((seq, outer_tick, states)) = self.sent_states.pop_front() {
+                    if let Some(ot) = outer_tick {
+                        self.last_outer_tick = Some(ot);
+                    }
+                    if seq == sequence {
+                        self.baseline = states;
+                        self.datagram_base_seq = sequence;
+                        break;
+                    }
+                }
+            }
+            while self.in_flight.front().is_some_and(|(h, _)| h.sequence <= sequence) {
+                self.in_flight.pop_front();
+            }
+            if sequence == self.issued {
+                self.last_issued_staged.clone_from(&self.baseline);
+            }
+            self.confirmed = sequence;
+            self.initialized = true;
+            return Ok(());
+        }
+        if self.window_capacity > 1 {
+            if sequence != 0 && sequence <= self.confirmed && self.initialized {
+                return Ok(());
+            }
+            if sequence == 0 || sequence > self.issued || self.in_flight.is_empty() {
+                return Err(SyncError::OutOfOrder);
+            }
+            while self.in_flight.front().is_some_and(|(h, _)| h.sequence <= sequence) {
+                self.in_flight.pop_front();
+            }
+            self.confirmed = sequence;
+            self.initialized = true;
+            return Ok(());
+        }
         if sequence==self.confirmed && self.initialized {return Ok(());}
         let pending=self.pending.ok_or(SyncError::OutOfOrder)?;
         if sequence!=pending.sequence {return Err(SyncError::OutOfOrder);}
@@ -701,7 +883,7 @@ impl SyncSender {
     /// Keep sequence monotonic so an old delayed packet cannot undo a resync.
     /// If an ACK is missing, this can replace the outstanding delta with a reset.
     pub fn request_full(&mut self) {
-        self.pending=None;self.pending_outer_tick=None;self.last_outer_tick=None;self.initialized=false;self.confirmed=0;self.baseline.clear();
+        self.pending=None;self.in_flight.clear();self.sent_states.clear();self.last_issued_staged.clear();self.datagram_base_seq=0;self.pending_outer_tick=None;self.last_outer_tick=None;self.initialized=false;self.confirmed=0;self.baseline.clear();
     }
 }
 

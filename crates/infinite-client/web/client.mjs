@@ -1,24 +1,304 @@
-// Browser boundary only: sockets, buffers and render samples. All authoritative
-// decoding, collision, planning and prediction execute in shared Rust/WASM.
+// Browser boundary only: sockets (WebTransport QUIC BiStream + UDP Datagrams & WebSocket fallback),
+// buffers and render samples. All authoritative decoding, collision, planning and prediction execute in shared Rust/WASM.
+
+/**
+ * Drop-in WebSocket-compatible Hybrid HTTP/3 WebTransport wrapper:
+ * - `send(bytes)` -> Length-prefixed `[u32_le][ISG1]` over QUIC Reliable Bidirectional Stream
+ * - `sendUnreliable(bytes)` -> Raw `ISD1` over QUIC Unreliable UDP Datagrams
+ */
+export class HybridWebTransportSocket {
+  constructor(wtUrl, certHashBytes = null) {
+    this.url = wtUrl;
+    this.binaryType = 'arraybuffer';
+    this.isWebTransport = true;
+    this.transportKind = 'webtransport';
+    this.readyState = 0; // CONNECTING
+    this.bufferedAmount = 0;
+    this.maxDatagramSize = 1120;
+    this._listeners = { open: [], message: [], error: [], close: [] };
+    this._wt = null;
+    this._biWriter = null;
+    this._biReader = null;
+    this._dgramWriter = null;
+    this._dgramReader = null;
+    this._reliableChain = Promise.resolve();
+    this._closed = false;
+
+    // Let callers register error/close handlers before a synchronous failure.
+    queueMicrotask(() => {
+      if (!this._closed) void this._connect(wtUrl, certHashBytes);
+    });
+  }
+
+  addEventListener(type, fn) {
+    if (this._listeners[type] && typeof fn === 'function') {
+      this._listeners[type].push(fn);
+    }
+  }
+
+  removeEventListener(type, fn) {
+    const arr = this._listeners[type];
+    if (!arr) return;
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  }
+
+  _emit(type, ev) {
+    const arr = this._listeners[type];
+    if (!arr) return;
+    for (const fn of arr.slice()) {
+      try {
+        fn(ev);
+      } catch {
+        /* isolate listener errors */
+      }
+    }
+  }
+
+  _deliverInbound(u8, isDatagram) {
+    if (this._closed || this.readyState !== 1) return;
+    const copy = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+      ? u8.buffer
+      : u8.slice().buffer;
+    this._emit('message', { data: copy, isDatagram });
+  }
+
+  async _connect(wtUrl, certHashBytes) {
+    try {
+      const opts = { congestionControl: 'low-latency' };
+      if (certHashBytes != null) {
+        if (certHashBytes.byteLength !== 32) throw new RangeError('Expected a 32-byte certificate hash');
+        const hashBuf = ArrayBuffer.isView(certHashBytes)
+          ? new Uint8Array(certHashBytes.buffer, certHashBytes.byteOffset, 32).slice().buffer
+          : new Uint8Array(certHashBytes).slice().buffer;
+        opts.serverCertificateHashes = [{ algorithm: 'sha-256', value: hashBuf }];
+      }
+      const wt = new WebTransport(wtUrl, opts);
+      this._wt = wt;
+      // A failed handshake can reject both promises. Observe closed immediately.
+      wt.closed
+        .then(info => {
+          this._finalizeClose(info?.closeCode ?? 1000, info?.reason ?? 'wt-closed');
+        })
+        .catch(() => {
+          this._finalizeClose(1006, 'wt-aborted');
+        });
+      await wt.ready;
+      if (this._closed) {
+        try { wt.close(); } catch { /* ignore */ }
+        return;
+      }
+      if (typeof wt.datagrams?.maxDatagramSize === 'number' && wt.datagrams.maxDatagramSize > 128) {
+        this.maxDatagramSize = Math.min(1120, wt.datagrams.maxDatagramSize - 16);
+      }
+      const bi = await wt.createBidirectionalStream();
+      if (this._closed) {
+        try { wt.close(); } catch { /* ignore */ }
+        return;
+      }
+      this._biWriter = bi.writable.getWriter();
+      this._biReader = bi.readable.getReader();
+      this._dgramWriter = wt.datagrams.writable.getWriter();
+      this._dgramReader = wt.datagrams.readable.getReader();
+
+      this.readyState = 1; // OPEN
+      this._emit('open', {});
+
+      void this._pumpBiStream();
+      void this._pumpDatagrams();
+    } catch (err) {
+      if (!this._closed) {
+        this._emit('error', { error: err });
+        this._finalizeClose(1006, err instanceof Error ? err.message : 'wt-connect-failed');
+      }
+    }
+  }
+
+  async _pumpBiStream() {
+    let acc = new Uint8Array(0);
+    try {
+      while (!this._closed && this._biReader) {
+        const { value, done } = await this._biReader.read();
+        if (done || !value) break;
+        if (acc.byteLength === 0) {
+          acc = value;
+        } else {
+          const merged = new Uint8Array(acc.byteLength + value.byteLength);
+          merged.set(acc, 0);
+          merged.set(value, acc.byteLength);
+          acc = merged;
+        }
+        let offset = 0;
+        while (acc.byteLength - offset >= 4) {
+          const view = new DataView(acc.buffer, acc.byteOffset + offset, 4);
+          const len = view.getUint32(0, true);
+          if (len === 0 || len > 262144) {
+            this.close(1002, 'wt-bistream-frame-bounds');
+            return;
+          }
+          if (acc.byteLength - offset < 4 + len) break;
+          const frame = acc.slice(offset + 4, offset + 4 + len);
+          offset += 4 + len;
+          this._deliverInbound(frame, false);
+        }
+        if (offset > 0) {
+          acc = offset === acc.byteLength ? new Uint8Array(0) : acc.slice(offset);
+        }
+      }
+    } catch {
+      /* handled by wt.closed */
+    }
+    this._finalizeClose(1000, 'wt-bistream-eof');
+  }
+
+  async _pumpDatagrams() {
+    try {
+      while (!this._closed && this._dgramReader) {
+        const { value, done } = await this._dgramReader.read();
+        if (done || !value) break;
+        this._deliverInbound(value, true);
+      }
+    } catch {
+      /* datagram stream ended with session */
+    }
+  }
+
+  send(data) {
+    if (this._closed || this.readyState !== 1 || !this._biWriter) return;
+    const payload =
+      data instanceof Uint8Array
+        ? data
+        : data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const framed = new Uint8Array(4 + payload.byteLength);
+    new DataView(framed.buffer).setUint32(0, payload.byteLength, true);
+    framed.set(payload, 4);
+    this.bufferedAmount += framed.byteLength;
+    const writer = this._biWriter;
+    this._reliableChain = this._reliableChain
+      .then(() => (this._closed ? undefined : writer.write(framed)))
+      .catch(error => {
+        if (this._closed) return;
+        this._emit('error', { error });
+        this._finalizeClose(1006, 'wt-write-failed');
+      })
+      .finally(() => {
+        this.bufferedAmount = Math.max(0, this.bufferedAmount - framed.byteLength);
+      });
+  }
+
+  sendUnreliable(data) {
+    if (this._closed || this.readyState !== 1 || !this._dgramWriter) return false;
+    const payload =
+      data instanceof Uint8Array
+        ? data
+        : data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (payload.byteLength === 0 || payload.byteLength > this.maxDatagramSize) {
+      return false;
+    }
+    try {
+      void this._dgramWriter.write(payload.slice()).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _finalizeClose(code = 1000, reason = '') {
+    if (this._closed) return;
+    this._closed = true;
+    this.readyState = 3; // CLOSED
+    try { this._biReader?.cancel().catch(() => {}); } catch { /* ignore */ }
+    try { this._dgramReader?.cancel().catch(() => {}); } catch { /* ignore */ }
+    try { this._biWriter?.close().catch(() => {}); } catch { /* ignore */ }
+    try { this._dgramWriter?.close().catch(() => {}); } catch { /* ignore */ }
+    try { this._wt?.close({ closeCode: code >= 1000 ? 0 : code, reason: String(reason).slice(0, 64) }); } catch { /* ignore */ }
+    this._emit('close', { code, reason });
+  }
+
+  close(code = 1000, reason = '') {
+    this._finalizeClose(code, reason);
+  }
+}
+
+export function connectWebTransportSocket(wtUrl, certHashBytes = null) {
+  if (typeof globalThis.WebTransport !== 'function') {
+    return null;
+  }
+  return new HybridWebTransportSocket(wtUrl, certHashBytes);
+}
+
 export class NativeClient {
   constructor(instance, mapBytes, mode = 'movement') {
     this.e = instance.exports;
     this.mode = mode;
     this.seq = 0n;
+    this.lastOrderedSeq = 0n;
+    this.lastAckedServerSeq = 0n;
+    this.unackedMove = null;
+    this._unackedMoveTimer = null;
+    this.datagramModeEnabled = false;
     this.ready = false;
     this.wireSealed = false;
     this.resetMap(mapBytes, mode);
   }
+  _clearUnackedMove() {
+    if (this._unackedMoveTimer !== null) {
+      clearTimeout(this._unackedMoveTimer);
+      this._unackedMoveTimer = null;
+    }
+    this.unackedMove = null;
+  }
+  _scheduleUnackedMoveHeartbeat(seq, kind, packetCopy, socket) {
+    this._clearUnackedMove();
+    const state = { seq, kind, packet: packetCopy, socket, retries: 0 };
+    this.unackedMove = state;
+    const initialDelayMs = kind === 0 || kind === 4 ? 40 : 95;
+    const pulse = () => {
+      this._unackedMoveTimer = null;
+      if (
+        !this.ready ||
+        !this.unackedMove ||
+        this.unackedMove !== state ||
+        this.seq !== seq ||
+        this.lastAckedServerSeq >= seq ||
+        socket.readyState !== 1
+      ) {
+        if (this.unackedMove === state && this.lastAckedServerSeq >= seq) {
+          this.unackedMove = null;
+        }
+        return;
+      }
+      state.retries += 1;
+      if (state.retries <= 10 && typeof socket.sendUnreliable === 'function') {
+        socket.sendUnreliable(this.sealDatagram(state.packet));
+        this._unackedMoveTimer = setTimeout(pulse, 90);
+      } else {
+        // Once queued on the stream, later datagrams must not overtake this input.
+        this.lastOrderedSeq = seq;
+        socket.send(this.sealWire(state.packet));
+        this.unackedMove = null;
+      }
+    };
+    this._unackedMoveTimer = setTimeout(pulse, initialDelayMs);
+  }
   resetMap(mapBytes, mode = this.mode) {
+    this._clearUnackedMove();
     this.mode = mode;
     this.seq = 0n;
+    this.lastOrderedSeq = 0n;
+    this.lastAckedServerSeq = 0n;
+    this.datagramModeEnabled = false;
     this.ready = false;
     this.wireSealed = false;
     this.load(mapBytes);
     this.checked(mode === 'battle' ? this.e.init_battle_map(mapBytes.byteLength) : this.e.init_map(mapBytes.byteLength));
   }
   static async create(wasmUrl, mapBytes) {
-    const response = await fetch(wasmUrl);
+    const response = await fetch(wasmUrl, { cache: 'no-cache' });
     if (!response.ok) throw new Error(`WASM HTTP ${response.status}`);
     const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
     return new NativeClient(instance, mapBytes);
@@ -26,8 +306,6 @@ export class NativeClient {
   load(bytes) {
     const data = new Uint8Array(bytes.buffer ?? bytes, bytes.byteOffset ?? 0, bytes.byteLength);
     if (data.byteLength > this.e.input_capacity()) throw new Error('Input exceeds WASM capacity');
-    // The first pointer call initializes Rust storage and may grow memory.
-    // Resolve it before reading memory.buffer; a prior view can be detached.
     const pointer = this.e.reserve_input ? this.e.reserve_input(data.byteLength) : this.e.input_ptr();
     new Uint8Array(this.e.memory.buffer, pointer, data.length).set(data);
   }
@@ -56,14 +334,31 @@ export class NativeClient {
     return true;
   }
   sealWire(packet) {
-    if (!this.wireSealed || !this.e.seal_wire_packet) return packet;
+    if (!this.wireSealed) return packet;
+    if (!this.e.seal_wire_packet) throw new Error('Missing WASM stream encoder');
     this.load(packet);
     return this.output(this.e.seal_wire_packet(packet.byteLength));
   }
-  openWire(wirePacket) {
-    if (!this.wireSealed || !this.e.open_wire_packet) return wirePacket;
+  sealDatagram(packet) {
+    if (!this.wireSealed) return packet;
+    if (!this.e.seal_wire_datagram) throw new Error('Missing WASM datagram encoder');
+    this.load(packet);
+    return this.output(this.e.seal_wire_datagram(packet.byteLength));
+  }
+  openWire(wirePacket, isDatagram = false) {
+    if (!this.wireSealed) return wirePacket;
+    const open = isDatagram ? this.e.open_wire_datagram : this.e.open_wire_packet;
+    if (!open) throw new Error('Missing WASM transport decoder');
     this.load(wirePacket);
-    return this.output(this.e.open_wire_packet(wirePacket.byteLength));
+    return this.output(open(wirePacket.byteLength));
+  }
+  setDatagramMode(enabled) {
+    const want = Boolean(enabled);
+    if (this.datagramModeEnabled === want) return true;
+    if (!this.e.set_datagram_mode) return false;
+    this.checked(this.e.set_datagram_mode(want ? 1 : 0));
+    this.datagramModeEnabled = want;
+    return true;
   }
   simulationWitness() {
     return this.e.simulation_witness ? this.e.simulation_witness() >>> 0 : 0;
@@ -76,42 +371,171 @@ export class NativeClient {
   receive(rawBytes, nowUs) {
     return this.receivePlain(this.openWire(rawBytes), nowUs);
   }
-  receivePlain(bytes, nowUs) {
+  receivePlain(bytes, nowUs, sealAckAsDatagram = false) {
     const payloadLength = bytes.byteLength;
     this.load(bytes);
     const result = this.checked(this.e.receive_frame(payloadLength, BigInt(nowUs)));
-    if (result === 1) { this.seq = 0n; this.ready = false; }
-    if (result === 7) return {result,payloadLength,ack:this.sealWire(this.output(this.e.make_visibility_ack()))};
+    if (result === 1) {
+      this._clearUnackedMove();
+      this.seq = 0n;
+      this.lastOrderedSeq = 0n;
+      this.lastAckedServerSeq = 0n;
+      this.ready = false;
+    }
+    const sealAck = pkt => (sealAckAsDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
+    if (result === 7) {
+      return {
+        result,
+        payloadLength,
+        ack: sealAck(this.output(this.e.make_visibility_ack())),
+        ackUnreliable: sealAckAsDatagram,
+      };
+    }
     if (result === 2 || result === 3 || result === 4 || result === 8) {
       this.ready = true;
-      return { result, payloadLength, ack: this.sealWire(this.output(this.e.make_ack())) };
+      return {
+        result,
+        payloadLength,
+        ack: sealAck(this.output(this.e.make_ack())),
+        ackUnreliable: sealAckAsDatagram,
+      };
     }
-    return { result, payloadLength, ack: null };
+    return { result, payloadLength, ack: null, ackUnreliable: false };
+  }
+  setCatchupMode(enabled) {
+    if (!this.e.set_catchup_mode) return false;
+    this.checked(this.e.set_catchup_mode(enabled ? 1 : 0));
+    return true;
+  }
+  catchupBacklogUs() {
+    return this.e.catchup_backlog_us ? this.e.catchup_backlog_us() >>> 0 : 0;
+  }
+  _dispatchInput(socket, seq, kind, packet) {
+    const hybrid = socket.isWebTransport && typeof socket.sendUnreliable === 'function';
+    if (hybrid) this.setDatagramMode(true);
+    const canRace = hybrid && this.lastAckedServerSeq >= this.lastOrderedSeq;
+    const movement = kind >= 0 && kind <= 4;
+    const pending = this.unackedMove;
+    const hasPending = pending && pending.seq > this.lastAckedServerSeq;
+    this._clearUnackedMove();
+
+    // KeepAlive (3) only extends a lease. It cannot replace a lost direction.
+    // Casts also depend on the last move, so replay it first on the same stream.
+    if (hasPending && (!movement || kind === 3)) {
+      socket.send(this.sealWire(pending.packet));
+    } else if (canRace) {
+      if (movement && socket.sendUnreliable(this.sealDatagram(packet))) {
+        this._scheduleUnackedMoveHeartbeat(seq, kind, packet.slice(), socket);
+        return;
+      }
+      // Only mirror a cast when all older ordered inputs have been confirmed.
+      if (!movement) socket.sendUnreliable(this.sealDatagram(packet));
+    }
+    this.lastOrderedSeq = seq;
+    socket.send(this.sealWire(packet));
   }
   send(socket, kind, x, y, nowUs) {
     if (!this.ready || socket.readyState !== 1 || socket.bufferedAmount > 4096) return false;
     const seq = this.seq + 1n;
-    const packet = this.output(this.e.make_input(seq, kind, x, y));
-    socket.send(this.sealWire(packet)); // Unsent input never reaches the prediction commit.
+    const packet = this.output(
+      this.e.make_input_at
+        ? this.e.make_input_at(seq, kind, x, y, BigInt(nowUs))
+        : this.e.make_input(seq, kind, x, y),
+    );
+    this._dispatchInput(socket, seq, kind, packet);
     this.load(packet);
-    try { this.checked(this.e.commit_input(packet.length, BigInt(nowUs))); }
-    catch (error) { this.disconnect(); socket.close(); throw error; }
+    try {
+      this.checked(this.e.commit_input(packet.length, BigInt(nowUs)));
+    } catch (error) {
+      this.disconnect();
+      socket.close();
+      throw error;
+    }
     this.seq = seq;
     return true;
   }
-  ping(nowUs) { return this.sealWire(this.output(this.e.make_ping(BigInt(nowUs)))); }
-  disconnect() { this.ready = false; this.wireSealed = false; if (this.e.configure_wire_security) this.e.configure_wire_security(0, 0); this.checked(this.e.disconnect()); }
+  ping(nowUs) {
+    return this.sealWire(this.output(this.e.make_ping(BigInt(nowUs))));
+  }
+  disconnect() {
+    this._clearUnackedMove();
+    this.ready = false;
+    this.wireSealed = false;
+    this.datagramModeEnabled = false;
+    if (this.e.configure_wire_security) this.e.configure_wire_security(0, 0);
+    this.checked(this.e.disconnect());
+  }
   sample(nowUs) {
     const length = this.checked(this.e.sample(BigInt(nowUs)));
     const d = new DataView(this.e.memory.buffer, this.e.output_ptr(), length);
     const p = at => ({ x: d.getInt32(at, true), y: d.getInt32(at + 4, true) });
     const u128 = at => Number(d.getBigUint64(at, true)) + Number(d.getBigUint64(at + 8, true)) * 2 ** 64;
-    return { authority: p(0), logical: p(8), presentation: p(16), tick: d.getBigUint64(24, true), intent: d.getBigUint64(32, true),
-      phase: d.getUint32(40, true), authorityPhase: d.getUint32(96, true), pending: d.getUint32(44, true), frozen: Boolean(d.getUint32(48, true)), navigationWork: d.getUint32(52, true),
-      rawError: Math.sqrt(u128(56)), replayError: Math.sqrt(u128(72)), epoch: d.getBigUint64(88, true), predictedPresentation: p(100), displayWork:d.getUint32(108,true),displayWaiting:Boolean(d.getUint32(112,true)),displayFailures:d.getUint32(116,true),motion:{from:p(120),to:p(128),moving:Boolean(d.getUint32(136,true))} };
+    const catchupBacklogUs = this.e.catchup_backlog_us ? this.e.catchup_backlog_us() >>> 0 : 0;
+    const out = {
+      authority: p(0),
+      logical: p(8),
+      presentation: p(16),
+      tick: d.getBigUint64(24, true),
+      intent: d.getBigUint64(32, true),
+      phase: d.getUint32(40, true),
+      authorityPhase: d.getUint32(96, true),
+      pending: d.getUint32(44, true),
+      frozen: Boolean(d.getUint32(48, true)),
+      navigationWork: d.getUint32(52, true),
+      rawError: Math.sqrt(u128(56)),
+      replayError: Math.sqrt(u128(72)),
+      epoch: d.getBigUint64(88, true),
+      predictedPresentation: p(100),
+      displayWork: d.getUint32(108, true),
+      displayWaiting: Boolean(d.getUint32(112, true)),
+      displayFailures: d.getUint32(116, true),
+      motion: { from: p(120), to: p(128), moving: Boolean(d.getUint32(136, true)) },
+      catchupBacklogUs,
+    };
+    const authReceivedSeq = this.e.received_sequence
+      ? BigInt.asUintN(64, this.e.received_sequence())
+      : 0n;
+    if (authReceivedSeq > this.lastAckedServerSeq) {
+      this.lastAckedServerSeq = authReceivedSeq;
+    } else if (!this.e.received_sequence) {
+      if (out.pending === 0 && this.seq > this.lastAckedServerSeq) {
+        this.lastAckedServerSeq = this.seq;
+      } else if (out.intent > BigInt(out.pending) && out.intent - BigInt(out.pending) > this.lastAckedServerSeq) {
+        this.lastAckedServerSeq = out.intent - BigInt(out.pending);
+      }
+    }
+    if (
+      this.unackedMove &&
+      (authReceivedSeq >= this.unackedMove.seq || (!this.e.received_sequence && out.pending === 0))
+    ) {
+      this._clearUnackedMove();
+    }
+    return out;
   }
-  segmentClear(a, b) { return Boolean(this.e.display_segment_clear(a.x, a.y, b.x, b.y)); }
-  remotes(nowUs) {const length=this.checked(this.e.sample_remotes(BigInt(nowUs))),d=new DataView(this.e.memory.buffer,this.e.output_ptr(),length),out=[];for(let i=0;i<d.getUint32(0,true);i++){const at=4+i*40;out.push({id:`${d.getUint32(at,true)}:${d.getUint32(at+4,true)}`,x:d.getInt32(at+8,true)/16,y:d.getInt32(at+12,true)/16,movement:d.getUint32(at+16,true),failures:d.getUint32(at+20,true),motion:{moving:d.getUint32(at+16,true)===1,from:{x:d.getInt32(at+24,true),y:d.getInt32(at+28,true)},to:{x:d.getInt32(at+32,true),y:d.getInt32(at+36,true)}}});}return out;}
+  segmentClear(a, b) {
+    return Boolean(this.e.display_segment_clear(a.x, a.y, b.x, b.y));
+  }
+  remotes(nowUs) {
+    const length = this.checked(this.e.sample_remotes(BigInt(nowUs)));
+    const d = new DataView(this.e.memory.buffer, this.e.output_ptr(), length);
+    const out = [];
+    for (let i = 0; i < d.getUint32(0, true); i++) {
+      const at = 4 + i * 40;
+      out.push({
+        id: `${d.getUint32(at, true)}:${d.getUint32(at + 4, true)}`,
+        x: d.getInt32(at + 8, true) / 16,
+        y: d.getInt32(at + 12, true) / 16,
+        movement: d.getUint32(at + 16, true),
+        failures: d.getUint32(at + 20, true),
+        motion: {
+          moving: d.getUint32(at + 16, true) === 1,
+          from: { x: d.getInt32(at + 24, true), y: d.getInt32(at + 28, true) },
+          to: { x: d.getInt32(at + 32, true), y: d.getInt32(at + 36, true) },
+        },
+      });
+    }
+    return out;
+  }
   selectGoal(point, radius) {
     const len = this.checked(this.e.select_goal(point.x, point.y, radius));
     if (!len) return null;

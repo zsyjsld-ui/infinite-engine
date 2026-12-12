@@ -189,6 +189,10 @@ impl TokenBucketLimiter {
 pub struct MultiRoomEdgeConfig {
     pub node_id: NodeId,
     pub bind_addr: SocketAddr,
+    #[cfg(feature = "webtransport")]
+    /// Optional HTTP/3 `WebTransport` QUIC UDP listener carrying unreliable
+    /// datagrams (`ISD1` + confirmed-baseline `IS\x03`) alongside reliable QUIC `BiStream` (`ISG1`).
+    pub webtransport_bind_addr: Option<SocketAddr>,
     /// Optional internal Gigabit VPC TCP listener (`Authority Node` side) accepting multiplexed
     /// `IVPC\x01` overflow trunks from sibling Relay Edge Nodes (`G18`).
     pub vpc_bind_addr: Option<SocketAddr>,
@@ -257,6 +261,8 @@ impl MultiRoomEdgeConfig {
         Self {
             node_id,
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            #[cfg(feature = "webtransport")]
+            webtransport_bind_addr: None,
             vpc_bind_addr: None,
             capacity: NodeCapacity::standard_2c_5m(),
             cluster_secret,
@@ -400,6 +406,10 @@ struct EdgeDaemonShared {
     node_id: NodeId,
     instance_id: u64,
     ws_endpoint: String,
+    #[cfg(feature = "webtransport")]
+    wt_endpoint: Option<String>,
+    #[cfg(feature = "webtransport")]
+    wt_cert_hash_sha256: Option<[u8; 32]>,
     cluster_secret: [u8; 32],
     guard_config: Option<Arc<ServerGuardConfig>>,
     start_instant: Instant,
@@ -499,6 +509,15 @@ impl EdgeDaemonShared {
         result
     }
 
+    #[cfg(feature = "webtransport")]
+    fn prepare_outbound_datagram(&self, guard: &mut SessionGuardContext, packet: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+        if matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
+        let start = Instant::now();
+        let result = guard.prepare_edge_outbound_datagram(packet, self.now_ms());
+        self.edge_transform_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        result
+    }
+
     fn flush_telemetry_deltas(&self, now_ms: u64) {
         let tx = self.bytes_sent_delta.swap(0, Ordering::Relaxed) as usize;
         let rx = self.bytes_rcvd_delta.swap(0, Ordering::Relaxed) as usize;
@@ -538,6 +557,7 @@ impl EdgeDaemonShared {
         identity: ShardAccount,
         guest: Option<infinite_cluster::NormalizedGuestStats>,
         pkt_tx: mpsc::Sender<Vec<u8>>,
+        datagram_mode: bool,
     ) -> Result<ShardJoinInfo, String> {
         if identity.home_realm().is_some() != guest.is_some() { return Err("guest profile required for guest attachment".into()); }
         let epoch = self.next_session_epoch.fetch_add(1, Ordering::Relaxed);
@@ -558,6 +578,14 @@ impl EdgeDaemonShared {
                 let internal_account_id = bs.account_handle(identity);
                 let token = ControlToken { id: internal_account_id, epoch };
                 bs.attach_default_player(internal_account_id, token, guest, pkt_tx)?;
+                // Install the baseline policy while the shard is still locked. A tick
+                // between attachment and configuration could otherwise issue a stream delta.
+                if datagram_mode {
+                    if let Err(error) = bs.set_peer_datagram_mode(internal_account_id, true) {
+                        bs.detach_session(token)?;
+                        return Err(error);
+                    }
+                }
                 let welcome = match bs.build_welcome_frame(internal_account_id, self.instance_id) {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -622,16 +650,22 @@ impl EdgeDaemonShared {
 /// Live single-port multi-room & liquid-gateway edge sub-server handle.
 pub struct MultiRoomEdgeServer {
     local_addr: SocketAddr,
+    #[cfg(feature = "webtransport")]
+    wt_addr: Option<SocketAddr>,
     vpc_addr: Option<SocketAddr>,
     shared: Arc<EdgeDaemonShared>,
+    #[cfg(feature = "webtransport")]
+    wt_quinn_endpoint: Option<quinn::Endpoint>,
     accept_task: Option<JoinHandle<()>>,
+    #[cfg(feature = "webtransport")]
+    wt_accept_task: Option<JoinHandle<()>>,
     vpc_accept_task: Option<JoinHandle<()>>,
     tick_task: Option<JoinHandle<()>>,
 }
 
 impl MultiRoomEdgeServer {
-    /// Bind a single TCP/WebSocket port (plus optional internal Gigabit VPC trunk port) and start
-    /// the asynchronous edge accept loop + `MultiWorldWorkerPool` tick loop.
+    /// Bind a single TCP/WebSocket port (plus optional HTTP/3 WebTransport UDP port and internal
+    /// Gigabit VPC trunk port) and start the asynchronous edge accept loop + `MultiWorldWorkerPool` tick loop.
     pub async fn start(config: MultiRoomEdgeConfig) -> Result<Self, String> {
         Self::start_with_reconnect_grace(config, crate::world_worker_pool::DEFAULT_RECONNECT_GRACE).await
     }
@@ -645,6 +679,21 @@ impl MultiRoomEdgeServer {
             .local_addr()
             .map_err(|e| format!("local_addr: {e}"))?;
         let ws_endpoint = format!("ws://{local_addr}/ws");
+
+        #[cfg(feature = "webtransport")]
+        let opt_wt = if let Some(wt_bind) = config.webtransport_bind_addr {
+            let (ep, actual_wt_addr, cert_hash) =
+                crate::webtransport_gateway::bind_webtransport_endpoint(wt_bind)?;
+            Some((ep, actual_wt_addr, cert_hash))
+        } else {
+            None
+        };
+        #[cfg(feature = "webtransport")]
+        let wt_addr = opt_wt.as_ref().map(|(_, a, _)| *a);
+        #[cfg(feature = "webtransport")]
+        let wt_endpoint = wt_addr.map(|a| format!("https://{a}/wt"));
+        #[cfg(feature = "webtransport")]
+        let wt_cert_hash_sha256 = opt_wt.as_ref().map(|(_, _, h)| *h);
 
         let opt_vpc_listener = if let Some(vaddr) = config.vpc_bind_addr {
             let vl = TcpListener::bind(vaddr)
@@ -669,6 +718,10 @@ impl MultiRoomEdgeServer {
             node_id: config.node_id,
             instance_id: u64::from(config.node_id.0.max(1)) * 1_000 + u64::from(local_addr.port()),
             ws_endpoint,
+            #[cfg(feature = "webtransport")]
+            wt_endpoint,
+            #[cfg(feature = "webtransport")]
+            wt_cert_hash_sha256,
             cluster_secret: config.cluster_secret,
             guard_config: config.guard_config,
             start_instant: Instant::now(),
@@ -712,6 +765,8 @@ impl MultiRoomEdgeServer {
         });
 
         let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(8)));
+        #[cfg(feature = "webtransport")]
+        let wt_conn_sem = Arc::clone(&conn_sem);
         let accept_shared = Arc::clone(&shared);
         let accept_task = tokio::spawn(async move {
             let mut stop = accept_shared.stopping.subscribe();
@@ -730,6 +785,29 @@ impl MultiRoomEdgeServer {
                 });
             }
         });
+
+        #[cfg(feature = "webtransport")]
+        let (wt_quinn_endpoint, wt_accept_task) = if let Some((wt_ep, _, _)) = opt_wt {
+            let accept_ep = wt_ep.clone();
+            let wt_shared = Arc::clone(&shared);
+            let task = tokio::spawn(async move {
+                let mut stop = wt_shared.stopping.subscribe();
+                while let Ok(Some(incoming)) = until_shutdown(&mut stop, accept_ep.accept()).await {
+                    let Ok(permit) = Arc::clone(&wt_conn_sem).try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let c_shared = Arc::clone(&wt_shared);
+                    wt_shared.spawn_transport(async move {
+                        let _permit = permit;
+                        let _ = handle_edge_wt_connection(incoming, c_shared).await;
+                    });
+                }
+            });
+            (Some(wt_ep), Some(task))
+        } else {
+            (None, None)
+        };
 
         let vpc_accept_task = opt_vpc_listener.map(|(vpc_listener, _)| {
             let v_shared = Arc::clone(&shared);
@@ -777,9 +855,15 @@ impl MultiRoomEdgeServer {
 
         Ok(Self {
             local_addr,
+            #[cfg(feature = "webtransport")]
+            wt_addr,
             vpc_addr,
             shared,
+            #[cfg(feature = "webtransport")]
+            wt_quinn_endpoint,
             accept_task: Some(accept_task),
+            #[cfg(feature = "webtransport")]
+            wt_accept_task,
             vpc_accept_task,
             tick_task: Some(tick_task),
         })
@@ -791,6 +875,21 @@ impl MultiRoomEdgeServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    #[cfg(feature = "webtransport")]
+    pub fn webtransport_addr(&self) -> Option<SocketAddr> {
+        self.wt_addr
+    }
+
+    #[cfg(feature = "webtransport")]
+    pub fn webtransport_endpoint(&self) -> Option<&str> {
+        self.shared.wt_endpoint.as_deref()
+    }
+
+    #[cfg(feature = "webtransport")]
+    pub fn webtransport_cert_hash_sha256(&self) -> Option<[u8; 32]> {
+        self.shared.wt_cert_hash_sha256
     }
 
     pub fn vpc_addr(&self) -> Option<SocketAddr> {
@@ -1078,6 +1177,7 @@ impl MultiRoomEdgeServer {
         let label = format!("app-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0);
         let mut shard = BattleWorldShard::from_spec(shard_id, label, spec, application)?;
         shard.set_worker_coalesce(true);
+        shard.set_guard_config(self.shared.guard_config.clone());
         let key = (shard_meta.map_id, shard_meta.channel_id);
         let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
         let mut backing = self.shared.world_map_backing_shards.lock().map_err(|_| "map backing lock")?;
@@ -1122,6 +1222,7 @@ impl MultiRoomEdgeServer {
             let label = format!("app-map-{}-ch-{}", meta.map_id.0, meta.channel_id.0);
             let mut shard = BattleWorldShard::from_spec(shard_id, label, spec, app)?;
             shard.set_worker_coalesce(true);
+            shard.set_guard_config(self.shared.guard_config.clone());
             prepared.push((meta, shard_id, shard));
         }
 
@@ -1510,7 +1611,15 @@ impl MultiRoomEdgeServer {
     /// Gracefully shut down the TCP listener, connection coroutines, and `MultiWorldWorkerPool`.
     pub async fn shutdown(mut self) {
         self.shared.stopping.send_replace(true);
+        #[cfg(feature = "webtransport")]
+        if let Some(ep) = self.wt_quinn_endpoint.take() {
+            ep.close(0u32.into(), b"shutdown");
+        }
         if let Some(t) = self.accept_task.take() {
+            let _ = t.await;
+        }
+        #[cfg(feature = "webtransport")]
+        if let Some(t) = self.wt_accept_task.take() {
             let _ = t.await;
         }
         if let Some(t) = self.vpc_accept_task.take() {
@@ -1529,6 +1638,10 @@ impl MultiRoomEdgeServer {
 impl Drop for MultiRoomEdgeServer {
     fn drop(&mut self) {
         self.shared.stopping.send_replace(true);
+        #[cfg(feature = "webtransport")]
+        if let Some(ep) = self.wt_quinn_endpoint.take() {
+            ep.close(0u32.into(), b"drop");
+        }
         if let Ok(mut pool) = self.shared.pool.lock() {
             pool.stop_workers();
         }
@@ -1660,7 +1773,7 @@ async fn handle_edge_ws_connection(
     let ingress_order = shared.next_session_epoch.fetch_add(1, Ordering::Relaxed);
     let (control_tx,mut control_rx)=tokio::sync::watch::channel(None);
     let mut gateway = GatewayConnection {shared: &shared, slot: None, seat: None, control:Some(control_tx)};
-    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone()) {
+    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone(), false) {
         Ok(s) => s,
         Err(_err) => {
             drop(gateway);
@@ -2058,6 +2171,615 @@ async fn handle_edge_ws_connection(
     Ok(())
 }
 
+#[cfg(feature = "webtransport")]
+async fn handle_edge_wt_connection(
+    incoming: quinn::Incoming,
+    shared: Arc<EdgeDaemonShared>,
+) -> Result<(), &'static str> {
+    use crate::webtransport_gateway::{
+        SAFE_WT_DATAGRAM_PAYLOAD_BYTES, decode_h3_datagram, encode_h3_datagram,
+        is_unreliable_motion_subframe, read_wt_bistream_frame, write_wt_bistream_frame,
+    };
+    use h3::quic::BidiStream as _;
+    use h3_webtransport::server::{AcceptedBi, WebTransportSession};
+
+    let mut stop = shared.stopping.subscribe();
+    let quinn_conn = until_shutdown(&mut stop, timeout(WS_HANDSHAKE_TIMEOUT, incoming))
+        .await?
+        .map_err(|_| "wt quic handshake timeout")?
+        .map_err(|_| "wt quic handshake failed")?;
+
+    let mut builder = h3::server::builder();
+    builder
+        .enable_webtransport(true)
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .max_webtransport_sessions(4)
+        .send_grease(false);
+
+    let mut h3_conn = until_shutdown(
+        &mut stop,
+        timeout(
+            WS_HANDSHAKE_TIMEOUT,
+            builder.build::<_, bytes::Bytes>(h3_quinn::Connection::new(quinn_conn.clone())),
+        ),
+    )
+    .await?
+    .map_err(|_| "wt h3 settings timeout")?
+    .map_err(|_| "wt h3 build failed")?;
+
+    let resolver = until_shutdown(&mut stop, timeout(WS_HANDSHAKE_TIMEOUT, h3_conn.accept()))
+        .await?
+        .map_err(|_| "wt connect request timeout")?
+        .map_err(|_| "wt connect accept failed")?
+        .ok_or("wt h3 closed before connect")?;
+
+    let (req, req_stream) = until_shutdown(
+        &mut stop,
+        timeout(WS_HANDSHAKE_TIMEOUT, resolver.resolve_request()),
+    )
+    .await?
+    .map_err(|_| "wt resolve request timeout")?
+    .map_err(|_| "wt resolve request failed")?;
+
+    let path = req.uri().path();
+    if path != "/"
+        && path != "/wt"
+        && path != "/ws"
+        && path != "/edge"
+        && path != "/session"
+        && path != "/game"
+        && !path.starts_with("/wt/")
+    {
+        return Err("unknown wt path");
+    }
+    if let Some(origins) = shared.allowed_origins.as_ref() {
+        let supplied = req.headers().get("origin").and_then(|h| h.to_str().ok());
+        if !supplied.is_some_and(|o| origins.iter().any(|allowed| allowed == o)) {
+            return Err("wt origin denied");
+        }
+    }
+
+    let quarter_stream_id = req_stream.send_id().into_inner() / 4;
+    let wt_session = until_shutdown(
+        &mut stop,
+        timeout(
+            WS_HANDSHAKE_TIMEOUT,
+            WebTransportSession::accept(req, req_stream, h3_conn),
+        ),
+    )
+    .await?
+    .map_err(|_| "wt session accept timeout")?
+    .map_err(|_| "wt session accept failed")?;
+
+    let accepted_bi = until_shutdown(
+        &mut stop,
+        timeout(WS_HANDSHAKE_TIMEOUT, wt_session.accept_bi()),
+    )
+    .await?
+    .map_err(|_| "wt bistream accept timeout")?
+    .map_err(|_| "wt bistream accept failed")?
+    .ok_or("wt closed before bistream")?;
+
+    let AcceptedBi::BidiStream(_, bi_stream) = accepted_bi else {
+        return Err("expected wt bidi control stream");
+    };
+    let (mut bi_tx, mut bi_rx) = bi_stream.split();
+
+    let hello_bytes = until_shutdown(
+        &mut stop,
+        timeout(WS_HANDSHAKE_TIMEOUT, read_wt_bistream_frame(&mut bi_rx, 2048)),
+    )
+    .await?
+    .map_err(|_| "wt hello timeout")??;
+    shared
+        .bytes_rcvd_delta
+        .fetch_add(hello_bytes.len() as u64, Ordering::Relaxed);
+
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(128);
+    let now_ms = shared.now_ms();
+    let ingress_order = shared.next_session_epoch.fetch_add(1, Ordering::Relaxed);
+    let (control_tx, mut control_rx) = tokio::sync::watch::channel(None);
+    let mut gateway = GatewayConnection {
+        shared: &shared,
+        slot: None,
+        seat: None,
+        control: Some(control_tx),
+    };
+    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone(), true)
+    {
+        Ok(s) => s,
+        Err(_) => {
+            drop(gateway);
+            quinn_conn.close(4003u32.into(), b"edge admission denied");
+            return Err("wt admission denied");
+        }
+    };
+
+    let (route_lifetime, mut route_closed) = oneshot::channel();
+    let (pub_acc, guest_stats, mut session_guard, inbound_route) = match admitted {
+        AdmittedEdgeSession::ShardPlayer {
+            identity,
+            shard_id,
+            join,
+            handshake_nonce,
+        } => {
+            route_closed = join.transport_closed;
+            let internal_account_id = join.internal_account_id;
+            let mut guard = match SessionGuardContext::from_shard_handshake(
+                shared.guard_config.as_ref(),
+                identity,
+                &handshake_nonce,
+            ) {
+                Ok(g) => g,
+                Err(_) => {
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    return Err("wt guard admission rejected");
+                }
+            };
+            let sealed_welcome = match guard.prepare_welcome(
+                join.session_epoch,
+                join.map_hash,
+                join.owner_pos,
+                join.welcome,
+                now_ms,
+            ) {
+                Ok(w) => w,
+                Err(_) => {
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    return Err("wt welcome guard seal");
+                }
+            };
+            let w_len = sealed_welcome.len() as u64;
+            if !matches!(
+                timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed_welcome)).await,
+                Ok(Ok(()))
+            ) {
+                shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                return Err("wt welcome send io");
+            }
+            if let Some(seat) = gateway.seat.take() {
+                let active = shared.edge.lock().expect("edge lock").finish_seat(seat, true);
+                if !active {
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    return Err("room retired during wt admission");
+                }
+            }
+            shared
+                .bytes_sent_delta
+                .fetch_add(w_len, Ordering::Relaxed);
+            (
+                identity,
+                join.guest_stats,
+                guard,
+                InboundRoute::LocalShard {
+                    shard_id,
+                    token: ControlToken {
+                        id: internal_account_id,
+                        epoch: join.session_epoch,
+                    },
+                    inbound_tx: join.inbound_tx,
+                },
+            )
+        }
+        AdmittedEdgeSession::VpcRelayCandidate {
+            identity,
+            resume,
+            handshake_nonce,
+        } => {
+            let mut guard = SessionGuardContext::from_shard_handshake(
+                shared.guard_config.as_ref(),
+                identity,
+                &handshake_nonce,
+            )?;
+            let trunk = until_shutdown(
+                &mut stop,
+                get_or_connect_vpc_trunk(&shared, NodeId(resume.authority_node_id)),
+            )
+            .await??;
+            let (tunnel_id, session_epoch, map_hash, owner_pos, raw_welcome) = until_shutdown(
+                &mut stop,
+                trunk.open_player_tunnel(
+                    identity,
+                    resume,
+                    RelayRoute {
+                        packets: pkt_tx.clone(),
+                        _lifetime: route_lifetime,
+                    },
+                ),
+            )
+            .await??;
+            let sealed_welcome = match guard.prepare_welcome(
+                session_epoch,
+                map_hash,
+                owner_pos,
+                raw_welcome,
+                shared.now_ms(),
+            ) {
+                Ok(w) => w,
+                Err(_) => {
+                    trunk
+                        .close_player_tunnel(tunnel_id, identity.account_id())
+                        .await;
+                    return Err("wt relay welcome guard seal");
+                }
+            };
+            let w_len = sealed_welcome.len() as u64;
+            if !matches!(
+                timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed_welcome)).await,
+                Ok(Ok(()))
+            ) {
+                trunk
+                    .close_player_tunnel(tunnel_id, identity.account_id())
+                    .await;
+                return Err("wt relay welcome send io");
+            }
+            shared.bytes_sent_delta.fetch_add(w_len, Ordering::Relaxed);
+            shared
+                .active_relayed_sessions
+                .fetch_add(1, Ordering::Relaxed);
+            (
+                identity,
+                resume.guest_stats,
+                guard,
+                InboundRoute::VpcTrunk { trunk, tunnel_id },
+            )
+        }
+        AdmittedEdgeSession::PureGatewayTunnel {
+            identity,
+            guest_stats,
+            handshake_nonce,
+        } => {
+            let guard = SessionGuardContext::from_shard_handshake(
+                shared.guard_config.as_ref(),
+                identity,
+                &handshake_nonce,
+            )?;
+            (identity, guest_stats, guard, InboundRoute::None)
+        }
+    };
+
+    let (lifetime, mut superseded) = oneshot::channel();
+    let (order, local_shard) = match &inbound_route {
+        InboundRoute::LocalShard {
+            shard_id, token, ..
+        } => (token.epoch, Some((*shard_id, token.id, token.epoch))),
+        _ => (ingress_order, None),
+    };
+    shared.register_live(
+        pub_acc,
+        LiveClientLink {
+            order,
+            local_shard,
+            guest_stats,
+            pkt_tx: pkt_tx.clone(),
+            _lifetime: lifetime,
+            _cutover_hold: None,
+        },
+    );
+
+    let owner_ack_deadline = tokio::time::Instant::now() + OWNER_ACK_TIMEOUT;
+    let mut rate_limiter = shared
+        .inbound_rate_limit
+        .map(|cfg| TokenBucketLimiter::new(cfg, Instant::now()));
+    let mut reliable_subs: Vec<Vec<u8>> = Vec::with_capacity(8);
+    let mut unreliable_subs: Vec<Vec<u8>> = Vec::with_capacity(4);
+    let mut raw_batch: Vec<Vec<u8>> = Vec::with_capacity(8);
+    // Keep partially received length prefixes and payloads alive across select!
+    // iterations, including when outbound traffic or datagrams win the race.
+    let bi_frames = crate::webtransport_gateway::bistream_frames(bi_rx, 2048);
+    tokio::pin!(bi_frames);
+    let mut consecutive_dgram_bad_mac: u8 = 0;
+    let mut invalid_dgram_channel_probes: u8 = 0;
+
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = wait_shutdown(&mut stop) => break,
+            _ = tokio::time::sleep_until(owner_ack_deadline),
+                if !matches!(&inbound_route, InboundRoute::None) && session_guard.requires_owner_ack() =>
+            {
+                session_guard.emit_owner_ack_timeout(shared.now_ms());
+                quinn_conn.close(4008u32.into(), b"owner ack timeout");
+                break;
+            }
+            changed = control_rx.changed(), if gateway.slot.is_some() => {
+                if changed.is_err() { break; }
+                let Some(raw) = control_rx.borrow_and_update().clone() else { break; };
+                let Ok(packet) = shared.prepare_outbound(&mut session_guard, raw) else { break; };
+                let len = packet.len() as u64;
+                if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &packet)).await, Ok(Ok(()))) {
+                    break;
+                }
+                shared.bytes_sent_delta.fetch_add(len, Ordering::Relaxed);
+            }
+            _ = &mut superseded => break,
+            _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
+                while let Ok(pending_pkt) = pkt_rx.try_recv() {
+                    if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
+                        let out_len = sealed.len() as u64;
+                        if matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
+                            shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                quinn_conn.close(0u32.into(), b"route closed");
+                break;
+            }
+            // Drive HTTP/3 control stream & keep `wt_session.connect_stream` alive!
+            uni_res = wt_session.accept_uni() => {
+                if !matches!(uni_res, Ok(Some(_))) {
+                    break;
+                }
+            }
+            maybe_out = pkt_rx.recv() => {
+                let Some(first) = maybe_out else { break };
+                raw_batch.clear();
+                raw_batch.push(first);
+                while raw_batch.len() < 8 {
+                    match pkt_rx.try_recv() {
+                        Ok(more) => raw_batch.push(more),
+                        Err(_) => break,
+                    }
+                }
+
+                reliable_subs.clear();
+                unreliable_subs.clear();
+                for pkt in raw_batch.drain(..) {
+                    if pkt.starts_with(b"NC01") {
+                        if !reliable_subs.is_empty() {
+                            let Ok(rel_wire) = encode_coalesced_or_single(&reliable_subs) else { break; };
+                            reliable_subs.clear();
+                            let Ok(sealed) = shared.prepare_outbound(&mut session_guard, rel_wire) else { break; };
+                            let out_len = sealed.len() as u64;
+                            if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
+                                break;
+                            }
+                            shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                        }
+                        let Ok(sealed_nc) = shared.prepare_outbound(&mut session_guard, pkt) else { break; };
+                        let out_len = sealed_nc.len() as u64;
+                        if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed_nc)).await, Ok(Ok(()))) {
+                            break;
+                        }
+                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                        continue;
+                    }
+                    let _ = infinite_protocol::bundle::visit_coalesced_subframes::<
+                        infinite_protocol::bundle::BundleError,
+                        _,
+                    >(&pkt, |sub| {
+                        // Relay authorities use chained stream deltas. Keep them ordered.
+                        if matches!(inbound_route, InboundRoute::LocalShard { .. })
+                            && is_unreliable_motion_subframe(sub)
+                        {
+                            unreliable_subs.push(sub.to_vec());
+                        } else {
+                            reliable_subs.push(sub.to_vec());
+                        }
+                        Ok(())
+                    });
+                }
+
+                let max_dgram = quinn_conn
+                    .max_datagram_size()
+                    .unwrap_or(0)
+                    .saturating_sub(16)
+                    .min(SAFE_WT_DATAGRAM_PAYLOAD_BYTES);
+
+                // Check if coalesced unreliable motion fits in 1 MTU-safe QUIC datagram; if any
+                // subframe overflows `max_dgram`, seamlessly spill it onto the reliable BiStream!
+                let mut dgram_wire: Option<Vec<u8>> = None;
+                if !unreliable_subs.is_empty() {
+                    if max_dgram >= 96 {
+                        if let Ok(candidate) = encode_coalesced_or_single(&unreliable_subs) {
+                            if candidate.len() + 36 <= max_dgram {
+                                dgram_wire = Some(candidate);
+                            }
+                        }
+                    }
+                    if dgram_wire.is_none() {
+                        reliable_subs.append(&mut unreliable_subs);
+                    }
+                }
+
+                // 1) Send reliable subframes (`IC`, `IP`, `IB01`, `IM\x01`, `NA01`, `IS\x03` reset) on BiStream
+                if !reliable_subs.is_empty() {
+                    let mut idx = 0usize;
+                    let mut ok_io = true;
+                    while idx < reliable_subs.len() {
+                        let end = (idx + MAX_BUNDLE_SUBFRAMES).min(reliable_subs.len());
+                        let chunk = &reliable_subs[idx..end];
+                        let wire_pkt = if chunk.len() == 1
+                            && !infinite_protocol::bundle::has_compressible_stream_header(&chunk[0])
+                        {
+                            chunk[0].clone()
+                        } else {
+                            let Ok(b) = encode_coalesced_or_single(chunk) else { ok_io = false; break; };
+                            b
+                        };
+                        let Ok(sealed) = shared.prepare_outbound(&mut session_guard, wire_pkt) else { ok_io = false; break; };
+                        let out_len = sealed.len() as u64;
+                        if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
+                            ok_io = false;
+                            break;
+                        }
+                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                        idx = end;
+                    }
+                    if !ok_io {
+                        break;
+                    }
+                }
+
+                // 2) Send unreliable high-frequency motion (`Owner` + `IS\x03`) via Zero-HoL QUIC UDP Datagram!
+                if let Some(unrel_pkt) = dgram_wire {
+                    let Ok(sealed_dgram) = shared.prepare_outbound_datagram(&mut session_guard, unrel_pkt) else {
+                        break;
+                    };
+                    let framed = encode_h3_datagram(quarter_stream_id, &sealed_dgram);
+                    let out_len = framed.len() as u64;
+                    if quinn_conn.send_datagram(framed).is_ok() {
+                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                    }
+                }
+            }
+            bi_in = bi_frames.next() => {
+                let Some(Ok(bin)) = bi_in else { break };
+                shared.bytes_rcvd_delta.fetch_add(bin.len() as u64, Ordering::Relaxed);
+                if let Some(limiter) = rate_limiter.as_mut() {
+                    if !limiter.allow(bin.len(), Instant::now()) {
+                        quinn_conn.close(4029u32.into(), b"inbound rate limit exceeded");
+                        break;
+                    }
+                }
+                match session_guard.open_inbound(&bin, shared.now_ms()) {
+                    Ok(InboundFrameOutcome::Forward(plain)) => {
+                        if plain.starts_with(b"NM04") {
+                            if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =
+                                infinite_protocol::wire::decode(&plain)
+                            {
+                                let now_us = shared.start_instant.elapsed().as_micros() as u64;
+                                let raw_pong = infinite_protocol::wire::pong(sent_us, now_us);
+                                let Ok(pong) = session_guard.prepare_pong(raw_pong) else { break; };
+                                let out_len = pong.len() as u64;
+                                if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &pong)).await, Ok(Ok(()))) {
+                                    break;
+                                }
+                                shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                        match &inbound_route {
+                            InboundRoute::LocalShard { inbound_tx, .. } => {
+                                if inbound_tx.try_send(plain).is_err() { break; }
+                            }
+                            InboundRoute::VpcTrunk { trunk, tunnel_id } => {
+                                if !trunk.send_client_to_authority(*tunnel_id, plain) { break; }
+                            }
+                            InboundRoute::None => {}
+                        }
+                    }
+                    Ok(InboundFrameOutcome::DroppedDecoyTrap) => {}
+                    Err(_) => break,
+                }
+            }
+            dgram_in = quinn_conn.read_datagram() => {
+                let Ok(raw_dgram) = dgram_in else { break };
+                shared.bytes_rcvd_delta.fetch_add(raw_dgram.len() as u64, Ordering::Relaxed);
+                let Some((qid, payload)) = decode_h3_datagram(&raw_dgram) else {
+                    invalid_dgram_channel_probes = invalid_dgram_channel_probes.saturating_add(1);
+                    if invalid_dgram_channel_probes >= 8 {
+                        session_guard.emit_probe(
+                            infinite_guard::GuardProbeKind::DatagramChannelScan,
+                            shared.now_ms(),
+                        );
+                        quinn_conn.close(4009u32.into(), b"protocol probe detected");
+                        break;
+                    }
+                    continue;
+                };
+                if qid != quarter_stream_id || payload.len() > 2048 {
+                    invalid_dgram_channel_probes = invalid_dgram_channel_probes.saturating_add(1);
+                    if invalid_dgram_channel_probes >= 8 {
+                        session_guard.emit_probe(
+                            infinite_guard::GuardProbeKind::DatagramChannelScan,
+                            shared.now_ms(),
+                        );
+                        quinn_conn.close(4009u32.into(), b"protocol probe detected");
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(limiter) = rate_limiter.as_mut() {
+                    if !limiter.allow(payload.len(), Instant::now()) {
+                        continue;
+                    }
+                }
+                match session_guard.open_inbound_datagram(payload, shared.now_ms()) {
+                    Ok(InboundFrameOutcome::Forward(plain)) => {
+                        consecutive_dgram_bad_mac = 0;
+                        if plain.starts_with(b"NM04") {
+                            if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =
+                                infinite_protocol::wire::decode(&plain)
+                            {
+                                let now_us = shared.start_instant.elapsed().as_micros() as u64;
+                                let raw_pong = infinite_protocol::wire::pong(sent_us, now_us);
+                                if let Ok(pong) = shared.prepare_outbound_datagram(&mut session_guard, raw_pong) {
+                                    let framed = encode_h3_datagram(quarter_stream_id, &pong);
+                                    let out_len = framed.len() as u64;
+                                    if quinn_conn.send_datagram(framed).is_ok() {
+                                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        match &inbound_route {
+                            InboundRoute::LocalShard { inbound_tx, .. } => {
+                                let _ = inbound_tx.try_send(plain);
+                            }
+                            InboundRoute::VpcTrunk { trunk, tunnel_id } => {
+                                let _ = trunk.send_client_to_authority(*tunnel_id, plain);
+                            }
+                            InboundRoute::None => {}
+                        }
+                    }
+                    Ok(InboundFrameOutcome::DroppedDecoyTrap) => {
+                        consecutive_dgram_bad_mac = 0;
+                    }
+                    // Single corrupted Wi-Fi UDP datagram is tolerated without tearing down the session;
+                    // sustained consecutive authentication/probe failures (>= 12) trip `DatagramChannelScan` & close!
+                    Err(reason) => {
+                        consecutive_dgram_bad_mac = consecutive_dgram_bad_mac.saturating_add(1);
+                        if reason == "guard revoked" || consecutive_dgram_bad_mac >= 12 {
+                            if consecutive_dgram_bad_mac >= 12 {
+                                session_guard.emit_probe(
+                                    infinite_guard::GuardProbeKind::DatagramChannelScan,
+                                    shared.now_ms(),
+                                );
+                            }
+                            quinn_conn.close(4009u32.into(), b"datagram tamper threshold");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if *stop.borrow() {
+        quinn_conn.close(0u32.into(), b"server stopping");
+    }
+    if let Ok(mut live) = shared.live_clients.lock() {
+        if live
+            .get(&pub_acc)
+            .is_some_and(|l| l.pkt_tx.same_channel(&pkt_tx))
+        {
+            live.remove(&pub_acc);
+        }
+    }
+    match inbound_route {
+        InboundRoute::LocalShard {
+            shard_id, token, ..
+        } => {
+            shared.detach_from_shard(shard_id, token.id, token.epoch);
+        }
+        InboundRoute::VpcTrunk { trunk, tunnel_id } => {
+            shared
+                .active_relayed_sessions
+                .fetch_sub(1, Ordering::Relaxed);
+            trunk.close_player_tunnel(tunnel_id, pub_acc.account_id()).await;
+        }
+        InboundRoute::None => {}
+    }
+    Ok(())
+}
+
 struct GatewayConnection<'a> {
     shared: &'a EdgeDaemonShared,
     slot: Option<u64>,
@@ -2091,6 +2813,7 @@ fn admit_handshake(
     hello: &[u8],
     now_ms: u64,
     pkt_tx: mpsc::Sender<Vec<u8>>,
+    datagram_mode: bool,
 ) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
     let _topology=shared.topology.lock().map_err(|_|EdgeAdmissionError::UnknownLease)?;
     // Branch 1: Cross-Operator Federation Passport (`NF01`)!
@@ -2133,6 +2856,7 @@ fn admit_handshake(
                 identity,
                 Some(stats),
                 pkt_tx,
+                datagram_mode,
             )
             .map_err(|_| EdgeAdmissionError::UnknownLease)?;
         if let Ok(mut reg) = shared.consumed_handshakes.lock() {
@@ -2199,7 +2923,7 @@ fn admit_handshake(
                     .copied();
                 if let Some(shard_id) = opt_backing {
                     let join = shared
-                        .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx)
+                        .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx, datagram_mode)
                         .map_err(|_| EdgeAdmissionError::UnknownLease)?;
                     consume_ticket();
                     return Ok(AdmittedEdgeSession::ShardPlayer {
@@ -2219,7 +2943,7 @@ fn admit_handshake(
 
             let shard_id = shared.room_shard_id(ticket.lease_id)?;
             let join = shared
-                .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx)
+                .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx, datagram_mode)
                 .map_err(|_| EdgeAdmissionError::UnknownLease)?;
             consume_ticket();
             Ok(AdmittedEdgeSession::ShardPlayer {
@@ -2269,7 +2993,7 @@ fn admit_handshake(
                         .copied()
                     {
                         let join = shared
-                            .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx)
+                            .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx, datagram_mode)
                             .map_err(|_| EdgeAdmissionError::UnknownLease)?;
                         consume_resume();
                         return Ok(AdmittedEdgeSession::ShardPlayer {
@@ -2304,7 +3028,7 @@ fn admit_handshake(
                 .copied()
             {
                 let join = shared
-                    .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx)
+                    .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx, datagram_mode)
                     .map_err(|_| EdgeAdmissionError::UnknownLease)?;
                 consume_resume();
                 return Ok(AdmittedEdgeSession::ShardPlayer {
@@ -2658,7 +3382,7 @@ async fn handle_authority_vpc_trunk(
                     .is_some_and(|shard| shard.map_epoch == map_epoch);
                 let backing = shared.world_map_backing_shards.lock().expect("map backing lock");
                 backing.get(&key).copied().filter(|_| valid).ok_or(1).and_then(|shard_id| {
-                    shared.attach_to_shard(shard_id, identity, guest_stats, player_out_tx.clone())
+                    shared.attach_to_shard(shard_id, identity, guest_stats, player_out_tx.clone(), false)
                         .map(|join| (shard_id, join)).map_err(|_| 2)
                 })
             };

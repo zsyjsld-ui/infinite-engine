@@ -185,6 +185,45 @@ impl BattleRuntime{
         Ok(Self{player_controller_ids: Default::default(),treatments:Vec::with_capacity(capacity),life:None,appearances:BTreeMap::new(),pending_appearances:BTreeMap::new(),appearance_serial:0,autonomy:None,movement,actions,impacts,fighters:BTreeMap::new(),active:Vec::with_capacity(capacity),followers:BTreeMap::new(),policy,capacity,route_cursor:0,cast_wait_policy:None,cast_cursor:0,timeline:Vec::with_capacity(timeline_capacity),windups:Vec::with_capacity(capacity),timeline_capacity,attribute_scratch:Vec::new(),shield_expired:Vec::new(),books:BTreeMap::new(),charge_rules:BTreeMap::new(),component_scopes:BTreeMap::new(),component_dirty:std::collections::BTreeSet::new(),component_work:Vec::new()})
     }
     pub fn movement(&self)->&MovementRuntime{&self.movement}
+    pub fn set_catchup_enabled(&mut self, enabled: bool) {
+        self.movement.set_catchup_enabled(enabled);
+    }
+    pub fn catchup_enabled(&self) -> bool {
+        self.movement.catchup_enabled()
+    }
+    pub fn controller_lag_penalized(&self, id: u64) -> bool {
+        self.movement.controller_lag_penalized(id)
+    }
+    fn is_human_player_controller(&self, controller_id: u64) -> bool {
+        if !self.player_controller_ids.is_empty() {
+            self.player_controller_ids.contains(&controller_id)
+        } else {
+            !self.is_autonomous(controller_id)
+        }
+    }
+    fn is_pvp_combat_context(&self, caller_id: u64, caller_entity: EntityId, target_opt: Option<EntityId>) -> bool {
+        if let Some(target) = target_opt {
+            if target != caller_entity {
+                if let Some(t_tok) = self.movement.control_for(target) {
+                    return self.is_human_player_controller(t_tok.id);
+                }
+            }
+            return false;
+        }
+        let Ok(caller_pos) = self.movement.world.position(caller_entity) else {
+            return false;
+        };
+        self.fighters.iter().any(|(&other_id, other_f)| {
+            other_id != caller_id
+                && self.is_human_player_controller(other_id)
+                && self.movement.world.health(other_f.entity).is_ok_and(|h| !h.is_depleted())
+                && self
+                    .movement
+                    .world
+                    .position(other_f.entity)
+                    .is_ok_and(|pos| within_attack_range(caller_pos, pos, 6_400))
+        })
+    }
     pub fn collision_geometry_epoch(&self) -> u64 {
         self.movement.collision_geometry_epoch()
     }
@@ -196,6 +235,10 @@ impl BattleRuntime{
     }
     pub fn clear_shared_goals(&mut self) {
         self.movement.clear_shared_goals();
+    }
+    #[inline]
+    pub fn drain_sawtooth_penalties(&mut self) -> Vec<crate::ControllerId> {
+        self.movement.drain_sawtooth_penalties()
     }
     pub fn mutate_dynamic_obstacles_batch(
         &mut self,
@@ -516,17 +559,26 @@ impl BattleRuntime{
     /// sequence advances without executing the input. Retrying that command
     /// after expiry or revival cannot resurrect a previously rejected movement intent.
     pub fn submit(&mut self,token:ControlToken,sequence:u64,input:BattleInput)->Result<BattleReceipt,BattleError>{
-        self.submit_cast_with_policy(token,sequence,CastCommand::Legacy(input),&mut infinite_core::OpenInteractions)
+        self.submit_cast_with_policy_stamped(token,sequence,CastCommand::Legacy(input),0,&mut infinite_core::OpenInteractions)
+    }
+    pub fn submit_stamped(&mut self,token:ControlToken,sequence:u64,input:BattleInput,stamp16:u16)->Result<BattleReceipt,BattleError>{
+        self.submit_cast_with_policy_stamped(token,sequence,CastCommand::Legacy(input),stamp16,&mut infinite_core::OpenInteractions)
     }
     /// Use the same trusted policy here and in step_with_policy: instant skills
     /// drain boundary effects before paying their cost.
     pub fn submit_with_policy<P:infinite_core::InteractionPolicy+?Sized>(&mut self,token:ControlToken,sequence:u64,input:BattleInput,policy:&mut P)->Result<BattleReceipt,BattleError>{
-        self.submit_cast_with_policy(token,sequence,CastCommand::Legacy(input),policy)
+        self.submit_cast_with_policy_stamped(token,sequence,CastCommand::Legacy(input),0,policy)
+    }
+    pub fn submit_with_policy_stamped<P:infinite_core::InteractionPolicy+?Sized>(&mut self,token:ControlToken,sequence:u64,input:BattleInput,stamp16:u16,policy:&mut P)->Result<BattleReceipt,BattleError>{
+        self.submit_cast_with_policy_stamped(token,sequence,CastCommand::Legacy(input),stamp16,policy)
     }
     pub fn submit_cast(&mut self,token:ControlToken,sequence:u64,command:CastCommand)->Result<BattleReceipt,BattleError>{
-        self.submit_cast_with_policy(token,sequence,command,&mut infinite_core::OpenInteractions)
+        self.submit_cast_with_policy_stamped(token,sequence,command,0,&mut infinite_core::OpenInteractions)
     }
     pub fn submit_cast_with_policy<P:infinite_core::InteractionPolicy+?Sized>(&mut self,token:ControlToken,sequence:u64,command:CastCommand,policy:&mut P)->Result<BattleReceipt,BattleError>{
+        self.submit_cast_with_policy_stamped(token,sequence,command,0,policy)
+    }
+    pub fn submit_cast_with_policy_stamped<P:infinite_core::InteractionPolicy+?Sized>(&mut self,token:ControlToken,sequence:u64,command:CastCommand,stamp16:u16,policy:&mut P)->Result<BattleReceipt,BattleError>{
         let (f_entity,f_target,f_area,f_charge,f_profile_skill)={
             let f=self.fighters.get(&token.id).ok_or(BattleError::Unknown)?;
             if f.token!=token||self.movement.control_for(f.entity)!=Some(token){return Err(BattleError::Identity);}
@@ -566,6 +618,20 @@ impl BattleRuntime{
         if let Some(reason)=denial{
             let f=self.fighters.get_mut(&token.id).unwrap();f.last=Some((command,BattleReceipt{sequence,duplicate:false,cancelled_cast:None}));f.denial=Some(reason);f.retired_sequence=sequence;return Err(reason.error());
         }
+        if self.movement.catchup_enabled(){
+            let combat_flush_target=match command{
+                CastCommand::Legacy(BattleInput::Attack(target))=>Some(Some(target)),
+                CastCommand::Legacy(BattleInput::Skill(_))=>Some(f_target),
+                CastCommand::CastEntity{target,..}=>Some(Some(target)),
+                CastCommand::CastPoint{..}|CastCommand::CastDirection{..}|CastCommand::Charge{stage:ChargeStage::Start|ChargeStage::Fire,..}=>Some(None),
+                _=>None,
+            };
+            if let Some(target_opt)=combat_flush_target{
+                let is_pvp=self.is_pvp_combat_context(token.id,f_entity,target_opt);
+                let cap=if is_pvp{crate::CATCHUP_PVP_FLUSH_CAP_US}else{crate::CATCHUP_PVE_FLUSH_CAP_US};
+                let _=self.movement.flush_catchup_budget(token,cap)?;
+            }
+        }
         let mut cancelled_cast=None;
         match command{
             CastCommand::Legacy(input)=>match input{
@@ -597,19 +663,29 @@ impl BattleRuntime{
                             if let Some(c)=&mut f_mut.charge{c.buffered_move=Some(motion);}
                             f_mut.buffered_move=Some((sequence,motion));
                         }else{
-                            let result=self.movement.submit(token,sequence,motion)?;
-                            if result==Admission::Queued{
+                            if f_target.is_some(){
                                 self.movement.stop_server_motion(token)?;
+                            }
+                            let result=self.movement.submit_stamped(token,sequence,motion,stamp16)?;
+                            if result==Admission::Queued{
+                                if !self.movement.catchup_enabled(){
+                                    self.movement.stop_server_motion(token)?;
+                                }
                                 clear_target(&mut self.fighters,&mut self.followers,token.id,BattlePhase::Cancelled);
                                 if let Some(c)=&mut self.fighters.get_mut(&token.id).unwrap().charge{c.buffered_move=Some(motion);}
                             }
                         }
                     }else{
-                        let result=self.movement.submit(token,sequence,motion)?;
+                        if f_target.is_some(){
+                            self.movement.stop_server_motion(token)?;
+                        }
+                        let result=self.movement.submit_stamped(token,sequence,motion,stamp16)?;
                         if motion!=Input::KeepAlive&&result==Admission::Queued{
                             cancelled_cast=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;
                             if cancelled_cast.is_some(){self.component_dirty.insert(token.id);}
-                            self.movement.stop_server_motion(token)?;
+                            if !self.movement.catchup_enabled(){
+                                self.movement.stop_server_motion(token)?;
+                            }
                             clear_target(&mut self.fighters,&mut self.followers,token.id,BattlePhase::Cancelled);
                         }
                     }
@@ -1135,9 +1211,13 @@ impl BattleRuntime{
             // phase as soon as its pending cast resolves or is cancelled.
             if f.phase==BattlePhase::Windup{continue;}
             let profile=f.profile;let from=self.movement.world().position(f.entity).map_err(RuntimeError::from)?;let to=self.movement.world().position(target).map_err(RuntimeError::from)?;
+            let map=self.movement.world().collision_map().expect("runtime map");
             let in_range=within_attack_range(from,to,profile.range);
-            let sight=!profile.require_sight||self.movement.world().collision_map().expect("runtime map").segment_is_clear(from,to);
-            if in_range&&sight{
+            let sight=!profile.require_sight||map.segment_is_clear(from,to);
+            let rewound_hit=!(in_range&&sight)&&self.movement.historical_target_matches(token.id,target,start,|hist_pos|{
+                within_attack_range(from,hist_pos,profile.range)&&(!profile.require_sight||map.segment_is_clear(from,hist_pos))
+            }).is_some();
+            if (in_range&&sight)||rewound_hit{
                 self.movement.revoke(token)?;f.route=None;f.route_request=None;
                 if let Some(wait)=self.cast_wait_policy{
                     if !self.actions.cadence_ready(token,profile,start){f.phase=BattlePhase::Cooling;continue;}
@@ -1173,9 +1253,29 @@ impl BattleRuntime{
                     other=>{other?;unreachable!("new internal cast sequence");}
                 }
             }else{
-                let radius=if sight{profile.range}else{0};let motion=self.movement.actors.get(&id).expect("registered mover").phase;
-                let changed=f.route.is_none_or(|(old,radius_before,issued)|radius_before!=radius||(now.saturating_sub(issued)>=u64::from(self.policy.repath_ticks)&&(!within_attack_range(old,to,self.policy.retarget_distance)||motion==Phase::Arrived)));
-                if changed{f.route_request=Some((to,radius));f.phase=BattlePhase::WaitingRoute;}
+                let target_vel=self.movement.entity_velocity_per_s(target).filter(|&(vx,vy)|vx!=0||vy!=0);
+                let radius=if sight{
+                    if target_vel.is_some(){((u64::from(profile.range)*3)/4) as u32}else{profile.range}
+                }else{0};
+                let motion=self.movement.actors.get(&id).expect("registered mover").phase;
+                let chase_goal=if let Some((vx,vy))=target_vel{
+                    let lx=to.x.saturating_add(((i64::from(vx)*120)/1_000)as i32);
+                    let ly=to.y.saturating_add(((i64::from(vy)*120)/1_000)as i32);
+                    let cand=GridPosition{x:lx,y:ly};
+                    if map.is_walkable(cand)&&map.segment_is_clear(to,cand){cand}else{to}
+                }else{
+                    to
+                };
+                let changed=f.route.is_none_or(|(old,radius_before,issued)|{
+                    // Loss of sight or an exhausted chase needs immediate action.
+                    // Velocity changes alone must respect the shared replan budget.
+                    (radius_before != 0 && !sight)
+                        || (target_vel.is_some() && motion == Phase::Arrived)
+                        || (now.saturating_sub(issued) >= u64::from(self.policy.repath_ticks)
+                            && (radius_before != radius || motion == Phase::Arrived
+                                || !within_attack_range(old, chase_goal, self.policy.retarget_distance)))
+                });
+                if changed{f.route_request=Some((chase_goal,radius));f.phase=BattlePhase::WaitingRoute;}
                 else{f.phase=match motion{Phase::Failed|Phase::Blocked=>BattlePhase::Unreachable,Phase::Waiting=>BattlePhase::WaitingRoute,_=>BattlePhase::Chasing};}
                 route_requests+=usize::from(f.route_request.is_some());
             }
@@ -1273,12 +1373,20 @@ impl BattleRuntime{
 impl MovementRuntime{
     fn stop_server_motion(&mut self,token:ControlToken)->Result<(),RuntimeError>{
         let a=self.actors.get_mut(&token.id).ok_or(RuntimeError::UnknownController)?;if a.epoch!=token.epoch{return Err(RuntimeError::Epoch);}
-        self.world.stop_moving(a.entity)?;a.intent=Input::Stop;a.phase=Phase::Cancelled;a.remainder=Default::default();Ok(())
+        self.world.stop_moving(a.entity)?;a.intent=Input::Stop;a.phase=Phase::Cancelled;a.remainder=Default::default();a.prefix_legs.clear();a.catchup_backlog_us=0;Ok(())
     }
     fn server_route(&mut self,token:ControlToken,goal:GridPosition,radius:u32)->Result<(),RuntimeError>{
         let a=self.actors.get_mut(&token.id).ok_or(RuntimeError::UnknownController)?;if a.epoch!=token.epoch{return Err(RuntimeError::Epoch);}
         if a.intent==Input::RouteGoal(goal)&&a.route_radius==radius&&!matches!(a.phase,Phase::Cancelled|Phase::Failed|Phase::Blocked){return Ok(());}
-        self.world.stop_moving(a.entity)?;a.pending=None;a.intent=Input::RouteGoal(goal);a.route_radius=radius;a.phase=Phase::Waiting;a.remainder=Default::default();
+        let preserve_route_carry=matches!(a.intent,Input::RouteGoal(_)|Input::Goal(_))
+            &&matches!(a.phase,Phase::Running|Phase::Waiting);
+        if !preserve_route_carry{
+            self.world.stop_moving(a.entity)?;
+        }
+        a.pending=None;a.pending_burst.clear();a.prefix_legs.clear();a.catchup_backlog_us=0;
+        a.intent=Input::RouteGoal(goal);a.route_radius=radius;
+        if !preserve_route_carry{a.phase=Phase::Waiting;}
+        a.remainder=Default::default();
         if !a.nav_queued{self.navigation.push_back(token.id);a.nav_queued=true;}
         self.ensure_moving_controller(token.id);
         Ok(())

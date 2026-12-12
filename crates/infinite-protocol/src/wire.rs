@@ -4,12 +4,12 @@ use infinite_runtime::{ActorView,Input,Phase};
 
 pub const STATE_HEADER:usize=116;
 pub const MAX_STATE:usize=STATE_HEADER+40+1024*8;
+pub const MAX_CATCHUP_BACKLOG_US:u32=2_500_000;
 #[derive(Debug,PartialEq,Eq)]
 pub enum ClientFrame { Hello([u8;32]), Input{epoch:u64,seq:u64,input:Input,motion_revision:u32}, Ack{epoch:u64,tick:u64,intent:u64}, Ping{sent_us:u64} }
-pub(crate) fn decode_input_fields(bytes:&[u8])->Result<(u64,u64,Input,u32),&'static str>{
+pub(crate) fn decode_input_payload(bytes:&[u8])->Result<(u64,u64,Input,u32),&'static str>{
     let wide=|at|u64::from_le_bytes(bytes[at..at+8].try_into().unwrap());
     let signed=|at|i32::from_le_bytes(bytes[at..at+4].try_into().unwrap());
-    if bytes[25..28]!=[0,0,0] {return Err("input reserved");}
     let(x,y)=(signed(28),signed(32));let input=match bytes[24] {
         0 if x==0&&y==0=>Input::Stop,
         1=>{let x=i16::try_from(x).map_err(|_|"direction")?;let y=i16::try_from(y).map_err(|_|"direction")?;
@@ -18,6 +18,10 @@ pub(crate) fn decode_input_fields(bytes:&[u8])->Result<(u64,u64,Input,u32),&'sta
     };
     if wide(8)==0||wide(16)==0{return Err("input identity");}
     Ok((wide(8),wide(16),input,u32::from_le_bytes(bytes[36..40].try_into().unwrap())))
+}
+pub(crate) fn decode_input_fields(bytes:&[u8])->Result<(u64,u64,Input,u32),&'static str>{
+    if bytes[25..28]!=[0,0,0] {return Err("input reserved");}
+    decode_input_payload(bytes)
 }
 pub(crate) fn decode_welcome_fields(b:&[u8])->Result<(u64,u64,u64,[u8;32]),&'static str>{
     let q=|at|u64::from_le_bytes(b[at..at+8].try_into().unwrap());
@@ -72,7 +76,7 @@ pub fn state(v:ActorView,cursor:Option<&RouteCheckpoint>,sample_us:u64)->Vec<u8>
     u32at(&mut b,48,v.position.x as u32);u32at(&mut b,52,v.position.y as u32);
     b[56..58].copy_from_slice(&v.speed.to_le_bytes());b[58]=phase_code(v.phase);
     match v.input {Input::Stop=>{},Input::Direction{x,y}=>{b[59]=1;b[60..62].copy_from_slice(&x.to_le_bytes());b[62..64].copy_from_slice(&y.to_le_bytes());},Input::Goal(_)=>b[59]=2,Input::RouteGoal(_)=>b[59]=4,Input::KeepAlive=>unreachable!()}
-    u64at(&mut b,64,u64::from(v.motion_revision));u32at(&mut b,72,len as u32);u64at(&mut b,76,sample_us);
+    u32at(&mut b,64,v.motion_revision);u32at(&mut b,68,v.catchup_backlog_us.min(MAX_CATCHUP_BACKLOG_US));u32at(&mut b,72,len as u32);u64at(&mut b,76,sample_us);
     let(rx,ry)=v.direction_remainder.parts();u64at(&mut b,84,rx as u64);u64at(&mut b,92,ry as u64);
     if let Some(p)=v.input.goal(){u32at(&mut b,100,p.x as u32);u32at(&mut b,104,p.y as u32);}
     u32at(&mut b,108,v.arrival_radius);u32at(&mut b,112,v.lease_left);
@@ -87,7 +91,7 @@ pub fn state(v:ActorView,cursor:Option<&RouteCheckpoint>,sample_us:u64)->Vec<u8>
 pub struct Authority {
     pub epoch:u64,pub tick:u64,pub received_seq:u64,pub processed_seq:u64,pub intent_seq:u64,
     pub position:GridPosition,pub speed:u16,pub phase:Phase,pub input:Input,
-    pub motion_revision:u32,pub sample_us:u64,pub direction_remainder:DirectionRemainder,
+    pub motion_revision:u32,pub catchup_backlog_us:u32,pub sample_us:u64,pub direction_remainder:DirectionRemainder,
     pub arrival_radius:u32,pub lease_left:u32,pub cursor:Option<RouteCheckpoint>,
 }
 #[derive(Debug)]
@@ -105,7 +109,7 @@ pub fn decode_server(b:&[u8])->Result<ServerFrame,&'static str>{
             Ok(ServerFrame::Welcome{epoch:q(8),actor:q(16),instance:q(24),map:b[40..72].try_into().unwrap()})},
         130 if b.len()==24=>Ok(ServerFrame::Pong{sent_us:q(8),server_us:q(16)}),
         129 if b.len()>=STATE_HEADER&&b.len()<=MAX_STATE=>{
-            let len=d(72)as usize;if b.len()!=STATE_HEADER+len||q(8)==0||q(24)<q(32)||q(32)<q(40)||q(64)>u64::from(u32::MAX){return Err("state identity/length");}
+            let len=d(72)as usize;if b.len()!=STATE_HEADER+len||q(8)==0||q(24)<q(32)||q(32)<q(40)||d(68)>MAX_CATCHUP_BACKLOG_US{return Err("state identity/length");}
             let phase=match b[58]{0=>Phase::Idle,1=>Phase::Waiting,2=>Phase::Running,3=>Phase::Arrived,4=>Phase::Blocked,5=>Phase::Failed,6=>Phase::Cancelled,7=>Phase::Paused,_=>return Err("state phase")};
             let x=i16::from_le_bytes(b[60..62].try_into().unwrap());let y=i16::from_le_bytes(b[62..64].try_into().unwrap());
             let input=match b[59]{
@@ -121,7 +125,7 @@ pub fn decode_server(b:&[u8])->Result<ServerFrame,&'static str>{
                 Some(RouteCheckpoint{position:p(o+4),origin:p(o+12),progress:q(o+20),remainder:d(o+28),radius:d(o+32),waypoints})
             };
             if phase==Phase::Running&&input.goal().is_some()&&cursor.is_none(){return Err("running route missing");}
-            Ok(ServerFrame::State(Authority{epoch:q(8),tick:q(16),received_seq:q(24),processed_seq:q(32),intent_seq:q(40),position:p(48),speed:u16::from_le_bytes(b[56..58].try_into().unwrap()),phase,input,motion_revision:d(64),sample_us:q(76),direction_remainder,arrival_radius:d(108),lease_left:d(112),cursor}))
+            Ok(ServerFrame::State(Authority{epoch:q(8),tick:q(16),received_seq:q(24),processed_seq:q(32),intent_seq:q(40),position:p(48),speed:u16::from_le_bytes(b[56..58].try_into().unwrap()),phase,input,motion_revision:d(64),catchup_backlog_us:d(68),sample_us:q(76),direction_remainder,arrival_radius:d(108),lease_left:d(112),cursor}))
         },_=>Err("server kind/length"),
     }
 }

@@ -8,9 +8,12 @@
 use sha2::{Digest, Sha256};
 
 pub const ENVELOPE_MAGIC: [u8; 4] = *b"ISG1";
+pub const DATAGRAM_MAGIC: [u8; 4] = *b"ISD1";
 pub const ENVELOPE_HEADER_BYTES: usize = 28;
 pub const MAX_ENVELOPE_PAYLOAD_BYTES: usize = 256 * 1024;
 pub const CLIENT_BOOTSTRAP_BYTES: usize = 112;
+const STREAM_NONCE_DOMAIN: u8 = 0;
+const DATAGRAM_NONCE_DOMAIN: u8 = 1;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,8 +93,19 @@ fn chacha8_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
 }
 
 pub fn chacha8_xor_in_place(key: &[u8; 32], direction: PacketDirection, seq: u64, data: &mut [u8]) {
+    chacha8_xor_domain_in_place(key, direction, STREAM_NONCE_DOMAIN, seq, data);
+}
+
+pub fn chacha8_xor_domain_in_place(
+    key: &[u8; 32],
+    direction: PacketDirection,
+    domain: u8,
+    seq: u64,
+    data: &mut [u8],
+) {
     let mut nonce = [0u8; 12];
     nonce[0] = direction as u8;
+    nonce[1] = domain;
     nonce[4..12].copy_from_slice(&seq.to_le_bytes());
     let mut block_counter = 0u32;
     for chunk in data.chunks_mut(64) {
@@ -450,6 +464,9 @@ pub struct WireCipher {
     recv_mac_key: [u8; 16],
     next_send_seq: u64,
     last_recv_seq: u64,
+    next_dgram_send_seq: u64,
+    highest_dgram_recv_seq: u64,
+    dgram_replay_window: u64,
 }
 
 impl WireCipher {
@@ -464,6 +481,9 @@ impl WireCipher {
             recv_mac_key: keys.s2c_mac_key,
             next_send_seq: 1,
             last_recv_seq: 0,
+            next_dgram_send_seq: 1,
+            highest_dgram_recv_seq: 0,
+            dgram_replay_window: 0,
         }
     }
 
@@ -478,6 +498,9 @@ impl WireCipher {
             recv_mac_key: keys.c2s_mac_key,
             next_send_seq: 1,
             last_recv_seq: 0,
+            next_dgram_send_seq: 1,
+            highest_dgram_recv_seq: 0,
+            dgram_replay_window: 0,
         }
     }
 
@@ -562,6 +585,121 @@ impl WireCipher {
             payload,
         })
     }
+
+    /// Seal an unreliable QUIC/UDP datagram (`ISD1`) using an independent datagram nonce counter
+    /// and domain-separated ChaCha8 keystream so dropped or reordered UDP datagrams never
+    /// desynchronize reliable `ISG1` stream nonces.
+    pub fn seal_datagram(&mut self, plaintext: &[u8], witness: u32) -> Result<Vec<u8>, SecurityError> {
+        if plaintext.is_empty() {
+            return Err(SecurityError::PacketTooShort);
+        }
+        if plaintext.len() > MAX_ENVELOPE_PAYLOAD_BYTES {
+            return Err(SecurityError::PacketTooLarge);
+        }
+        let seq = self.next_dgram_send_seq;
+        self.next_dgram_send_seq = self
+            .next_dgram_send_seq
+            .checked_add(1)
+            .ok_or(SecurityError::ReplayOrOutOfOrder)?;
+
+        let mut out = vec![0u8; ENVELOPE_HEADER_BYTES + plaintext.len()];
+        let shuffled_op = self.opcodes.encode(plaintext[0]);
+        out[0..4].copy_from_slice(&DATAGRAM_MAGIC);
+        out[4] = self.send_direction as u8;
+        out[5] = shuffled_op;
+        out[6..8].copy_from_slice(&0u16.to_le_bytes());
+        out[8..16].copy_from_slice(&seq.to_le_bytes());
+        out[16..20].copy_from_slice(&witness.to_le_bytes());
+
+        let body = &mut out[ENVELOPE_HEADER_BYTES..];
+        body.copy_from_slice(plaintext);
+        body[0] = shuffled_op;
+        chacha8_xor_domain_in_place(
+            &self.send_cipher_key,
+            self.send_direction,
+            DATAGRAM_NONCE_DOMAIN,
+            seq,
+            body,
+        );
+
+        let tag = siphash24(
+            &self.send_mac_key,
+            &out[0..20],
+            &out[ENVELOPE_HEADER_BYTES..],
+        );
+        out[20..28].copy_from_slice(&tag.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Authenticate and decrypt an unreliable QUIC/UDP datagram (`ISD1`) with an RFC 6479
+    /// 64-packet sliding anti-replay window (MAC verified before mutating window state).
+    pub fn open_datagram(&mut self, frame: &[u8]) -> Result<OpenedPacket, SecurityError> {
+        if frame.len() <= ENVELOPE_HEADER_BYTES {
+            return Err(SecurityError::PacketTooShort);
+        }
+        let payload_len = frame.len() - ENVELOPE_HEADER_BYTES;
+        if payload_len > MAX_ENVELOPE_PAYLOAD_BYTES {
+            return Err(SecurityError::PacketTooLarge);
+        }
+        if frame[0..4] != DATAGRAM_MAGIC {
+            return Err(SecurityError::InvalidMagic);
+        }
+        if frame[4] != self.recv_direction as u8 {
+            return Err(SecurityError::WrongDirection);
+        }
+        let seq = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+        if seq == 0 {
+            return Err(SecurityError::ReplayOrOutOfOrder);
+        }
+        if self.highest_dgram_recv_seq > 0 && seq <= self.highest_dgram_recv_seq {
+            let diff = self.highest_dgram_recv_seq - seq;
+            if diff >= 64 || (self.dgram_replay_window & (1u64 << diff)) != 0 {
+                return Err(SecurityError::ReplayOrOutOfOrder);
+            }
+        }
+        let witness = u32::from_le_bytes(frame[16..20].try_into().unwrap());
+        let supplied_tag = u64::from_le_bytes(frame[20..28].try_into().unwrap());
+        let expected_tag = siphash24(
+            &self.recv_mac_key,
+            &frame[0..20],
+            &frame[ENVELOPE_HEADER_BYTES..],
+        );
+        if !constant_time_eq_u64(supplied_tag, expected_tag) {
+            return Err(SecurityError::AuthenticationFailed);
+        }
+
+        let mut payload = frame[ENVELOPE_HEADER_BYTES..].to_vec();
+        chacha8_xor_domain_in_place(
+            &self.recv_cipher_key,
+            self.recv_direction,
+            DATAGRAM_NONCE_DOMAIN,
+            seq,
+            &mut payload,
+        );
+        if payload[0] != frame[5] {
+            return Err(SecurityError::AuthenticationFailed);
+        }
+        payload[0] = self.opcodes.decode(payload[0]);
+
+        if seq > self.highest_dgram_recv_seq {
+            let shift = seq - self.highest_dgram_recv_seq;
+            self.dgram_replay_window = if self.highest_dgram_recv_seq == 0 || shift >= 64 {
+                1
+            } else {
+                (self.dgram_replay_window << shift) | 1
+            };
+            self.highest_dgram_recv_seq = seq;
+        } else {
+            let diff = self.highest_dgram_recv_seq - seq;
+            self.dgram_replay_window |= 1u64 << diff;
+        }
+
+        Ok(OpenedPacket {
+            sequence: seq,
+            witness,
+            payload,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -583,6 +721,13 @@ impl WireSecurityEndpoint {
         }
     }
 
+    pub fn seal_datagram(&mut self, plaintext: &[u8], witness: u32) -> Result<Vec<u8>, SecurityError> {
+        match self {
+            Self::Plaintext => Ok(plaintext.to_vec()),
+            Self::Sealed(cipher) => cipher.seal_datagram(plaintext, witness),
+        }
+    }
+
     pub fn open(&mut self, wire_bytes: &[u8]) -> Result<OpenedPacket, SecurityError> {
         match self {
             Self::Plaintext => Ok(OpenedPacket {
@@ -591,6 +736,17 @@ impl WireSecurityEndpoint {
                 payload: wire_bytes.to_vec(),
             }),
             Self::Sealed(cipher) => cipher.open(wire_bytes),
+        }
+    }
+
+    pub fn open_datagram(&mut self, wire_bytes: &[u8]) -> Result<OpenedPacket, SecurityError> {
+        match self {
+            Self::Plaintext => Ok(OpenedPacket {
+                sequence: 0,
+                witness: 0,
+                payload: wire_bytes.to_vec(),
+            }),
+            Self::Sealed(cipher) => cipher.open_datagram(wire_bytes),
         }
     }
 }

@@ -1148,6 +1148,21 @@ impl World {
         Ok(())
     }
 
+    /// Queue resumable autonomous navigation with budgeted any-angle string-pulling enabled.
+    pub fn queue_navigation_smoothed(
+        &mut self, entity: EntityId, target: GridPosition, speed: NonZeroU16,
+    ) -> Result<(), WorldError> {
+        self.queue_navigation_internal(entity,target,speed)?;
+        if let Some(job) = self.navigation_jobs.iter_mut().find(|job| job.entity == entity) {
+            job.smooth = true;
+            job.search.enable_smoothing();
+        }
+        let dense = self.dense_index(entity).expect("accepted live entity");
+        self.controlled_motion[dense] = None;
+        self.combat.interrupt_chase(dense);
+        Ok(())
+    }
+
     /// Same resumable queue, exact-route cache and shared-goal fields as normal
     /// navigation. World ticks plan the route; only the application advances it.
     pub fn queue_controlled_navigation(&mut self,entity:EntityId,target:GridPosition,speed:NonZeroU16,radius:u32)->Result<(),WorldError>{

@@ -1,0 +1,91 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { NativeBattleClient, connectWebTransportSocket } from '../battle-client.mjs';
+
+// Model the WASM byte boundary, leaving all transport scheduling in the real client.
+function createPair() {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const encode = (seq, kind) => {
+    new Uint8Array(memory.buffer, 0, 2).set([Number(seq), kind]);
+    return 2;
+  };
+  const client = new NativeBattleClient({
+    exports: {
+      memory,
+      input_capacity: () => 512,
+      input_ptr: () => 512,
+      output_ptr: () => 0,
+      init_battle_map: () => 0,
+      set_datagram_mode: () => 0,
+      make_input_at: encode,
+      make_cast_input: encode,
+      commit_input: () => 0,
+      disconnect: () => 0,
+    },
+  }, new Uint8Array());
+  client.ready = true;
+  const writes = [];
+  const socket = {
+    readyState: 1, isWebTransport: true, bufferedAmount: 0,
+    send(packet) { writes.push(['stream', ...packet]); },
+    sendUnreliable(packet) { writes.push(['udp', ...packet]); return true; },
+  };
+  return { client, socket, writes };
+}
+
+test('later casts and moves cannot overtake an unconfirmed reliable action', () => {
+  const { client, socket, writes } = createPair();
+  client.attack(socket, { index: 1, generation: 1 }, 10);
+  client.castPoint(socket, 3, 16, 16, 20);
+  client.send(socket, 1, 32767, 0, 30);
+  assert.deepEqual(writes, [
+    ['udp', 1, 5], ['stream', 1, 5], ['stream', 2, 9], ['stream', 3, 1],
+  ]);
+  const rejection = new Uint8Array(9);
+  new DataView(rejection.buffer).setBigUint64(0, 3n, true);
+  client.decorate({ result: 10 }, rejection);
+  client.cancelAttack(socket, 40);
+  assert.deepEqual(writes.slice(-2), [['udp', 4, 6], ['stream', 4, 6]]);
+});
+
+test('KeepAlive and casts preserve an unconfirmed direction on the ordered stream', () => {
+  for (const nextKind of [3, 5]) {
+    const { client, socket, writes } = createPair();
+    client.send(socket, 1, 32767, 0, 10);
+    client.send(socket, nextKind, 0, 0, 20);
+    assert.deepEqual(writes, [['udp', 1, 1], ['stream', 1, 1], ['stream', 2, nextKind]]);
+    assert.equal(client.unackedMove, null);
+  }
+});
+
+test('superseding movement keeps only the latest tail and disconnect cancels it', () => {
+  const { client, socket, writes } = createPair();
+  client.send(socket, 1, 32767, 0, 10);
+  client.send(socket, 0, 0, 0, 20);
+  assert.deepEqual(writes, [['udp', 1, 1], ['udp', 2, 0]]);
+  assert.equal(client.unackedMove.seq, 2n);
+  client.disconnect();
+  assert.equal(client.unackedMove, null);
+});
+
+test('synchronous handshake errors reach listeners and invalid pins never open a socket', async t => {
+  const original = globalThis.WebTransport;
+  t.after(() => {
+    if (original === undefined) delete globalThis.WebTransport;
+    else globalThis.WebTransport = original;
+  });
+  let attempts = 0;
+  globalThis.WebTransport = class {
+    constructor() { attempts++; throw new Error('no transport'); }
+  };
+  for (const length of [31, 32]) {
+    const socket = connectWebTransportSocket('https://localhost/wt', new Uint8Array(length));
+    const events = [];
+    socket.addEventListener('error', () => events.push('error'));
+    socket.addEventListener('close', () => events.push('close'));
+    await Promise.resolve();
+    assert.equal(socket.readyState, 3);
+    assert.deepEqual(events, ['error', 'close']);
+    assert.equal(attempts, length === 31 ? 0 : 1);
+  }
+});

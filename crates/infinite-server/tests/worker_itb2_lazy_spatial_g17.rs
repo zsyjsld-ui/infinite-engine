@@ -639,3 +639,45 @@ fn disabled_visibility_poll_retries_a_full_bundle_without_new_input() {
     assert_eq!(rx.try_recv().ok(), Some(encode_coalesced_or_single(&frames).unwrap()));
     assert_eq!(output.flush_coalesced(), 0);
 }
+
+#[test]
+fn hybrid_rejected_cast_is_reported_only_once_per_session() {
+    use infinite_protocol::battle::{self, ExtendedBattleInput, ExtendedCommand, ServerFrame};
+
+    let mut registry = PackRegistry::new();
+    registry.register_toml_str("gem", GEM_TD_G17_TOML).unwrap();
+    let (mut room, _) = registry.instantiate_battle_shard("gem_td_g17", 1, "hybrid").unwrap();
+    let hp = NonZeroU32::new(100).unwrap();
+    let attack = TargetedAttack {
+        skill: 0, timing_ms: CadenceTiming { cooldown: 500, recovery: None },
+        windup_ms: 0, range: 128, damage: hp, require_sight: false,
+    };
+    for epoch in 1..=2 {
+        let (tx, mut rx) = mpsc::channel(128);
+        let token = ControlToken { id: 1, epoch };
+        let (entity, _, _) = room.attach_player(
+            1, token, GridPosition::default(), 3200, hp, attack, tx,
+        ).unwrap();
+        room.set_peer_datagram_mode(1, true).unwrap();
+        let revision = room.runtime().movement().world().motion_revision(entity).unwrap();
+        let cmd = battle::extended_command(ExtendedCommand {
+            epoch, revision, sequence: 1,
+            input: ExtendedBattleInput::CastPoint { skill_id: 999, flags: 0, aim_x: 10, aim_y: 20 },
+        }).unwrap();
+        room.process_client_packet(1, &cmd, 1).unwrap();
+        room.process_client_packet(1, &cmd, 2).unwrap();
+        room.step_tick(epoch, epoch * 50, 65536).unwrap();
+        let mut rejections = 0;
+        while let Ok(packet) = rx.try_recv() {
+            infinite_protocol::bundle::visit_coalesced_subframes::<
+                infinite_protocol::bundle::BundleError, _
+            >(&packet, |sub| {
+                if matches!(battle::decode_server(sub), Ok(ServerFrame::Rejected { sequence: 1, .. })) {
+                    rejections += 1;
+                }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(rejections, 1);
+    }
+}

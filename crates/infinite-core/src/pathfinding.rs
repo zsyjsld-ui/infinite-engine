@@ -92,6 +92,12 @@ impl PathPlanner {
         self.plan_with_budget(map, from, goal, &mut NavigationBudget::default())
     }
 
+    pub fn plan_smoothed(
+        &mut self, map: &CollisionMap, from: GridPosition, goal: GridPosition,
+    ) -> Result<PlannedPath, PathError> {
+        self.plan_smoothed_with_budget(map, from, goal, &mut NavigationBudget::default())
+    }
+
     /// Synchronous adapter over the same resumable search used by the queue.
     /// Share a budget across calls to bound a batch. On exhaustion this adapter
     /// returns an error and discards progress; use World's queue to retain it.
@@ -99,7 +105,16 @@ impl PathPlanner {
         &mut self, map: &CollisionMap, from: GridPosition, goal: GridPosition,
         budget: &mut NavigationBudget,
     ) -> Result<PlannedPath, PathError> {
-        self.run(map, from, goal, budget, false)
+        self.run(map, from, goal, budget, false, false)
+    }
+
+    /// Any-angle string-pulled variant of [`Self::plan_with_budget`]: performs
+    /// budgeted ray-cast shortcut scans across up to 64 grid waypoints per corner.
+    pub fn plan_smoothed_with_budget(
+        &mut self, map: &CollisionMap, from: GridPosition, goal: GridPosition,
+        budget: &mut NavigationBudget,
+    ) -> Result<PlannedPath, PathError> {
+        self.run(map, from, goal, budget, false, true)
     }
 
     /// World already checked the direct segment with the shared allowance.
@@ -107,12 +122,12 @@ impl PathPlanner {
         &mut self, map: &CollisionMap, from: GridPosition, goal: GridPosition,
         budget: &mut NavigationBudget,
     ) -> Result<PlannedPath, PathError> {
-        self.run(map, from, goal, budget, true)
+        self.run(map, from, goal, budget, true, false)
     }
 
     fn run(
         &mut self, map: &CollisionMap, from: GridPosition, goal: GridPosition,
-        budget: &mut NavigationBudget, skip_ray: bool,
+        budget: &mut NavigationBudget, skip_ray: bool, smooth: bool,
     ) -> Result<PlannedPath, PathError> {
         budget.charge(1)?;
         if !map.is_walkable(from) { return Err(PathError::InvalidStart); }
@@ -128,6 +143,7 @@ impl PathPlanner {
         self.open.clear();
         self.chain.clear();
         let mut search = PathSearch::new(from, goal);
+        if smooth { search.enable_smoothing(); }
         search.scratch = std::mem::take(self);
         search.phase = SearchPhase::Connect; // Straight visibility already checked.
         let result = search.resume(Some(map), budget);
@@ -201,7 +217,7 @@ impl PathSearch {
     pub(crate) fn enable_smoothing(&mut self){self.smooth=true;}
     fn finish_build(&mut self){
         if self.smooth&&self.points.len()>2 {
-            self.smooth_anchor=0;self.smooth_candidate=(self.points.len()-1).min(32);
+            self.smooth_anchor=0;self.smooth_candidate=(self.points.len()-1).min(64);
             self.smooth_points.push(self.points[0]);self.scan=None;self.phase=SearchPhase::Smooth;
         }else{self.phase=SearchPhase::Finish;}
     }
@@ -343,7 +359,7 @@ impl PathSearch {
                     }
                 }
                 SearchPhase::Smooth => {
-                    // At most 32 candidates per retained corner. Every scan
+                    // At most 64 candidates per retained corner. Every scan
                     // resumes through the same cell-work budget as A*, so a
                     // long shortcut check cannot block an application frame.
                     let accepted=if self.smooth_candidate==self.smooth_anchor+1{Some(true)}else{
@@ -356,7 +372,7 @@ impl PathSearch {
                         Some(true)=>{
                             self.scan=None;self.smooth_points.push(self.points[self.smooth_candidate]);self.smooth_anchor=self.smooth_candidate;
                             if self.smooth_anchor+1==self.points.len(){self.points=std::mem::take(&mut self.smooth_points);self.phase=SearchPhase::Finish;}
-                            else{self.smooth_candidate=(self.smooth_anchor+32).min(self.points.len()-1);}
+                            else{self.smooth_candidate=(self.smooth_anchor+64).min(self.points.len()-1);}
                         },
                     }
                 }

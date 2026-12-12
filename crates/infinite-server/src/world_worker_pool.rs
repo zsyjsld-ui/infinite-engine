@@ -98,7 +98,7 @@ impl ShardOwnerGate {
         };
         let arrived = matches!(view.input, Input::Goal(_) | Input::RouteGoal(_))
             && view.phase == Phase::Arrived;
-        let active_motion = view.input != Input::Stop && !arrived;
+        let active_motion = (view.input != Input::Stop && !arrived) || view.catchup_backlog_us > 0;
         if owner != old_owner {
             return true;
         }
@@ -111,6 +111,9 @@ impl ShardOwnerGate {
         if active_motion && view.phase == Phase::Running && old.phase == Phase::Running {
             comparable.position = old.position;
             comparable.direction_remainder = old.direction_remainder;
+            if (view.catchup_backlog_us > 0) == (old.catchup_backlog_us > 0) {
+                comparable.catchup_backlog_us = old.catchup_backlog_us;
+            }
         }
         if comparable != old {
             return true;
@@ -149,6 +152,7 @@ impl ShardAccount {
 #[derive(Default)]
 struct RoomAccountHandles {
     ids: BTreeMap<ShardAccount, u64>,
+    reverse: BTreeMap<u64, ShardAccount>,
     next: u64,
 }
 
@@ -165,7 +169,16 @@ impl RoomAccountHandles {
             },
         };
         self.ids.insert(identity, id);
+        self.reverse.insert(id, identity);
         id
+    }
+
+    #[inline]
+    fn identity_for_handle(&self, handle: u64) -> ShardAccount {
+        self.reverse
+            .get(&handle)
+            .copied()
+            .unwrap_or(ShardAccount::Local(handle))
     }
 }
 
@@ -428,6 +441,8 @@ struct ShardPlayerPeer {
     last_view_rect: Option<ViewRect>,
     geometry: MapVersion,
     pending_map: Option<MapDelivery>,
+    datagram_mode: bool,
+    last_hybrid_command: u64,
 }
 
 pub(crate) const DEFAULT_RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -471,6 +486,7 @@ pub struct BattleWorldShard {
     view_half_h: i32,
     spawn_defaults: PlayerSpawnDefaults,
     last_stepped_pool_tick: u64,
+    guard_config: Option<Arc<crate::guard_session::ServerGuardConfig>>,
 }
 
 impl BattleWorldShard {
@@ -503,6 +519,7 @@ impl BattleWorldShard {
         shared_inbound_capacity: usize,
         keep_awake_when_empty: bool,
     ) -> Result<Self, String> {
+        runtime.set_catchup_enabled(true);
         application.initialize(&mut runtime)?;
         let (initial_blocked_bitset, map_width) = runtime
             .movement()
@@ -515,6 +532,7 @@ impl BattleWorldShard {
         let mut visibility = BattleVisibility::for_battle(first_stream, max_connections.max(4), &runtime)
             .map_err(|e| format!("visibility init: {e:?}"))?;
         visibility.configure_bandwidth_v2(true, Some(MotionLodPolicy::default()));
+        visibility.configure_motion_window(infinite_core::MAX_MOTION_WINDOW_PACKETS);
         let chan_cap = shared_inbound_capacity.clamp(4, 4096);
         let (inbound_tx, inbound_rx) = mpsc::channel(chan_cap);
         let (session_tx, session_rx) = mpsc::channel(chan_cap);
@@ -553,6 +571,7 @@ impl BattleWorldShard {
             view_half_h: DEFAULT_SHARD_VIEW_HALF_HEIGHT,
             spawn_defaults: PlayerSpawnDefaults::default(),
             last_stepped_pool_tick: 0,
+            guard_config: None,
         })
     }
 
@@ -677,6 +696,13 @@ impl BattleWorldShard {
 
     pub fn set_map_hash(&mut self, map_hash: [u8; 32]) {
         self.map_hash = map_hash;
+    }
+
+    pub fn set_guard_config(
+        &mut self,
+        guard_config: Option<Arc<crate::guard_session::ServerGuardConfig>>,
+    ) {
+        self.guard_config = guard_config;
     }
 
     pub fn map_hash(&self) -> [u8; 32] {
@@ -1002,9 +1028,22 @@ impl BattleWorldShard {
                 last_view_rect: Some(view),
                 geometry: self.initial_geometry.clone(),
                 pending_map: None,
+                datagram_mode: false,
+                last_hybrid_command: 0,
             },
         );
         Ok((entity, conn_id, stream_id))
+    }
+
+    pub fn set_peer_datagram_mode(&mut self, account_id: u64, enabled: bool) -> Result<(), String> {
+        let Some(peer) = self.players.get_mut(&account_id) else {
+            return Err("unknown player".to_string());
+        };
+        self.visibility
+            .set_motion_datagram_mode(peer.conn_id, enabled)
+            .map_err(|e| format!("set_motion_datagram_mode: {e:?}"))?;
+        peer.datagram_mode = enabled;
+        Ok(())
     }
 
     pub fn build_welcome_frame(&self, account_id: u64, instance_id: u64) -> Result<Vec<u8>, String> {
@@ -1161,22 +1200,44 @@ impl BattleWorldShard {
             return Ok(());
         }
         if bytes.starts_with(b"NB01\x02") {
-            if let Ok(cmd) = battle::decode_extended_command(bytes) {
+            if let Ok((cmd, stamp16)) = battle::decode_extended_command_stamped(bytes) {
                 if cmd.epoch == peer.token.epoch {
                     let revision = self.runtime.movement().world().motion_revision(peer.entity)
                         .map_err(|e| format!("motion revision: {e:?}"))?;
                     if cmd.revision < revision { return Ok(()); }
                     if cmd.revision > revision {
+                        if let Some(ref cfg) = self.guard_config {
+                            let identity = self.accounts.identity_for_handle(account_id);
+                            cfg.emit_scoped(
+                                identity,
+                                now_ms,
+                                infinite_guard::GuardSignalKind::CheatProbe(
+                                    infinite_guard::GuardProbeKind::OpcodeOrTargetDomainProbe,
+                                ),
+                            );
+                        }
                         self.detach_player(account_id)?;
                         return Ok(());
+                    }
+                    // Reliable copies and UDP retries share one per-session input sequence.
+                    // An application may reject an input before advancing the runtime.
+                    // Consume that sequence once, including the rejection callback.
+                    if peer.datagram_mode {
+                        if cmd.sequence <= peer.last_hybrid_command
+                            || self.runtime.view(peer.token.id)
+                                .is_ok_and(|v| cmd.sequence <= v.received_sequence)
+                        {
+                            return Ok(());
+                        }
+                        peer.last_hybrid_command = cmd.sequence;
                     }
                     match cmd.input {
                         battle::ExtendedBattleInput::Runtime(input) => {
                             let res = if let Some(policy) = self.application.interaction_policy() {
                                 self.runtime
-                                    .submit_with_policy(peer.token, cmd.sequence, input, policy)
+                                    .submit_with_policy_stamped(peer.token, cmd.sequence, input, stamp16, policy)
                             } else {
-                                self.runtime.submit(peer.token, cmd.sequence, input)
+                                self.runtime.submit_stamped(peer.token, cmd.sequence, input, stamp16)
                             };
                             if let Err(err) = res {
                                 let terminal = matches!(err, infinite_runtime::BattleError::Dead |
@@ -1481,6 +1542,26 @@ impl ManagedWorldShard for BattleWorldShard {
             self.runtime.step()
         }
         .map_err(|e| format!("battle step: {e:?}"))?;
+        let sawtooth_penalized = self.runtime.drain_sawtooth_penalties();
+        if !sawtooth_penalized.is_empty() {
+            if let Some(ref cfg) = self.guard_config {
+                for ctrl_id in sawtooth_penalized {
+                    let handle = self
+                        .account_by_controller
+                        .get(&ctrl_id)
+                        .copied()
+                        .unwrap_or(ctrl_id);
+                    let identity = self.accounts.identity_for_handle(handle);
+                    cfg.emit_scoped(
+                        identity,
+                        now_ms,
+                        infinite_guard::GuardSignalKind::CheatProbe(
+                            infinite_guard::GuardProbeKind::SawtoothLagSwitch,
+                        ),
+                    );
+                }
+            }
+        }
         self.application.observe(&self.runtime)?;
         for p in self.application.projections() {
             self.runtime

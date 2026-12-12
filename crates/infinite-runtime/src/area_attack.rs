@@ -135,6 +135,37 @@ impl AreaResolver {
                     || (i128::from(hit.position.x) - i128::from(origin.x)) * i128::from(direction.0)
                         + (i128::from(hit.position.y) - i128::from(origin.y)) * i128::from(direction.1) >= 0)
         }).map_err(AreaError::Query)?;
+        let now_ms = (frame.tick().0 - 1) * 50 + u64::from(frame.offset_micros() / 1000);
+        if frame.runtime.rewind_budget_ms(attacker.id, None, now_ms) > 0 {
+            let map = world.collision_map();
+            for idx in 0..frame.runtime.moving_controllers.len() {
+                let cid = frame.runtime.moving_controllers[idx];
+                let Some(cand_actor) = frame.runtime.actors.get(&cid) else { continue; };
+                let cand_entity = cand_actor.entity;
+                if cand_entity == actor.entity || self.hits.iter().any(|h| h.entity == cand_entity) {
+                    continue;
+                }
+                let Some(&(mask, _)) = targets.get(&key(cand_entity)) else { continue; };
+                if mask & rule.target_mask == 0
+                    || !world.health(cand_entity).is_ok_and(|h| !h.is_depleted())
+                    || !policy.permits(world, frame.interaction(actor.entity, cand_entity, infinite_core::InteractionKind::Direct { skill }))
+                {
+                    continue;
+                }
+                if let Some(hist_pos) = frame.runtime.historical_target_matches(attacker.id, cand_entity, now_ms, |p| {
+                    infinite_core::within_attack_range(center, p, splash_radius)
+                        && sight_from.is_none_or(|sf| map.is_none_or(|m| m.segment_is_clear(sf, p)))
+                        && (rule.shape != AreaShape::ForwardHalf
+                            || (i128::from(p.x) - i128::from(origin.x)) * i128::from(direction.0)
+                                + (i128::from(p.y) - i128::from(origin.y)) * i128::from(direction.1)
+                                >= 0)
+                }) {
+                    if self.hits.len() < infinite_core::MAX_COMBAT_QUERY_HITS {
+                        self.hits.push(CombatQueryHit { entity: cand_entity, position: hist_pos });
+                    }
+                }
+            }
+        }
         self.ranked.clear();
         self.ranked.extend(self.hits.iter().map(|&hit| {
             let dx = i128::from(hit.position.x) - i128::from(center.x);
@@ -179,7 +210,52 @@ impl AreaResolver {
                     && policy.permits(world, frame.interaction(actor.entity, hit.entity, infinite_core::InteractionKind::Direct { skill }))
             })
             .map_err(AreaError::Query)?;
-        Ok(found.map(|s| s.hit.entity))
+        if let Some(s) = found {
+            return Ok(Some(s.hit.entity));
+        }
+        let now_ms = (frame.tick().0 - 1) * 50 + u64::from(frame.offset_micros() / 1000);
+        if frame.runtime.rewind_budget_ms(attacker.id, None, now_ms) > 0 {
+            let map = world.collision_map();
+            let sweep = query.sweep;
+            let mut best: Option<((u64, u128, TargetKey), EntityId)> = None;
+            for idx in 0..frame.runtime.moving_controllers.len() {
+                let cid = frame.runtime.moving_controllers[idx];
+                let Some(cand_actor) = frame.runtime.actors.get(&cid) else { continue; };
+                let cand_entity = cand_actor.entity;
+                if cand_entity == actor.entity {
+                    continue;
+                }
+                let has_target_entry = targets.is_empty() || targets.get(&key(cand_entity)).is_some_and(|&(mask, _)| mask != 0);
+                if !has_target_entry
+                    || !world.health(cand_entity).is_ok_and(|h| !h.is_depleted())
+                    || !policy.permits(world, frame.interaction(actor.entity, cand_entity, infinite_core::InteractionKind::Direct { skill }))
+                {
+                    continue;
+                }
+                let mut matched_rank: Option<(u64, u128)> = None;
+                let _ = frame.runtime.historical_target_matches(attacker.id, cand_entity, now_ms, |p| {
+                    if sight && map.is_some_and(|m| !m.segment_is_clear(from, p)) {
+                        return false;
+                    }
+                    if let Some(rk) = sweep.rank_point(p) {
+                        matched_rank = Some(rk);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Some((along, dist_scaled)) = matched_rank {
+                    let cand_key = (along, dist_scaled, key(cand_entity));
+                    if best.is_none_or(|(b_key, _)| cand_key < b_key) {
+                        best = Some((cand_key, cand_entity));
+                    }
+                }
+            }
+            if let Some((_, ent)) = best {
+                return Ok(Some(ent));
+            }
+        }
+        Ok(None)
     }
 }
 

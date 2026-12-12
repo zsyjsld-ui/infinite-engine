@@ -70,13 +70,15 @@ pub struct BattleClient{
 
 impl BattleClient{
  pub fn new(map:MapAsset)->Self{
+  let mut movement=Client::new(map);
+  movement.set_catchup_mode(true);
   Self{
    application_sent:0,
    application_pending:None,
    application_last:None,
    private_seq:0,
    private_ack:None,
-   movement:Client::new(map),
+   movement,
    combat:None,
    owner:None,
    stream_id:0,
@@ -90,6 +92,10 @@ impl BattleClient{
    pending_redirect:None,
   }
  }
+ pub fn set_catchup_mode(&mut self,enabled:bool){self.movement.set_catchup_mode(enabled);}
+ pub fn catchup_mode(&self)->bool{self.movement.catchup_mode()}
+ pub fn set_datagram_mode(&mut self,enabled:bool){self.movement.set_datagram_mode(enabled);}
+ pub fn datagram_mode(&self)->bool{self.movement.datagram_mode()}
  pub fn pending_redirect(&self)->Option<&RedirectNotice>{self.pending_redirect.as_ref()}
  /// Extract any queued `RedirectNotice` and cleanly detach old session state while keeping
  /// the preloaded `CollisionMap` and `World` allocations ready for the new node's `Welcome`.
@@ -162,6 +168,14 @@ impl BattleClient{
  pub fn command(&self,sequence:u64,input:BattleInput)->Result<Vec<u8>,Error>{
   if !self.movement.can_send(){return Err(Error::Session);}
   Ok(battle::command(Command{epoch:self.movement.epoch(),sequence,revision:self.movement.motion_revision(),input})?)
+ }
+ pub fn command_at(&self,sequence:u64,input:BattleInput,now_us:u64)->Result<Vec<u8>,Error>{
+  if !self.movement.can_send(){return Err(Error::Session);}
+  let stamp16=match input{
+   BattleInput::Move(mv) if mv!=infinite_runtime::Input::KeepAlive=>self.movement.movement_stamp16(now_us),
+   _=>0,
+  };
+  Ok(battle::command_stamped(Command{epoch:self.movement.epoch(),sequence,revision:self.movement.motion_revision(),input},stamp16)?)
  }
  pub fn extended_command(&self,sequence:u64,input:ExtendedBattleInput)->Result<Vec<u8>,Error>{
   if !self.movement.can_send(){return Err(Error::Session);}
@@ -275,9 +289,17 @@ impl BattleClient{
    ServerFrame::Owner(meta,inner)=>{
     if meta.received>self.movement.sent_sequence(){return Err(Error::Sequence);}
     let old=self.metadata.ok_or(Error::Session)?;
-    if meta.received<old.received||meta.retired<old.retired||meta.intent<old.intent{return Err(Error::Sequence);}
+    if meta.received < old.received || meta.retired < old.retired || meta.intent < old.intent {
+     // Reordered metadata must not advance the movement replica independently.
+     if self.movement.datagram_mode() { return Ok(Update::Movement(Receipt::Ignored)); }
+     return Err(Error::Sequence);
+    }
     let result=self.movement.receive_owned(inner,meta.retired,meta.received,now)?;
-    if result!=Receipt::Ignored{let state=self.movement.authority().ok_or(Error::Session)?;self.ack=Some(battle::acknowledge(state.epoch,state.tick,meta.received));self.metadata=Some(meta);}
+    if result!=Receipt::Ignored{
+     let state=self.movement.authority().ok_or(Error::Session)?;
+     self.ack=Some(battle::acknowledge(state.epoch,state.tick,meta.received));
+     self.metadata=Some(meta);
+    }
     Ok(Update::Movement(result))
    },
    ServerFrame::Rejected{epoch,sequence,reason}=>{

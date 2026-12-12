@@ -16,6 +16,11 @@ pub struct CombatSegmentHit {
  /// distance for a zero-length sweep. Only compare hits from the SAME sweep.
  pub distance_scaled:u128,
 }
+impl SegmentSweep {
+ pub fn rank_point(self, position: GridPosition) -> Option<(u64, u128)> {
+  SegmentGeometry::new(self).ok()?.rank(position)
+ }
+}
 pub(crate) struct SegmentGeometry {sweep:SegmentSweep,dx:i128,dy:i128,len:u128}
 impl SegmentGeometry {
  pub(crate) fn new(sweep:SegmentSweep)->Result<Self,CombatQueryError>{let dx=i128::from(sweep.to.x)-i128::from(sweep.from.x);let dy=i128::from(sweep.to.y)-i128::from(sweep.from.y);if dx.unsigned_abs()>u128::from(MAX_SEGMENT_AXIS)||dy.unsigned_abs()>u128::from(MAX_SEGMENT_AXIS){return Err(CombatQueryError::InvalidSegment);}Ok(Self{sweep,dx,dy,len:(dx*dx+dy*dy)as u128})}

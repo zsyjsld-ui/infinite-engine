@@ -71,12 +71,25 @@ impl<'a> MovementFrame<'a>{
                 let a=self.runtime.actors.get_mut(&id).ok_or(RuntimeError::UnknownController)?;
                 MovementRuntime::integrate_actor(&mut self.runtime.world,current_tick,a,INTERVAL_MICROS,&mut self.report)?;
                 if a.interval_moved{self.report.moved+=1;}
+                let end_pos=self.runtime.world.position(a.entity)?;
+                let end_rev=self.runtime.world.motion_revision(a.entity)?;
+                a.record_history_sample(current_tick*50,end_rev,end_pos,a.interval_moved);
                 if a.phase==crate::Phase::Waiting{waiting+=1;}
-                let settled_route=matches!(a.intent,crate::Input::RouteGoal(_))
-                    &&matches!(a.phase,crate::Phase::Arrived|crate::Phase::Failed)
+                let settled_route=a.intent.goal().is_some()
+                    &&matches!(a.phase,crate::Phase::Arrived|crate::Phase::Failed|crate::Phase::Blocked|crate::Phase::Cancelled)
                     &&!a.nav_queued;
-                (a.intent==crate::Input::Stop||settled_route)
-                    &&self.runtime.world.movement_status(a.entity)?!=infinite_core::MovementStatus::Moving
+                let done=(matches!(a.intent,crate::Input::Stop|crate::Input::Direction{x:0,y:0})||settled_route)
+                    &&a.catchup_backlog_us==0
+                    &&a.prefix_legs.is_empty()
+                    &&self.runtime.world.movement_status(a.entity)?!=infinite_core::MovementStatus::Moving;
+                if done{
+                    a.vel_x_per_s=0;
+                    a.vel_y_per_s=0;
+                    if a.idle_since_tick.is_none(){
+                        a.idle_since_tick=Some(current_tick);
+                    }
+                }
+                done
             };
             if settle{
                 self.runtime.remove_moving_controller(id);
