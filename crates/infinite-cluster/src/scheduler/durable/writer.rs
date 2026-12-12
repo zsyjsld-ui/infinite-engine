@@ -9,6 +9,9 @@ use std::{
     time::Instant,
 };
 
+mod priority;
+pub use priority::ControlStats;
+use priority::{Dispatch, FAST_LIMIT, Fast};
 #[cfg(test)]
 mod tests;
 
@@ -135,13 +138,16 @@ struct Job {
 
 enum Command {
     Write(Job),
-    Control(Control),
+    Fast(Instant, Fast),
+    Control(Instant, Control),
 }
 
 struct State {
     sender: Option<mpsc::SyncSender<Command>>,
     active: BTreeSet<ChannelKey>,
     stats: MapWriterStats,
+    control: ControlStats,
+    checkpoint_error: Option<Arc<JournalError>>,
 }
 
 #[derive(Clone)]
@@ -242,12 +248,14 @@ impl MapWriter {
             base: now_ms,
         };
         // One reserved slot for the single synchronous control caller.
-        let (sender, receiver) = mpsc::sync_channel(options.max_pending + 1);
+        let (sender, receiver) = mpsc::sync_channel(options.max_pending + FAST_LIMIT + 1);
         let submitter = MapSubmitter {
             state: Arc::new(Mutex::new(State {
                 sender: Some(sender),
                 active: BTreeSet::new(),
                 stats: MapWriterStats::default(),
+                control: ControlStats::default(),
+                checkpoint_error: None,
             })),
             options,
             clock,
@@ -273,9 +281,12 @@ impl MapWriter {
         op: impl FnOnce(&mut DurableCluster, u64) -> T + Send + 'static,
     ) -> std::result::Result<T, MapSubmitError> {
         let (send, recv) = mpsc::channel();
-        let cmd = Command::Control(Box::new(move |c, now| {
-            let _ = send.send(op(c, now));
-        }));
+        let cmd = Command::Control(
+            Instant::now(),
+            Box::new(move |c, now| {
+                let _ = send.send(op(c, now));
+            }),
+        );
         self.submitter
             .state
             .lock()
@@ -331,45 +342,38 @@ fn run(
         }
     }
     let _guard = CloseOnExit(&client);
-    while let Ok(command) = rx.recv() {
+    let mut dispatch = Dispatch::new(rx);
+    while dispatch.begin(&mut cluster, &client) {
         let mut batch = Batch::default();
-        let mut next = Some(command);
         for _ in 0..client.options.max_batch {
-            match next.take().or_else(|| rx.try_recv().ok()) {
-                Some(Command::Write(job)) => {
-                    let key = job.write.owner.key;
-                    let bytes = job.write.bytes.len();
-                    let delay = job.queued.elapsed();
-                    let ack = Ack {
-                        key,
-                        bytes,
-                        delay,
-                        reply: job.reply,
-                    };
-                    match job.write.prepare(&mut cluster, clock.now()) {
-                        Err(e) => client.finish(ack, Err(Arc::new(e)), false),
-                        Ok(p) if p.changes.is_empty() => client.finish(ack, Ok(p.stamp), true),
-                        Ok(p) => {
-                            if !batch.fits(&p.changes) {
-                                batch.flush(&mut cluster, &client, &clock);
-                            }
-                            batch.add(ack, p);
-                        }
+            let Some(job) = dispatch.next_write(&mut cluster, &client) else {
+                break;
+            };
+            let ack = Ack {
+                key: job.write.owner.key,
+                bytes: job.write.bytes.len(),
+                delay: job.queued.elapsed(),
+                reply: job.reply,
+            };
+            match job.write.prepare(&mut cluster, clock.now()) {
+                Err(e) => client.finish(ack, Err(Arc::new(e)), false),
+                Ok(p) if p.changes.is_empty() => client.finish(ack, Ok(p.stamp), true),
+                Ok(p) => {
+                    if !batch.fits(&p.changes) {
+                        batch.flush(&mut cluster, &client, &clock);
                     }
+                    batch.add(ack, p);
                 }
-                Some(Command::Control(op)) => {
-                    batch.flush(&mut cluster, &client, &clock);
-                    op(&mut cluster, clock.now());
-                    break;
-                }
-                None => break,
             }
         }
+        dispatch.service(&mut cluster, &client);
         batch.flush(&mut cluster, &client, &clock);
+        dispatch.barrier(&mut cluster, &client);
         if cluster.journal.stopped() {
             client.close();
         }
     }
+    client.drain_checkpoint(&mut cluster);
     cluster
 }
 
@@ -434,9 +438,9 @@ impl Batch {
             return;
         }
         let mut batch = std::mem::take(self);
-        // Checkpoint I/O can span a heartbeat deadline. Check each owner
-        // again after that work and immediately before building the transaction.
-        if let Err(e) = c.ready().and_then(|_| c.checkpoint_if_due()) {
+        // Check each owner again after preparation, before building the transaction.
+        client.maintain(c);
+        if let Err(e) = c.ready() {
             if c.journal.stopped() {
                 client.close();
             }

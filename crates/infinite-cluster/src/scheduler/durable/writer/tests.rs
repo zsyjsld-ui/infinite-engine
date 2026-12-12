@@ -2,6 +2,9 @@ use super::super::tests::{A, HISTORY, admit, open, path};
 use super::*;
 use std::{fs, path::PathBuf, process::Command as Process};
 
+#[path = "control_tests.rs"]
+mod control_tests;
+
 fn maps(dir: &Path, n: u32) -> (DurableCluster, Vec<Authority>) {
     let mut c = DurableCluster::create(
         dir,

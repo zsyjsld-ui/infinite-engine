@@ -1100,6 +1100,28 @@ async fn cold_director_restores_a_live_world_on_another_host_before_issuing_rout
     let latest = persist(&client, &request).await;
     assert_eq!(persist(&client, &request).await, latest);
     assert_eq!(client.stats().transactions, 2);
+    let heartbeat = first.sample_heartbeat(first.now_ms().max(1));
+    let reports = client.clone();
+    let confirmed = tokio::task::spawn_blocking(move || {
+        let timeout = Duration::from_secs(2);
+        assert!(
+            reports
+                .try_heartbeat(heartbeat)
+                .unwrap()
+                .recv_timeout(timeout)
+                .unwrap()
+        );
+        reports
+            .try_route(map, Some(channel))
+            .unwrap()
+            .recv_timeout(timeout)
+            .unwrap()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(confirmed.authority_node, src);
+    assert_eq!(confirmed.map_epoch, owner.epoch);
     let old_ticket = first
         .issue_direct_map_entry_session(33, 500, map, channel, 60_000)
         .unwrap();

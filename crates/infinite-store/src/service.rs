@@ -302,8 +302,9 @@ impl JournalService{
  pub fn start_with_auto_checkpoint(journal:Journal,options:ServiceOptions,auto_policy:AutoCheckpointPolicy)->Result<Self,ServiceError>{
   Self::start_inner(journal,options,auto_policy,||{})
  }
- fn start_inner(journal:Journal,options:ServiceOptions,auto_policy:AutoCheckpointPolicy,before:impl FnOnce()+Send+'static)->Result<Self,ServiceError>{
+ fn start_inner(mut journal:Journal,options:ServiceOptions,auto_policy:AutoCheckpointPolicy,before:impl FnOnce()+Send+'static)->Result<Self,ServiceError>{
   if options.outstanding==0||options.outstanding>1024||options.retained_bytes==0||options.retained_bytes>256*1024*1024{return Err(ServiceError::InvalidOptions);}
+  journal.drain_background_checkpoint().map_err(ServiceError::Journal)?;
   let mark=journal.mark();let limits=journal.limits();
   let telemetry=Arc::new(SharedTelemetry::default());
   telemetry.refresh_from_journal(&journal);

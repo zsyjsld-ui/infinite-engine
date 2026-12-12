@@ -237,10 +237,13 @@ impl DurableCluster {
         Ok(())
     }
 
-    fn checkpoint_if_due(&mut self) -> Result<()> {
-        if self.journal.retained_log_files() >= 256
+    fn checkpoint_due(&self) -> bool {
+        self.journal.retained_log_files() >= 256
             || self.journal.retained_log_bytes() >= 8 * 1024 * 1024
-        {
+    }
+
+    fn checkpoint_if_due(&mut self) -> Result<()> {
+        if self.checkpoint_due() && !self.journal.background_checkpoint_pending() {
             self.journal.checkpoint()?;
         }
         Ok(())
@@ -334,7 +337,15 @@ impl DurableCluster {
     }
 
     pub fn ingest_heartbeat_at(&mut self, report: EdgeHeartbeatWire, received_ms: u64) -> bool {
+        // A queued report from before reconciliation must not roll back
+        // the new registration's local clock or affect its lifecycle.
         self.ready().is_ok()
+            && self
+                .layout
+                .director
+                .nodes
+                .get(&NodeId(report.node_id))
+                .is_some_and(|node| received_ms >= node.last_heartbeat_ms)
             && self
                 .layout
                 .director

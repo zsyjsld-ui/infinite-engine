@@ -18,3 +18,44 @@ fn foreign_job_rejected_without_publishing_either_history(){
 fn closing_with_live_job_cannot_release_its_writer_lock(){
  let path=dir("close");let opts=JournalOptions::default();let mut j=Journal::create(&path,[5;16],opts).unwrap();j.commit(j.mark(),&[put(1,b"a")]).unwrap();let job=j.begin_checkpoint().unwrap().unwrap();assert!(matches!(j.close(),Err(JournalError::CheckpointBusy)));assert!(matches!(Journal::open(&path,opts),Err(JournalError::Locked)));drop(job);Journal::open(&path,opts).unwrap().close().unwrap();
 }
+
+#[test]
+fn background_checkpoint_respects_the_live_suffix_and_close() {
+    let path = dir("background-close");
+    let opts = JournalOptions::default();
+    let mut journal = Journal::create(&path, [7; 16], opts).unwrap();
+    assert!(!journal.start_background_checkpoint().unwrap());
+    journal.commit(journal.mark(), &[put(1, b"old")]).unwrap();
+    assert!(journal.start_background_checkpoint().unwrap());
+    assert!(!journal.start_background_checkpoint().unwrap());
+    assert!(matches!(
+        journal.begin_checkpoint(),
+        Err(JournalError::CheckpointBusy)
+    ));
+    journal.commit(journal.mark(), &[put(1, b"new")]).unwrap();
+    let expected = journal.records().clone();
+    journal.close().unwrap();
+    let recovered = recover(&path, opts).unwrap();
+    assert_eq!(recovered.replayed, 1);
+    assert_eq!(recovered.records, expected);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn journal_service_drains_previous_checkpoint_before_taking_over() {
+    let path = dir("background-transfer");
+    let opts = JournalOptions::default();
+    let mut journal = Journal::create(&path, [8; 16], opts).unwrap();
+    journal.commit(journal.mark(), &[put(1, b"first")]).unwrap();
+    assert!(journal.start_background_checkpoint().unwrap());
+    let mut service = JournalService::start(journal, ServiceOptions::default()).unwrap();
+    service.try_commit(None, vec![put(2, b"second")]).unwrap();
+    service.try_checkpoint().unwrap();
+    let result = service.shutdown();
+    result.worker.unwrap();
+    assert_eq!(result.completions.len(), 2);
+    let recovered = recover(&path, opts).unwrap();
+    assert_eq!(recovered.replayed, 0);
+    assert_eq!(recovered.records.len(), 2);
+    fs::remove_dir_all(path).unwrap();
+}
