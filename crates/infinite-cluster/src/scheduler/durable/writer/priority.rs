@@ -19,11 +19,11 @@ pub struct ControlStats {
 }
 
 pub(super) enum Fast {
-    Heartbeat(EdgeHeartbeatWire, u64, mpsc::Sender<bool>),
+    Heartbeat(EdgeHeartbeatWire, u64, mpsc::SyncSender<bool>),
     Route(
         MapId,
         Option<ChannelId>,
-        mpsc::Sender<Option<MapEntryRoute>>,
+        mpsc::SyncSender<Option<MapEntryRoute>>,
     ),
 }
 
@@ -49,7 +49,7 @@ impl MapSubmitter {
 
     fn priority<T>(
         &self,
-        make: impl FnOnce(mpsc::Sender<T>) -> Fast,
+        make: impl FnOnce(mpsc::SyncSender<T>) -> Fast,
     ) -> std::result::Result<mpsc::Receiver<T>, MapSubmitError> {
         use MapSubmitError::*;
         let mut state = self.admission_lock()?;
@@ -57,7 +57,9 @@ impl MapSubmitter {
             state.control.full = state.control.full.saturating_add(1);
             return Err(Full);
         }
-        let (reply, ticket) = mpsc::channel();
+        // Each request has exactly one response. A single slot also lets the
+        // dispatcher finish if the caller has not yet polled its ticket.
+        let (reply, ticket) = mpsc::sync_channel(1);
         let command = Command::Fast(Instant::now(), make(reply));
         state
             .sender
@@ -83,6 +85,10 @@ impl MapSubmitter {
     fn finish_priority(&self, accepted: Option<bool>, delay: Duration) {
         let mut state = self.state.lock().unwrap();
         state.latencies.priority.push(delay);
+        #[cfg(all(test, feature = "fault-injection"))]
+        if let Some(samples) = &mut state.priority_samples {
+            samples.push(delay);
+        }
         let stats = &mut state.control;
         stats.pending -= 1;
         stats.max_priority_delay = stats.max_priority_delay.max(delay);

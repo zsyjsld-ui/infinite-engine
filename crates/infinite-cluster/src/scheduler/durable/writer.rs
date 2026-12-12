@@ -10,6 +10,9 @@ use std::{
 };
 
 mod adaptive;
+mod admission;
+pub use admission::AdmissionStats;
+use admission::{Admission, Hints};
 mod images;
 mod priority;
 mod storage;
@@ -151,7 +154,7 @@ pub type MapTicket = mpsc::Receiver<MapOutcome>;
 pub type MapBatchTicket = mpsc::Receiver<Vec<MapOutcome>>;
 
 type SingleReply = mpsc::Sender<MapOutcome>;
-type GroupReply = mpsc::Sender<Vec<MapOutcome>>;
+type GroupReply = mpsc::SyncSender<Vec<MapOutcome>>;
 
 // A group lives only on the dispatch thread. A receipt is sent by the
 // last member, even if others finished in another transaction or failed
@@ -205,17 +208,21 @@ enum Command {
 
 struct State {
     sender: Option<mpsc::SyncSender<Command>>,
-    active: BTreeSet<ChannelKey>,
+    active: admission::Active,
+    admission: Admission,
     stats: MapWriterStats,
     control: ControlStats,
     batch: BatchStats,
     latencies: Windows,
+    #[cfg(all(test, feature = "fault-injection"))]
+    priority_samples: Option<Vec<Duration>>,
     checkpoint_error: Option<Arc<JournalError>>,
 }
 
 #[derive(Clone)]
 pub struct MapSubmitter {
     state: Arc<Mutex<State>>,
+    hints: Arc<Hints>,
     options: MapWriterOptions,
     clock: Clock,
     wake: mpsc::SyncSender<()>,
@@ -225,7 +232,7 @@ impl MapSubmitter {
     /// Nonblocking admission. On rejection nothing is queued and the caller
     /// retains the original request. Dropping a ticket does not cancel a write.
     pub fn try_submit(&self, write: &MapWrite) -> std::result::Result<MapTicket, MapSubmitError> {
-        self.admit(std::slice::from_ref(write), |queued| {
+        self.admit(std::slice::from_ref(write), false, |queued| {
             let (reply, ticket) = mpsc::channel();
             (Command::Write(queued, write.clone(), reply), ticket)
         })
@@ -241,13 +248,19 @@ impl MapSubmitter {
     ) -> std::result::Result<MapBatchTicket, MapSubmitError> {
         if writes.is_empty() {
             drop(self.admission_lock()?);
-            let (reply, ticket) = mpsc::channel();
+            let (reply, ticket) = mpsc::sync_channel(1);
             let _ = reply.send(Vec::new());
             return Ok(ticket);
         }
-        self.admit(writes, |queued| {
-            let (reply, ticket) = mpsc::channel();
-            (Command::Batch(queued, writes.to_vec(), reply), ticket)
+        // Never copy an unbounded slice, even if the previous group was hot.
+        let pack = || (writes.to_vec(), mpsc::sync_channel(1));
+        let packed = (writes.len() >= 2
+            && writes.len() <= self.options.max_pending.min(MAX_BATCH)
+            && self.hints.prepack())
+        .then(pack);
+        self.admit(writes, packed.is_some(), |queued| {
+            let (requests, (reply, ticket)) = packed.unwrap_or_else(pack);
+            (Command::Batch(queued, requests, reply), ticket)
         })
     }
 
@@ -265,10 +278,15 @@ impl MapSubmitter {
     fn admit<T>(
         &self,
         writes: &[MapWrite],
+        packed: bool,
         make: impl FnOnce(Instant) -> (Command, T),
     ) -> std::result::Result<T, MapSubmitError> {
         use MapSubmitError::*;
-        let mut state = self.admission_lock()?;
+        let mut state = self.admission_lock().inspect_err(|e| {
+            if *e == Busy && (2..=MAX_BATCH).contains(&writes.len()) {
+                self.hints.busy();
+            }
+        })?;
         if writes.len() > self.options.max_pending.min(MAX_BATCH) {
             return Err(Oversize);
         }
@@ -294,7 +312,8 @@ impl MapSubmitter {
             state.stats.full = state.stats.full.saturating_add(1);
             return Err(Full);
         }
-        let (command, ticket) = make(Instant::now());
+        let queued = Instant::now();
+        let (command, ticket) = make(queued);
         state
             .sender
             .as_ref()
@@ -304,9 +323,10 @@ impl MapSubmitter {
                 mpsc::TrySendError::Disconnected(_) => Closed,
                 mpsc::TrySendError::Full(_) => Full,
             })?;
-        for write in writes {
-            state.active.insert(write.owner.key);
+        if writes.len() >= 2 {
+            state.admission.accepted(queued, packed, &self.hints);
         }
+        state.active.insert_all(writes);
         let stats = &mut state.stats;
         stats.pending += writes.len();
         stats.pending_bytes += bytes;
@@ -314,6 +334,7 @@ impl MapSubmitter {
         stats.peak_bytes = stats.peak_bytes.max(stats.pending_bytes);
         Ok(ticket)
     }
+
     /// Timestamp inbound heartbeats here, before any control queue delay.
     pub fn now_ms(&self) -> u64 {
         self.clock.now()
@@ -378,13 +399,17 @@ impl MapWriter {
         let (storage, wake) = Storage::start()?;
         let submitter = MapSubmitter {
             wake,
+            hints: Arc::default(),
             state: Arc::new(Mutex::new(State {
                 sender: Some(sender),
-                active: BTreeSet::new(),
+                active: admission::Active::new(options.max_pending),
+                admission: Admission::default(),
                 stats: MapWriterStats::default(),
                 control: ControlStats::default(),
                 batch: tuning.stats,
                 latencies: Default::default(),
+                #[cfg(all(test, feature = "fault-injection"))]
+                priority_samples: None,
                 checkpoint_error: None,
             })),
             options,

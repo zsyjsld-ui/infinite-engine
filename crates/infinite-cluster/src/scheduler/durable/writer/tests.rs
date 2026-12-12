@@ -4,6 +4,8 @@ use std::{fs, path::PathBuf, process::Command as Process};
 
 #[path = "adaptive_tests.rs"]
 mod adaptive_tests;
+#[path = "admission_tests.rs"]
+mod admission_tests;
 #[path = "batch_tests.rs"]
 mod batch_tests;
 #[path = "control_tests.rs"]

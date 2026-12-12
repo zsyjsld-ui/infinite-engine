@@ -57,6 +57,7 @@ fn run_paced(group: bool, period_ms: u64, frames: u64) {
     let monitor = client.clone();
     let start = Instant::now() + Duration::from_millis(50);
     let count = frames * period_ms / 4;
+    client.state.lock().unwrap().priority_samples = Some(Vec::with_capacity(2 * count as usize));
     let probes = thread::spawn(move || {
         let mut late = Vec::new();
         let mut pending = Vec::new();
@@ -121,8 +122,22 @@ fn run_paced(group: bool, period_ms: u64, frames: u64) {
     let elapsed = start.elapsed();
     let probe_late = probes.join().unwrap();
     let after = client.stats();
+    let admission = client.admission_stats();
+    assert_eq!(
+        admission.direct + admission.prepacked,
+        if group { frames } else { 0 }
+    );
     let priority = client.control_stats();
     let recent = client.latency();
+    let mut priority_samples = client
+        .state
+        .lock()
+        .unwrap()
+        .priority_samples
+        .take()
+        .unwrap();
+    assert_eq!(priority_samples.len(), 2 * count as usize);
+    let priority_p99 = p99(&mut priority_samples);
     drop(writer.shutdown().unwrap());
     assert_eq!(after.committed - before.committed, frames * MAPS as u64);
     assert_eq!((after.failed, after.full, after.pending), (0, 0, 0));
@@ -144,14 +159,17 @@ fn run_paced(group: bool, period_ms: u64, frames: u64) {
         assert!(image.bytes[1..].iter().all(|&b| b == 0));
     }
     println!(
-        "group={group} period_ms={period_ms} frames={frames} probes={count} tx={} elapsed_ms={} missed={missed} submit_p99_us={} finish_p99_us={} late_p99_us={} probe_late_p99_us={probe_late} recent_priority_p99_us={} max_priority_us={}",
+        "group={group} period_ms={period_ms} frames={frames} probes={count} tx={} elapsed_ms={} missed={missed} submit_p99_us={} finish_p99_us={} late_p99_us={} probe_late_p99_us={probe_late} priority_p99_us={priority_p99} recent_priority_p99_us={} max_priority_us={} direct={} prepacked={} contended={}",
         after.transactions - before.transactions,
         elapsed.as_millis(),
         p99(&mut submit),
         p99(&mut finish),
         p99(&mut late),
         recent.priority.p99.as_micros(),
-        priority.max_priority_delay.as_micros()
+        priority.max_priority_delay.as_micros(),
+        admission.direct,
+        admission.prepacked,
+        admission.contended
     );
     drop(c);
     fs::remove_dir_all(dir).unwrap();

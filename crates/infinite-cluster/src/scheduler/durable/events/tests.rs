@@ -13,6 +13,42 @@ fn edit<'a>(offset: u32, expected: &'a [u8], replacement: &'a [u8]) -> MapEdit<'
 }
 
 #[test]
+fn encoded_size_limit_and_persisted_header_match_the_existing_format() {
+    let dir = path("event-size");
+    let mut c = create(&dir);
+    let (owner, _) = install_primary(&mut c);
+    let len = (MAX_BYTES - 40 - 6) / 2;
+    let before = vec![7; len + 1];
+    let after = vec![8; len + 1];
+    let base = c.save_map_image(owner, 1, &before, 0).unwrap();
+    assert!(matches!(
+        encode_event(base, &[edit(0, &before, &after)]),
+        Err(Bad)
+    ));
+    let edits = [edit(1, &before[..len], &after[..len])];
+    let mut bytes = base.revision.to_le_bytes().to_vec();
+    bytes.extend(base.digest);
+    bytes.extend(1u32.to_le_bytes());
+    bytes.extend((len as u16).to_le_bytes());
+    bytes.extend(&before[..len]);
+    bytes.extend(&after[..len]);
+    assert_eq!(bytes.len(), MAX_BYTES);
+    assert_eq!(&*encode_event(base, &edits).unwrap(), bytes.as_slice());
+    let stamp = c.append_map_event(base, &edits, 1).unwrap();
+    let mut header = Vec::from(*b"IME1");
+    header.extend(1u16.to_le_bytes());
+    header.extend(2u64.to_le_bytes());
+    header.extend(stamp.digest);
+    header.extend(link(base.digest, &bytes));
+    assert_eq!(&*c.journal.records()[&key(owner.key, 0)], header.as_slice());
+    drop(c);
+    let mut expected = after;
+    expected[0] = 7;
+    assert_eq!(open(&dir).map_image(owner.key).unwrap().bytes, expected);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn exit_after_fold_before_ack() {
     const CHILD: &str = "INFINITE_EVENT_CRASH_DIR";
     if let Some(dir) = std::env::var_os(CHILD) {

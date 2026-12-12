@@ -62,19 +62,25 @@ pub(super) fn encode_event(previous: ImageStamp, edits: &[MapEdit<'_>]) -> Resul
     if edits.is_empty() || edits.len() > MAX_EDITS {
         return Err(Bad);
     }
-    let mut bytes = previous.revision.to_le_bytes().to_vec();
-    bytes.extend(previous.digest);
+    // Reject oversized input before allocating. The wire format has a
+    // fixed predecessor and each edit carries an offset and a length.
+    let mut size = 40;
     for edit in edits {
         let len = edit.expected.len();
-        if len == 0
-            || len > MAX_BYTES
-            || edit.replacement.len() != len
-            || bytes.len() + 6 + len * 2 > MAX_BYTES
-        {
+        if len == 0 || len > MAX_BYTES || edit.replacement.len() != len {
             return Err(Bad);
         }
+        size += 6 + len * 2;
+        if size > MAX_BYTES {
+            return Err(Bad);
+        }
+    }
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend(previous.revision.to_le_bytes());
+    bytes.extend(previous.digest);
+    for edit in edits {
         bytes.extend(edit.offset.to_le_bytes());
-        bytes.extend((len as u16).to_le_bytes());
+        bytes.extend((edit.expected.len() as u16).to_le_bytes());
         bytes.extend(edit.expected);
         bytes.extend(edit.replacement);
     }
@@ -254,14 +260,17 @@ impl DurableCluster {
         };
         apply(&mut image, &event)?;
         image.stamp.digest = Sha256::digest(&image.bytes).into();
-        let mut header = Vec::from(*b"IME1");
-        header.extend(index.to_le_bytes());
-        header.extend(image.stamp.revision.to_le_bytes());
-        header.extend(image.stamp.digest);
-        header.extend(link(chain, &event));
+        // Match head() exactly. Only the final, shared record needs a heap allocation.
+        let mut header = [0; 78];
+        header[..4].copy_from_slice(b"IME1");
+        header[4..6].copy_from_slice(&index.to_le_bytes());
+        header[6..14].copy_from_slice(&image.stamp.revision.to_le_bytes());
+        header[14..46].copy_from_slice(&image.stamp.digest);
+        header[46..].copy_from_slice(&link(chain, &event));
+        changes.reserve_exact(2 + usize::from(count.saturating_sub(index)));
         changes.push(Change {
             key: key(owner.key, 0),
-            value: Some(header.into()),
+            value: Some(Arc::new(header)),
         });
         changes.push(Change {
             key: key(owner.key, index),
