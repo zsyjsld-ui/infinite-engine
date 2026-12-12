@@ -58,7 +58,7 @@ fn head(records: &Records, owner: Authority) -> Result<Option<Head>> {
     }))
 }
 
-fn encode_event(previous: ImageStamp, edits: &[MapEdit<'_>]) -> Result<Arc<[u8]>> {
+pub(super) fn encode_event(previous: ImageStamp, edits: &[MapEdit<'_>]) -> Result<Arc<[u8]>> {
     if edits.is_empty() || edits.len() > MAX_EDITS {
         return Err(Bad);
     }
@@ -174,6 +174,22 @@ pub(super) fn validate(layout: &Layout, records: &Records) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct Prepared {
+    pub stamp: ImageStamp,
+    pub changes: Vec<Change>,
+    pub image: Option<MapImage>,
+}
+
+impl Prepared {
+    fn retry(stamp: ImageStamp) -> Self {
+        Self {
+            stamp,
+            changes: Vec::new(),
+            image: None,
+        }
+    }
+}
+
 impl DurableCluster {
     /// Apply a batch as one revision. Repeating the last exact request after a
     /// lost ACK returns the same stamp without another write. Use 1 to 256
@@ -186,14 +202,27 @@ impl DurableCluster {
         edits: &[MapEdit<'_>],
         now_ms: u64,
     ) -> Result<ImageStamp> {
-        let owner = previous.authority;
-        self.verify_live_owner(owner, now_ms)?;
-        let records = self.journal.records();
+        self.verify_live_owner(previous.authority, now_ms)?;
         let event = encode_event(previous, edits)?;
+        let prepared = self.prepare_event(previous, event)?;
+        self.commit(&prepared.changes)?;
+        if prepared.image.is_some() {
+            self.last_append = prepared.image;
+        }
+        Ok(prepared.stamp)
+    }
+
+    pub(super) fn prepare_event(
+        &mut self,
+        previous: ImageStamp,
+        event: Arc<[u8]>,
+    ) -> Result<Prepared> {
+        let owner = previous.authority;
+        let records = self.journal.records();
         let old = head(records, owner)?;
         let current = if let Some(h) = &old {
             if records.get(&key(owner.key, h.count)) == Some(&event) {
-                return Ok(h.stamp);
+                return Ok(Prepared::retry(h.stamp));
             }
             h.stamp
         } else {
@@ -243,10 +272,11 @@ impl DurableCluster {
                 value: None,
             });
         }
-        self.commit(&changes)?;
-        let stamp = image.stamp;
-        self.last_append = Some(image);
-        Ok(stamp)
+        Ok(Prepared {
+            stamp: image.stamp,
+            changes,
+            image: Some(image),
+        })
     }
 
     /// Replace the complete application image after consuming all edits. The
@@ -269,6 +299,18 @@ impl DurableCluster {
         revision: u64,
         bytes: &[u8],
     ) -> Result<ImageStamp> {
+        let prepared = self.prepare_snapshot(owner, previous, revision, bytes)?;
+        self.commit(&prepared.changes)?;
+        Ok(prepared.stamp)
+    }
+
+    pub(super) fn prepare_snapshot(
+        &self,
+        owner: Authority,
+        previous: Option<ImageStamp>,
+        revision: u64,
+        bytes: &[u8],
+    ) -> Result<Prepared> {
         let records = self.journal.records();
         let tail = head(records, owner)?;
         let current = match &tail {
@@ -278,7 +320,7 @@ impl DurableCluster {
         if let Some(stamp) = current {
             if revision == stamp.revision && <[u8; 32]>::from(Sha256::digest(bytes)) == stamp.digest
             {
-                return Ok(stamp);
+                return Ok(Prepared::retry(stamp));
             }
             if tail.is_some() && previous.is_none() {
                 return Err(Conflict);
@@ -299,7 +341,10 @@ impl DurableCluster {
                 });
             }
         }
-        self.commit(&changes)?;
-        Ok(stamp)
+        Ok(Prepared {
+            stamp,
+            changes,
+            image: None,
+        })
     }
 }

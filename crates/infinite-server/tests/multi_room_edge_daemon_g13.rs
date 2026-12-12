@@ -924,7 +924,35 @@ async fn live_liquid_gateway_displacement_and_map_cutover_perform_zero_drop_ws_h
 
 #[tokio::test]
 async fn cold_director_restores_a_live_world_on_another_host_before_issuing_routes() {
-    use infinite_cluster::durable::{DurableCluster, Inventory, MapEdit};
+    use infinite_cluster::durable::writer::{MapSubmitError, MapSubmitter, MapWrite, MapWriter};
+    use infinite_cluster::durable::{DurableCluster, ImageStamp, Inventory, MapEdit};
+
+    // The simulation hands off an immutable request after releasing the shard
+    // lock. Only a successful ticket advances its confirmed revision.
+    async fn persist(client: &MapSubmitter, write: &MapWrite) -> ImageStamp {
+        timeout(Duration::from_secs(5), async {
+            let ticket = loop {
+                match client.try_submit(write) {
+                    Ok(ticket) => break ticket,
+                    Err(MapSubmitError::Busy | MapSubmitError::Full | MapSubmitError::InFlight) => {
+                        sleep(Duration::from_millis(1)).await
+                    }
+                    Err(e) => panic!("map admission failed {e:?}"),
+                }
+            };
+            loop {
+                match ticket.try_recv() {
+                    Ok(result) => return result.unwrap(),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        sleep(Duration::from_millis(1)).await
+                    }
+                    Err(e) => panic!("map commit outcome unknown {e:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
     use infinite_cluster::{ClusterDirector, MapScalingMode, WorldMapTopologyController};
     use infinite_core::EntityId;
     use infinite_runtime::{BattleRuntime, ControlToken, TargetedAttack};
@@ -1046,7 +1074,13 @@ async fn cold_director_restores_a_live_world_on_another_host_before_issuing_rout
         .unwrap()
     };
     let original = capture(&first);
-    let base = control.save_map_image(owner, 36, &original, 1).unwrap();
+    let writer = MapWriter::start(control, 1, Default::default()).unwrap();
+    let client = writer.submitter();
+    let base = persist(
+        &client,
+        &MapWrite::initial(owner, 36, original.as_slice().into()).unwrap(),
+    )
+    .await;
     first
         .with_world_map_shard_mut(map, channel, |shard| {
             shard
@@ -1062,13 +1096,17 @@ async fn cold_director_restores_a_live_world_on_another_host_before_issuing_rout
         expected: &original[8..],
         replacement: &bytes[8..],
     }];
-    let latest = control.append_map_event(base, &event, 2).unwrap();
-    assert_eq!(control.append_map_event(base, &event, 3).unwrap(), latest);
+    let request = MapWrite::event(base, &event).unwrap();
+    let latest = persist(&client, &request).await;
+    assert_eq!(persist(&client, &request).await, latest);
+    assert_eq!(client.stats().transactions, 2);
     let old_ticket = first
         .issue_direct_map_entry_session(33, 500, map, channel, 60_000)
         .unwrap();
     first.shutdown().await;
-    drop(control);
+    tokio::task::spawn_blocking(move || drop(writer.shutdown().unwrap()))
+        .await
+        .unwrap();
     let reopen = || DurableCluster::open(&journal, history, Duration::from_secs(1)).unwrap();
     let mut control = reopen();
     assert!(control.route(map, None, 0).is_none());
@@ -1115,7 +1153,7 @@ async fn cold_director_restores_a_live_world_on_another_host_before_issuing_rout
                 second.ws_endpoint(),
                 config(dst).capacity,
                 &inventory,
-                &[infinite_cluster::durable::ImageStamp {
+                &[ImageStamp {
                     authority: next.stamp.authority,
                     ..base
                 }],

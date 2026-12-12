@@ -1,0 +1,489 @@
+//! Bounded, single-writer handoff from simulation threads to a durable cluster.
+//! Map producers never acquire a journal lock or wait for the storage worker.
+//! Accepted work is volatile until its ticket reports a successful commit.
+use super::*;
+use infinite_store::{Limits, TRANSACTION_ENVELOPE_BYTES, encoded_transaction_bytes};
+use std::{
+    sync::{Mutex, TryLockError, mpsc},
+    thread,
+    time::Instant,
+};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug)]
+pub struct MapWriterOptions {
+    /// Maximum number of distinct channels queued or being persisted.
+    pub max_pending: usize,
+    /// Combined size of snapshot bytes and encoded events, including active writes.
+    pub max_pending_bytes: usize,
+    /// Maximum requests collected without waiting for another request.
+    pub max_batch: usize,
+}
+
+impl Default for MapWriterOptions {
+    fn default() -> Self {
+        Self {
+            max_pending: 64,
+            max_pending_bytes: 8 * 1024 * 1024,
+            max_batch: 16,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MapWriterStats {
+    pub pending: usize,
+    pub pending_bytes: usize,
+    pub peak_pending: usize,
+    pub peak_bytes: usize,
+    pub full: u64,
+    pub committed: u64,
+    pub retries: u64,
+    pub failed: u64,
+    pub transactions: u64,
+    pub max_queue_delay: Duration,
+    pub max_commit_time: Duration,
+}
+
+/// Immutable request. Keep the original until the ticket is resolved.
+#[derive(Clone)]
+pub struct MapWrite {
+    owner: Authority,
+    kind: Kind,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Snapshot(u64, Option<ImageStamp>),
+    Event(ImageStamp),
+}
+
+impl MapWrite {
+    /// The first snapshot can only initialize a channel or repeat the same image.
+    pub fn initial(owner: Authority, revision: u64, bytes: Arc<[u8]>) -> Result<Self> {
+        if revision == 0 || !(1..=codec::MAX_IMAGE).contains(&bytes.len()) {
+            return Err(ControlError::InvalidImage);
+        }
+        Ok(Self {
+            owner,
+            kind: Kind::Snapshot(revision, None),
+            bytes,
+        })
+    }
+
+    /// Subsequent snapshots always carry their predecessor, even without a tail.
+    pub fn replace(previous: ImageStamp, revision: u64, bytes: Arc<[u8]>) -> Result<Self> {
+        let mut request = Self::initial(previous.authority, revision, bytes)?;
+        if revision <= previous.revision {
+            return Err(ControlError::InvalidImage);
+        }
+        request.kind = Kind::Snapshot(revision, Some(previous));
+        Ok(request)
+    }
+
+    /// Copies only the bounded edits. Image reconstruction and hashing run on the worker.
+    pub fn event(previous: ImageStamp, edits: &[MapEdit<'_>]) -> Result<Self> {
+        Ok(Self {
+            owner: previous.authority,
+            kind: Kind::Event(previous),
+            bytes: events::encode_event(previous, edits)?,
+        })
+    }
+
+    fn prepare(self, cluster: &mut DurableCluster, now: u64) -> Result<events::Prepared> {
+        cluster.verify_live_owner(self.owner, now)?;
+        match self.kind {
+            Kind::Event(previous) => cluster.prepare_event(previous, self.bytes),
+            Kind::Snapshot(revision, previous) => {
+                if previous.is_none()
+                    && events::latest(cluster.journal.records(), self.owner)?
+                        .is_some_and(|s| s.revision != revision)
+                {
+                    return Err(ControlError::RevisionConflict);
+                }
+                cluster.prepare_snapshot(self.owner, previous, revision, &self.bytes)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapSubmitError {
+    /// A producer or the worker is updating admission counters. Retry on a later tick.
+    Busy,
+    /// A request for this channel is still pending.
+    InFlight,
+    Full,
+    Oversize,
+    Closed,
+}
+
+/// Poll with try_recv on a simulation tick. Disconnection without a result
+/// means the outcome is unknown. Reopen and reconcile before retrying.
+pub type MapTicket = mpsc::Receiver<std::result::Result<ImageStamp, Arc<ControlError>>>;
+type Reply = mpsc::Sender<std::result::Result<ImageStamp, Arc<ControlError>>>;
+type Control = Box<dyn FnOnce(&mut DurableCluster, u64) + Send>;
+
+struct Job {
+    write: MapWrite,
+    reply: Reply,
+    queued: Instant,
+}
+
+enum Command {
+    Write(Job),
+    Control(Control),
+}
+
+struct State {
+    sender: Option<mpsc::SyncSender<Command>>,
+    active: BTreeSet<ChannelKey>,
+    stats: MapWriterStats,
+}
+
+#[derive(Clone)]
+pub struct MapSubmitter {
+    state: Arc<Mutex<State>>,
+    options: MapWriterOptions,
+    clock: Clock,
+}
+
+impl MapSubmitter {
+    /// Nonblocking admission. On rejection nothing is queued and the caller
+    /// retains the original request. Dropping a ticket does not cancel a write.
+    pub fn try_submit(&self, write: &MapWrite) -> std::result::Result<MapTicket, MapSubmitError> {
+        use MapSubmitError::*;
+        let mut state = match self.state.try_lock() {
+            Ok(s) => s,
+            Err(TryLockError::WouldBlock) => return Err(Busy),
+            Err(TryLockError::Poisoned(_)) => return Err(Closed),
+        };
+        if state.sender.is_none() {
+            return Err(Closed);
+        }
+        let len = write.bytes.len();
+        if len > self.options.max_pending_bytes {
+            return Err(Oversize);
+        }
+        if state.active.contains(&write.owner.key) {
+            return Err(InFlight);
+        }
+        if state.stats.pending >= self.options.max_pending
+            || len > self.options.max_pending_bytes - state.stats.pending_bytes
+        {
+            state.stats.full = state.stats.full.saturating_add(1);
+            return Err(Full);
+        }
+        let (reply, ticket) = mpsc::channel();
+        let command = Command::Write(Job {
+            write: write.clone(),
+            reply,
+            queued: Instant::now(),
+        });
+        state
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send(command)
+            .map_err(|e| match e {
+                mpsc::TrySendError::Disconnected(_) => Closed,
+                mpsc::TrySendError::Full(_) => Full,
+            })?;
+        state.active.insert(write.owner.key);
+        let stats = &mut state.stats;
+        stats.pending += 1;
+        stats.pending_bytes += len;
+        stats.peak_pending = stats.peak_pending.max(stats.pending);
+        stats.peak_bytes = stats.peak_bytes.max(stats.pending_bytes);
+        Ok(ticket)
+    }
+
+    /// Timestamp inbound heartbeats here, before any control queue delay.
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now()
+    }
+
+    pub fn stats(&self) -> MapWriterStats {
+        self.state.lock().unwrap().stats
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().sender.take();
+    }
+}
+
+/// Owns the single journal worker. Run control calls and shutdown outside
+/// simulation threads. The clock advances from the supplied monotonic origin.
+pub struct MapWriter {
+    submitter: MapSubmitter,
+    worker: Option<thread::JoinHandle<DurableCluster>>,
+}
+
+impl MapWriter {
+    pub fn start(
+        cluster: DurableCluster,
+        now_ms: u64,
+        options: MapWriterOptions,
+    ) -> std::io::Result<Self> {
+        if !(1..=4096).contains(&options.max_pending)
+            || options.max_pending_bytes == 0
+            || !(1..=32).contains(&options.max_batch)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "map writer limits",
+            ));
+        }
+        let clock = Clock {
+            start: Instant::now(),
+            base: now_ms,
+        };
+        // One reserved slot for the single synchronous control caller.
+        let (sender, receiver) = mpsc::sync_channel(options.max_pending + 1);
+        let submitter = MapSubmitter {
+            state: Arc::new(Mutex::new(State {
+                sender: Some(sender),
+                active: BTreeSet::new(),
+                stats: MapWriterStats::default(),
+            })),
+            options,
+            clock,
+        };
+        let client = submitter.clone();
+        let worker = thread::Builder::new()
+            .name("map-writer".into())
+            .spawn(move || run(cluster, client, receiver, clock))?;
+        Ok(Self {
+            submitter,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn submitter(&self) -> MapSubmitter {
+        self.submitter.clone()
+    }
+
+    /// FIFO barrier for administrative operations, e.g. heartbeats, routing
+    /// and handover. Do not wait for map tickets inside this callback.
+    pub fn control<T: Send + 'static>(
+        &mut self,
+        op: impl FnOnce(&mut DurableCluster, u64) -> T + Send + 'static,
+    ) -> std::result::Result<T, MapSubmitError> {
+        let (send, recv) = mpsc::channel();
+        let cmd = Command::Control(Box::new(move |c, now| {
+            let _ = send.send(op(c, now));
+        }));
+        self.submitter
+            .state
+            .lock()
+            .unwrap()
+            .sender
+            .as_ref()
+            .ok_or(MapSubmitError::Closed)?
+            .try_send(cmd)
+            .map_err(|_| MapSubmitError::Closed)?;
+        recv.recv().map_err(|_| MapSubmitError::Closed)
+    }
+
+    /// Close all producers, drain every accepted request and return the sole
+    /// journal owner. Collect individual outcomes from the original tickets.
+    pub fn shutdown(mut self) -> thread::Result<DurableCluster> {
+        self.submitter.close();
+        self.worker.take().unwrap().join()
+    }
+}
+
+impl Drop for MapWriter {
+    fn drop(&mut self) {
+        self.submitter.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Clock {
+    start: Instant,
+    base: u64,
+}
+impl Clock {
+    fn now(&self) -> u64 {
+        self.base
+            .saturating_add(self.start.elapsed().as_millis() as u64)
+    }
+}
+
+fn run(
+    mut cluster: DurableCluster,
+    client: MapSubmitter,
+    rx: mpsc::Receiver<Command>,
+    clock: Clock,
+) -> DurableCluster {
+    // A panicking control callback must also close existing producer clones.
+    struct CloseOnExit<'a>(&'a MapSubmitter);
+    impl Drop for CloseOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _guard = CloseOnExit(&client);
+    while let Ok(command) = rx.recv() {
+        let mut batch = Batch::default();
+        let mut next = Some(command);
+        for _ in 0..client.options.max_batch {
+            match next.take().or_else(|| rx.try_recv().ok()) {
+                Some(Command::Write(job)) => {
+                    let key = job.write.owner.key;
+                    let bytes = job.write.bytes.len();
+                    let delay = job.queued.elapsed();
+                    let ack = Ack {
+                        key,
+                        bytes,
+                        delay,
+                        reply: job.reply,
+                    };
+                    match job.write.prepare(&mut cluster, clock.now()) {
+                        Err(e) => client.finish(ack, Err(Arc::new(e)), false),
+                        Ok(p) if p.changes.is_empty() => client.finish(ack, Ok(p.stamp), true),
+                        Ok(p) => {
+                            if !batch.fits(&p.changes) {
+                                batch.flush(&mut cluster, &client, &clock);
+                            }
+                            batch.add(ack, p);
+                        }
+                    }
+                }
+                Some(Command::Control(op)) => {
+                    batch.flush(&mut cluster, &client, &clock);
+                    op(&mut cluster, clock.now());
+                    break;
+                }
+                None => break,
+            }
+        }
+        batch.flush(&mut cluster, &client, &clock);
+        if cluster.journal.stopped() {
+            client.close();
+        }
+    }
+    cluster
+}
+
+struct Ack {
+    key: ChannelKey,
+    bytes: usize,
+    delay: Duration,
+    reply: Reply,
+}
+
+impl MapSubmitter {
+    fn finish(
+        &self,
+        ack: Ack,
+        result: std::result::Result<ImageStamp, Arc<ControlError>>,
+        retry: bool,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.active.remove(&ack.key);
+        let stats = &mut state.stats;
+        stats.pending -= 1;
+        stats.pending_bytes -= ack.bytes;
+        stats.max_queue_delay = stats.max_queue_delay.max(ack.delay);
+        let counter = if result.is_err() {
+            &mut stats.failed
+        } else if retry {
+            &mut stats.retries
+        } else {
+            &mut stats.committed
+        };
+        *counter = counter.saturating_add(1);
+        drop(state);
+        let _ = ack.reply.send(result);
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    writes: Vec<(Ack, ImageStamp, Vec<Change>)>,
+    cache: Option<MapImage>,
+    bytes: usize,
+    records: usize,
+}
+
+impl Batch {
+    fn fits(&self, changes: &[Change]) -> bool {
+        let limits = Limits::default();
+        self.records + changes.len() <= limits.max_transaction_records
+            && self.bytes + encoded_transaction_bytes(changes).unwrap()
+                <= limits.max_transaction_bytes
+    }
+
+    fn add(&mut self, ack: Ack, p: events::Prepared) {
+        self.bytes += encoded_transaction_bytes(&p.changes).unwrap() - TRANSACTION_ENVELOPE_BYTES;
+        self.records += p.changes.len();
+        self.cache = p.image;
+        self.writes.push((ack, p.stamp, p.changes));
+    }
+
+    fn flush(&mut self, c: &mut DurableCluster, client: &MapSubmitter, clock: &Clock) {
+        if self.writes.is_empty() {
+            return;
+        }
+        let mut batch = std::mem::take(self);
+        // Checkpoint I/O can span a heartbeat deadline. Check each owner
+        // again after that work and immediately before building the transaction.
+        if let Err(e) = c.ready().and_then(|_| c.checkpoint_if_due()) {
+            if c.journal.stopped() {
+                client.close();
+            }
+            let error = Arc::new(e);
+            for (ack, _, _) in batch.writes {
+                client.finish(ack, Err(error.clone()), false);
+            }
+            return;
+        }
+        let mut changes = Vec::with_capacity(batch.records);
+        let mut acknowledgements = Vec::with_capacity(batch.writes.len());
+        for (ack, stamp, rows) in batch.writes {
+            match c.verify_live_owner(stamp.authority, clock.now()) {
+                Err(e) => client.finish(ack, Err(Arc::new(e)), false),
+                Ok(()) => {
+                    changes.extend(rows);
+                    acknowledgements.push((ack, stamp));
+                }
+            }
+        }
+        if changes.is_empty() {
+            return;
+        }
+        changes.sort_unstable_by_key(|change| change.key);
+        let started = Instant::now();
+        let outcome = c.commit(&changes).map_err(Arc::new);
+        let elapsed = started.elapsed();
+        if c.journal.stopped() {
+            client.close();
+        }
+        if outcome.is_ok() {
+            if let Some(image) = batch.cache.take() {
+                if acknowledgements.iter().any(|(_, s)| *s == image.stamp) {
+                    c.last_append = Some(image);
+                }
+            }
+        }
+        {
+            let mut state = client.state.lock().unwrap();
+            let stats = &mut state.stats;
+            if outcome.is_ok() {
+                stats.transactions = stats.transactions.saturating_add(1);
+            }
+            stats.max_commit_time = stats.max_commit_time.max(elapsed);
+        }
+        for (ack, stamp) in acknowledgements {
+            client.finish(ack, outcome.clone().map(|()| stamp), false);
+        }
+    }
+}

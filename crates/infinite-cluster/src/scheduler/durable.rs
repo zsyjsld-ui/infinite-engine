@@ -17,6 +17,7 @@ use std::{
 
 mod codec;
 mod events;
+pub mod writer;
 pub use events::MapEdit;
 #[cfg(test)]
 mod tests;
@@ -231,12 +232,17 @@ impl DurableCluster {
         if changes.is_empty() {
             return Ok(());
         }
+        self.checkpoint_if_due()?;
+        self.journal.commit(self.journal.mark(), changes)?;
+        Ok(())
+    }
+
+    fn checkpoint_if_due(&mut self) -> Result<()> {
         if self.journal.retained_log_files() >= 256
             || self.journal.retained_log_bytes() >= 8 * 1024 * 1024
         {
             self.journal.checkpoint()?;
         }
-        self.journal.commit(self.journal.mark(), changes)?;
         Ok(())
     }
 

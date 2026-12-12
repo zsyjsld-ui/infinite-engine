@@ -15,7 +15,7 @@ const CHANNEL: u16 = 4;
 const RELAY: u16 = 5;
 pub(super) const IMAGE: u16 = 6;
 const BLOCK: usize = 65536;
-const MAX_IMAGE: usize = 32 * BLOCK;
+pub(super) const MAX_IMAGE: usize = 32 * BLOCK;
 
 pub(super) fn packed(k: ChannelKey) -> u64 {
     u64::from(k.map.0) << 16 | u64::from(k.channel.0)
