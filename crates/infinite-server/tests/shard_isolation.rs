@@ -26,6 +26,12 @@ use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 struct App {
     fail: AtomicBool,
     calls: AtomicUsize,
+    pause: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 struct LocalApp(Arc<App>);
 impl BattleApplication for LocalApp {
@@ -46,6 +52,12 @@ impl BattleApplication for LocalApp {
     }
     fn before_step(&mut self, _: &mut BattleRuntime, _: &[EntityId]) -> Result<(), String> {
         self.0.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some((entered, resume)) = self.0.pause.lock().unwrap().take() {
+            let _ = entered.send(());
+            resume
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| "network stalled")?;
+        }
         if self.0.fail.load(Ordering::SeqCst) {
             return Err("failed map".into());
         }
@@ -154,5 +166,53 @@ async fn a_failed_map_closes_sessions_rejects_outstanding_grants_and_requires_a_
     assert_eq!(host.control_inventory().unwrap().maps.len(), 2);
     let _stale = open(&host, old, false).await;
     let _new = open(&host, grant(1, 7).unwrap(), true).await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http_completes_while_simulation_and_a_new_admission_wait() {
+    use infinite_server::{EdgeHttpResponse, sync_http_handler};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut config = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [1; 32]);
+    config.http_handler = Some(sync_http_handler(|_| EdgeHttpResponse::text(200, "ok")));
+    let host = UnifiedEdgeHost::start(config).await.unwrap();
+    let map = Arc::new(App::default());
+    mount(&host, 1, 1, &map).unwrap();
+    let grant = host
+        .issue_direct_map_entry_session(1, 1, MapId(1), ChannelId::PRIMARY, 60000)
+        .unwrap();
+    let tcp = TcpStream::connect(host.local_addr()).await.unwrap();
+    let (mut ws, _) = client_async(format!("{}/ws", host.ws_endpoint()), tcp)
+        .await
+        .unwrap();
+    let (entered, wait) = tokio::sync::oneshot::channel();
+    let (resume, hold) = std::sync::mpsc::channel();
+    *map.pause.lock().unwrap() = Some((entered, hold));
+    timeout(Duration::from_secs(2), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    ws.send(Message::Binary(grant.token_bytes.into()))
+        .await
+        .unwrap();
+    // The simulation cannot finish until this executor serves another connection.
+    timeout(Duration::from_secs(2), async {
+        let mut probe = TcpStream::connect(host.local_addr()).await.unwrap();
+        probe
+            .write_all(b"GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut status = [0; 12];
+        probe.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+    })
+    .await
+    .unwrap();
+    resume.send(()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), ws.next()).await.unwrap(),
+        Some(Ok(Message::Binary(_)))
+    ));
+    assert!(host.shard_failures().is_empty());
     host.shutdown().await;
 }

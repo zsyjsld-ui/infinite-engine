@@ -441,6 +441,8 @@ struct EdgeDaemonShared {
     edge: Mutex<HybridEdgeNode>,
     packs: RwLock<PackRegistry>,
     federation: RwLock<Option<(FederationPeerRegistry, StatClampEnvelope)>>,
+    // Transport tasks await their turn before entering the synchronous pool.
+    simulation_turn: AsyncMutex<()>,
     pool: Mutex<MultiWorldWorkerPool>,
     topology: Mutex<()>,
     migration_pending:AtomicBool,
@@ -629,7 +631,8 @@ impl EdgeDaemonShared {
         Ok(joined)
     }
 
-    fn detach_from_shard(&self, shard_id: u64, internal_account_id: u64, epoch: u64) {
+    async fn detach_from_shard(&self, shard_id: u64, internal_account_id: u64, epoch: u64) {
+        let _turn = self.simulation_turn.lock().await;
         if let Ok(pool) = self.pool.lock() {
             let _ = pool.with_shard_mut(shard_id, |s| {
                 if let Some(bs) = s.as_any_mut().downcast_mut::<BattleWorldShard>() {
@@ -660,7 +663,7 @@ pub struct MultiRoomEdgeServer {
     #[cfg(feature = "webtransport")]
     wt_accept_task: Option<JoinHandle<()>>,
     vpc_accept_task: Option<JoinHandle<()>>,
-    tick_task: Option<JoinHandle<()>>,
+    tick_task: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MultiRoomEdgeServer {
@@ -779,6 +782,7 @@ impl MultiRoomEdgeServer {
             edge: Mutex::new(edge),
             packs: RwLock::new(PackRegistry::new()),
             federation: RwLock::new(None),
+            simulation_turn: AsyncMutex::new(()),
             pool: Mutex::new(pool),
             topology: Mutex::new(()),
             migration_pending:AtomicBool::new(false),
@@ -790,6 +794,47 @@ impl MultiRoomEdgeServer {
             vpc_peer_addrs: RwLock::new(BTreeMap::new()),
             vpc_trunks: AsyncMutex::new(BTreeMap::new()),
         });
+
+        let tick_ms = config.tick_interval_ms.max(10);
+        let tick_shared = Arc::clone(&shared);
+        let runtime = tokio::runtime::Handle::current();
+        // One fixed coordinator participates in the worker batch. Neither an inline
+        // simulation nor the barrier for parallel maps occupies the socket executor.
+        let tick_task = std::thread::Builder::new()
+            .name("world-coordinator".into())
+            .spawn(move || {
+                let _runtime = runtime.enter();
+                let mut pacer = crate::adaptive::TickPacer::new(tick_ms, tick_shared.now_ms());
+                while !*tick_shared.stopping.borrow() {
+                    let delay = pacer.next_ms.saturating_sub(tick_shared.now_ms());
+                    if delay != 0 {
+                        std::thread::park_timeout(Duration::from_millis(delay));
+                        continue;
+                    }
+                    let started = Instant::now();
+                    let _turn = tick_shared.simulation_turn.blocking_lock();
+                    if *tick_shared.stopping.borrow() { break; }
+                    let now_ms = tick_shared.now_ms();
+                    let wake = pacer.wake(now_ms);
+                    egress.sample(now_ms, tick_shared.bytes_sent_total.load(Ordering::Relaxed));
+                    *tick_shared.egress_health.lock().expect("egress health") = egress.health;
+                    tick_shared.retire_migrations();
+                    let mut busy_ns;
+                    {
+                        let Ok(mut pool) = tick_shared.pool.lock() else { break };
+                        pool.set_tick_pressure(pacer.health.under_pressure);
+                        pool.set_coordinate_stride(egress.health.coordinate_stride);
+                        busy_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
+                        if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
+                            busy_ns = busy_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
+                        }
+                    }
+                    tick_shared.sim_busy_us_delta.fetch_add(busy_ns.div_ceil(1000), Ordering::Relaxed);
+                    pacer.finish(tick_shared.now_ms(), started.elapsed().as_micros() as u64);
+                    *tick_shared.tick_health.lock().expect("tick health") = pacer.health;
+                }
+            })
+            .map_err(|e| format!("spawn world coordinator: {e}"))?;
 
         let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(8)));
         #[cfg(feature = "webtransport")]
@@ -850,42 +895,6 @@ impl MultiRoomEdgeServer {
                     });
                 }
             })
-        });
-
-        let tick_ms = config.tick_interval_ms.max(10);
-        let tick_shared = Arc::clone(&shared);
-        let tick_task = tokio::spawn(async move {
-            let mut pacer = crate::adaptive::TickPacer::new(tick_ms, tick_shared.now_ms());
-            let mut stop = tick_shared.stopping.subscribe();
-            let epoch = tokio::time::Instant::from_std(tick_shared.start_instant);
-            loop {
-                let deadline = epoch + Duration::from_millis(pacer.next_ms);
-                if until_shutdown(&mut stop, tokio::time::sleep_until(deadline)).await.is_err() {
-                    break;
-                }
-                let started = Instant::now();
-                let now_ms = tick_shared.now_ms();
-                let wake = pacer.wake(now_ms);
-                egress.sample(now_ms, tick_shared.bytes_sent_total.load(Ordering::Relaxed));
-                *tick_shared.egress_health.lock().expect("egress health") = egress.health;
-                tick_shared.retire_migrations();
-                let mut busy_ns;
-                {
-                    let Ok(mut pool) = tick_shared.pool.lock() else { break };
-                    pool.set_tick_pressure(pacer.health.under_pressure);
-                    pool.set_coordinate_stride(egress.health.coordinate_stride);
-                    busy_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
-                    if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
-                        busy_ns = busy_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
-                    }
-                }
-                tick_shared.sim_busy_us_delta.fetch_add(busy_ns.div_ceil(1000), Ordering::Relaxed);
-                pacer.finish(tick_shared.now_ms(), started.elapsed().as_micros() as u64);
-                *tick_shared.tick_health.lock().expect("tick health") = pacer.health;
-                if pacer.next_ms <= tick_shared.now_ms() {
-                    tokio::task::yield_now().await;
-                }
-            }
         });
 
         Ok(Self {
@@ -1932,6 +1941,7 @@ impl MultiRoomEdgeServer {
     /// Gracefully shut down the TCP listener, connection coroutines, and `MultiWorldWorkerPool`.
     pub async fn shutdown(mut self) {
         self.shared.stopping.send_replace(true);
+        if let Some(t) = &self.tick_task { t.thread().unpark(); }
         #[cfg(feature = "webtransport")]
         if let Some(ep) = self.wt_quinn_endpoint.take() {
             ep.close(0u32.into(), b"shutdown");
@@ -1947,7 +1957,7 @@ impl MultiRoomEdgeServer {
             let _ = t.await;
         }
         if let Some(t) = self.tick_task.take() {
-            let _ = t.await;
+            let _ = tokio::task::spawn_blocking(move || t.join()).await;
         }
         self.shared.stopping.closed().await;
         if let Ok(mut pool) = self.shared.pool.lock() {
@@ -1959,13 +1969,13 @@ impl MultiRoomEdgeServer {
 impl Drop for MultiRoomEdgeServer {
     fn drop(&mut self) {
         self.shared.stopping.send_replace(true);
+        if let Some(t) = &self.tick_task { t.thread().unpark(); }
         #[cfg(feature = "webtransport")]
         if let Some(ep) = self.wt_quinn_endpoint.take() {
             ep.close(0u32.into(), b"drop");
         }
-        if let Ok(mut pool) = self.shared.pool.lock() {
-            pool.stop_workers();
-        }
+        // The last shared owner drops the pool and stops helpers. Never block
+        // a socket executor waiting for a slow simulation during implicit drop.
     }
 }
 
@@ -2094,7 +2104,7 @@ async fn handle_edge_ws_connection(
     let ingress_order = shared.next_session_epoch.fetch_add(1, Ordering::Relaxed);
     let (control_tx,mut control_rx)=tokio::sync::watch::channel(None);
     let mut gateway = GatewayConnection {shared: &shared, slot: None, seat: None, control:Some(control_tx)};
-    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone(), false) {
+    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone(), false).await {
         Ok(s) => s,
         Err(_err) => {
             drop(gateway);
@@ -2127,7 +2137,7 @@ async fn handle_edge_ws_connection(
             ) {
                 Ok(g) => g,
                 Err(_) => {
-                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch).await;
                     return Err("guard admission rejected");
                 }
             };
@@ -2140,20 +2150,20 @@ async fn handle_edge_ws_connection(
             ) {
                 Ok(w) => w,
                 Err(_) => {
-                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch).await;
                     return Err("welcome guard seal");
                 }
             };
             let w_len = sealed_welcome.len() as u64;
             if !matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed_welcome.into()))).await, Ok(Ok(())))
             {
-                shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch).await;
                 return Err("welcome send io");
             }
             if let Some(seat) = gateway.seat.take() {
                 let active = shared.edge.lock().expect("edge lock").finish_seat(seat, true);
                 if !active {
-                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch).await;
                     return Err("room retired during admission");
                 }
             }
@@ -2392,7 +2402,7 @@ async fn handle_edge_ws_connection(
             token,
             ..
         } => {
-            shared.detach_from_shard(shard_id, token.id, token.epoch);
+            shared.detach_from_shard(shard_id, token.id, token.epoch).await;
         }
         InboundRoute::VpcTrunk { trunk, tunnel_id } => {
             shared
@@ -2520,7 +2530,7 @@ async fn handle_edge_wt_connection(
         seat: None,
         control: Some(control_tx),
     };
-    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone(), true)
+    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone(), true).await
     {
         Ok(s) => s,
         Err(_) => {
@@ -2547,7 +2557,7 @@ async fn handle_edge_wt_connection(
             ) {
                 Ok(g) => g,
                 Err(_) => {
-                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch).await;
                     return Err("wt guard admission rejected");
                 }
             };
@@ -2560,7 +2570,7 @@ async fn handle_edge_wt_connection(
             ) {
                 Ok(w) => w,
                 Err(_) => {
-                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch).await;
                     return Err("wt welcome guard seal");
                 }
             };
@@ -2569,13 +2579,13 @@ async fn handle_edge_wt_connection(
                 timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed_welcome)).await,
                 Ok(Ok(()))
             ) {
-                shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch).await;
                 return Err("wt welcome send io");
             }
             if let Some(seat) = gateway.seat.take() {
                 let active = shared.edge.lock().expect("edge lock").finish_seat(seat, true);
                 if !active {
-                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch);
+                    shared.detach_from_shard(shard_id, internal_account_id, join.session_epoch).await;
                     return Err("room retired during wt admission");
                 }
             }
@@ -2936,7 +2946,7 @@ async fn handle_edge_wt_connection(
         InboundRoute::LocalShard {
             shard_id, token, ..
         } => {
-            shared.detach_from_shard(shard_id, token.id, token.epoch);
+            shared.detach_from_shard(shard_id, token.id, token.epoch).await;
         }
         InboundRoute::VpcTrunk { trunk, tunnel_id } => {
             shared
@@ -2976,7 +2986,7 @@ impl Drop for GatewayConnection<'_> {
         }
     }
 }
-fn admit_handshake(
+async fn admit_handshake(
     gateway: &mut GatewayConnection<'_>,
     shared: &EdgeDaemonShared,
     hello: &[u8],
@@ -2984,6 +2994,7 @@ fn admit_handshake(
     pkt_tx: mpsc::Sender<Vec<u8>>,
     datagram_mode: bool,
 ) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
+    let _turn = shared.simulation_turn.lock().await;
     let _topology=shared.topology.lock().map_err(|_|EdgeAdmissionError::UnknownLease)?;
     // Branch 1: Cross-Operator Federation Passport (`NF01`)!
     if hello.starts_with(&FEDERATION_MAGIC) {
@@ -3545,6 +3556,7 @@ async fn handle_authority_vpc_trunk(
             let account_id = identity.account_id();
             let (player_out_tx, mut player_out_rx) = mpsc::channel::<Vec<u8>>(128);
             let joined = {
+                let _turn = shared.simulation_turn.lock().await;
                 let _change = shared.topology.lock().expect("topology lock");
                 let key = (MapId(map_id), ChannelId(channel_id));
                 let valid = shared.edge.lock().expect("edge lock").world_map_shard(key.0, key.1)
@@ -3611,7 +3623,7 @@ async fn handle_authority_vpc_trunk(
                         },
                     ) {
                         old.pump_task.abort();
-                        shared.detach_from_shard(old.shard_id, old.token.id, old.token.epoch);
+                        shared.detach_from_shard(old.shard_id, old.token.id, old.token.epoch).await;
                     }
                 }
                 Err(reason) => {
@@ -3642,7 +3654,7 @@ async fn handle_authority_vpc_trunk(
                             live.remove(&entry.identity);
                         }
                     }
-                    shared.detach_from_shard(entry.shard_id, entry.token.id, entry.token.epoch);
+                    shared.detach_from_shard(entry.shard_id, entry.token.id, entry.token.epoch).await;
                 }
             }
             _ => {}
@@ -3660,7 +3672,7 @@ async fn handle_authority_vpc_trunk(
                 live.remove(&entry.identity);
             }
         }
-        shared.detach_from_shard(entry.shard_id, entry.token.id, entry.token.epoch);
+        shared.detach_from_shard(entry.shard_id, entry.token.id, entry.token.epoch).await;
     }
     Ok(())
 }
