@@ -860,17 +860,13 @@ impl MultiRoomEdgeServer {
                 let started = Instant::now();
                 let wake = pacer.wake(tick_shared.now_ms());
                 tick_shared.retire_migrations();
-                let mut busy_ns = 0u64;
+                let mut busy_ns;
                 {
                     let Ok(mut pool) = tick_shared.pool.lock() else { break };
                     pool.set_tick_pressure(pacer.health.under_pressure);
-                    if let Ok(rep) = pool.step_all_once(wake.first_ms) {
-                        busy_ns = rep.sum_shard_cpu_ns;
-                        if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
-                            if let Ok(extra) = pool.step_all_once(ms) {
-                                busy_ns = busy_ns.saturating_add(extra.sum_shard_cpu_ns);
-                            }
-                        }
+                    busy_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
+                    if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
+                        busy_ns = busy_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
                     }
                 }
                 tick_shared.sim_busy_us_delta.fetch_add(busy_ns.div_ceil(1000), Ordering::Relaxed);
@@ -983,7 +979,12 @@ impl MultiRoomEdgeServer {
             .unwrap_or(desired_exp);
         let effective_ttl = unique_exp.saturating_sub(base_now_unix);
 
+        let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let map_epoch = {
+            let id = self.world_map_shard_id(map_id, channel_id).ok_or("unmounted world map shard")?;
+            if self.shared.pool.lock().map_err(|_| "pool lock")?.failures().contains_key(&id) {
+                return Err("world map shard quarantined".into());
+            }
             let edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
             edge.world_map_epoch(map_id, channel_id)
                 .ok_or_else(|| format!("unmounted world map shard ({}, {})", map_id.0, channel_id.0))?
@@ -1344,7 +1345,24 @@ impl MultiRoomEdgeServer {
 
     /// Capture the installed generation of every local room, gateway and map.
     pub fn control_inventory(&self) -> Option<infinite_cluster::durable::Inventory> {
-        self.shared.edge.lock().ok()?.control_inventory()
+        let _change = self.shared.topology.lock().ok()?;
+        let mut inventory = self.shared.edge.lock().ok()?.control_inventory()?;
+        let maps = self.shared.world_map_backing_shards.lock().ok()?;
+        let rooms = self.shared.room_handles.lock().ok()?;
+        let gateways = self.shared.gateway_backing_shards.lock().ok()?;
+        let pool = self.shared.pool.lock().ok()?;
+        inventory.maps.retain(|key, _| maps.get(&(key.map, key.channel))
+            .is_some_and(|id| !pool.failures().contains_key(id)));
+        inventory.leases.retain(|lease, _| {
+            rooms.get(&lease.0).map(|room| &room.shard_id).or_else(|| gateways.get(&lease.0))
+                .is_none_or(|id| !pool.failures().contains_key(id))
+        });
+        Some(inventory)
+    }
+
+    /// First error per quarantined generation. Reasons can contain application diagnostics.
+    pub fn shard_failures(&self) -> Vec<crate::world_worker_pool::ShardFailure> {
+        self.shared.pool.lock().expect("pool lock").failures().values().cloned().collect()
     }
 
     pub fn mounted_world_map_count(&self) -> usize {
@@ -1522,7 +1540,16 @@ impl MultiRoomEdgeServer {
             .unwrap_or(desired_exp);
         let effective_ttl = unique_exp.saturating_sub(base_now_unix);
 
+        let _change = self.shared.topology.lock().ok()?;
         let edge = self.shared.edge.lock().ok()?;
+        if route.authority_node == self.shared.node_id {
+            let id = self.world_map_shard_id(route.map_id, route.channel_id)?;
+            if edge.world_map_epoch(route.map_id, route.channel_id) != Some(route.map_epoch)
+                || self.shared.pool.lock().ok()?.failures().contains_key(&id)
+            {
+                return None;
+            }
+        }
         let (pkt_tx, guest, local_shard) = {
             let mut clients = self.shared.live_clients.lock().ok()?;
             let link = clients.get_mut(&identity)?;

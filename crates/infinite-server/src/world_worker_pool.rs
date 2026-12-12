@@ -1285,14 +1285,17 @@ impl BattleWorldShard {
                     let rt = &mut self.runtime;
                     let app = &mut self.application;
                     let req_for_app = ac.clone();
-                    if let Ok(reply) = peer
-                        .app_window
-                        .execute_any(ac, || app.account_any_request(rt, account_id, token, req_for_app))
-                    {
-                        if let Ok(wire_reply) = app_wire::reply(&reply) {
-                            if !self.visibility.send_frame(peer.conn_id, wire_reply.as_slice()) {
-                                peer.deferred_app_reply = Some(wire_reply);
-                            }
+                    use crate::application_requests::RequestError;
+                    let reply = match peer.app_window.execute_any(ac, || {
+                        app.account_any_request(rt, account_id, token, req_for_app)
+                    }) {
+                        Ok(reply) => reply,
+                        Err(RequestError::Application(error)) => return Err(error),
+                        Err(RequestError::Identity | RequestError::Conflict) => return Ok(()),
+                    };
+                    if let Ok(wire_reply) = app_wire::reply(&reply) {
+                        if !self.visibility.send_frame(peer.conn_id, wire_reply.as_slice()) {
+                            peer.deferred_app_reply = Some(wire_reply);
                         }
                     }
                 }
@@ -1807,7 +1810,16 @@ impl PoolTickReport {
     }
 }
 
+/// First failed step for a mounted generation. Diagnostic text is for the local operator only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardFailure {
+    pub shard_id: u64,
+    pub tick: u64,
+    pub reason: String,
+}
+
 pub struct MultiWorldWorkerPool {
+    failures: BTreeMap<u64, ShardFailure>,
     tick: u64,
     under_pressure: bool,
     shards: BTreeMap<u64, Arc<ShardSlot>>,
@@ -1821,9 +1833,16 @@ pub struct MultiWorldWorkerPool {
 fn execute_shard_slot(slot: &ShardSlot, tick: u64, now_ms: u64) {
     let (res, next_wake) = {
         let mut guard = slot.shard.lock().expect("shard mutex");
-        let r = guard.step_tick(tick, now_ms, slot.work_budget);
-        let w = guard.next_wake_tick(tick.saturating_add(1));
-        (r, w)
+        // Keep an unwinding callback from stranding an active helper and its coordinator.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let r = guard.step_tick(tick, now_ms, slot.work_budget);
+            let w = if r.is_ok() {
+                guard.next_wake_tick(tick.saturating_add(1))
+            } else {
+                tick.saturating_add(1)
+            };
+            (r, w)
+        })).unwrap_or_else(|_| (Err("shard step panicked".into()), tick.saturating_add(1)))
     };
     slot.next_wake_tick.store(next_wake, Ordering::Release);
     if let Ok(stats) = &res {
@@ -1901,6 +1920,7 @@ impl MultiWorldWorkerPool {
 
         Self {
             tick: 0,
+            failures: BTreeMap::new(),
             shards: BTreeMap::new(),
             last_shard: BTreeMap::new(),
             shard_accounts: BTreeMap::new(),
@@ -1917,7 +1937,9 @@ impl MultiWorldWorkerPool {
         }
         self.under_pressure = pressured;
         for slot in self.shards.values() {
-            slot.shard.lock().expect("shard mutex").set_tick_pressure(pressured);
+            if !self.failures.contains_key(&slot.shard_id) {
+                slot.shard.lock().expect("shard mutex").set_tick_pressure(pressured);
+            }
         }
     }
 
@@ -2011,6 +2033,7 @@ impl MultiWorldWorkerPool {
 
     pub fn remove_shard(&mut self, shard_id: u64) -> Option<Box<dyn ManagedWorldShard>> {
         let slot = self.shards.remove(&shard_id)?;
+        self.failures.remove(&shard_id);
         if let Some(accounts) = self.shard_accounts.remove(&shard_id) {
             for account in accounts {
                 self.last_shard.remove(&account);
@@ -2026,6 +2049,9 @@ impl MultiWorldWorkerPool {
         shard_id: u64,
         f: impl FnOnce(&mut dyn ManagedWorldShard) -> R,
     ) -> Option<R> {
+        if self.failures.contains_key(&shard_id) {
+            return None;
+        }
         let slot = self.shards.get(&shard_id)?;
         let mut guard = slot.shard.lock().expect("shard mutex");
         guard.sync_to_pool_tick(self.tick);
@@ -2040,6 +2066,21 @@ impl MultiWorldWorkerPool {
     /// Advance one authoritative simulation tick across all active shards in parallel using
     /// Longest-Processing-Time-First (LPT) ordering + lock-free work stealing.
     pub fn step_all_once(&mut self, now_ms: u64) -> Result<PoolTickReport, String> {
+        let (report, error) = self.step_batch(now_ms, false);
+        error.map_or(Ok(report), Err)
+    }
+
+    pub fn failures(&self) -> &BTreeMap<u64, ShardFailure> {
+        &self.failures
+    }
+
+    /// Keep healthy results and fence failed generations until removal. Never retry a
+    /// partially applied simulation step or run application cleanup on a failed map.
+    pub fn step_isolated(&mut self, now_ms: u64) -> PoolTickReport {
+        self.step_batch(now_ms, true).0
+    }
+
+    fn step_batch(&mut self, now_ms: u64, isolate: bool) -> (PoolTickReport, Option<String>) {
         let wall_t0 = Instant::now();
         self.tick += 1;
         let tick = self.tick;
@@ -2060,7 +2101,7 @@ impl MultiWorldWorkerPool {
         }
 
         if active_slots.is_empty() {
-            return Ok(PoolTickReport {
+            return (PoolTickReport {
                 tick,
                 wall_elapsed_ns: wall_t0.elapsed().as_nanos() as u64,
                 sum_shard_cpu_ns: 0,
@@ -2068,7 +2109,7 @@ impl MultiWorldWorkerPool {
                 active_shards_stepped: 0,
                 dormant_shards_skipped: dormant_skipped,
                 shard_stats: Vec::new(),
-            });
+            }, None);
         }
 
         // LPT (Longest Processing Time first): heavy siege / TD rooms start first so helper cores
@@ -2123,22 +2164,45 @@ impl MultiWorldWorkerPool {
         let mut shard_stats = Vec::with_capacity(active_slots.len());
         let mut sum_cpu_ns = 0u64;
         let mut max_single_ns = 0u64;
-        // Drain also releases every scratch reference on an early error.
+        let mut error = None;
+        // Drain the entire batch even when several shards failed.
         for slot in active_slots.drain(..) {
             let res = slot
                 .last_result
                 .lock()
                 .expect("result mutex")
                 .take()
-                .ok_or_else(|| format!("missing shard result {}", slot.shard_id))?;
-            let stats = res?;
+                .unwrap_or_else(|| Err(format!("missing shard result {}", slot.shard_id)));
+            let stats = match res {
+                Ok(stats) => stats,
+                Err(reason) if isolate => {
+                    slot.next_wake_tick.store(u64::MAX, Ordering::Release);
+                    let mut shard = slot.shard.lock().expect("shard mutex");
+                    if let Some(world) = shard.as_any_mut().downcast_mut::<BattleWorldShard>() {
+                        for peer in world.players.values_mut() {
+                            peer.transport_lifetime.take();
+                            peer.peer_inbound_rx.close();
+                        }
+                    }
+                    self.failures.insert(slot.shard_id, ShardFailure {
+                        shard_id: slot.shard_id,
+                        tick,
+                        reason: reason.chars().take(512).collect(),
+                    });
+                    continue;
+                }
+                Err(reason) => {
+                    error.get_or_insert(reason);
+                    continue;
+                }
+            };
             sum_cpu_ns = sum_cpu_ns.saturating_add(stats.elapsed_ns);
             max_single_ns = max_single_ns.max(stats.elapsed_ns);
             shard_stats.push(stats);
         }
         shard_stats.sort_by_key(|s| s.shard_id);
 
-        Ok(PoolTickReport {
+        (PoolTickReport {
             tick,
             wall_elapsed_ns: wall_t0.elapsed().as_nanos() as u64,
             sum_shard_cpu_ns: sum_cpu_ns,
@@ -2146,7 +2210,7 @@ impl MultiWorldWorkerPool {
             active_shards_stepped: shard_stats.len(),
             dormant_shards_skipped: dormant_skipped,
             shard_stats,
-        })
+        }, error)
     }
 
     pub fn shutdown(mut self) {
@@ -2235,6 +2299,30 @@ mod dispatch_tests {
         }
         pool.remove_shard(0).unwrap();
         assert!(pool.last_shard.is_empty() && pool.shard_accounts.is_empty());
+    }
+
+    #[test]
+    fn failed_generations_are_fenced_without_discarding_healthy_work() {
+        for workers in [1, 3] {
+            let mut pool = MultiWorldWorkerPool::new(NonZeroUsize::new(workers).unwrap());
+            for id in 1..=4 {
+                pool.insert_shard(Box::new(CountingShard {
+                    id, last: 0, fail_at: (id < 3).then_some(1),
+                }), 1).unwrap();
+            }
+            let report = pool.step_isolated(50);
+            assert_eq!(report.sum_shard_cpu_ns, 200_000);
+            assert_eq!(report.active_shards_stepped, 2);
+            assert_eq!(pool.failures().len(), 2);
+            assert_eq!(pool.failures()[&1].tick, 1);
+            assert_eq!(pool.with_shard_mut(1, |_| ()), None);
+            assert_eq!(pool.step_isolated(100).sum_shard_cpu_ns, 200_000);
+            let failed = pool.remove_shard(1).unwrap();
+            assert_eq!(failed.as_any().downcast_ref::<CountingShard>().unwrap().last, 1);
+            pool.insert_shard(Box::new(CountingShard { id: 1, last: 2, fail_at: None }), 1).unwrap();
+            assert_eq!(pool.step_isolated(150).active_shards_stepped, 3);
+            assert_eq!(pool.failures().len(), 1);
+        }
     }
 
     #[test]

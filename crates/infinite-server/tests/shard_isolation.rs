@@ -1,0 +1,158 @@
+use futures_util::{SinkExt, StreamExt};
+use infinite_cluster::{ChannelId, MapId, NodeId, WorkloadDemand};
+use infinite_core::{CollisionMap, EntityId, GridPosition};
+use infinite_protocol::asset::MapAsset;
+use infinite_runtime::BattleRuntime;
+use infinite_server::{
+    UnifiedEdgeConfig, UnifiedEdgeHost, WorldShardSpec,
+    battle_application::{BattleApplication, OwnerProjection},
+    cluster_edge::HostedWorldMapShard,
+};
+use std::{
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
+
+#[derive(Default)]
+struct App {
+    fail: AtomicBool,
+    calls: AtomicUsize,
+}
+struct LocalApp(Arc<App>);
+impl BattleApplication for LocalApp {
+    fn can_spawn(&self, _: usize) -> bool {
+        true
+    }
+    fn born(&mut self, _: &[EntityId]) -> Result<(), String> {
+        Ok(())
+    }
+    fn joined(&mut self, _: u64, _: EntityId) -> Result<(), String> {
+        Ok(())
+    }
+    fn observe(&mut self, _: &BattleRuntime) -> Result<(), String> {
+        Ok(())
+    }
+    fn projections(&self) -> &[OwnerProjection] {
+        &[]
+    }
+    fn before_step(&mut self, _: &mut BattleRuntime, _: &[EntityId]) -> Result<(), String> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        if self.0.fail.load(Ordering::SeqCst) {
+            return Err("failed map".into());
+        }
+        Ok(())
+    }
+}
+
+fn mount(host: &UnifiedEdgeHost, map_id: u32, epoch: u64, app: &Arc<App>) -> Result<u64, String> {
+    let n = |v| NonZeroU32::new(v).unwrap();
+    let mut spec = WorldShardSpec::new(MapAsset {
+        map: CollisionMap::new(GridPosition::default(), n(32), n(32), n(256)).unwrap(),
+        hash: [0x11; 32],
+    });
+    spec.keep_awake_when_empty = true;
+    host.mount_application_world_shard(
+        HostedWorldMapShard {
+            map_id: MapId(map_id),
+            map_epoch: epoch,
+            channel_id: ChannelId::PRIMARY,
+            demand: WorkloadDemand::dedicated_open_world_map(30, 20, 80),
+        },
+        spec,
+        Box::new(LocalApp(app.clone())),
+    )
+}
+
+async fn open(host: &UnifiedEdgeHost, token: Vec<u8>, accept: bool) -> WebSocketStream<TcpStream> {
+    let tcp = TcpStream::connect(host.local_addr()).await.unwrap();
+    let (mut ws, _) = client_async(format!("{}/ws", host.ws_endpoint()), tcp)
+        .await
+        .unwrap();
+    ws.send(Message::Binary(token.into())).await.unwrap();
+    let reply = timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        (accept, reply),
+        (true, Message::Binary(_)) | (false, Message::Close(_))
+    ));
+    ws
+}
+
+#[tokio::test]
+async fn a_failed_map_closes_sessions_rejects_outstanding_grants_and_requires_a_new_epoch() {
+    let host = UnifiedEdgeHost::start(UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [7; 32]))
+        .await
+        .unwrap();
+    let broken = Arc::new(App::default());
+    let healthy = Arc::new(App::default());
+    let bad = mount(&host, 1, 1, &broken).unwrap();
+    mount(&host, 2, 1, &healthy).unwrap();
+    let grant = |map, account| {
+        host.issue_direct_map_entry_session(
+            account,
+            account + 200,
+            MapId(map),
+            ChannelId::PRIMARY,
+            60000,
+        )
+        .map(|g| g.token_bytes)
+    };
+    let delayed = grant(1, 2).unwrap();
+    let old = grant(1, 3).unwrap();
+    let mut active = open(&host, grant(1, 1).unwrap(), true).await;
+    broken.fail.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(2), async {
+        while host.shard_failures().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        while let Some(Ok(frame)) = active.next().await {
+            if frame.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let frozen = broken.calls.load(Ordering::SeqCst);
+    let running = healthy.calls.load(Ordering::SeqCst);
+    assert_eq!(host.shard_failures()[0].shard_id, bad);
+    assert!(grant(1, 4).is_err());
+    assert!(
+        host.with_world_map_shard_mut(MapId(1), ChannelId::PRIMARY, |_| ())
+            .is_none()
+    );
+    let maps = host.control_inventory().unwrap().maps;
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps.keys().next().unwrap().map, MapId(2));
+    let _rejected = open(&host, delayed, false).await;
+    let _other = open(&host, grant(2, 5).unwrap(), true).await;
+    timeout(Duration::from_secs(2), async {
+        while healthy.calls.load(Ordering::SeqCst) <= running {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(broken.calls.load(Ordering::SeqCst), frozen);
+    let fresh = Arc::new(App::default());
+    assert!(mount(&host, 1, 1, &fresh).is_err());
+    assert!(grant(1, 6).is_err());
+    assert_ne!(mount(&host, 1, 2, &fresh).unwrap(), bad);
+    assert!(host.shard_failures().is_empty());
+    assert_eq!(host.control_inventory().unwrap().maps.len(), 2);
+    let _stale = open(&host, old, false).await;
+    let _new = open(&host, grant(1, 7).unwrap(), true).await;
+    host.shutdown().await;
+}
