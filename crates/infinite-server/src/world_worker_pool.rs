@@ -87,6 +87,9 @@ pub trait ManagedWorldShard: Send + 'static {
     fn set_coordinate_stride(&mut self, _ticks: u8) {}
     /// Active players awaiting overdue motion ACKs at the last successful step.
     fn delayed_motion_players(&self) -> usize { 0 }
+    /// Total visible entities and newly queued combat deliveries across
+    /// recipients at the last successful step. Optional for custom shards.
+    fn combat_fanout(&self) -> (usize, usize) { (0, 0) }
     fn step_tick(&mut self, tick: u64, now_ms: u64, work_budget: u32) -> Result<ShardStepStats, String>;
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
@@ -1370,6 +1373,9 @@ impl BattleWorldShard {
 
 impl ManagedWorldShard for BattleWorldShard {
     fn delayed_motion_players(&self) -> usize { self.delayed_motion_players }
+    fn combat_fanout(&self) -> (usize, usize) {
+        if self.players.is_empty() { (0, 0) } else { self.visibility.fanout() }
+    }
 
     fn set_coordinate_stride(&mut self, ticks: u8) {
         self.burst_pressure = ticks >= crate::egress::BURST_STRIDE;
@@ -1838,13 +1844,25 @@ impl ManagedWorldShard for BattleWorldShard {
     }
 }
 
+struct CompletedStep {
+    stats: ShardStepStats,
+    delayed: usize,
+    sample: crate::ShardSample,
+}
+
+#[derive(Default)]
+struct StepRecord {
+    previous: Option<(u64, Instant)>,
+    result: Option<Result<CompletedStep, String>>,
+}
+
 struct ShardSlot {
     shard_id: u64,
     work_budget: u32,
     shard: Mutex<Box<dyn ManagedWorldShard>>,
     next_wake_tick: AtomicU64,
     last_elapsed_ns: AtomicU64,
-    last_result: Mutex<Option<Result<(ShardStepStats, usize), String>>>,
+    last_result: Mutex<StepRecord>,
 }
 
 struct DispatchState {
@@ -1904,6 +1922,7 @@ pub struct MultiWorldWorkerPool {
     shard_accounts: BTreeMap<u64, BTreeSet<ShardAccount>>,
     active_scratch: Vec<Arc<ShardSlot>>,
     motion_feedback: (usize, usize),
+    pub(crate) step_peaks: crate::ShardPeaks,
     sync: Arc<PoolSync>,
     helpers: Vec<JoinHandle<()>>,
 }
@@ -1914,7 +1933,16 @@ fn execute_shard_slot(slot: &ShardSlot, tick: u64, now_ms: u64) {
         // Keep an unwinding callback from stranding an active helper and its coordinator.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let r = guard.step_tick(tick, now_ms, slot.work_budget).map(|stats| {
-                (stats, guard.delayed_motion_players().min(stats.active_players))
+                let (visible_entities, combat_deliveries) = guard.combat_fanout();
+                CompletedStep {
+                    stats,
+                    delayed: guard.delayed_motion_players().min(stats.active_players),
+                    sample: crate::ShardSample {
+                        shard_id: slot.shard_id, players: stats.active_players,
+                        work_us: stats.elapsed_ns.div_ceil(1000), gap_us: 0,
+                        visible_entities, combat_deliveries,
+                    },
+                }
             });
             let w = if r.is_ok() {
                 guard.next_wake_tick(tick.saturating_add(1))
@@ -1925,10 +1953,20 @@ fn execute_shard_slot(slot: &ShardSlot, tick: u64, now_ms: u64) {
         })).unwrap_or_else(|_| (Err("shard step panicked".into()), tick.saturating_add(1)))
     };
     slot.next_wake_tick.store(next_wake, Ordering::Release);
-    if let Ok((stats, _)) = &res {
-        slot.last_elapsed_ns.store(stats.elapsed_ns, Ordering::Relaxed);
+    let mut record = slot.last_result.lock().expect("result mutex");
+    let prior = record.previous.take();
+    let mut res = res;
+    if let Ok(step) = &mut res {
+        slot.last_elapsed_ns.store(step.stats.elapsed_ns, Ordering::Relaxed);
+        if step.stats.active_players > 0 {
+            let now = Instant::now();
+            if let Some((_, end)) = prior.filter(|(t, _)| t.checked_add(1) == Some(tick)) {
+                step.sample.gap_us = now.duration_since(end).as_micros().min(u64::MAX as u128) as u64;
+            }
+            record.previous = Some((tick, now));
+        }
     }
-    *slot.last_result.lock().expect("result mutex") = Some(res);
+    record.result = Some(res);
 }
 
 impl MultiWorldWorkerPool {
@@ -2007,6 +2045,7 @@ impl MultiWorldWorkerPool {
             shard_accounts: BTreeMap::new(),
             active_scratch: Vec::new(),
             motion_feedback: (0, 0),
+            step_peaks: Default::default(),
             under_pressure: false,
             sync,
             helpers,
@@ -2069,7 +2108,7 @@ impl MultiWorldWorkerPool {
                 shard: Mutex::new(shard),
                 next_wake_tick: AtomicU64::new(initial_wake),
                 last_elapsed_ns: AtomicU64::new(100_000),
-                last_result: Mutex::new(None),
+                last_result: Mutex::default(),
             }),
         );
         Ok(id)
@@ -2195,6 +2234,7 @@ impl MultiWorldWorkerPool {
 
     fn step_batch(&mut self, now_ms: u64, isolate: bool) -> (PoolTickReport, Option<String>) {
         self.motion_feedback = (0, 0);
+        self.step_peaks = Default::default();
         let wall_t0 = Instant::now();
         self.tick += 1;
         let tick = self.tick;
@@ -2285,9 +2325,10 @@ impl MultiWorldWorkerPool {
                 .last_result
                 .lock()
                 .expect("result mutex")
+                .result
                 .take()
                 .unwrap_or_else(|| Err(format!("missing shard result {}", slot.shard_id)));
-            let (stats, delayed) = match res {
+            let CompletedStep { stats, delayed, sample } = match res {
                 Ok(stats) => stats,
                 Err(reason) if isolate => {
                     slot.next_wake_tick.store(u64::MAX, Ordering::Release);
@@ -2310,6 +2351,7 @@ impl MultiWorldWorkerPool {
                     continue;
                 }
             };
+            self.step_peaks.record(sample);
             self.motion_feedback.0 = self.motion_feedback.0.saturating_add(stats.active_players);
             self.motion_feedback.1 = self.motion_feedback.1.saturating_add(delayed);
             sum_cpu_ns = sum_cpu_ns.saturating_add(stats.elapsed_ns);
@@ -2431,6 +2473,7 @@ mod dispatch_tests {
         fn shard_id(&self) -> u64 { self.id }
         fn label(&self) -> &str { "counting" }
         fn delayed_motion_players(&self) -> usize { self.id as usize }
+        fn combat_fanout(&self) -> (usize, usize) { (16, if self.id == 3 { 20 } else { 0 }) }
         fn is_dormant(&self) -> bool { false }
         fn as_any(&self) -> &dyn Any { self }
         fn as_any_mut(&mut self) -> &mut dyn Any { self }
@@ -2491,12 +2534,16 @@ mod dispatch_tests {
             }
             pool.step_isolated(50);
             assert_eq!(pool.motion_feedback(), (12, 8));
+            assert_eq!(pool.step_peaks.busiest_combat.unwrap().shard_id, 3);
+            assert!(pool.step_peaks.longest_gap.is_none());
             pool.step_isolated(100);
             assert_eq!(pool.motion_feedback(), (8, 5));
+            assert!(pool.step_peaks.busiest_combat.is_none());
             pool.remove_shard(1).unwrap();
             pool.remove_shard(9).unwrap();
             pool.step_isolated(150);
             assert_eq!(pool.motion_feedback(), (0, 0));
+            assert_eq!(pool.step_peaks, crate::ShardPeaks::default());
         }
     }
 

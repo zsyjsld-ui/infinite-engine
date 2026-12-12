@@ -281,6 +281,7 @@ impl CombatSyncSender {
         self.observed=frame.serial;self.last_observed=Some(tick);self.tick=tick;
         report.queued_events=self.feedback.len();report.filtered_events=report.captured_events-report.queued_events;Ok(report)
     }
+    pub(crate) fn observed_entities(&self)->usize{self.latest.len()}
     pub fn queued_events(&self)->usize{self.queued.len()}
     pub fn pending_packet(&self)->Option<&[u8]>{self.pending.map(|_|self.packet.as_slice())}
     pub fn pending_header(&self)->Option<SyncHeader>{self.pending.map(|p|p.0)}

@@ -389,7 +389,14 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
             }
             if share && tick <= LAST {
                 let active = shard.player_count();
+                let mut peaks = crate::ShardPeaks::default();
+                let (visible_entities, combat_deliveries) = shard.combat_fanout();
+                peaks.record(crate::ShardSample {
+                    shard_id: shard.shard_id(), players: active, visible_entities,
+                    combat_deliveries, ..Default::default()
+                });
                 let t = crate::capacity::Turn {
+                    shards: peaks,
                     now: now / 1000,
                     tick: crate::TickHealth {
                         last_work_us: 5000,
@@ -404,6 +411,16 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
                     share: meter.current_share(),
                 };
                 monitors[h].observe(t, &reports[h]);
+                if tick == LAST {
+                    let d = reports[h].report(now / 1000).unwrap().diagnostics;
+                    assert_eq!(d.dense_combat(), !casts.is_empty(), "{d:?}");
+                    if !casts.is_empty() {
+                        let peak = d.shards.busiest_combat.unwrap();
+                        assert_eq!(peak.players, PLAYERS / HOSTS);
+                        assert_eq!(peak.visible_entities, peak.players * peak.players);
+                        assert_eq!(peak.combat_deliveries, peak.players * CASTERS_PER_HOST);
+                    }
+                }
                 if let Some(r) = reports[h].latest(now / 1000) {
                     if r.observed_ms == now / 1000 && health.coordinate_stride > 1 {
                         assert!(r.motion_thinned);

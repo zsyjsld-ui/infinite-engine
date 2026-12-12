@@ -8,7 +8,7 @@ use infinite_core::{CollisionMap, EntityId, GridPosition};
 use infinite_protocol::asset::MapAsset;
 use infinite_runtime::{BattleInput, BattleRuntime, Input};
 use infinite_server::{
-    CapacityAssessment, TickHealth, UnifiedEdgeConfig, UnifiedEdgeHost, WorldShardSpec,
+    CapacityReport, TickHealth, UnifiedEdgeConfig, UnifiedEdgeHost, WorldShardSpec,
     battle_application::{BattleApplication, OwnerProjection},
     cluster_edge::HostedWorldMapShard,
 };
@@ -57,7 +57,7 @@ fn asset() -> MapAsset {
 pub struct Trial {
     pub workers: usize,
     pub tick: TickHealth,
-    pub assessment: CapacityAssessment,
+    pub assessment: CapacityReport,
     pub frame_p99_us: u64,
     pub ack_p95_us: u64,
     pub commands: usize,
@@ -171,9 +171,9 @@ async fn exercise(
     }
     // Capture the loaded host before releasing any clients. A single turn
     // during teardown would otherwise depress the final window's population.
-    let assessment = host.capacity_assessment().ok_or("持续样本不足，请延长体检时间或检查主机调度")?;
-    if assessment.players as usize != players {
-        return Err(format!("最近窗口只有 {} 人，预期 {players} 人，请延长测量或降低人数", assessment.players));
+    let assessment = host.capacity_report().ok_or("持续样本不足，请延长体检时间或检查主机调度")?;
+    if assessment.estimate.players as usize != players {
+        return Err(format!("最近窗口只有 {} 人，预期 {players} 人，请延长测量或降低人数", assessment.estimate.players));
     }
     let tick = host.tick_health();
     let mut frames: Vec<_> = times.lock().unwrap().windows(2)
@@ -218,7 +218,7 @@ mod tests {
     #[tokio::test]
     async fn final_window_contains_every_client_before_teardown() {
         let t = run(NodeCapacity::default(), 2, 16, 7).await.unwrap();
-        assert_eq!(t.assessment.players, 16);
+        assert_eq!(t.assessment.estimate.players, 16);
         assert!(t.commands >= 16);
         assert!(t.frame_p99_us > 0);
     }

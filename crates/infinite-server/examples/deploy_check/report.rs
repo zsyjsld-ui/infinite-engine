@@ -15,7 +15,8 @@ fn sample(label: &str, path: &Samples, attempted: usize) -> String {
 
 fn unstable(t: &Trial) -> bool {
     t.tick.under_pressure || t.tick.missed_deadlines >= 2 || t.frame_p99_us >= 75_000
-        || matches!(t.assessment.pressure, Some(CapacityPressure::Scheduling | CapacityPressure::Cpu))
+        || t.assessment.diagnostics.recurring_stalls()
+        || matches!(t.assessment.estimate.pressure, Some(CapacityPressure::Scheduling | CapacityPressure::Cpu))
 }
 
 fn choose(trials: &[Trial]) -> &Trial {
@@ -29,7 +30,7 @@ fn choose(trials: &[Trial]) -> &Trial {
     if many.tick.missed_deadlines > one.tick.missed_deadlines.saturating_add(1)
         || many.frame_p99_us > one.frame_p99_us.saturating_add(10_000)
         || many.ack_p95_us > one.ack_p95_us.saturating_add(15_000)
-        || many.assessment.compute_bps > one.assessment.compute_bps.saturating_add(1000)
+        || many.assessment.estimate.compute_bps > one.assessment.estimate.compute_bps.saturating_add(1000)
     {
         one
     } else {
@@ -61,7 +62,7 @@ pub fn render(
         writeln!(out, "# {} 线程，地图步间隔 P99 {} ms，错过 {} 步，补回 {} 步，{} 次输入确认 P95 {} ms",
             t.workers, ms(t.frame_p99_us), t.tick.missed_deadlines,
             t.tick.recovered_steps, t.commands, ms(t.ack_p95_us)).unwrap();
-        writeln!(out, "#   {}", t.assessment).unwrap();
+        writeln!(out, "#   四图移动负载，{}", t.assessment).unwrap();
     }
     let best = choose(trials);
     let cpu_margin = if unstable(best) { 7000 } else { 8500 };
@@ -129,10 +130,13 @@ mod tests {
         Trial {
             workers, frame_p99_us: gap, ack_p95_us: 60_000, commands: 750,
             tick: TickHealth::default(),
-            assessment: CapacityAssessment {
-                observed_ms: 8000, players: 64, recommended_players: Some(80), pressure: None,
-                compute_bps: 4000, motion_thinned: false, late_turns_bps: 0,
-                payload_kbps: 500, target_kbps: 4400, delayed_players_bps: 0, quic: None,
+            assessment: infinite_server::CapacityReport {
+                diagnostics: Default::default(),
+                estimate: CapacityAssessment {
+                    observed_ms: 8000, players: 64, recommended_players: Some(80), pressure: None,
+                    compute_bps: 4000, motion_thinned: false, late_turns_bps: 0,
+                    payload_kbps: 500, target_kbps: 4400, delayed_players_bps: 0, quic: None,
+                },
             },
         }
     }
@@ -149,6 +153,9 @@ mod tests {
         assert_eq!(choose(&[trial(1, 50_000), trial(2, 53_000)]).workers, 2);
         assert_eq!(choose(&[trial(1, 50_000), trial(2, 70_000)]).workers, 1);
         assert_eq!(choose(&[trial(1, 80_000), trial(2, 55_000)]).workers, 2);
+        let mut recurring = trial(2, 51_000);
+        recurring.assessment.diagnostics.stalled_windows = 2;
+        assert_eq!(choose(&[trial(1, 50_000), recurring]).workers, 1);
     }
 
     #[test]
@@ -157,7 +164,8 @@ mod tests {
         let mut cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [8; 32]);
         let mut capacity = NodeCapacity::default();
         capacity.total_egress_kbps = 8000;
-        let report = render(&[trial(2, 80_000)], capacity, Some(8), 64, 8, Ok(&link)).unwrap();
+        let mut report = render(&[trial(2, 80_000)], capacity, Some(8), 64, 8, Ok(&link)).unwrap();
+        crate::battle::append(&mut report, 16, capacity.safe_egress_ceiling_kbps());
         assert!(report.contains("短时上传低于模拟预算"));
         report.parse::<DeploymentProfile>().unwrap().apply(&mut cfg);
         assert_eq!(cfg.capacity.total_egress_kbps, 8000);

@@ -231,6 +231,7 @@ struct BattleWriterSlot {
 /// Explicit IC v9 + IS subscription. Capture once from a sealed battle world;
 /// a slow connection's failed observation is reported individually for recovery.
 pub struct BattleVisibility{
+ fanout:(usize,usize),
  frame:Option<infinite_core::CombatFrame>,net:CombatConnections,
  slots:Vec<Option<BattleWriterSlot>>,active_indices:Vec<u32>,dirty_staged:Vec<u32>,
  notices:Vec<NetworkNotice>,
@@ -249,6 +250,7 @@ impl BattleVisibility{
  fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
   let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
   Ok(Self{
+   fanout:(0,0),
    frame:None,
    net,
    slots:Vec::new(),
@@ -399,13 +401,21 @@ impl BattleVisibility{
   Ok(())
  }
  pub fn acknowledge(&mut self,id:ConnectionId,ack:&[u8])->Result<(),NetworkError>{self.net.acknowledge(id,ack).map(|_|())}
+ pub(crate) fn fanout(&self)->(usize,usize){self.fanout}
  pub fn capture(&mut self,battle:&mut infinite_runtime::BattleRuntime)->Result<(),NetworkError>{
+  self.fanout=(0,0);
   let combat_frame=self.frame.get_or_insert_with(||infinite_core::CombatFrame::new_milliseconds(NonZeroU32::new(4096).unwrap()));
   battle.capture_combat(combat_frame).map_err(infinite_core::CombatSyncError::from)?;self.faults.clear();
   if let Some(frame)=&mut self.components{battle.publish_components().map_err(|_|NetworkError::InvalidConfig)?;frame.capture_components_only(battle.movement().world())?;}
   for &idx in &self.active_indices{
    if let Some(s)=self.slots[idx as usize].as_ref(){
-    if let Err(error)=self.net.observe(s.id,combat_frame,s.view){self.faults.push((s.id,error));}
+    match self.net.observe_counts(s.id,combat_frame,s.view){
+     Ok((visible,events))=>{
+      self.fanout.0=self.fanout.0.saturating_add(visible);
+      self.fanout.1=self.fanout.1.saturating_add(events);
+     }
+     Err(error)=>self.faults.push((s.id,error)),
+    }
    }
   }
   Ok(())

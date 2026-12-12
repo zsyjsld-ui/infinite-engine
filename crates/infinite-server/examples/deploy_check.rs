@@ -1,5 +1,7 @@
 //! Run with cargo run --locked --release -p infinite-server --example deploy_check
 #![forbid(unsafe_code)]
+#[path = "deploy_check/battle.rs"]
+mod battle;
 #[path = "deploy_check/link.rs"]
 mod link;
 #[path = "deploy_check/load.rs"]
@@ -20,6 +22,7 @@ const USAGE: &str = "无限引擎部署体检
   deploy_check [--mbps 5] [--players 64] [--seconds 8] [--peer IP:端口] [--out 文件]
   deploy_check --listen 本机IP:端口 --allow 对端IP
 默认仅使用回环，比较四张合成地图的工作线程配置。每组 7–60 秒，16–128 人。
+另测分散和同屏战斗的应用层带宽，战斗人数向上取 8 的倍数。
 --mbps 填购买的整 Mbps，不填则保留应用带宽设置。--out - 仅输出，不写文件。
 跨机体检仅连接自有配对端，使用同端口 TCP 和 UDP。配对端 90 秒内等待一次连接。";
 
@@ -160,7 +163,11 @@ async fn execute(mode: Mode) -> Result<(), String> {
         trial.total_cpu_millicores = cpu.min(workers as u32 * 1000);
         trials.push(load::run(trial, workers, players, seconds).await?);
     }
-    let text = report::render(&trials, capacity, mbps, players, seconds, network.as_ref())?;
+    let mut text = report::render(&trials, capacity, mbps, players, seconds, network.as_ref())?;
+    if network.is_ok() {
+        eprintln!("正在比较分散和集中同屏的战斗带宽");
+        battle::append(&mut text, players, capacity.safe_egress_ceiling_kbps());
+    }
     print!("{text}");
     if let Err(error) = network {
         return Err(format!("网络体检未完成，{error}。已显示本机数据，不写入配置"));

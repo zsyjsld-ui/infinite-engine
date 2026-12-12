@@ -52,6 +52,8 @@ cargo run --release --locked -p infinite-server --example deploy_check
 
 默认仅在本机运行。工具使用合成地图和 64 个临时客户端，对比单线程与多线程表现，检查调度、TCP 和 UDP，生成含中文说明的 TOML 建议配置。可在命令末尾加 `-- --mbps 5` 指定购买带宽。已编译的可执行文件可单独复制到兼容服务器。详见[配置导入和跨机配对](docs/CORE.md#一键部署体检)。
 
+同一命令还会对比分散和集中同屏战斗的带宽需求。压缩后仍超出预算时，工具会再测一组更少的人数。运行中的宿主会自动识别反复停顿，暂缓建议新增玩家。可用 [`host.capacity_report()`](docs/CORE.md#宿主承载人数估算) 查看近期错过的步数和耗时最高的分片。
+
 ## 网络接入
 
 默认服务使用 WebSocket。需要 HTTP/3 时，可为 `infinite-server` 启用实验性 `webtransport` 功能，再在宿主中设置 UDP 监听地址。此功能使用预发布的 `rustls-rustcrypto` 和项目内的 QUIC 适配层，尚未经过独立安全审计。

@@ -1,6 +1,8 @@
 //! Short-horizon estimates for a similar workload. Never admission guarantees.
 //! One observation per primary turn, one fixed-size summary per second.
+mod load;
 mod paths;
+pub use load::{CapacityDiagnostics, ShardPeaks, ShardSample};
 #[cfg(test)]
 mod tests;
 
@@ -64,7 +66,7 @@ impl std::fmt::Display for CapacityAssessment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let reason = match self.pressure {
             Some(CapacityPressure::Cpu) => "模拟耗时偏高，优先在空闲节点分线或增加计算资源",
-            Some(CapacityPressure::Scheduling) => "调度持续迟到，请检查宿主机争用并评估迁移",
+            Some(CapacityPressure::Scheduling) => "模拟步进不稳定，暂缓新增玩家，检查慢分片与宿主机争用",
             Some(CapacityPressure::Egress) => "本机出口余量不足，请检查带宽额度或分流",
             Some(CapacityPressure::SharedEgress) => "共享出口余量不足，优先使用独立出口",
             Some(CapacityPressure::Network) => "多人网络质量下降，请检查丢包、时延和线路",
@@ -89,10 +91,41 @@ impl std::fmt::Display for CapacityAssessment {
     }
 }
 
+/// The estimate and its evidence are published atomically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapacityReport {
+    pub estimate: CapacityAssessment,
+    pub diagnostics: CapacityDiagnostics,
+}
+
+impl std::fmt::Display for CapacityReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.estimate)?;
+        let d = self.diagnostics;
+        if d.stalled_windows > 0 || d.missed_deadlines > 0 {
+            write!(f, "，近五窗停顿 {} 窗，错过 {} 步，补回 {} 步，主步最长间隔 {} ms",
+                d.stalled_windows, d.missed_deadlines, d.recovered_steps, d.max_turn_gap_ms)?;
+        }
+        if d.recurring_stalls() {
+            write!(f, "，停顿前后活跃约 {} 人", d.affected_players)?;
+            if let Some(s) = d.shards.slowest {
+                write!(f, "，最慢分片 {} 单步 {} μs", s.shard_id, s.work_us)?;
+            }
+        }
+        if d.dense_combat() {
+            if let Some(s) = d.shards.busiest_combat {
+                write!(f, "，密集战斗，分片 {} 单步 {} 人、{} 次事件投递进入队列",
+                    s.shard_id, s.players, s.combat_deliveries)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Telemetry {
     paths: Mutex<Paths>,
-    latest: Mutex<Option<CapacityAssessment>>,
+    latest: Mutex<Option<CapacityReport>>,
     muted: AtomicBool,
 }
 
@@ -106,16 +139,21 @@ impl Telemetry {
     }
 
     pub fn latest(&self, now: u64) -> Option<CapacityAssessment> {
-        self.latest.lock().expect("capacity").filter(|r| now.saturating_sub(r.observed_ms) <= STALE_MS)
+        self.report(now).map(|r| r.estimate)
+    }
+
+    pub fn report(&self, now: u64) -> Option<CapacityReport> {
+        self.latest.lock().expect("capacity").filter(|r| now.saturating_sub(r.estimate.observed_ms) <= STALE_MS)
     }
 
     pub fn set_logging(&self, enabled: bool) {
         self.muted.store(!enabled, Ordering::Relaxed);
     }
 
-    fn publish(&self, node: NodeId, report: CapacityAssessment) {
+    fn publish(&self, node: NodeId, report: CapacityReport) {
         let old = self.latest.lock().expect("capacity").replace(report);
-        if old.and_then(|r| r.pressure) == report.pressure || self.muted.load(Ordering::Relaxed) {
+        let state = |r: CapacityReport| (r.estimate.pressure, r.diagnostics.recurring_stalls());
+        if old.map(state).unwrap_or_default() == state(report) || self.muted.load(Ordering::Relaxed) {
             return;
         }
         tokio::task::spawn_blocking(move || {
@@ -131,6 +169,7 @@ fn ratio(used: u64, budget: u64) -> u32 {
 
 #[derive(Default, Clone, Copy)]
 struct Window {
+    diagnostics: CapacityDiagnostics,
     players: u32,
     compute: u32,
     late: u32,
@@ -163,6 +202,17 @@ impl Window {
         if let Some(extra) = self.group_growth_kbps {
             total = total.min(n + n * u64::from(extra) / u64::from(self.kbps.max(1)));
         }
+        // A new participant in dense combat can both generate events and
+        // receive those from everybody else. Limit positive egress growth
+        // by the measured pairwise cost, without relaxing any existing cap.
+        if total > n && self.diagnostics.dense_combat_windows > 0 && self.kbps > 0 {
+            let mut budget = u64::from(self.target) * 8 / 10;
+            if let Some(extra) = self.group_growth_kbps {
+                budget = budget.min(u64::from(self.kbps) + u64::from(extra));
+            }
+            let pairs = u128::from(n) * u128::from(n) * u128::from(budget) / u128::from(self.kbps);
+            total = total.min(pairs.isqrt() as u64);
+        }
         total.min(u64::from(u32::MAX)) as u32
     }
 
@@ -176,6 +226,7 @@ impl Window {
 
 #[derive(Default)]
 struct Totals {
+    diagnostics: CapacityDiagnostics,
     turns: u64,
     late: u64,
     work_us: u64,
@@ -186,6 +237,7 @@ struct Totals {
 }
 
 pub(crate) struct Turn {
+    pub shards: ShardPeaks,
     pub now: u64,
     pub tick: TickHealth,
     pub worker_us: u64,
@@ -197,6 +249,7 @@ pub(crate) struct Turn {
 }
 
 pub(crate) struct Monitor {
+    previous: Option<(u64, usize, TickHealth)>,
     node: NodeId,
     period_ms: u64,
     cpu_mcpu: u32,
@@ -212,6 +265,7 @@ pub(crate) struct Monitor {
 impl Monitor {
     pub fn new(node: NodeId, period_ms: u64, cap: NodeCapacity, connections: usize) -> Self {
         Self {
+            previous: None,
             node,
             period_ms: period_ms.max(10),
             cpu_mcpu: cap.safe_cpu_ceiling_mcpu(),
@@ -227,6 +281,24 @@ impl Monitor {
 
     pub fn observe(&mut self, t: Turn, telemetry: &Telemetry) {
         let a = &mut self.totals;
+        let d = &mut a.diagnostics;
+        d.shards.merge(t.shards);
+        if let Some((last, players, tick)) = self.previous.replace((t.now, t.players, t.tick)) {
+            let gap = t.now.saturating_sub(last);
+            let missed = t.tick.missed_deadlines.saturating_sub(tick.missed_deadlines);
+            let recovered = t.tick.recovered_steps.saturating_sub(tick.recovered_steps);
+            d.missed_deadlines = d.missed_deadlines.saturating_add(missed);
+            d.recovered_steps = d.recovered_steps.saturating_add(recovered);
+            d.max_turn_gap_ms = d.max_turn_gap_ms.max(gap);
+            // Count a stall once on the next primary wake. Do not count the
+            // slow callback itself again across a window boundary. Catch-up
+            // can restore steps but cannot undo a long wait experienced live.
+            let active = t.players.min(players);
+            if active > 0 && (missed > recovered || gap >= self.period_ms.saturating_mul(2)) {
+                d.stalled_windows = 1;
+                d.affected_players = d.affected_players.max(active);
+            }
+        }
         a.turns += 1;
         a.late += u64::from(t.tick.last_lateness_ms >= self.period_ms / 2);
         a.work_us = a.work_us.saturating_add(t.tick.last_work_us);
@@ -249,8 +321,12 @@ impl Monitor {
             return;
         }
         let worker = ratio(a.worker_us, elapsed * u64::from(self.cpu_mcpu.max(1)));
+        let players = (a.players / a.turns).min(u64::from(u32::MAX)) as u32;
+        let mut diagnostics = a.diagnostics;
+        diagnostics.dense_combat_windows = u8::from(diagnostics.shards.dense(players));
         let window = Window {
-            players: (a.players / a.turns).min(u64::from(u32::MAX)) as u32,
+            players,
+            diagnostics,
             compute: worker.max(ratio(a.work_us, elapsed * 1000)),
             late: ratio(a.late, a.turns),
             kbps: (bytes.saturating_mul(8) / elapsed).min(u64::from(u32::MAX)) as u32,
@@ -266,13 +342,15 @@ impl Monitor {
         }
     }
 
-    fn assess(&mut self, now: u64, window: Window) -> Option<CapacityAssessment> {
+    fn assess(&mut self, now: u64, window: Window) -> Option<CapacityReport> {
         self.history.rotate_left(1);
         self.history[WINDOWS - 1] = window;
         self.count = (self.count + 1).min(WINDOWS);
         if self.count < WINDOWS {
             return None;
         }
+        let mut diagnostics = CapacityDiagnostics::default();
+        for w in &self.history { diagnostics.merge(w.diagnostics); }
         // Median load rejects one-off downloads, pauses and retransmission spikes.
         let median = |f: fn(Window) -> u32| {
             let mut values = self.history.map(f);
@@ -297,7 +375,7 @@ impl Monitor {
             Some(Connections)
         } else if active(Cpu, compute, 8000, 7000) {
             Some(Cpu)
-        } else if active(Scheduling, late, 2500, 1000) {
+        } else if active(Scheduling, late, 2500, 1000) || diagnostics.recurring_stalls() {
             Some(Scheduling)
         } else if active(SharedEgress, shared, 8000, 7000) {
             Some(SharedEgress)
@@ -332,7 +410,7 @@ impl Monitor {
         for w in &self.history {
             paths.merge(w.paths);
         }
-        Some(CapacityAssessment {
+        let estimate = CapacityAssessment {
             observed_ms: now,
             players: window.players,
             recommended_players,
@@ -344,6 +422,7 @@ impl Monitor {
             target_kbps: window.target,
             delayed_players_bps: delayed,
             quic: paths.summary(),
-        })
+        };
+        Some(CapacityReport { estimate, diagnostics })
     }
 }

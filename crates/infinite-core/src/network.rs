@@ -156,7 +156,17 @@ impl CombatConnections {
         if let Some(generation)=slot.generation.checked_add(1){slot.generation=generation;self.free.push(id.index);}self.len-=1;Ok(RetainedCombatSender{sender:peer.sender,packets:peer.window.map_or_else(Vec::new,SendWindow::into_packets),motion:peer.motion.map(|m|m.sender),components:peer.components.map(|c|c.sender)})
     }
     pub fn status(&self,id:ConnectionId)->Result<ConnectionStatus,NetworkError>{let p=self.peer(id)?;Ok(ConnectionStatus{stream:p.stream,attached:p.attached,queued_events:p.sender.queued_events()+p.window.as_ref().map_or(0,SendWindow::events),pending_bytes:p.window.as_ref().map_or_else(||p.total(),SendWindow::bytes),written_bytes:p.window.as_ref().map_or(p.offset,SendWindow::offset),waiting_ack:p.window.as_ref().map_or(p.sent_once,SendWindow::waiting),blocked_since:p.blocked_since,inflight_packets:p.window.as_ref().map_or(usize::from(p.sender.pending_packet().is_some()),SendWindow::len)})}
-    pub fn observe(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect)->Result<(),NetworkError>{let p=self.peer_mut(id)?;p.sender.observe_with_inflight(frame,view,p.window.as_ref().map_or(0,SendWindow::events))?;p.observed=true;p.dirty=true;Ok(())}
+    pub fn observe(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect)->Result<(),NetworkError>{
+        self.observe_counts(id,frame,view).map(|_|())
+    }
+    /// Visible entities and newly queued events for this recipient. Neither
+    /// pending retransmits nor observations rejected by backpressure count.
+    pub fn observe_counts(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect)->Result<(usize,usize),NetworkError>{
+        let p=self.peer_mut(id)?;
+        let report=p.sender.observe_with_inflight(frame,view,p.window.as_ref().map_or(0,SendWindow::events))?;
+        p.observed=true;p.dirty=true;
+        Ok((p.sender.observed_entities(),report.queued_events))
+    }
     /// Enable/update the replaceable movement channel on the same transport.
     /// It uses the existing IS/IA wire format and this connection's stream ID.
     pub fn set_motion_datagram_mode(&mut self,id:ConnectionId,enabled:bool)->Result<(),NetworkError>{

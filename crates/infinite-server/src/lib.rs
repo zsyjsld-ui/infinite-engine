@@ -20,7 +20,10 @@ mod adaptive;
 mod capacity;
 mod deployment;
 pub use deployment::DeploymentProfile;
-pub use capacity::{CapacityAssessment, CapacityPressure, QuicSummary};
+pub use capacity::{
+    CapacityAssessment, CapacityDiagnostics, CapacityPressure, CapacityReport, QuicSummary,
+    ShardPeaks, ShardSample,
+};
 mod egress;
 pub use egress::{BandwidthNotice, BandwidthState, EgressHealth};
 mod edge_outbox;

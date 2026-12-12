@@ -854,16 +854,19 @@ impl MultiRoomEdgeServer {
                     }
                     tick_shared.retire_migrations();
                     let mut busy_ns;
+                    let mut shards;
                     let (active, delayed);
                     {
                         let Ok(mut pool) = tick_shared.pool.lock() else { break };
                         pool.set_tick_pressure(pacer.health.under_pressure);
                         pool.set_coordinate_stride(health.coordinate_stride);
                         busy_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
+                        shards = pool.step_peaks;
                         (active, delayed) = pool.motion_feedback();
                         egress.record_motion(active, delayed);
                         if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
                             busy_ns = busy_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
+                            shards.merge(pool.step_peaks);
                         }
                     }
                     tick_shared.sim_busy_us_delta.fetch_add(busy_ns.div_ceil(1000), Ordering::Relaxed);
@@ -871,6 +874,7 @@ impl MultiRoomEdgeServer {
                     *tick_shared.tick_health.lock().expect("tick health") = pacer.health;
                     drop(_turn);
                     monitor.observe(crate::capacity::Turn {
+                        shards,
                         now: now_ms,
                         tick: pacer.health,
                         worker_us: busy_ns.div_ceil(1000),
@@ -1994,6 +1998,11 @@ impl MultiRoomEdgeServer {
         self.shared.assessment.latest(self.now_ms())
     }
 
+    /// Same estimate plus recent primary-turn stalls and shard peaks.
+    pub fn capacity_report(&self) -> Option<crate::CapacityReport> {
+        self.shared.assessment.report(self.now_ms())
+    }
+
     /// Capacity transitions are logged independently from bandwidth incidents.
     pub fn set_capacity_logging(&self, enabled: bool) {
         self.shared.assessment.set_logging(enabled);
@@ -2012,7 +2021,7 @@ impl MultiRoomEdgeServer {
         if self.egress_health().saturated {
             hb.reserved_egress_kbps = hb.reserved_egress_kbps.max(edge.capacity().total_egress_kbps);
         }
-        if health.under_pressure {
+        if health.under_pressure || self.capacity_report().is_some_and(|r| r.diagnostics.recurring_stalls()) {
             hb.reserved_cpu_millicores = hb.reserved_cpu_millicores.max(edge.capacity().total_cpu_millicores);
         }
         hb
@@ -3801,6 +3810,37 @@ mod relay_delivery_tests {
 mod migration_pressure_tests {
     use super::*;
     use infinite_cluster::{ClusterPlacementTicket,GameArchetype};
+    #[tokio::test]
+    async fn repeated_short_blocks_reserve_cpu_even_when_instantaneous_pressure_clears() {
+        use crate::capacity::{Monitor, Turn};
+        let config = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), [6; 32]);
+        let cap = config.capacity;
+        let srv = MultiRoomEdgeServer::start(config).await.unwrap();
+        srv.set_capacity_logging(false);
+        let turn = srv.shared.simulation_turn.lock().await;
+        let mut monitor = Monitor::new(NodeId(1), 50, cap, 512);
+        let mut tick = crate::TickHealth { last_work_us: 1000, ..Default::default() };
+        for slot in 1..=200u64 {
+            if slot <= 100 && matches!(slot % 20, 6 | 7) { continue; }
+            if slot <= 100 && slot % 20 == 8 { tick.missed_deadlines += 2; }
+            let now = slot * 50;
+            monitor.observe(Turn {
+                now, tick, shards: Default::default(), worker_us: 1000, players: 64,
+                delayed: 0, bytes: now * 100, share: None,
+                egress: crate::egress::EgressController::new(4400).health,
+            }, &srv.shared.assessment);
+            if slot == 100 {
+                assert!(srv.capacity_report().unwrap().diagnostics.recurring_stalls());
+                assert_eq!(srv.capacity_assessment().unwrap().additional_players(), Some(0));
+                assert_eq!(srv.sample_heartbeat(now).reserved_cpu_millicores, cap.total_cpu_millicores);
+            }
+        }
+        assert!(!srv.capacity_report().unwrap().diagnostics.recurring_stalls());
+        assert_eq!(srv.sample_heartbeat(10_000).reserved_cpu_millicores, 0);
+        drop(turn);
+        srv.shutdown().await;
+    }
+
     #[tokio::test]
     async fn pressure_heartbeat_redirects_new_work_and_recovers_without_migration() {
         use infinite_cluster::{ClusterDirector, WorkloadDemand};
