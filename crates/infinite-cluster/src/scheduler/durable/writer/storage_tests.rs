@@ -333,7 +333,11 @@ fn capacity_window_priority_heartbeat_keeps_pending_demand_during_sync() {
     let dir = path("io-capacity");
     let (mut c, owners) = maps(&dir, 1);
     let demand = WorkloadDemand::dedicated_open_world_map(40, 0, 40);
+    let sibling = NodeId(2);
+    admit(&mut c, &Inventory::empty(sibling), &[], 0).unwrap();
+    c.set_shared_egress(1, 4400, &[A, sibling]).unwrap();
     let pending = c.schedule(demand, Some(A), 0).unwrap();
+    assert_eq!(c.shared_egress(sibling).unwrap().used_kbps, 1025);
     let (blocked, release) = stall(&mut c, FrameKind::Transaction, IoStage::BeforePublish);
     let writer = MapWriter::start(c, 0, Default::default()).unwrap();
     let sender = writer.submitter();
@@ -353,6 +357,7 @@ fn capacity_window_priority_heartbeat_keeps_pending_demand_during_sync() {
     let mut c = writer.shutdown().unwrap();
     let now = sender.now_ms();
     assert!(c.routable_lease(pending.lease_id, now).is_none());
+    assert_eq!(c.shared_egress(sibling).unwrap().used_kbps, 4025);
     assert!(matches!(
         c.schedule(demand, None, now),
         Err(ControlError::Unavailable)

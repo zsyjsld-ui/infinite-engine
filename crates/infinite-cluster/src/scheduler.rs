@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "persistence")]
 pub mod durable;
+mod shared_egress;
+pub use shared_egress::SharedEgressStatus;
 
 use infinite_protocol::cluster::EdgeHeartbeatWire;
 
@@ -252,6 +254,7 @@ impl NodeEntry {
 /// Multi-server complementary 2D `(CPU, Bandwidth)` scheduler & liquid gateway coordinator.
 #[derive(Clone)]
 pub struct ClusterDirector {
+    links: shared_egress::SharedLinks,
     nodes: BTreeMap<NodeId, NodeEntry>,
     lease_index: BTreeMap<LeaseId, NodeId>,
     gateway_exclusions: BTreeMap<LeaseId, NodeId>,
@@ -271,6 +274,7 @@ impl Default for ClusterDirector {
 impl ClusterDirector {
     pub fn new(heartbeat_timeout_ms: u64) -> Self {
         Self {
+            links: Default::default(),
             nodes: BTreeMap::new(),
             lease_index: BTreeMap::new(),
             gateway_exclusions: BTreeMap::new(),
@@ -289,6 +293,7 @@ impl ClusterDirector {
         capacity: NodeCapacity,
         now_ms: u64,
     ) {
+        self.links.invalidate(node_id);
         let endpoint = ws_endpoint.into();
         if let Some(existing) = self.nodes.get_mut(&node_id) {
             existing.ws_endpoint = endpoint;
@@ -340,23 +345,26 @@ impl ClusterDirector {
                 >= node.capacity.safe_cpu_ceiling_mcpu()
                 || node.reported_egress_reservation.max(node.measured_egress_kbps)
                     >= node.capacity.safe_egress_ceiling_kbps()
+                || self.shared_egress(node_id).is_some_and(|link| link.remaining_kbps() == 0)
         })
     }
 
-    /// Only fresh resource reports can lower a map's population threshold.
+    /// A live host can signal pressure itself or share a busy public link.
     /// Reservations at the ceiling include explicit node protection signals.
     fn channel_pressure(&self, node: NodeId, now_ms: u64) -> ChannelPressure {
         let Some(n) = self.nodes.get(&node).filter(|n| self.active_at(n, now_ms)) else {
             return ChannelPressure::Normal;
         };
-        if n.last_report_ms.is_none() {
+        let link = self.shared_egress(node);
+        if n.last_report_ms.is_none() && link.is_none() {
             return ChannelPressure::Normal;
         }
         if self.ingress_pressure(node) == Some(true) {
             return ChannelPressure::Saturated;
         }
         let near = |used: u32, ceiling: u32| u64::from(used) * 5 >= u64::from(ceiling) * 4;
-        if near(n.measured_cpu_mcpu, n.capacity.safe_cpu_ceiling_mcpu())
+        if link.is_some_and(|l| l.peak_after(0) >= 8000)
+            || near(n.measured_cpu_mcpu, n.capacity.safe_cpu_ceiling_mcpu())
             || near(n.measured_egress_kbps, n.capacity.safe_egress_ceiling_kbps())
         {
             return ChannelPressure::Elevated;
@@ -378,6 +386,9 @@ impl ClusterDirector {
         self.nodes.values()
             .filter(|n| self.active_at(n, now_ms) && self.channel_pressure(n.node_id, now_ms) == ChannelPressure::Normal)
             .filter_map(|n| {
+                if !self.link_fits(n.node_id, demand.egress_kbps) {
+                    return None;
+                }
                 let score = Self::score_candidate(&n.snapshot(), &demand)?;
                 Some((score.total_score, std::cmp::Reverse(n.node_id)))
             })
@@ -448,6 +459,7 @@ impl ClusterDirector {
         node.reported_egress_reservation = hb.reserved_egress_kbps;
         node.measured_cpu_mcpu = hb.measured_cpu_millicores;
         node.measured_egress_kbps = hb.measured_egress_kbps;
+        self.links.invalidate(node.node_id);
         node.measured_memory_mib = hb.used_memory_mib;
         node.last_heartbeat_ms = received_ms;
         node.refresh_drain_completion();
@@ -503,6 +515,7 @@ impl ClusterDirector {
         {
             return false;
         }
+        self.links.invalidate(node_id);
         self.nodes.remove(&node_id).is_some()
     }
 
@@ -539,6 +552,7 @@ impl ClusterDirector {
         self.gateway_exclusions.remove(&lease_id);
         self.rejected_targets.remove(&lease_id);
         let node = self.nodes.get_mut(&node_id)?;
+        self.links.invalidate(node.node_id);
         let removed = node.leases.remove(&lease_id);
         node.refresh_drain_completion();
         removed
@@ -556,6 +570,9 @@ impl ClusterDirector {
         let Some(lease) = node.leases.get_mut(&lease_id) else {
             return false;
         };
+        if lease.demand.egress_kbps != new_demand.egress_kbps {
+            self.links.invalidate(node_id);
+        }
         lease.demand = new_demand;
         true
     }
@@ -652,7 +669,7 @@ impl ClusterDirector {
     ) -> Result<PlacementDecision, ScheduleRejectReason> {
         // 1) If manual preferred_node is specified and fits, honor operator override immediately!
         if let Some(pref_id) = preferred_node {
-            if exclude_node != Some(pref_id) {
+            if exclude_node != Some(pref_id) && self.link_fits(pref_id, demand.egress_kbps) {
                 if let Some(pref_node) = self.nodes.get(&pref_id).filter(|node| self.active_at(node, now_ms)) {
                     let snap = pref_node.snapshot();
                     if let Some(score) = Self::score_candidate(&snap, &demand) {
@@ -678,12 +695,16 @@ impl ClusterDirector {
             let used_cpu = snap.effective_cpu_mcpu();
             let cpu_ok = used_cpu < cpu_ceil && demand.cpu_millicores <= cpu_ceil - used_cpu;
             let bw_ok = snap.effective_egress_kbps().saturating_add(demand.egress_kbps)
-                <= snap.capacity.safe_egress_ceiling_kbps();
+                <= snap.capacity.safe_egress_ceiling_kbps()
+                && self.link_fits(node.node_id, demand.egress_kbps);
             let mem_ok = snap.reserved_memory_mib.saturating_add(demand.memory_mib)
                 <= snap.capacity.safe_memory_ceiling_mib();
             any_cpu_fit |= cpu_ok;
             any_bw_fit |= bw_ok;
             any_mem_fit |= mem_ok;
+            if !bw_ok {
+                continue;
+            }
 
             if let Some(score) = Self::score_candidate(&snap, &demand) {
                 let take = match best {
@@ -738,7 +759,9 @@ impl ClusterDirector {
                 let snap = n.snapshot();
                 // A full edge reservation protects live sessions even if some
                 // gateway leases could otherwise be moved to free capacity.
-                if n.reported_cpu_reservation >= snap.capacity.safe_cpu_ceiling_mcpu() {
+                if n.reported_cpu_reservation >= snap.capacity.safe_cpu_ceiling_mcpu()
+                    || n.reported_egress_reservation >= snap.capacity.safe_egress_ceiling_kbps()
+                {
                     return false;
                 }
                 let non_mig_cpu = snap
@@ -774,18 +797,24 @@ impl ClusterDirector {
                 .map(|(&id, n)| (id, n.snapshot()))
                 .collect();
 
+            let mut budget = self.move_budget(host_id);
             let mut planned_moves: Vec<(LeaseId, NodeId, WorkloadDemand)> = Vec::new();
             let mut feasible = false;
 
             for gw_lease in migratable_leases {
-                if Self::score_candidate(&virtual_snaps[&host_id], &demand).is_some() {
-                    feasible = true;
-                    break;
-                }
                 // Find the best complementary recipient node `R != host_id` for `gw_lease`.
                 let mut best_recipient: Option<(NodeId, i64)> = None;
                 for (&other_id, other_snap) in &virtual_snaps {
                     if other_id == host_id || self.gateway_exclusions.get(&gw_lease.lease_id) == Some(&other_id) {
+                        continue;
+                    }
+                    if !budget.fits(other_id, gw_lease.demand.egress_kbps, true) {
+                        continue;
+                    }
+                    // Moving within the bottleneck link cannot make room on it.
+                    if self.links.id(host_id) == self.links.id(other_id)
+                        && !budget.fits(host_id, demand.egress_kbps, false)
+                    {
                         continue;
                     }
                     if let Some(sc) = Self::score_candidate(other_snap, &gw_lease.demand) {
@@ -798,6 +827,7 @@ impl ClusterDirector {
                     continue;
                 };
 
+                budget.transfer(host_id, dest_id, gw_lease.demand.egress_kbps);
                 // Apply virtual move `host_id -> dest_id`.
                 if let Some(h_snap) = virtual_snaps.get_mut(&host_id) {
                     h_snap.reserved_cpu_millicores = h_snap
@@ -809,20 +839,25 @@ impl ClusterDirector {
                     h_snap.reserved_memory_mib = h_snap
                         .reserved_memory_mib
                         .saturating_sub(gw_lease.demand.memory_mib);
-                    // Liquid gateway traffic moves immediately with the socket redirect, so lower measured floor too.
+                    // Shared links retain the source traffic floor until a fresh report.
                     h_snap.measured_cpu_millicores = h_snap
                         .measured_cpu_millicores
                         .saturating_sub(gw_lease.demand.cpu_millicores);
-                    h_snap.measured_egress_kbps = h_snap
-                        .measured_egress_kbps
-                        .saturating_sub(gw_lease.demand.egress_kbps);
+                    if self.links.id(host_id).is_some() {
+                        h_snap.reserved_egress_kbps = h_snap.reserved_egress_kbps
+                            .max(self.nodes[&host_id].reported_egress_reservation);
+                    } else {
+                        h_snap.measured_egress_kbps = h_snap
+                            .measured_egress_kbps
+                            .saturating_sub(gw_lease.demand.egress_kbps);
+                    }
                 }
                 if let Some(d_snap) = virtual_snaps.get_mut(&dest_id) {
                     d_snap.reserved_cpu_millicores = d_snap
                         .reserved_cpu_millicores
                         .saturating_add(gw_lease.demand.cpu_millicores);
                     d_snap.reserved_egress_kbps = d_snap
-                        .reserved_egress_kbps
+                        .effective_egress_kbps()
                         .saturating_add(gw_lease.demand.egress_kbps);
                     d_snap.reserved_memory_mib = d_snap
                         .reserved_memory_mib
@@ -830,7 +865,9 @@ impl ClusterDirector {
                 }
                 planned_moves.push((gw_lease.lease_id, dest_id, gw_lease.demand));
 
-                if Self::score_candidate(&virtual_snaps[&host_id], &demand).is_some() {
+                if budget.fits(host_id, demand.egress_kbps, false)
+                    && Self::score_candidate(&virtual_snaps[&host_id], &demand).is_some()
+                {
                     feasible = true;
                     break;
                 }
@@ -883,12 +920,14 @@ impl ClusterDirector {
             let id = lease.lease_id;
             let source = lease.node_id;
             self.recovery_cursor = id;
+            let budget = self.move_budget(source);
             let dest = self
                 .nodes
                 .values()
                 .filter(|node| {
                     self.active_at(node, now_ms)
                         && self.gateway_exclusions.get(&id) != Some(&node.node_id)
+                        && budget.fits(node.node_id, lease.demand.egress_kbps, true)
                 })
                 .filter_map(|node| {
                     let score = Self::score_candidate(&node.snapshot(), &lease.demand)?;
@@ -974,8 +1013,10 @@ impl ClusterDirector {
 
             // Find the best CPU-skewed RPG server (`u_cpu - u_bw >= 2000 bps`) that welcomes this BW ballast!
             let mut receiver_pick: Option<(NodeId, i64)> = None;
+            let budget = self.move_budget(donor_id);
             for node in self.nodes.values() {
                 if !self.active_at(node, now_ms) || node.node_id == donor_id
+                    || !budget.fits(node.node_id, gw_demand.egress_kbps, true)
                     || self.gateway_exclusions.get(&lease_id) == Some(&node.node_id) {
                     continue;
                 }
@@ -1035,8 +1076,10 @@ impl ClusterDirector {
         let mut out = Vec::new();
         for (lease_id, demand) in gw_ids {
             let mut best_dest: Option<(NodeId, i64)> = None;
+            let budget = self.move_budget(draining_id);
             for node in self.nodes.values() {
                 if !self.active_at(node, now_ms) || node.node_id == draining_id
+                    || !budget.fits(node.node_id, demand.egress_kbps, true)
                     || self.gateway_exclusions.get(&lease_id) == Some(&node.node_id) {
                     continue;
                 }
@@ -1085,9 +1128,11 @@ impl ClusterDirector {
             src.measured_cpu_mcpu = src
                 .measured_cpu_mcpu
                 .saturating_sub(lease.demand.cpu_millicores);
-            src.measured_egress_kbps = src
-                .measured_egress_kbps
-                .saturating_sub(lease.demand.egress_kbps);
+            if self.links.id(from_node).is_none() {
+                src.measured_egress_kbps = src
+                    .measured_egress_kbps
+                    .saturating_sub(lease.demand.egress_kbps);
+            }
             src.refresh_drain_completion();
         }
         lease.lease_epoch = new_epoch;
@@ -1097,6 +1142,8 @@ impl ClusterDirector {
         let egress_kbps = lease.demand.egress_kbps;
 
         self.nodes.get_mut(&to_node)?.leases.insert(lease_id, lease);
+        self.links.invalidate(from_node);
+        self.links.invalidate(to_node);
         self.lease_index.insert(lease_id, to_node);
 
         Some(GatewayMigrationMove {
@@ -1131,6 +1178,7 @@ impl ClusterDirector {
         if let Some(node) = self.nodes.get_mut(&target_node) {
             node.leases.insert(lease_id, hosted);
         }
+        self.links.invalidate(target_node);
         self.lease_index.insert(lease_id, target_node);
         if let Some(excluded) = exclude_node.filter(|_| demand.migratable) {
             self.gateway_exclusions.insert(lease_id, excluded);
@@ -1152,7 +1200,12 @@ impl ClusterDirector {
 
     /// Compute cluster-wide `(CPU, Bandwidth)` utilization summary across all active & draining nodes.
     pub fn summarize_utilization(&self) -> ClusterUtilizationSummary {
+        self.utilization_with_links().0
+    }
+
+    fn utilization_with_links(&self) -> (ClusterUtilizationSummary, BTreeMap<u32, u64>) {
         let mut out = ClusterUtilizationSummary::default();
+        let mut raw = BTreeMap::<u32, u64>::new();
         for node in self.nodes.values() {
             match node.lifecycle {
                 NodeLifecycle::Active => out.active_nodes += 1,
@@ -1160,14 +1213,33 @@ impl ClusterDirector {
                 _ => continue,
             }
             let snap = node.snapshot();
-            if node.lifecycle == NodeLifecycle::Active {
+            let active = node.lifecycle == NodeLifecycle::Active;
+            if active {
                 out.total_safe_cpu_mcpu += u64::from(snap.capacity.safe_cpu_ceiling_mcpu());
-                out.total_safe_egress_kbps += u64::from(snap.capacity.safe_egress_ceiling_kbps());
+            }
+            let capacity = u64::from(snap.capacity.safe_egress_ceiling_kbps());
+            if let Some(link) = self.shared_egress(node.node_id) {
+                // Include unresolved sibling traffic once, even if that
+                // sibling timed out and no longer contributes capacity.
+                let total = raw.entry(link.group_id).or_insert_with(|| {
+                    out.used_egress_kbps += link.used_kbps;
+                    0
+                });
+                if active {
+                    *total += capacity;
+                }
+            } else {
+                if active {
+                    out.total_safe_egress_kbps += capacity;
+                }
+                out.used_egress_kbps += u64::from(snap.effective_egress_kbps());
             }
             out.used_cpu_mcpu += u64::from(snap.effective_cpu_mcpu());
-            out.used_egress_kbps += u64::from(snap.effective_egress_kbps());
             out.active_match_leases += snap.active_matches;
             out.active_gateway_leases += snap.active_gateway_slices;
+        }
+        for (&id, &total) in &raw {
+            out.total_safe_egress_kbps += total.min(u64::from(self.links.groups[&id].safe_kbps));
         }
         out.aggregate_cpu_bps = if out.total_safe_cpu_mcpu == 0 {
             0
@@ -1179,12 +1251,12 @@ impl ClusterDirector {
         } else {
             (((out.used_egress_kbps * 10_000) / out.total_safe_egress_kbps).min(10_000)) as u16
         };
-        out
+        (out, raw)
     }
 
     /// Recommend smooth elastic `ScaleOut` or `ScaleInCandidate` transitions based on live cluster headroom.
     pub fn evaluate_autoscaling(&self, min_active_nodes: usize) -> ClusterAutoscaleAdvice {
-        let summary = self.summarize_utilization();
+        let (summary, raw) = self.utilization_with_links();
         if summary.active_nodes == 0 {
             return ClusterAutoscaleAdvice::ScaleOut {
                 recommended_nodes: min_active_nodes.max(1) as u16,
@@ -1219,9 +1291,12 @@ impl ClusterDirector {
                 let rem_cpu_cap = summary
                     .total_safe_cpu_mcpu
                     .saturating_sub(u64::from(snap.capacity.safe_cpu_ceiling_mcpu()));
-                let rem_bw_cap = summary
-                    .total_safe_egress_kbps
-                    .saturating_sub(u64::from(snap.capacity.safe_egress_ceiling_kbps()));
+                let local = u64::from(snap.capacity.safe_egress_ceiling_kbps());
+                let lost = self.links.id(node.node_id).map_or(local, |id| {
+                    let safe = u64::from(self.links.groups[&id].safe_kbps);
+                    raw[&id].min(safe) - (raw[&id] - local).min(safe)
+                });
+                let rem_bw_cap = summary.total_safe_egress_kbps.saturating_sub(lost);
                 if rem_cpu_cap == 0 || rem_bw_cap == 0 {
                     continue;
                 }
@@ -1276,7 +1351,7 @@ mod tests {
     use super::*;
     use crate::workload::ResourceQuadrant;
 
-    fn heartbeat(id: NodeId, time: u64) -> EdgeHeartbeatWire {
+    pub(super) fn heartbeat(id: NodeId, time: u64) -> EdgeHeartbeatWire {
         EdgeHeartbeatWire {
             node_id: id.0,
             timestamp_ms: time,

@@ -196,6 +196,7 @@ impl DurableCluster {
             || projected.effective_cpu_mcpu() > cap.safe_cpu_ceiling_mcpu()
             || projected.effective_egress_kbps() > cap.safe_egress_ceiling_kbps()
             || projected.reserved_memory_mib > cap.safe_memory_ceiling_mib()
+            || !self.layout.director.activation_fits(owner.node, projected.effective_egress_kbps())
         {
             return Err(ControlError::Unavailable);
         }

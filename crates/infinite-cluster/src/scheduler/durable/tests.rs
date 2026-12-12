@@ -649,3 +649,121 @@ fn capacity_window_counts_a_parked_map_once_and_budgets_its_future_traffic() {
     drop(c);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn shared_egress_survives_placement_checkpoint_and_reconfiguration() {
+    let dir = path("shared-reopen");
+    let mut c = create(&dir);
+    registered(&mut c, A, 0);
+    registered(&mut c, B, 0);
+    c.set_shared_egress(9, 2000, &[B, A]).unwrap();
+    let demand = WorkloadDemand::dedicated_open_world_map(40, 0, 40);
+    let first = c.schedule(demand, Some(A), 1).unwrap();
+    let mark = c.journal.mark();
+    assert!(c.ingest_heartbeat_at(pressure_report(A, 2, 0, 500), 2));
+    assert_eq!(c.shared_egress(B).unwrap().used_kbps, 1525);
+    assert!(matches!(c.schedule(demand, Some(B), 3), Err(ControlError::Unavailable)));
+    assert!(matches!(
+        c.set_shared_egress(10, 5000, &[B, C]),
+        Err(ControlError::InvalidLayout)
+    ));
+    assert_eq!(c.journal.mark(), mark);
+    c.journal.checkpoint().unwrap();
+    drop(c);
+    let mut c = open(&dir);
+    registered(&mut c, B, 4);
+    // Cold start discards the 500 kbps sample, but retains A's committed
+    // lease even before A re-registers.
+    assert_eq!(c.shared_egress(B).unwrap().remaining_kbps(), 975);
+    assert!(matches!(c.schedule(demand, Some(B), 5), Err(ControlError::Unavailable)));
+    c.set_shared_egress(9, 2050, &[A, B]).unwrap();
+    assert_eq!(c.schedule(demand, Some(B), 6).unwrap().node_id, B);
+    assert_eq!(c.shared_egress(A).unwrap().remaining_kbps(), 0);
+    c.remove_shared_egress(9).unwrap();
+    drop(c);
+    let c = open(&dir);
+    assert!(c.shared_egress(B).is_none());
+    assert_eq!(c.lease(first.lease_id).unwrap().lease_epoch, first.lease_epoch);
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_egress_rechecks_sibling_usage_before_first_activation_only() {
+    let dir = path("shared-recovery");
+    let mut c = create(&dir);
+    let (old, _) = install_primary(&mut c);
+    registered(&mut c, B, 0);
+    registered(&mut c, C, 0);
+    c.set_shared_egress(1, 4400, &[B, C]).unwrap();
+    c.save_map_image(old, 1, b"state", 1).unwrap();
+    c.fence_map(old).unwrap();
+    assert!(c.ingest_heartbeat_at(pressure_report(C, 2, 0, 4000), 2));
+    assert!(matches!(
+        c.plan_map_recovery(old, 2, |_, _| true),
+        Err(ControlError::Unavailable)
+    ));
+    assert!(c.ingest_heartbeat_at(pressure_report(C, 3, 0, 3000), 3));
+    let stamp = c.plan_map_recovery(old, 3, |id, _| id == B).unwrap().stamp;
+    let kbps = c.map_lease(KEY).unwrap().demand.egress_kbps;
+    let before = c.journal.mark();
+    assert!(c.ingest_heartbeat_at(pressure_report(C, 4, 0, 4401 - kbps), 4));
+    assert!(matches!(
+        c.authorize_map_activation(stamp, "ws://node2", 4),
+        Err(ControlError::Unavailable)
+    ));
+    assert_eq!(c.journal.mark(), before);
+    assert_eq!(c.map_recoveries().unwrap()[0].1, RecoveryPhase::Restoring);
+    assert!(c.ingest_heartbeat_at(pressure_report(C, 5, 0, 4400 - kbps), 5));
+    c.authorize_map_activation(stamp, "ws://node2", 5).unwrap();
+    assert!(c.ingest_heartbeat_at(pressure_report(C, 6, 0, 5000), 6));
+    c.authorize_map_activation(stamp, "ws://node2", 6).unwrap();
+    assert!(c.route(KEY.map, None, 6).is_none());
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_egress_recovery_compares_the_link_peak_even_when_both_targets_fit() {
+    let dir = path("shared-peak");
+    let mut c = create(&dir);
+    let (old, _) = install_primary(&mut c);
+    registered(&mut c, B, 0);
+    registered(&mut c, C, 0);
+    c.set_shared_egress(1, 4400, &[A, B]).unwrap();
+    assert!(c.ingest_heartbeat_at(pressure_report(A, 1, 0, 3000), 1));
+    assert!(c.ingest_heartbeat_at(pressure_report(C, 1, 0, 1000), 1));
+    c.save_map_image(old, 1, b"state", 1).unwrap();
+    c.fence_map(old).unwrap();
+    // B is locally idle but would use A's busier link. C has its own.
+    let target = c.plan_map_recovery(old, 2, |_, _| true).unwrap();
+    assert_eq!(target.stamp.authority.node, C);
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_egress_codec_requires_unique_canonical_membership() {
+    let dir = path("shared-rows");
+    let mut c = create(&dir);
+    let initial = codec::encode(&c.layout).unwrap();
+    c.set_shared_egress(1, 4400, &[A, B]).unwrap();
+    let rows = codec::encode(&c.layout).unwrap();
+    let (&key, value) = rows.iter().find(|(k, _)| !initial.contains_key(k)).unwrap();
+    for invalid in [
+        value[..value.len() - 1].to_vec(),
+        [value[..8].to_vec(), B.0.to_le_bytes().to_vec(), A.0.to_le_bytes().to_vec()].concat(),
+        [value[..12].to_vec(), A.0.to_le_bytes().to_vec()].concat(),
+    ] {
+        let mut broken = rows.clone();
+        broken.insert(key, invalid.into());
+        assert!(matches!(codec::decode(&broken), Err(ControlError::InvalidLayout)));
+    }
+    let mut overlap = rows.clone();
+    overlap.insert(RecordKey { id: 2, ..key }, value.clone());
+    assert!(matches!(codec::decode(&overlap), Err(ControlError::InvalidLayout)));
+    c.remove_shared_egress(1).unwrap();
+    assert_eq!(initial, codec::encode(&c.layout).unwrap());
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}

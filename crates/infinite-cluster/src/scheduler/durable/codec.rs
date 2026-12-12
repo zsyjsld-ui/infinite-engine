@@ -146,6 +146,16 @@ pub(super) fn encode(layout: &Layout) -> Result<Records> {
     let d = &layout.director;
     let t = &layout.topology;
     let mut rows = Records::from([(META, metadata(layout, d.next_lease_id, d.next_epoch))]);
+    // Nonzero metadata IDs hold optional, independently replaceable links.
+    // The hot two-row placement transaction never rewrites the membership.
+    for (&id, group) in &d.links.groups {
+        let mut bytes = Vec::from(*b"IEG1");
+        put!(bytes, group.safe_kbps);
+        for node in group.members.keys() {
+            put!(bytes, node.0);
+        }
+        rows.insert(RecordKey { table: META.table, id: u64::from(id) }, bytes.into());
+    }
     let mut epochs = BTreeSet::new();
     for (&id, &owner) in &d.lease_index {
         let lease = d.current_lease(id).ok_or(Bad)?;
@@ -327,6 +337,20 @@ pub(super) fn decode(records: &Records) -> Result<Layout> {
         }
         let mut r = Reader(Cursor::new(value));
         match key.table {
+            table if table == META.table => {
+                if r.bytes::<4>()? != *b"IEG1" {
+                    return Err(Bad);
+                }
+                let group = u32::try_from(key.id).map_err(|_| Bad)?;
+                let safe = r.u32()?;
+                let mut members = Vec::new();
+                while r.0.position() < value.len() as u64 {
+                    members.push(NodeId(r.u32()?));
+                }
+                if !d.set_shared_egress(group, safe, &members) {
+                    return Err(Bad);
+                }
+            }
             LEASE => {
                 let wire =
                     WorkloadLeaseWire::decode(&r.bytes::<{ WorkloadLeaseWire::ENCODED_BYTES }>()?)

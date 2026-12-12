@@ -34,7 +34,7 @@ pub use federation::{
 pub use scheduler::{
     ClusterAutoscaleAdvice, ClusterBottleneck, ClusterDirector, ClusterUtilizationSummary,
     ComplementaryScore, GatewayMigrationMove, HostedLease, LeaseId, PlacementDecision,
-    ScheduleRejectReason,
+    ScheduleRejectReason, SharedEgressStatus,
 };
 pub use telemetry::{NodeCapacity, NodeId, NodeLifecycle, NodeSnapshot, SlidingBandwidthMeter};
 pub use ticket::{

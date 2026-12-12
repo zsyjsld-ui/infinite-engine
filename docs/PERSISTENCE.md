@@ -79,6 +79,14 @@ cargo run -p infinite-store --example background
 4. 发票前使用 `routable_lease` 或 `route`。管理接口 `lease` 和 `authority` 也能查到尚未就绪的归属。持续调用 `ingest_heartbeat_at`、`observe_map` 和 `expire_stale_nodes`，使用控制进程本地单调时钟。地图采样只接受当前已确认的权威节点和代次。快照与日常采样分开，常规采样不触发磁盘提交。
 5. 房间完成并核对结算后，用 `release_if_current` 核对原节点及代次再释放。收回租约后仍保留发号进度。地图专用租约和转发租约由拓扑管理，普通释放接口会拒绝操作它们。
 
+### 共享出口配置
+
+控制进程可调用 `cluster.set_shared_egress(1, 4400, &[NodeId(1), NodeId(2)])?`。参数含义和负载规则见[多节点共享公网出口](CORE.md#多节点共享公网出口)。生产配置应使用部署端核实的节点列表和可用带宽。通过 `MapWriter` 管理时，在 `control` 回调中执行配置变更。
+
+设置或移除整组配置会先提交日志再生效。成员冲突、重复、空组、零组号或零带宽返回 `ControlError::InvalidLayout`。用 `cluster.shared_egress(node)` 查询所属组、上限和当前用量。重启后保留组定义和已提交租约，丢弃旧的瞬时采样。完成清单对账并持续上报各节点心跳，才能反映控制端租约以外的流量。若永久下线节点，应先可靠隔离并处理遗留任务，再更新成员列表。
+
+未配置的日志沿用原格式。已配置的组写入独立元数据记录，普通租约分配不重写分组。旧控制程序无法读入带分组的日志。回退前在新版本调用 `remove_shared_egress(group_id)` 移除全部组，并确保不会在失去共享限制后继续超额调度。
+
 ### 按负载开线
 
 持久化控制进程可在更新心跳和人数后，在模拟线程外调用 `DurableCluster::open_channel_if_needed(map_id, now_ms)`。参数时间沿用控制进程的单调时钟。调用前需更新各分线的实际人数。开线判断使用最近一次 `observe_map` 的结果，见[动态地图提前开线](CORE.md#动态地图提前开线)。
@@ -106,14 +114,14 @@ cargo run -p infinite-store --example background
 | 确认完成 | 仅开放新代次 | 重新签发票据。旧连接已经结束，客户端需要重新接入 |
 
 - **故障来源。** 宿主通过 `failed_world_maps()` 返回工作池已停止的地图、分线、节点及代次。控制端核对登记地址和归属后记录隔离，再卸载该代次。此方法只处理权威地图。整机失联时，部署端必须先可靠隔离原进程，再逐条调用 `fence_map`。CPU 抢占、心跳超时、清单缺项或本轮未提供宿主都不能单独证明旧进程已经停止。
-- **选择备用节点。** `plan_map_recovery` 排除原节点、本分线的转发节点、无法联络的目标以及资源不足的节点。对剩余节点分别估算接管后 CPU、出口和内存占各自安全上限的比例，优先选择三项中最高占比最小的节点。占比相同时再用原调度评分。每次预留立即计入下一次选址，防止批量故障集中到同一台备用机。常规工作分配仍沿用原评分。
+- **选择备用节点。** `plan_map_recovery` 排除原节点、本分线的转发节点、无法联络的目标以及资源不足的节点。对剩余节点估算接管后 CPU、本机出口、内存以及已配置的共享出口各自占安全上限的比例，优先选择最高占比最小的节点。占比相同时再用原调度评分。每次预留立即计入下一次选址，防止批量故障集中到同一台备用机。常规工作分配仍沿用原评分。
 - **结算与加载。** 两个回调都会收到带当前权威凭据的 `MapImage`，都可能再次执行。先只读核对快照关联的业务凭据。跨服回执可使用 `DurableSovereignLedger::confirms_redemption` 核验完整签名和已提交记录。无法证明已入账时返回错误，交给原业务流程处理。核验通过后再创建 `WorldShardSpec` 和 `BattleApplication`。加载时不要发奖、重放外部写入或把确认不明的操作视为成功。引擎无法解读应用自定义账本。
-- **安装与重试。** 目标分片初始化后暂不运行。控制端检查登记地址、节点活性、实际挂载代次、存档修订号和摘要。启动决定成功提交后才允许模拟。首次调用 `authorize_map_activation` 时，控制端会按最新收到的心跳重新估算启动后的 CPU、出口和内存。超过安全上限或节点发出全额预留保护信号时，返回 `ControlError::Unavailable`。判断已挂载的暂停分片是否计入预留时，控制端核对上报房间数和三项资源。分片启动后增加的 CPU 和流量仍需另计。若授权前目标过期或容量不足，`recover_world_maps` 会尝试撤销挂载，确认撤销成功后才隔离该代次。再次接管需要新代次。逐项处理 `RecoveryOutcome`。遇到日志错误应停止派发，重开原日志并对账。
+- **安装与重试。** 目标分片初始化后暂不运行。控制端检查登记地址、节点活性、实际挂载代次、存档修订号和摘要。启动决定成功提交后才允许模拟。首次调用 `authorize_map_activation` 时，控制端会按最新收到的心跳重新估算启动后的 CPU、出口和内存。若配置共享出口，还要复查同组其他节点的用量。超过安全上限或节点发出全额预留保护信号时，返回 `ControlError::Unavailable`。判断已挂载的暂停分片是否计入预留时，控制端核对上报房间数和三项资源。分片启动后增加的 CPU 和流量仍需另计。若授权前目标过期或容量不足，`recover_world_maps` 会尝试撤销挂载，确认撤销成功后才隔离该代次。再次接管需要新代次。逐项处理 `RecoveryOutcome`。遇到日志错误应停止派发，重开原日志并对账。
 - **冷启动。** 通过 `map_recoveries()` 读取未完成的计划。先对账正常运行的工作，`expected_inventory` 不要求挂载隔离或恢复中的分线。重新登记节点不会解除这些分线的限制。恢复标记作为分线记录的可选尾字节持久化。正常分线沿用原编码。旧版本可能无法读取带恢复标记的记录，回退版本前需用新版本完成恢复并确认没有未完成计划。对 `RecoveryPhase` 做穷尽匹配的调用方需补充 `Activating` 分支。
 
 [双节点测试](../crates/infinite-server/tests/shard_isolation/recovery.rs)演示真实 WebSocket 重连、持久化结算核验、重复故障和目标过期。可运行 `cargo test -p infinite-server --test shard_isolation recovery::` 和 `cargo test -p infinite-cluster --features persistence --lib durable::recovery` 复测。
 
-[三节点测试](../crates/infinite-server/tests/shard_isolation/pressure.rs)使用同一进程中的三个本机宿主和真实 WebSocket 连接，在心跳中注入 CPU 保护、出口保护与背景流量。运行 `cargo test -p infinite-server --test shard_isolation three_nodes -- --nocapture`，可复测提前开线、无可用目标时等待、加载后压力升高、撤销与重新接管，并核对旧票拒绝结果、健康分线人数以及原连接的 WebSocket Pong 回应。这项测试不测量公网性能。
+[三节点测试](../crates/infinite-server/tests/shard_isolation/pressure.rs)使用同一进程中的三个本机宿主和真实 WebSocket 连接，在心跳中注入 CPU 保护、出口保护与背景流量。运行 `cargo test -p infinite-server --test shard_isolation pressure:: -- --nocapture`，可分别复测独立出口与共享出口的提前开线、无可用目标时等待、加载后压力升高、撤销与重新接管，并核对旧票拒绝结果、健康分线人数以及原连接的 WebSocket Pong 回应。这项测试不测量公网性能。
 
 ### 独立进程接管
 

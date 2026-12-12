@@ -60,8 +60,17 @@ fn restore(image: &MapImage) -> Result<(WorldShardSpec, Box<dyn BattleApplicatio
 
 #[tokio::test]
 async fn three_nodes_share_capacity_across_early_split_failure_and_reentry() {
+    three_nodes(false).await;
+}
+
+#[tokio::test]
+async fn shared_egress_on_healthy_hosts_triggers_split_and_delays_recovery() {
+    three_nodes(true).await;
+}
+
+async fn three_nodes(shared: bool) {
     let path = std::env::temp_dir().join(format!(
-        "infinite-three-{}-{}",
+        "infinite-three-{shared}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
@@ -73,6 +82,9 @@ async fn three_nodes_share_capacity_across_early_split_failure_and_reentry() {
     let mut control = DurableCluster::create(
         &path, [41; 16], ClusterDirector::new(10_000), WorldMapTopologyController::default(),
     ).unwrap();
+    if shared {
+        control.set_shared_egress(1, 4400, &[a.node_id(), b.node_id()]).unwrap();
+    }
     let map = MapId(9);
     let owner = control.register_map(
         map, "ridge", MapScalingMode::default_dynamic_channels(), a.node_id(), 0,
@@ -92,10 +104,17 @@ async fn three_nodes_share_capacity_across_early_split_failure_and_reentry() {
     }, 1).unwrap();
     let saved = control.save_map_image(owner, 1, &137u32.to_le_bytes(), 1).unwrap();
 
-    // Node A has CPU pressure, B has egress pressure. C has space for
-    // precisely one more 40-player reservation while carrying 3 Mbps.
-    report(&mut control, &a, 2, Load::CpuStall);
-    report(&mut control, &b, 2, Load::EgressStall);
+    // Either both hosts have individual alarms, or neither is locally
+    // busy but their combined traffic saturates a common uplink.
+    if shared {
+        report(&mut control, &a, 2, Load::Traffic(2200));
+        report(&mut control, &b, 2, Load::Traffic(2200));
+        assert_eq!(control.shared_egress(b.node_id()).unwrap().remaining_kbps(), 0);
+    } else {
+        report(&mut control, &a, 2, Load::CpuStall);
+        report(&mut control, &b, 2, Load::EgressStall);
+    }
+    // C has space for precisely one more 40-player reservation at 3 Mbps.
     report(&mut control, &c, 2, Load::Traffic(3000));
     let extra = control.open_channel_if_needed(map, 2).unwrap().unwrap();
     assert_eq!(extra.node, c.node_id());
@@ -163,7 +182,14 @@ async fn three_nodes_share_capacity_across_early_split_failure_and_reentry() {
     assert_eq!(parked.node, b.node_id());
     let demand = control.map_lease(owner.key).unwrap().demand;
     let stamp = b.prepare_world_recovery(&image, demand, |_| Ok(()), restore).unwrap();
-    report(&mut control, &b, 7, Load::EgressStall);
+    if shared {
+        // Only A changes. B still has 200 kbps of measured traffic and
+        // ample local capacity, yet 3300 + 200 + 1025 exceeds 4400.
+        report(&mut control, &a, 7, Load::Traffic(3300));
+        assert_eq!(control.shared_egress(b.node_id()).unwrap().used_kbps, 4525);
+    } else {
+        report(&mut control, &b, 7, Load::EgressStall);
+    }
     assert!(matches!(control.authorize_map_activation(stamp, b.ws_endpoint(), 7),
         Err(ControlError::Unavailable)));
     assert!(b.issue_direct_map_entry_session(200, 1000, map, ChannelId::PRIMARY, 60000).is_err());
@@ -195,7 +221,7 @@ async fn three_nodes_share_capacity_across_early_split_failure_and_reentry() {
     assert_eq!(sibling.len(), 8);
     assert_eq!(c.with_world_map_shard_mut(map, extra.key.channel, |s| s.player_count()), Some(8));
     assert_eq!(c.control_inventory().unwrap().maps.len(), 2);
-    eprintln!("three nodes: {} rejoined, {} stale refused, {} sibling sessions",
+    eprintln!("three nodes shared={shared}: {} rejoined, {} stale refused, {} sibling sessions",
         rejoined.len(), rejected.len(), sibling.len());
     drop((rejoined, rejected, sibling));
     for host in [a, b, c] {

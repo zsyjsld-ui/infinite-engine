@@ -348,6 +348,36 @@ impl DurableCluster {
         Ok(())
     }
 
+    /// Journal a complete group definition before changing admission policy.
+    /// Existing work is not evicted when a smaller ceiling is configured.
+    pub fn set_shared_egress(
+        &mut self,
+        group_id: u32,
+        safe_kbps: u32,
+        members: &[NodeId],
+    ) -> Result<()> {
+        self.ready()?;
+        let mut next = self.layout.fork();
+        if !next.director.set_shared_egress(group_id, safe_kbps, members) {
+            return Err(ControlError::InvalidLayout);
+        }
+        self.publish(next)
+    }
+
+    /// Remove the shared limit atomically. Individual limits still apply.
+    pub fn remove_shared_egress(&mut self, group_id: u32) -> Result<()> {
+        self.ready()?;
+        let mut next = self.layout.fork();
+        if !next.director.remove_shared_egress(group_id) {
+            return Err(ControlError::InvalidLayout);
+        }
+        self.publish(next)
+    }
+
+    pub fn shared_egress(&self, node: NodeId) -> Option<super::SharedEgressStatus> {
+        self.layout.director.shared_egress(node)
+    }
+
     /// Desired inventory for repair. It is not proof of what an edge actually runs.
     pub fn expected_inventory(&self, node: NodeId) -> Inventory {
         self.layout.inventory(node)
@@ -575,7 +605,7 @@ impl DurableCluster {
         {
             return Err(ControlError::StaleOwner);
         }
-        let (target, _) = choose(d, old.demand, None, now_ms, |id2| {
+        let (target, _) = choose_ranked(d, old.demand, None, now_ms, Some(source), |_| 0, |id2| {
             d.gateway_exclusions.get(&id) != Some(&id2)
         })?;
         let new_epoch = d.alloc_epoch();
@@ -803,12 +833,15 @@ impl DurableCluster {
         };
         let peak = |snapshot: &crate::NodeSnapshot| {
             if isolated {
-                recovery::post_recovery_peak(snapshot, demand)
+                let local = recovery::post_recovery_peak(snapshot, demand);
+                let shared = d.shared_egress(snapshot.node_id)
+                    .map_or(0, |link| link.peak_after(demand.egress_kbps));
+                local.max(shared)
             } else {
                 0
             }
         };
-        let (target, score) = choose_ranked(d, demand, preferred, now_ms, peak, |node| {
+        let (target, score) = choose_ranked(d, demand, preferred, now_ms, None, peak, |node| {
             node != old.node
                 && eligible(node, &d.nodes[&node].ws_endpoint)
                 && !ch.vpc_relays.iter().any(|r| {
@@ -860,7 +893,7 @@ fn choose(
     now_ms: u64,
     allow: impl Fn(NodeId) -> bool,
 ) -> Result<(NodeId, super::ComplementaryScore)> {
-    choose_ranked(d, demand, preferred, now_ms, |_| 0, allow)
+    choose_ranked(d, demand, preferred, now_ms, None, |_| 0, allow)
 }
 
 fn choose_ranked(
@@ -868,12 +901,18 @@ fn choose_ranked(
     demand: WorkloadDemand,
     preferred: Option<NodeId>,
     now_ms: u64,
+    moving_from: Option<NodeId>,
     pressure: impl Fn(&crate::NodeSnapshot) -> u64,
     allow: impl Fn(NodeId) -> bool,
 ) -> Result<(NodeId, super::ComplementaryScore)> {
+    let budget = moving_from.map(|source| d.move_budget(source));
     d.nodes
         .values()
         .filter(|n| d.active_at(n, now_ms) && allow(n.node_id))
+        .filter(|n| match &budget {
+            Some(plan) => plan.fits(n.node_id, demand.egress_kbps, true),
+            None => d.link_fits(n.node_id, demand.egress_kbps),
+        })
         .filter_map(|n| {
             let snapshot = n.snapshot();
             let score = ClusterDirector::score_candidate(&snapshot, &demand)?;
