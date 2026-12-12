@@ -374,7 +374,26 @@ mod tests{
  }
  #[test]
  fn completed_unpolled_receipt_still_blocks_admission(){
-  let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/server-core/m6/test-data");fs::create_dir_all(&root).unwrap();let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();let path=root.join(format!("unpolled-{}-{stamp}",std::process::id()));let journal=Journal::create(&path,[10;16],JournalOptions::default()).unwrap();let mut s=JournalService::start(journal,ServiceOptions{outstanding:1,retained_bytes:1024}).unwrap();let ticket=s.try_commit(None,Vec::new()).unwrap();let until=std::time::Instant::now()+Duration::from_secs(10);while ticket.state.load(Ordering::Acquire)!=FINISHED{assert!(std::time::Instant::now()<until);thread::sleep(Duration::from_millis(1));}assert_eq!(s.outstanding(),1);assert_eq!(s.try_commit(None,Vec::new()).unwrap_err().reason,SubmitError::Full);assert!(matches!(s.try_poll().unwrap().unwrap().kind,CompletionKind::Commit(Ok(_))));s.shutdown().worker.unwrap();
+  let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/server-core/m6/test-data");fs::create_dir_all(&root).unwrap();let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();let path=root.join(format!("unpolled-{}-{stamp}",std::process::id()));let journal=Journal::create(&path,[10;16],JournalOptions::default()).unwrap();let mut s=JournalService::start(journal,ServiceOptions{outstanding:1,retained_bytes:1024}).unwrap();
+  let ticket=s.try_commit(None,Vec::new()).unwrap();
+  let until=std::time::Instant::now()+Duration::from_secs(10);
+  while ticket.state.load(Ordering::Acquire)!=FINISHED{
+   assert!(std::time::Instant::now()<until);
+   thread::sleep(Duration::from_millis(1));
+  }
+  // complete() marks the ticket finished before sending the receipt. The
+  // reservation must survive that gap and stay held until a successful poll.
+  let receipt=loop{
+   assert_eq!(s.outstanding(),1);
+   assert_eq!(s.try_commit(None,Vec::new()).unwrap_err().reason,SubmitError::Full);
+   if let Some(receipt)=s.try_poll().unwrap(){break receipt;}
+   assert!(std::time::Instant::now()<until,"finished ticket did not deliver its receipt");
+   thread::sleep(Duration::from_millis(1));
+  };
+  assert_eq!(receipt.ticket,ticket.id);
+  assert!(matches!(receipt.kind,CompletionKind::Commit(Ok(_))));
+  assert_eq!(s.outstanding(),0);
+  s.shutdown().worker.unwrap();
  }
  #[test]
  fn auto_checkpoint_policy_survives_beyond_max_log_files_unattended(){

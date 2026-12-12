@@ -5,6 +5,9 @@ use crate::{AckDisposition,CombatSyncError,NetworkError,NetworkConfig,NetworkBud
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct MotionConnectionStatus {pub pending_bytes:usize,pub written_bytes:usize,pub waiting_ack:bool,pub last_prepared_tick:Option<Tick>}
 
+// Leave room for a normal WAN round trip plus the host's input tick.
+const DATAGRAM_DELAY_MS: u64 = 250;
+
 #[derive(Clone,Copy,Debug)]
 struct MotionFlight {
  sequence:u64,
@@ -15,7 +18,7 @@ struct MotionFlight {
 }
 
 pub(crate) struct MotionPeer {
- pub(crate) ordered:bool,last_probe:Option<u64>,
+ pub(crate) ordered:bool,pub(crate) datagram_feedback:bool,last_probe:Option<u64>,
  pub(crate) sender:SyncSender,pub(crate) view:ViewRect,view_dirty:bool,
  offset:usize,sent:bool,first:Option<u64>,last:Option<u64>,blocked:Option<u64>,
  confirmed:u64,deferred:Option<[u8;20]>,prepared:Option<Tick>,
@@ -24,7 +27,7 @@ pub(crate) struct MotionPeer {
 impl MotionPeer {
  pub(crate) fn new_configured(stream:u64,view:ViewRect,compact_v3:bool,lod:Option<crate::MotionLodPolicy>,window_packets:usize)->Self{
   let mut sender=SyncSender::new(stream);sender.configure_bandwidth_v2(compact_v3,lod);sender.set_window_capacity(window_packets);
-  Self{ordered:false,last_probe:None,sender,view,view_dirty:true,offset:0,sent:false,first:None,last:None,blocked:None,confirmed:0,deferred:None,prepared:None,
+  Self{ordered:false,datagram_feedback:false,last_probe:None,sender,view,view_dirty:true,offset:0,sent:false,first:None,last:None,blocked:None,confirmed:0,deferred:None,prepared:None,
    flights:VecDeque::new(),writing_seq:None,highest_sent:0,deferred_seq:None}
  }
  pub(crate) fn configure_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<crate::MotionLodPolicy>){self.sender.configure_bandwidth_v2(compact_v3,lod);}
@@ -61,8 +64,10 @@ impl MotionPeer {
   }
  }
  pub(crate) fn delayed(&self,now:u64,c:NetworkConfig)->bool{
-  self.ordered && !self.sender.is_datagram_mode()
-   && self.flights.front().and_then(|f|f.first_sent).is_some_and(|t|now.saturating_sub(t)>=c.retry_ms)
+  if self.sender.is_datagram_mode(){
+   return self.datagram_feedback && self.sender.datagram_age_ms(now)>=c.retry_ms.max(DATAGRAM_DELAY_MS);
+  }
+  self.ordered && self.flights.front().and_then(|f|f.first_sent).is_some_and(|t|now.saturating_sub(t)>=c.retry_ms)
  }
  fn retry_index(&self,now:u64,c:NetworkConfig)->Option<usize>{
   if self.ordered && !self.sender.is_datagram_mode(){
@@ -73,7 +78,20 @@ impl MotionPeer {
    let since=self.last_probe.map_or(last,|probe|probe.max(last));
    return (now.saturating_sub(since)>=interval).then_some(0);
   }
-  self.flights.iter().position(|f|f.last_sent.is_some_and(|t|now.saturating_sub(t)>=c.retry_interval(f.first_sent,f.last_sent)))
+  self.flights.iter().position(|f| f.last_sent.is_some_and(|sent| {
+   let mut interval = c.retry_interval(f.first_sent, f.last_sent);
+   if self.datagram_feedback && self.sender.is_datagram_mode() {
+    if self.sender.in_flight_is_reset(f.sequence) {
+     // Mixed transports deliver reset snapshots over the reliable stream.
+     interval = c.ordered_retry_ms();
+    } else if self.delayed(now, c) {
+     // A fresh delta can still supersede this one on the next turn.
+     let floor = c.retry_ms.saturating_mul(3).min(c.ordered_retry_ms());
+     interval = interval.max(floor);
+    }
+   }
+   now.saturating_sub(sent) >= interval
+  }))
  }
  pub(crate) fn ready(&self,frame:Option<&SpatialFrame>,now:u64,c:NetworkConfig)->bool{
   if self.pipelined(){
@@ -124,6 +142,7 @@ impl MotionPeer {
  }
  pub(crate) fn resume(&mut self){
   self.last_probe=None;
+  self.sender.resume_datagram_clock();
   self.offset=0;self.first=None;self.last=None;self.blocked=None;
   if self.pipelined(){
    self.writing_seq=None;
@@ -189,6 +208,7 @@ impl MotionPeer {
        if self.ordered && f.ever_sent && !f.resend {self.last_probe=Some(now);}
        f.ever_sent=true;f.resend=false;f.first_sent.get_or_insert(now);f.last_sent=Some(now);
       }
+      if self.sender.is_datagram_mode(){self.sender.mark_datagram_sent(seq,now);}
       self.highest_sent=self.highest_sent.max(seq);
       self.writing_seq=None;self.offset=0;
       if let Some(ack_seq)=self.deferred_seq.take(){self.commit_window(self.sender.stream(),ack_seq);}

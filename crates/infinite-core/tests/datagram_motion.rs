@@ -105,3 +105,47 @@ fn reduced_coordinate_rate_keeps_unacked_moves_and_sends_discontinuities_immedia
         assert_eq!(replica.states()[0].position, at(101));
     }
 }
+
+#[test]
+fn delayed_reset_after_history_eviction_only_repeats_the_latest_ack() {
+    use infinite_core::{MAX_MOTION_WINDOW_PACKETS, SyncError};
+
+    for compact in [false, true] {
+        let at = |x| GridPosition { x, y: 8 };
+        let view = ViewRect { min: at(0), max: at(2048) };
+        let mut world = World::default();
+        let entity = world.spawn(at(0)).unwrap();
+        let mut frame = SpatialFrame::new(NonZeroU32::new(256).unwrap());
+        let mut sender = SyncSender::new(19);
+        sender.configure_bandwidth_v2(compact, None);
+        sender.set_datagram_mode(true);
+        let mut replica = Replica::new(19);
+        replica.set_datagram_mode(true);
+        frame.capture(&world).unwrap();
+        let first = sender.prepare(&frame, view).unwrap().unwrap().to_vec();
+        let mut latest = replica.apply(&first).unwrap();
+        // Keep the return path silent. A reset can be retried on the reliable
+        // path after newer datagrams have displaced it from the duplicate cache.
+        for x in 1..=MAX_MOTION_WINDOW_PACKETS as i32 + 2 {
+            world.advance_tick().unwrap();
+            world.set_position(entity, at(x)).unwrap();
+            frame.capture(&world).unwrap();
+            latest = replica.apply(sender.prepare(&frame, view).unwrap().unwrap()).unwrap();
+        }
+        let before = replica.states().to_vec();
+        let repeat = replica.apply(&first).unwrap();
+        assert!(repeat.duplicate);
+        assert_eq!(repeat.acknowledgement(), latest.acknowledgement());
+        assert_eq!(repeat.tick, latest.tick);
+        assert_eq!(replica.states(), before);
+
+        let mut foreign = first.clone();
+        foreign[4] ^= 1;
+        assert_eq!(replica.apply(&foreign), Err(SyncError::WrongStream));
+        let mut conflicting = first;
+        conflicting[12..20].copy_from_slice(&latest.sequence.to_le_bytes());
+        assert_eq!(replica.apply(&conflicting), Err(SyncError::OutOfOrder));
+        sender.acknowledge_packet(&repeat.acknowledgement()).unwrap();
+        assert_eq!(sender.in_flight_count(), 0);
+    }
+}

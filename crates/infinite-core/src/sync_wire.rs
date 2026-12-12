@@ -471,6 +471,15 @@ impl Replica {
     pub fn is_datagram_mode(&self) -> bool {
         self.datagram_mode
     }
+    // A reliable reset retry can trail more datagrams than fit in recent.
+    // Never roll back or disconnect a receiver that already advanced past it.
+    // A conflicting reset for the current sequence is still an error.
+    fn is_stale_datagram(&self, sequence: u64, reset: bool) -> bool {
+        self.datagram_mode && match reset {
+            true => sequence != 0 && sequence < self.sequence,
+            false => sequence <= self.sequence,
+        }
+    }
     fn record_recent(&mut self, reset: bool, sequence: u64, bytes: &[u8]) {
         if !self.windowed && !self.datagram_mode {
             return;
@@ -553,7 +562,7 @@ impl Replica {
         if reset && base != 0 {
             return Err(SyncError::Malformed);
         }
-        if self.datagram_mode && !reset && sequence <= self.sequence {
+        if self.is_stale_datagram(sequence, reset) {
             return Ok(ApplyReport {
                 stream,
                 sequence: self.sequence,
@@ -748,7 +757,7 @@ impl Replica {
                 duplicate: true,
             });
         }
-        if self.datagram_mode && !reset && sequence <= self.sequence {
+        if self.is_stale_datagram(sequence, reset) {
             return Ok(ApplyReport {
                 stream,
                 sequence: self.sequence,

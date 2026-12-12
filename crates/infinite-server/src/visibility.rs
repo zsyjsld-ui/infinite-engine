@@ -276,7 +276,10 @@ impl BattleVisibility{
    policy
   })
  }
- pub(crate) fn configure_ordered_delivery(&mut self){self.net.configure_ordered_delivery(true);}
+ pub(crate) fn configure_ordered_delivery(&mut self){
+  self.net.configure_ordered_delivery(true);
+  self.net.configure_datagram_feedback(true);
+ }
  pub(crate) fn motion_delayed(&self,id:ConnectionId,now:u64)->bool{self.net.motion_delayed(id,now)}
  pub(crate) fn set_coordinate_stride(&mut self, ticks:u8) {
   self.net.set_coordinate_stride(ticks);

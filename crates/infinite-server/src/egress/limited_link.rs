@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 const PLAYERS: usize = 64;
 const LINK_KBPS: u64 = 2000;
-const HALF_RTT_US: u64 = 40_000;
+const REJOIN: u64 = 101;
 const LAST: u64 = 240;
 
 struct App(u64);
@@ -61,62 +61,115 @@ struct Peer {
 
 #[test]
 fn shared_fifo_drains_after_join_and_simultaneous_direction_changes() {
+    exercise(false);
+}
+
+#[test]
+fn shared_fifo_survives_datagram_loss_cpu_stalls_and_reentry_below_nominal_bandwidth() {
+    exercise(true);
+}
+
+fn exercise(stress: bool) {
+    let half_rtt = if stress { 80_000 } else { 40_000 };
+    let target = if stress { 5000 } else { LINK_KBPS };
+    let resident = if stress { PLAYERS / 2 } else { PLAYERS };
     let pack = include_str!("../../tests/fixtures/lifecycle_map.toml")
         .replace("width = 24", "width = 128")
         .replace("height = 24", "height = 128")
         .replace("cell_size = 128", "cell_size = 256");
     let manifest = GamePackManifest::parse_toml(&pack).unwrap();
     let map = || manifest.build_map_asset().unwrap();
-    let spec = WorldShardSpec::new(map());
+    let mut spec = WorldShardSpec::new(map());
+    spec.reconnect_grace = std::time::Duration::from_secs(60);
     let hp = spec.default_player_max_health;
     let atk = spec.default_attack;
     let mut shard = BattleWorldShard::from_spec(1, "link", spec, Box::new(App(0))).unwrap();
-    shard.set_worker_coalesce(true);
+    shard.set_worker_coalesce(!stress);
     let mut peers = Vec::new();
-    for i in 0..PLAYERS {
+    let attach = |shard: &mut BattleWorldShard, i: usize, epoch| {
         let id = i as u64 + 1;
         let (tx, outbound) = mpsc::channel(512);
         shard
-            .attach_player(
-                id,
-                ControlToken { id, epoch: 1 },
-                spawn(i),
-                3200,
-                hp,
-                atk,
-                tx,
-            )
+            .attach_player(id, ControlToken { id, epoch }, spawn(i), 3200, hp, atk, tx)
             .unwrap();
+        if stress {
+            shard.set_peer_datagram_mode(id, true).unwrap();
+        }
         let mut client = BattleClient::new(map());
-        client
-            .receive(&shard.build_welcome_frame(id, 1).unwrap(), 0)
-            .unwrap();
-        peers.push(Peer {
-            client,
-            outbound,
-            inbound: shard.peer_inbound_sender(id).unwrap(),
-            acks: VecDeque::new(),
-        });
+        client.set_datagram_mode(stress);
+        let welcome = shard.build_welcome_frame(id, 1).unwrap();
+        (
+            Peer {
+                client,
+                outbound,
+                inbound: shard.peer_inbound_sender(id).unwrap(),
+                acks: VecDeque::new(),
+            },
+            welcome,
+        )
+    };
+    for i in 0..PLAYERS {
+        let (mut peer, welcome) = attach(&mut shard, i, 1);
+        if i >= resident {
+            shard.detach_player(i as u64 + 1).unwrap();
+        } else {
+            peer.client.receive(&welcome, 0).unwrap();
+            peers.push(peer);
+        }
     }
-    let mut meter = EgressController::new((LINK_KBPS * 88 / 100) as u32);
+    let mut meter = EgressController::new((target * 88 / 100) as u32);
+    let mut paused = 0;
+    let mut dropped = 0;
+    let mut joined = 0;
+    let mut last_owner = vec![None; resident];
+    let mut worst_gap = 0;
+    let mut max_join = 0;
     let mut wire = VecDeque::<(u64, usize, Vec<u8>)>::new();
     let (mut departure, mut arrival, mut bytes, mut peak) = (0u64, 0u64, 0u64, 0u64);
     for tick in 1..=LAST + 60 {
-        let now = tick * 50_000;
+        // Six 150 ms scheduling stalls. Queued packets can keep draining
+        // during each gap, while the simulation does not advance.
+        if stress && matches!(tick, 101..=103 | 211..=213) {
+            paused += 150_000;
+        }
+        let now = tick * 50_000 + paused;
+        if stress && tick == REJOIN {
+            for i in resident..PLAYERS {
+                let (peer, welcome) = attach(&mut shard, i, 2);
+                peers.push(peer);
+                departure =
+                    departure.max(now) + ((welcome.len() as u64 + 28) * 8000).div_ceil(LINK_KBPS);
+                arrival = arrival.max(departure + half_rtt);
+                wire.push_back((arrival, i, welcome));
+            }
+        }
         while wire.front().is_some_and(|p| p.0 <= now) {
             let (at, i, packet) = wire.pop_front().unwrap();
             let p = &mut peers[i];
+            let prev = p.client.movement().authority().map(|a| a.tick);
             let (_, ack) = p.client.receive_coalesced(&packet, at).unwrap();
+            if let Some(a) = p.client.movement().authority() {
+                if i >= resident && prev.is_none() {
+                    joined += 1;
+                    max_join = max_join.max(at - REJOIN * 50_000);
+                } else if i < resident && (51..=LAST).contains(&a.tick) && prev != Some(a.tick) {
+                    if let Some(last) = last_owner[i].replace(at) {
+                        worst_gap = worst_gap.max(at - last);
+                    }
+                }
+            }
             if let Some(a) = ack {
-                p.acks.push_back((at + HALF_RTT_US, a));
+                p.acks.push_back((at + half_rtt, a));
             }
         }
         for (i, p) in peers.iter_mut().enumerate() {
             while p.acks.front().is_some_and(|a| a.0 <= now) {
                 p.inbound.try_send(p.acks.pop_front().unwrap().1).unwrap();
             }
-            if i != 0 && (31..=LAST + 1).contains(&tick) && (tick - 31) % 10 == 0 {
-                let seq = 1 + (tick - 31) / 10;
+            let first = if i >= resident { 151 } else { 31 };
+            if (i != 0 || stress) && (first..=LAST + 1).contains(&tick) && (tick - first) % 10 == 0
+            {
+                let seq = 1 + (tick - first) / 10;
                 let mut goal = spawn(i);
                 goal.x += if seq % 2 == 1 { 1400 } else { -1400 };
                 let input = if tick > LAST {
@@ -131,31 +184,52 @@ fn shared_fifo_drains_after_join_and_simultaneous_direction_changes() {
         }
         meter.sample(now / 1000, bytes);
         shard.set_coordinate_stride(meter.health.coordinate_stride);
-        shard.step_tick(tick, tick * 50, 262144).unwrap();
-        assert_eq!(shard.player_count(), PLAYERS);
-        for offset in 0..PLAYERS {
-            let i = (offset + tick as usize) % PLAYERS;
+        shard.step_tick(tick, now / 1000, 262144).unwrap();
+        assert_eq!(shard.player_count(), peers.len());
+        for offset in 0..peers.len() {
+            let i = (offset + tick as usize) % peers.len();
             while let Ok(packet) = peers[i].outbound.try_recv() {
                 let cost = packet.len() as u64 + 28;
-                bytes += cost;
+                bytes += if stress { packet.len() as u64 } else { cost };
                 departure = departure.max(now) + (cost * 8000).div_ceil(LINK_KBPS);
                 let jitter = (tick * 731 + i as u64 * 113) % 15_000;
-                arrival = arrival.max(departure + HALF_RTT_US + jitter);
+                arrival = arrival.max(departure + half_rtt + jitter);
+                // Resets travel on the reliable stream. Lost visibility
+                // deltas still occupy bandwidth on the shared egress.
+                if stress
+                    && packet.starts_with(b"IS")
+                    && packet[3] == 0
+                    && ((tick * 17 + i as u64 * 11) % 13 < 2 || (105..=111).contains(&tick))
+                {
+                    dropped += 1;
+                    continue;
+                }
                 wire.push_back((arrival, i, packet));
             }
         }
         peak = peak.max(departure.saturating_sub(now));
     }
+    if stress {
+        assert!(dropped > 100);
+        assert_eq!(joined, PLAYERS - resident);
+        assert!(max_join < 900_000, "last rejoin {max_join} us");
+        assert!(last_owner.iter().all(Option::is_some));
+        assert!(
+            worst_gap > 0 && worst_gap < 900_000,
+            "owner gap {worst_gap} us"
+        );
+    }
     assert!(peak >= 200_000 && peak < 1_000_000, "peak queue {peak} us");
-    assert!(departure.saturating_sub((LAST + 60) * 50_000) < 50_000);
+    assert!(departure.saturating_sub((LAST + 60) * 50_000 + paused) < 50_000);
     for (i, p) in peers.iter().enumerate() {
         let id = i as u64 + 1;
-        assert_eq!(p.client.private_sequence(), LAST / 40);
+        let first = if i >= resident { REJOIN } else { 0 };
+        assert_eq!(p.client.private_sequence(), LAST / 40 - first / 40);
         assert_eq!(shard.unacked_private_delta_count(id), 0);
         assert_eq!(shard.pending_private_delta_count(id), 0);
-        if i != 0 {
+        if i != 0 || stress {
             let auth = p.client.movement().authority().unwrap();
-            assert_eq!(auth.processed_seq, 22);
+            assert_eq!(auth.processed_seq, if i >= resident { 10 } else { 22 });
             assert_eq!(
                 auth.position,
                 shard.runtime().movement().view(id).unwrap().position

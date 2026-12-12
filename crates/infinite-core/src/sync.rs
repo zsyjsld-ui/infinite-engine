@@ -7,6 +7,7 @@ pub const MAX_SYNC_ENTITIES: usize = 65_536;
 pub const MAX_VISIBLE_ENTITIES: usize = 4096;
 pub const MAX_MOTION_WINDOW_PACKETS: usize = 16;
 pub const MAX_DATAGRAM_BASELINES: usize = 32;
+const DELAYED_DATAGRAM_STRIDE: u8 = 10;
 const MAX_VIEW_CELLS: i64 = 4096;
 pub(crate) fn key(id: EntityId) -> (u32,u32) { (id.index,id.generation) }
 
@@ -585,6 +586,13 @@ impl MotionLodPolicy {
     }
 }
 
+struct DatagramBaseline {
+    sequence: u64,
+    outer_tick: Option<Tick>,
+    states: Vec<MotionState>,
+    sent_ms: Option<u64>,
+}
+
 /// One sender per recipient/world subscription. stream must identify that
 /// subscription uniquely. Acknowledgements come from the bound recipient only.
 /// Supports both 1-packet Stop-and-Wait (`window_capacity == 1`, default) and
@@ -604,7 +612,7 @@ pub struct SyncSender {
     datagram_mode: bool,
     datagram_base_seq: u64,
     last_issued_staged: Vec<MotionState>,
-    sent_states: VecDeque<(u64, Option<Tick>, Vec<MotionState>)>,
+    sent_states: VecDeque<DatagramBaseline>,
 }
 impl SyncSender {
     /// Sender baselines, change buffers and spatial membership cache payload.
@@ -617,8 +625,8 @@ impl SyncSender {
         +v.cell_revisions.capacity()*std::mem::size_of::<CellRevision>()
         +self.in_flight.capacity()*std::mem::size_of::<(SyncHeader, Vec<u8>)>()
         +self.in_flight.iter().map(|(_,b)|b.capacity()).sum::<usize>()
-        +self.sent_states.capacity()*std::mem::size_of::<(u64, Option<Tick>, Vec<MotionState>)>()
-        +self.sent_states.iter().map(|(_,_,s)|s.capacity()*std::mem::size_of::<MotionState>()).sum::<usize>()
+        +self.sent_states.capacity()*std::mem::size_of::<DatagramBaseline>()
+        +self.sent_states.iter().map(|s|s.states.capacity()*std::mem::size_of::<MotionState>()).sum::<usize>()
     }
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
@@ -653,6 +661,25 @@ impl SyncSender {
     }
     pub fn is_datagram_mode(&self) -> bool { self.datagram_mode }
     pub fn is_initialized(&self) -> bool { self.initialized }
+    // Only the newest datagram and the last reset are kept for retries.
+    // Use the bounded baseline history to time superseded packets too.
+    pub(crate) fn mark_datagram_sent(&mut self, sequence: u64, now_ms: u64) {
+        if let Some(state) = self.sent_states.iter_mut().rev().find(|s| s.sequence == sequence) {
+            state.sent_ms.get_or_insert(now_ms);
+        }
+    }
+
+    pub(crate) fn resume_datagram_clock(&mut self) {
+        for state in &mut self.sent_states {
+            state.sent_ms = None;
+        }
+    }
+
+    pub(crate) fn datagram_age_ms(&self, now_ms: u64) -> u64 {
+        self.sent_states.iter().find_map(|s| s.sent_ms)
+            .map_or(0, |sent| now_ms.saturating_sub(sent))
+    }
+
     pub(crate) fn in_flight_is_reset(&self, sequence: u64) -> bool {
         self.in_flight.iter().any(|(h, _)| h.sequence == sequence && h.reset)
     }
@@ -718,18 +745,45 @@ impl SyncSender {
         } else {
             self.initialized
         };
+        // Continue sampling under persistent ACK delay. Unrelated enters
+        // and stops must not reset the interval for moving entities.
+        let stride = if datagram && congested {
+            self.coordinate_stride.max(DELAYED_DATAGRAM_STRIDE)
+        } else {
+            self.coordinate_stride
+        };
+        let stride = u64::from(stride);
+        let defer_inner = has_baseline && stride > 1 && tick.0.wrapping_add(self.stream) % stride != 0;
+        let congested = congested && (!datagram || defer_inner);
         let allow_outer = !congested && self.lod.is_none_or(|lod| {
             let stride = u64::from(lod.outer_stride_ticks);
             !has_baseline
                 || stride < 2
                 || self.last_outer_tick.is_none_or(|last| tick.0.saturating_sub(last.0) >= stride)
         });
-        let stride = u64::from(self.coordinate_stride);
-        let defer_inner = has_baseline && stride > 1 && tick.0.wrapping_add(self.stream) % stride != 0;
         // Use one cadence per entity. Intersecting two schedules could postpone
         // a coordinate until the least common multiple of their periods.
         let separate_outer = self.lod.filter(|lod| u64::from(lod.outer_stride_ticks) > stride);
         let inner = separate_outer.filter(|_| defer_inner || !allow_outer).map(|lod| lod.inner_rect(view));
+        // During a datagram backlog the confirmed base may predate an
+        // enter or a movement transition. Thin against the last issued
+        // state, then encode against the confirmed base as usual.
+        if datagram && congested {
+            // Both views are sorted by entity. An enter or exit may shift
+            // an entire suffix, so advance by ID rather than by row.
+            let mut previous = self.last_issued_staged.iter().peekable();
+            for current in &mut self.staged {
+                while previous.peek().is_some_and(|s| key(s.entity) < key(current.entity)) {
+                    previous.next();
+                }
+                let Some(last) = previous.next_if(|s| s.entity == current.entity) else {
+                    continue;
+                };
+                if current.movement == last.movement && current.motion_revision == last.motion_revision {
+                    current.position = last.position;
+                }
+            }
+        }
         let mut old = 0; let mut new = 0;
         while old < self.baseline.len() || new < self.staged.len() {
             let a = self.baseline.get(old); let b = self.staged.get(new);
@@ -737,7 +791,7 @@ impl SyncSender {
                 (Some(a),Some(b)) if key(a.entity) == key(b.entity) => {
                     let outer = inner.is_some_and(|rect| !rect.contains(a.position) && !rect.contains(b.position));
                     let defer = congested || if outer { !allow_outer } else { defer_inner };
-                    if defer
+                    if defer && !(datagram && congested)
                         && a.movement == b.movement && a.motion_revision == b.motion_revision
                     {
                         // Datagram deltas reference the last ACK. Reuse the last *issued*
@@ -819,7 +873,10 @@ impl SyncSender {
                 self.datagram_base_seq = sequence;
             }
             debug_assert!(self.sent_states.len() < MAX_DATAGRAM_BASELINES);
-            self.sent_states.push_back((sequence, allow_outer.then_some(tick), self.staged.clone()));
+            self.sent_states.push_back(DatagramBaseline {
+                sequence, outer_tick: allow_outer.then_some(tick),
+                states: self.staged.clone(), sent_ms: None,
+            });
             self.in_flight.retain(|(h, _)| h.reset);
             self.in_flight.push_back((header, self.packet.clone()));
         } else if pipelined {
@@ -878,8 +935,8 @@ impl SyncSender {
             if sequence < self.datagram_base_seq {
                 return Ok(());
             }
-            if self.sent_states.iter().any(|(s, _, _)| *s == sequence) {
-                while let Some((seq, outer_tick, states)) = self.sent_states.pop_front() {
+            if self.sent_states.iter().any(|s| s.sequence == sequence) {
+                while let Some(DatagramBaseline {sequence: seq, outer_tick, states, ..}) = self.sent_states.pop_front() {
                     if let Some(ot) = outer_tick {
                         self.last_outer_tick = Some(ot);
                     }

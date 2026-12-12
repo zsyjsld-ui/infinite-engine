@@ -1,5 +1,5 @@
 //! A path belongs to one authenticated session. No extra probe packets are generated.
-use infinite_protocol::{battle, bundle::CombinedAck};
+use infinite_protocol::{battle, bundle::{self, CombinedAck}};
 
 const ACK_GRACE_MS: u64 = 1200;
 const MIN_COOLDOWN_MS: u64 = 8000;
@@ -7,6 +7,7 @@ const MAX_COOLDOWN_MS: u64 = 60_000;
 
 #[derive(Default)]
 pub(crate) struct DatagramHealth {
+    initial_owner_sent: bool,
     pending_since: Option<u64>,
     sent: u32,
     window_start: Option<u64>,
@@ -19,6 +20,41 @@ pub(crate) struct DatagramHealth {
 }
 
 impl DatagramHealth {
+    /// The first owner snapshot completes admission. An idle client could
+    /// otherwise wait another second for a replacement after a single loss.
+    /// Keep it on the welcome stream, even inside a compressed worker batch.
+    pub fn split(
+        &mut self,
+        packet: Vec<u8>,
+        max_datagram: usize,
+        now: u64,
+    ) -> Result<(bundle::SplitFrames, bool), bundle::BundleError> {
+        let mut has_owner = self.initial_owner_sent;
+        let mut fallback = false;
+        let parts = bundle::split_for_datagram(
+            packet,
+            |frame| {
+                if !crate::webtransport_gateway::is_unreliable_motion_subframe(frame) {
+                    return false;
+                }
+                if !has_owner && frame.starts_with(b"NB01") {
+                    has_owner = true;
+                    return false;
+                }
+                true
+            },
+            |size| {
+                if max_datagram < 96 || size + 36 > max_datagram {
+                    return false;
+                }
+                fallback = !self.try_send(now);
+                !fallback
+            },
+        )?;
+        self.initial_owner_sent = has_owner;
+        Ok((parts, fallback))
+    }
+
     // Reserve a datagram only for a real MTU-sized motion candidate.
     // During recovery, allow one candidate through and stream the rest until ACK.
     pub fn try_send(&mut self, now: u64) -> bool {
@@ -106,6 +142,38 @@ impl DatagramHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_first_owner_per_session_requires_the_welcome_stream() {
+        for kind in [129, 131] {
+            let mut path = DatagramHealth::default();
+            let owner = [b'N', b'B', b'0', b'1', kind, 0, 0, 0];
+            let motion = b"IS\x03\x00";
+            let welcome = b"NB01\x80\0\0\0";
+            let (before, _) = path.split(welcome.to_vec(), 1100, 0).unwrap();
+            assert_eq!(before.reliable.unwrap(), welcome);
+            let packet = bundle::encode_coalesced_or_single(&[&owner[..], motion]).unwrap();
+            let (first, fallback) = path.split(packet, 1100, 1).unwrap();
+            assert!(!fallback);
+            let frames = |wire: Vec<u8>| {
+                let mut list = Vec::new();
+                bundle::visit_coalesced_subframes::<bundle::BundleError, _>(&wire, |frame| {
+                    list.push(frame.to_vec());
+                    Ok(())
+                }).unwrap();
+                list
+            };
+            assert_eq!(frames(first.reliable.unwrap()), [owner.to_vec()]);
+            assert_eq!(frames(first.datagram.unwrap()), [motion.to_vec()]);
+            let (next, _) = path.split(owner.to_vec(), 1100, 2).unwrap();
+            assert_eq!(next.datagram.unwrap(), owner);
+            let mut reconnect = DatagramHealth::default();
+            let (first, fallback) = reconnect.split(owner.to_vec(), 1100, 3).unwrap();
+            assert_eq!(first.reliable.unwrap(), owner);
+            assert!(!fallback);
+            assert_eq!(reconnect.attempts, 0);
+        }
+    }
 
     #[test]
     fn loss_is_session_local_and_duplicate_ack_does_not_clear_a_stall() {

@@ -2439,7 +2439,7 @@ async fn handle_edge_wt_connection(
 ) -> Result<(), &'static str> {
     use crate::webtransport_gateway::{
         SAFE_WT_DATAGRAM_PAYLOAD_BYTES, decode_h3_datagram, encode_h3_datagram,
-        is_unreliable_motion_subframe, read_wt_bistream_frame, write_wt_bistream_frame,
+        read_wt_bistream_frame, write_wt_bistream_frame,
     };
     use h3::quic::BidiStream as _;
     use h3_webtransport::server::{AcceptedBi, WebTransportSession};
@@ -2784,18 +2784,10 @@ async fn handle_edge_wt_connection(
                 {
                     let max_dgram = quinn_conn.max_datagram_size().unwrap_or(0)
                         .saturating_sub(16).min(SAFE_WT_DATAGRAM_PAYLOAD_BYTES);
-                    let Ok(parts) = infinite_protocol::bundle::split_for_datagram(
-                        packet, is_unreliable_motion_subframe, |size| {
-                            if max_dgram < 96 || size + 36 > max_dgram {
-                                return false;
-                            }
-                            if !datagram_health.try_send(shared.now_ms()) {
-                                shared.motion_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
-                                return false;
-                            }
-                            true
-                        },
-                    ) else { break };
+                    let Ok((parts, fallback)) = datagram_health.split(packet, max_dgram, shared.now_ms()) else { break };
+                    if fallback {
+                        shared.motion_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    }
                     (parts.reliable, parts.datagram)
                 } else {
                     (Some(packet), None)
