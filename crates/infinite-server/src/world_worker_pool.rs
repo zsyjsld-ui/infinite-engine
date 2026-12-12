@@ -469,7 +469,8 @@ pub struct BattleWorldShard {
     // Only live sessions whose public account differs from their runtime controller.
     account_by_controller: BTreeMap<u64, u64>,
     retained_players: BTreeMap<u64, (ControlToken, EntityId)>,
-    offline: BTreeMap<u64, (ControlToken, infinite_runtime::OfflinePlayer)>,
+    // Keep the large actor image out of spare B-tree slots and splits.
+    offline: BTreeMap<u64, (ControlToken, Box<infinite_runtime::OfflinePlayer>)>,
     retire_queue: std::collections::BTreeSet<(Instant, u64)>,
     retire_at: BTreeMap<u64,Instant>,
     reconnect_grace: std::time::Duration,
@@ -613,7 +614,7 @@ impl BattleWorldShard {
         }
         .map_err(|e| format!("movement init: {e:?}"))?;
 
-        let mut runtime = BattleRuntime::with_hit_capacity(
+        let mut runtime = BattleRuntime::with_deferred_buffers(
             movement,
             spec.max_controllers,
             spec.cadence_grace,
@@ -753,6 +754,17 @@ impl BattleWorldShard {
         &mut self.visibility
     }
 
+    /// Reconnect images retained after the live entity has retired.
+    pub fn offline_player_count(&self) -> usize {
+        self.offline.len()
+    }
+
+    pub fn offline_player_bytes(&self) -> usize {
+        self.offline.values().map(|entry| {
+            std::mem::size_of::<u64>() + std::mem::size_of_val(entry) + entry.1.retained_bytes()
+        }).sum()
+    }
+
     pub fn player_count(&self) -> usize {
         self.players.len()
     }
@@ -790,7 +802,7 @@ impl BattleWorldShard {
             let (token, _) = self.retained_players[&account_id];
             let state = self.runtime.retire_player(token)
                 .map_err(|e| format!("retire player: {e:?}"))?;
-            self.offline.insert(account_id, (token, state));
+            self.offline.insert(account_id, (token, Box::new(state)));
             self.retained_players.remove(&account_id);
             self.retire_at.remove(&account_id);
             self.retire_queue.pop_first();
@@ -1096,7 +1108,7 @@ impl BattleWorldShard {
                     .runtime
                     .retire_player(tok)
                     .map_err(|e| format!("retire player: {e:?}"))?;
-                self.offline.insert(account_id, (tok, state));
+                self.offline.insert(account_id, (tok, Box::new(state)));
             }
         } else {
             self.schedule_retirement_after(account_id, grace);
@@ -1130,7 +1142,7 @@ impl BattleWorldShard {
                 .runtime
                 .retire_player(token)
                 .map_err(|e| format!("retire player for cutover: {e:?}"))?;
-            self.offline.insert(account_id, (token, state));
+            self.offline.insert(account_id, (token, Box::new(state)));
         }
         Ok(lifetime)
     }
@@ -1404,6 +1416,9 @@ impl ManagedWorldShard for BattleWorldShard {
             + self.private_delta_scratch.capacity() * std::mem::size_of::<PrivateDeltaEnvelope>();
         std::mem::size_of::<Self>()
             + self.label.capacity()
+            + self.runtime.retained_battle_bytes()
+            + self.offline_player_bytes()
+            + (self.accounts.ids.len() + self.accounts.reverse.len()) * std::mem::size_of::<(ShardAccount, u64)>()
             + map_bytes
             + geo_bytes
             + self.visibility.retained_payload_capacity_bytes()

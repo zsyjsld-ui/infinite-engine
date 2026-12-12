@@ -69,8 +69,11 @@ impl From<HealthError> for ImpactError{fn from(e:HealthError)->Self{Self::Health
 pub struct ImpactLog{events:Vec<TimedImpact>,limit:usize,next:u64,last:Option<(u64,u32)>}
 impl ImpactLog{
     pub fn new(limit:usize)->Result<Self,ImpactError>{
+        Self::build(limit, true)
+    }
+    pub(crate) fn build(limit: usize, reserve: bool) -> Result<Self, ImpactError> {
         if limit==0||limit>MAX_IMPACT_EVENTS{return Err(ImpactError::InvalidCapacity);}
-        Ok(Self{events:Vec::with_capacity(limit),limit,next:1,last:None})
+        Ok(Self{events:Vec::with_capacity(if reserve { limit } else { 0 }),limit,next:1,last:None})
     }
     pub fn events(&self)->&[TimedImpact]{&self.events}
     pub fn clear(&mut self){self.events.clear();}

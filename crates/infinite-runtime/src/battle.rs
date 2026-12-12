@@ -129,6 +129,19 @@ pub struct OfflinePlayer {
     shield_break_survival_floor: bool,
     debuff_duration_bps: u16,
 }
+impl OfflinePlayer {
+    /// Includes the inline value and variable-sized skill/cooldown payloads.
+    pub fn retained_bytes(&self) -> usize {
+        use std::mem::{size_of, size_of_val};
+        size_of::<Self>()
+            + self.skills.capacity() * size_of::<crate::BattleSkill>()
+            + self.status_rules.capacity() * size_of::<(u16, infinite_core::HitStatus)>()
+            + self.control_rules.capacity() * size_of::<(u16, crate::HitControl)>()
+            + self.charge_rules.capacity() * size_of::<(u16, ChargeRule)>()
+            + size_of_val(self.cadence.cooldowns()) + size_of_val(self.cadence.recoveries())
+    }
+}
+
 struct Fighter{
     token:ControlToken,entity:EntityId,profile:TargetedAttack,target:Option<EntityId>,phase:BattlePhase,
     last:Option<(CastCommand,BattleReceipt)>,denial:Option<CommandDenial>,intent_sequence:u64,cast_sequence:u64,cast_command:u64,
@@ -173,17 +186,55 @@ impl BattleRuntime{
         Self::with_hit_capacity(movement,capacity,grace,policy,capacity)
     }
     /// Reserve maximum per-interval hit fan-out separately from actor capacity.
-    pub fn with_hit_capacity(mut movement:MovementRuntime,capacity:usize,grace:CadenceGrace,policy:ChasePolicy,hit_capacity:usize)->Result<Self,BattleError>{
+    pub fn with_hit_capacity(movement:MovementRuntime,capacity:usize,grace:CadenceGrace,policy:ChasePolicy,hit_capacity:usize)->Result<Self,BattleError>{
+        Self::build(movement, capacity, grace, policy, hit_capacity, true)
+    }
+
+    /// Keep the same logical admission limits but allocate event and work vectors
+    /// on first use. Intended for maps that can remain dormant for long periods.
+    pub fn with_deferred_buffers(movement: MovementRuntime, capacity: usize, grace: CadenceGrace,
+        policy: ChasePolicy, hit_capacity: usize) -> Result<Self, BattleError> {
+        Self::build(movement, capacity, grace, policy, hit_capacity, false)
+    }
+
+    fn build(mut movement: MovementRuntime, capacity: usize, grace: CadenceGrace,
+        policy: ChasePolicy, hit_capacity: usize, reserve: bool) -> Result<Self, BattleError> {
         if capacity==0||capacity>usize::from(MAX_FRAME_CUTS)||policy.route_updates_per_step==0||policy.route_updates_per_step>capacity||policy.repath_ticks==0{return Err(BattleError::Configuration);}
         movement.world.use_millisecond_shields(movement.tick().0.checked_mul(50).ok_or(BattleError::Configuration)?)?;
         movement.world.use_millisecond_effects()?;
-        let actions=AttackActions::with_hit_capacity(capacity,grace,hit_capacity)?;
-        let impacts=ImpactLog::new(hit_capacity)?;
+        let actions=AttackActions::build(capacity,grace,hit_capacity,reserve)?;
+        let impacts=ImpactLog::build(hit_capacity,reserve)?;
         // Every retained timeline must remain capturable. Reaction fan-out
         // cannot create more history than the downstream frame accepts.
         let timeline_capacity=(capacity*5+hit_capacity*3+infinite_core::MAX_EFFECT_WORK).min(infinite_core::MAX_PENDING_COMBAT_EVENTS);
-        Ok(Self{player_controller_ids: Default::default(),treatments:Vec::with_capacity(capacity),life:None,appearances:BTreeMap::new(),pending_appearances:BTreeMap::new(),appearance_serial:0,autonomy:None,movement,actions,impacts,fighters:BTreeMap::new(),active:Vec::with_capacity(capacity),followers:BTreeMap::new(),policy,capacity,route_cursor:0,cast_wait_policy:None,cast_cursor:0,timeline:Vec::with_capacity(timeline_capacity),windups:Vec::with_capacity(capacity),timeline_capacity,attribute_scratch:Vec::new(),shield_expired:Vec::new(),books:BTreeMap::new(),charge_rules:BTreeMap::new(),component_scopes:BTreeMap::new(),component_dirty:std::collections::BTreeSet::new(),component_work:Vec::new()})
+        let initial = if reserve { capacity } else { 0 };
+        Ok(Self{player_controller_ids: Default::default(),treatments:Vec::with_capacity(initial),life:None,appearances:BTreeMap::new(),pending_appearances:BTreeMap::new(),appearance_serial:0,autonomy:None,movement,actions,impacts,fighters:BTreeMap::new(),active:Vec::with_capacity(initial),followers:BTreeMap::new(),policy,capacity,route_cursor:0,cast_wait_policy:None,cast_cursor:0,timeline:Vec::with_capacity(if reserve { timeline_capacity } else { 0 }),windups:Vec::with_capacity(initial),timeline_capacity,attribute_scratch:Vec::new(),shield_expired:Vec::new(),books:BTreeMap::new(),charge_rules:BTreeMap::new(),component_scopes:BTreeMap::new(),component_dirty:std::collections::BTreeSet::new(),component_work:Vec::new()})
     }
+    /// Retained payload of the major battle buffers, excluding map geometry,
+    /// allocator metadata and the host application's private state.
+    pub fn retained_battle_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.timeline.capacity() * size_of::<CombatFeedback>()
+            + self.windups.capacity() * size_of::<(EntityId, WindupView)>()
+            + self.active.capacity() * size_of::<u64>()
+            + self.attribute_scratch.capacity() * size_of::<infinite_core::AttributeChange>()
+            + self.shield_expired.capacity() * size_of::<infinite_core::ShieldExpired>()
+            + self.component_work.capacity() * size_of::<u64>()
+            + self.player_controller_ids.len() * size_of::<u64>()
+            + self.actions.retained_work_bytes()
+            + self.actions.queue_capacity_bytes()
+            + self.actions.area_capacity_bytes()
+            + self.impacts.retained_payload_bytes()
+            + self.treatment_retained_payload_bytes()
+            + self.projectile_retained_bytes()
+            + self.control_retained_payload_bytes()
+            + self.npc_retained_payload_bytes()
+            + self.autonomy_retained_payload_bytes()
+                .saturating_sub(self.movement.world.ai_column_capacity_bytes())
+            + self.movement.control_binding_capacity_bytes()
+            + self.movement.world.domain_entity_column_capacity_bytes()
+    }
+
     pub fn movement(&self)->&MovementRuntime{&self.movement}
     pub fn set_catchup_enabled(&mut self, enabled: bool) {
         self.movement.set_catchup_enabled(enabled);
@@ -962,6 +1013,9 @@ impl BattleRuntime{
 
     fn remove_attached_actor(&mut self, token: ControlToken, entity: EntityId) -> Result<Vec<crate::BattleSkill>, BattleError> {
         self.movement.detach(token.id)?;
+        // Revoke only disables perception during reconnect grace. At permanent
+        // retirement the old entity generation can never be a target again.
+        self.forget_monster(token, entity);
         self.actions.remove_despawned(&self.movement,token.id)?;
         if let Some(followers)=self.followers.remove(&key(entity)){
             for id in followers{

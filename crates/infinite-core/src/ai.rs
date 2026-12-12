@@ -716,6 +716,10 @@ impl AiSystem {
     }
 }
 impl World {
+    /// AI dense columns shared by the domain and the total AI capacity reports.
+    pub fn ai_column_capacity_bytes(&self) -> usize {
+        self.ai.row_capacity_bytes()
+    }
     pub fn ai_retained_payload_bytes(&self)->usize{
         let ai=&self.ai;ai.actors.capacity()*std::mem::size_of::<Actor>()
             +ai.actor_rows.capacity()*std::mem::size_of::<Option<NonZeroU32>>()

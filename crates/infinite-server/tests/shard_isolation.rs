@@ -216,3 +216,46 @@ async fn http_completes_while_simulation_and_a_new_admission_wait() {
     assert!(host.shard_failures().is_empty());
     host.shutdown().await;
 }
+
+#[test]
+fn repeated_reentry_releases_perception_history_and_preserves_offline_state() {
+    use infinite_runtime::ControlToken;
+    use infinite_server::world_worker_pool::{BattleWorldShard, ManagedWorldShard};
+    let n = |v| NonZeroU32::new(v).unwrap();
+    let spec = WorldShardSpec::resident_open_world(MapAsset {
+        map: CollisionMap::new(GridPosition::default(), n(32), n(32), n(256)).unwrap(),
+        hash: [5; 32],
+    });
+    let attack = spec.default_attack;
+    let hp = spec.default_player_max_health;
+    let mut shard =
+        BattleWorldShard::from_spec(1, "idle", spec, Box::new(LocalApp(Arc::default()))).unwrap();
+    let empty = shard.retained_memory_bytes_estimate();
+    let mut warm = None;
+    let spawn = GridPosition { x: 1024, y: 1024 };
+    let home = GridPosition { x: 2048, y: 2048 };
+    for epoch in 1..=1024 {
+        let token = ControlToken { id: 1, epoch };
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        shard
+            .attach_player(1, token, spawn, 3200, hp, attack, tx)
+            .unwrap();
+        assert_eq!(shard.offline_player_count(), 0);
+        if epoch == 1 {
+            shard.runtime_mut().relocate(token, home).unwrap();
+        }
+        assert_eq!(shard.runtime().movement().view(1).unwrap().position, home);
+        assert!(
+            shard
+                .detach_player_with_grace(1, Some(Duration::ZERO))
+                .unwrap()
+        );
+        assert_eq!(shard.offline_player_count(), 1);
+        assert!(shard.offline_player_bytes() > 0);
+        assert!(shard.retained_memory_bytes_estimate() >= empty + shard.offline_player_bytes());
+        let now = shard.runtime().autonomy_retained_payload_bytes();
+        if epoch >= 32 {
+            assert_eq!(now, *warm.get_or_insert(now));
+        }
+    }
+}

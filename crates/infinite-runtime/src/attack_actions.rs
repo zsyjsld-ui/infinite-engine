@@ -83,9 +83,18 @@ impl AttackActions{
         Self::with_hit_capacity(capacity,grace,capacity)
     }
     pub fn with_hit_capacity(capacity:usize,grace:CadenceGrace,hit_capacity:usize)->Result<Self,AttackActionError>{
+        Self::build(capacity, grace, hit_capacity, true)
+    }
+    pub(crate) fn retained_work_bytes(&self) -> usize {
+        self.resolved.capacity() * std::mem::size_of::<AttackResolution>()
+            + (self.effects.capacity() + self.effect_scratch.capacity()) * std::mem::size_of::<infinite_core::EffectEvent>()
+            + self.combat_scratch.capacity() * std::mem::size_of::<infinite_core::CombatEvent>()
+            + self.effect_targets.capacity() * std::mem::size_of::<EntityId>()
+    }
+    pub(crate) fn build(capacity: usize, grace: CadenceGrace, hit_capacity: usize, reserve: bool) -> Result<Self, AttackActionError> {
         // At most one distinct event cut per pending windup, even in worst case.
         if capacity==0||capacity>usize::from(MAX_FRAME_CUTS)||hit_capacity<capacity||hit_capacity>crate::MAX_IMPACT_EVENTS{return Err(AttackActionError::Capacity);}
-        Ok(Self{bounded_admission:false,future_targets:0,effect_releases:Vec::new(),control_rules:BTreeMap::new(),control_feedback:Vec::new(),reaction_queries:false,status_rules:BTreeMap::new(),status_feedback:Vec::new(),flights:crate::flights::Flights::new(),flight_rules:BTreeMap::new(),capacity,grace,actors:BTreeMap::new(),queue:TickQueue::new(capacity)?,resolved:Vec::with_capacity(hit_capacity),hit_capacity,area:None,effects:Vec::new(),effect_scratch:Vec::new(),combat_scratch:Vec::new(),effect_targets:Vec::new()})
+        Ok(Self{bounded_admission:false,future_targets:0,effect_releases:Vec::new(),control_rules:BTreeMap::new(),control_feedback:Vec::new(),reaction_queries:false,status_rules:BTreeMap::new(),status_feedback:Vec::new(),flights:crate::flights::Flights::new(),flight_rules:BTreeMap::new(),capacity,grace,actors:BTreeMap::new(),queue:TickQueue::new(capacity)?,resolved:Vec::with_capacity(if reserve { hit_capacity } else { 0 }),hit_capacity,area:None,effects:Vec::new(),effect_scratch:Vec::new(),combat_scratch:Vec::new(),effect_targets:Vec::new()})
     }
     /// Trusted, generation-aware target eligibility and stable application order.
     /// A zero mask removes eligibility; live health is always checked at impact.
