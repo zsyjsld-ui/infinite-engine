@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod collision;
+pub mod surfaces;
 mod combat;
 mod health;
 mod action_cadence;

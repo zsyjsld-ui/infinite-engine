@@ -318,6 +318,11 @@ export class AdaptiveTransport {
   }
 }
 
+// Radius counts navigation cells, independently of interaction distances.
+export function targetRadius(value) {
+  return Number.isFinite(value) ? Math.max(0, Math.min(32, Math.trunc(value))) : 24;
+}
+
 export class NativeClient {
   constructor(instance, mapBytes, mode = 'movement') {
     this.e = instance.exports;
@@ -641,8 +646,10 @@ export class NativeClient {
     }
     return out;
   }
-  selectGoal(point, radius) {
-    const len = this.checked(this.e.select_goal(point.x, point.y, radius));
+  selectGoal(point, radius, shoreline = false) {
+    if (![point?.x, point?.y].every(n => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647)) return null;
+    const query = shoreline && this.e.select_route_goal ? this.e.select_route_goal : this.e.select_goal;
+    const len = this.checked(query(point.x, point.y, targetRadius(radius)));
     if (!len) return null;
     const d = new DataView(this.e.memory.buffer, this.e.output_ptr(), len);
     return { x: d.getInt32(0, true), y: d.getInt32(4, true) };

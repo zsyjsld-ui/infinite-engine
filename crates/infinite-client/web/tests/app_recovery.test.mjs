@@ -54,7 +54,7 @@ test('session retries recover without a page reload or another render loop', asy
     t.after(()=>{if(previous) Object.defineProperty(globalThis,key,previous); else delete globalThis[key];});
   }
   const modules = {
-    './client.mjs': `export { AdaptiveTransport } from '${new URL('../client.mjs', import.meta.url)}';` +
+    './client.mjs': `export { AdaptiveTransport, targetRadius } from '${new URL('../client.mjs', import.meta.url)}';` +
       'export class NativeClient {setDatagramMode(){} disconnect(){} resetMap(){} configureSecurity(){} ready=false; receive(){this.ready=true;return globalThis.nextDecodedPacket()} remotes(){return []} sample(){return globalThis.onSample()}}',
     './renderer.mjs': 'export class SpriteView {queue=[];animation={angle:0};switchScene(){} worldPoint(x,y){return {x,y}} screenPoint(x,y){return {x,y}} draw(_p,_n,opts){globalThis.onDraw(opts)}}',
     './audio.mjs': 'export class SoundScheduler {unlock(){} play(){} setHidden(){}}',

@@ -571,15 +571,56 @@ export class BattlePanel {
     this.pendingApproach = null;
   }
 
+  #beginApproach(task, ownerSample) {
+    this.pendingApproach = null;
+    const trigger = { x: task.x, y: task.y };
+    if (!this.navigate(task.target?.stopUnits ?? trigger, task.radiusUnits, trigger)) return false;
+    this.pendingApproach = {
+      ...task, epoch: ownerSample?.epoch, expires: performance.now() + 30000,
+    };
+    return true;
+  }
+
   // Triggered on each sample tick so walk-to-pickup & walk-to-NPC/portal fire
   // automatically once the authoritative position reaches interaction range!
-  tickApproach(ownerSample) {
+  tickApproach(ownerSample, remotes) {
     const task = this.pendingApproach;
-    if (!task || !ownerSample || !this.client.ready) return false;
+    if (!task) return false;
+    if (!ownerSample || !this.client.ready || performance.now() >= task.expires ||
+        (task.epoch != null && task.epoch !== ownerSample.epoch) ||
+        (task.kind === 'pickup' && !this.groundDrops.some(d => d.dropId === task.dropId)) ||
+        this.vitalById.get(this.state?.owner?.id)?.health?.current === 0) {
+      this.cancelPendingApproach();
+      return false;
+    }
+    if (task.target?.kind === 'npc' && remotes) {
+      const live = remotes.find(r => r.id === task.target.id);
+      if (!live) { this.cancelPendingApproach(); return false; }
+      task.x = Math.round(live.x * 16);
+      task.y = Math.round(live.y * 16);
+    }
+    if (task.kind === 'stall') {
+      const live = this.#findStallAt(task.hitPoint, remotes ?? []);
+      const key = s => s.stallId ?? s.id ?? s;
+      if (!live || key(live) !== key(task.target) || live.x !== task.target.x || live.y !== task.target.y) {
+        this.cancelPendingApproach();
+        return false;
+      }
+      task.target = live;
+    }
+    if (task.target?.kind === 'portal' &&
+        (task.target.portal.policyClosed || !this.scene.portals?.includes(task.target.portal))) {
+      this.cancelPendingApproach();
+      return false;
+    }
     const auth = ownerSample.authority ?? ownerSample.logical;
+    if (!auth) return false;
     const dx = task.x - auth.x;
     const dy = task.y - auth.y;
-    if (dx * dx + dy * dy > task.radiusUnits * task.radiusUnits) return false;
+    if (dx * dx + dy * dy > task.radiusUnits * task.radiusUnits) {
+      if (!ownerSample.pending && [3, 4, 5, 6].includes(ownerSample.authorityPhase)) this.cancelPendingApproach();
+      return false;
+    }
 
     this.pendingApproach = null;
     if (task.kind === 'pickup') {
@@ -608,7 +649,8 @@ export class BattlePanel {
         return handlers.castPoint(skillId, Math.round(worldPoint.x * 16), Math.round(worldPoint.y * 16));
       }
       if (mode === 'direction' && worldPoint && handlers.castDirection) {
-        const auth = ownerSample?.authority ?? ownerSample?.logical ?? { x: 0, y: 0 };
+        const auth = ownerSample?.authority ?? ownerSample?.logical;
+        if (!auth || (worldPoint.y * 16 === auth.y && worldPoint.x * 16 === auth.x)) return false;
         const angle = Math.atan2(worldPoint.y * 16 - auth.y, worldPoint.x * 16 - auth.x);
         const dx = Math.round(Math.cos(angle) * 32767);
         const dy = Math.round(Math.sin(angle) * 32767);
@@ -617,13 +659,17 @@ export class BattlePanel {
       if (mode === 'entity' && target && handlers.castEntity) {
         return handlers.castEntity(skillId, target);
       }
+      if (['point', 'direction', 'entity'].includes(mode)) return false;
     }
     return this.control(7, skillId, 0);
   }
 
   // Q/W/E/R/T/Y 6-slot skill bar handler supporting both classic select-then-click
   // and SmartCast (immediate cast toward SmartCastCursor world point + hold repeat).
-  triggerSkillSlot(slotIndex, { smartCast = false, worldPoint = null, remotes = [], ownerSample = null } = {}) {
+  triggerSkillSlot(slotIndex, {
+    smartCast = false, worldPoint = null, remotes = [], ownerSample = null,
+    currentOwner = () => ownerSample, drag = null, view = null,
+  } = {}) {
     if (!this.client.ready || slotIndex < 0 || slotIndex >= 6) return null;
     const skillId = this.hotbarSkillIds[slotIndex];
     if (skillId === undefined) return null;
@@ -632,6 +678,7 @@ export class BattlePanel {
       r => r.entity === ownerId && r.kind === 3 && r.instance === skillId,
     );
     if (this.scene.abilities && !synced) return null;
+    this.cancelPendingApproach();
 
     if (this.selfCastSkills.has(skillId)) {
       this.selectedSkillId = null;
@@ -642,6 +689,22 @@ export class BattlePanel {
 
     if (smartCast) {
       this.selectedSkillId = null;
+      if (drag?.draggedAim) {
+        const origin = ownerSample?.authority ?? ownerSample?.logical;
+        if (!origin || !Number.isFinite(drag.angle) || !Number.isFinite(drag.dragRatio)) return null;
+        const dx = Math.cos(drag.angle), dy = Math.sin(drag.angle);
+        const axis = view?.groundDirection ? view.groundDirection(dx, dy) : { x: dx, y: dy };
+        if (!axis || !Number.isFinite(axis.x) || !Number.isFinite(axis.y)) return null;
+        const range = this.scene.skillRangePx?.[skillId] ?? 160;
+        const distance = range * Math.max(0, Math.min(1, drag.dragRatio));
+        if (!(distance > 0 && Number.isFinite(distance))) return null;
+        worldPoint = { x: origin.x / 16 + axis.x * distance, y: origin.y / 16 + axis.y * distance };
+      }
+      if (!worldPoint && this.scene.skillModes?.[skillId]) {
+        // A tap with no aim primes the skill for the next world click.
+        this.selectedSkillId = skillId;
+        return null;
+      }
       let hit = null;
       if (worldPoint) {
         hit = this.#findHostileTargetAt(worldPoint, remotes, true);
@@ -656,7 +719,7 @@ export class BattlePanel {
           repeat: () =>
             Boolean(
               this.client.ready &&
-                this.#dispatchConfiguredSkill(skillId, { worldPoint, target: hit, ownerSample }),
+                this.#dispatchConfiguredSkill(skillId, { worldPoint, target: hit, ownerSample: currentOwner() }),
             ),
         };
       }
@@ -738,20 +801,29 @@ export class BattlePanel {
   }
 
   #findNpcOrPortalAt(point, remotes) {
+    const candidates = [];
+    let best = Infinity;
     for (const portal of this.scene.portals ?? []) {
-      const dx = portal.x - point.x;
-      const dy = portal.y - point.y;
-      const hitR = portal.hitRadiusPx ?? 36;
-      if (dx * dx + dy * dy <= hitR * hitR) {
-        return {
-          kind: 'portal',
-          id: portal.id ?? portal.label,
-          unitsX: Math.round(portal.x * 16),
-          unitsY: Math.round(portal.y * 16),
-          radiusUnits: Math.round((portal.triggerRadiusPx ?? 72) * 16),
-          portal,
-        };
-      }
+      if (portal.policyClosed) continue;
+      const distance = Math.hypot(portal.x - point.x, portal.y - point.y);
+      if (!Number.isFinite(distance) || distance > (portal.hitRadiusPx ?? 36) || distance > best) continue;
+      if (distance < best) candidates.length = 0;
+      best = distance;
+      candidates.push(portal);
+    }
+    if (candidates.length) {
+      const portal = candidates.length === 1 ? candidates[0] : this.scene.resolvePortal?.([...candidates], point);
+      if (!candidates.includes(portal)) return null;
+      const stop = portal.approach ?? portal.trigger ?? portal;
+      const trigger = portal.trigger ?? stop;
+      const radius = portal.triggerRadiusPx ?? 72;
+      if (![stop.x, stop.y, trigger.x, trigger.y, radius].every(Number.isFinite) || radius < 0) return null;
+      return {
+        kind: 'portal', id: portal.id ?? portal.label, portal,
+        unitsX: Math.round(trigger.x * 16), unitsY: Math.round(trigger.y * 16),
+        stopUnits: { x: Math.round(stop.x * 16), y: Math.round(stop.y * 16) },
+        radiusUnits: Math.round(radius * 16),
+      };
     }
     for (const r of remotes) {
       const actor = this.actors.get(r.id);
@@ -803,6 +875,7 @@ export class BattlePanel {
   // 4. NPC/portal approach interaction -> 5. Hostile target lock / primed skill cast.
   pick(point, remotes, ownerSample = null, modifiers = {}) {
     if (!this.state || !this.client.ready || !point) return false;
+    this.cancelPendingApproach();
     const ctrlHeld = Boolean(modifiers.ctrlHeld);
     const primedSkillId = this.selectedSkillId;
 
@@ -841,8 +914,7 @@ export class BattlePanel {
         this.onInteract?.({ kind: 'stall', target: stallHit });
         return { kind: 'stall', combat: false };
       }
-      this.pendingApproach = { kind: 'stall', x: sx, y: sy, radiusUnits: 2400, target: stallHit };
-      this.navigate({ x: sx, y: sy });
+      if (!this.#beginApproach({ kind: 'stall', x: sx, y: sy, radiusUnits: 2400, target: stallHit, hitPoint: {...point} }, ownerSample)) return false;
       return { kind: 'stall', combat: false };
     }
 
@@ -874,15 +946,13 @@ export class BattlePanel {
             : false;
         }
       }
-      // Walk to within 56px (896 units) and auto-pickup on authoritative arrival!
-      this.pendingApproach = {
+      if (!this.#beginApproach({
         kind: 'pickup',
         dropId: dropHit.dropId,
         x: dropHit.logicalUnitsX,
         y: dropHit.logicalUnitsY,
         radiusUnits: 1408,
-      };
-      this.navigate({ x: dropHit.logicalUnitsX, y: dropHit.logicalUnitsY });
+      }, ownerSample)) return false;
       return { kind: 'pickup', dropId: dropHit.dropId, combat: false };
     }
 
@@ -893,14 +963,13 @@ export class BattlePanel {
         this.onInteract?.(t);
         return { kind: t.kind, combat: false };
       }
-      this.pendingApproach = {
+      if (!this.#beginApproach({
         kind: 'interact',
         x: t.unitsX,
         y: t.unitsY,
         radiusUnits: t.radiusUnits,
         target: t,
-      };
-      this.navigate({ x: t.unitsX, y: t.unitsY });
+      }, ownerSample)) return false;
       return { kind: t.kind, combat: false };
     }
 
@@ -995,7 +1064,7 @@ export class BattlePanel {
   // emit pure logical-coordinate descriptors consumed by `SpriteView.draw()` in batched WebGL2!
   render(view, remotes, sample, now) {
     if (!this.state) return;
-    this.tickApproach(sample);
+    this.tickApproach(sample, remotes);
     this.renderComponents(now);
 
     const ownerId = this.state.owner.id;

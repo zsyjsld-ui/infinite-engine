@@ -1,5 +1,6 @@
-import { AdaptiveTransport, NativeClient } from './client.mjs';
+import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
 import { SpriteView } from './renderer.mjs';
+import { viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
 import { SoundScheduler } from './audio.mjs';
 import { StagedResourceLoader } from './resource-loader.mjs';
@@ -235,8 +236,12 @@ function destinations() {
   }
 }
 
-function resolveReachableGoal(targetUnits) {
+function resolveReachableGoal(targetUnits, shoreline = true) {
   if (!client?.ready) return null;
+  if (client.e?.select_route_goal || !shoreline) {
+    return client.selectGoal(targetUnits, scene.targetRadius, shoreline);
+  }
+  // Older WASM modules do not expose component-aware shoreline selection.
   const direct = client.selectGoal(targetUnits, scene.targetRadius);
   if (direct) return direct;
   // Connected-component shoreline fallback for deep lake / large palace obstacles (> 32 cells)
@@ -292,13 +297,17 @@ function commitRouteWorldPoint(point) {
   return true;
 }
 
-function navigate(point) {
+function navigate(point, radiusUnits, trigger = point) {
   if (!client?.ready) return false;
-  const selected = resolveReachableGoal(point);
-  if (!selected) return false;
+  const selected = resolveReachableGoal(point, radiusUnits == null);
+  if (!selected || (radiusUnits != null && Math.hypot(selected.x - trigger.x, selected.y - trigger.y) > radiusUnits)) {
+    $('error').textContent = '目标附近没有可到达的交互位置';
+    return false;
+  }
   gestures?.pointerCancel();
   dragGoal = pendingRoute = null;
   if (!send(4, selected.x, selected.y)) return false;
+  $('error').textContent = '';
   goal = { x: selected.x / 16, y: selected.y / 16 };
   return true;
 }
@@ -696,9 +705,9 @@ function draw(now) {
         const actorsInView = remotes.filter(
           p =>
             p.x >= view.left &&
-            p.x <= view.left + view.width / view.zoom &&
+            p.x <= view.left + view.width / (view.effectiveZoom || view.zoom) &&
             p.y >= view.top &&
-            p.y <= view.top + view.height / view.zoom,
+            p.y <= view.top + view.height / (view.effectiveZoom || view.zoom),
         ).length;
         const visibleProjectiles = battlePanel?.visibleProjectileCount ?? 0;
         performanceCapture.frame({
@@ -755,7 +764,8 @@ keyboard = new ClassicKeyboardController({
     battlePanel?.cancelPendingApproach?.();
     dragGoal = pendingRoute = null;
     goal = null;
-    return send(1, dx, dy);
+    const v = viewMove(view, dx, dy);
+    return send(1, v.x, v.y);
   },
   onStop: () => stop(),
   onSkillSlot: (slot, { smartCast }) => {
@@ -765,6 +775,8 @@ keyboard = new ClassicKeyboardController({
     return battlePanel.triggerSkillSlot?.(slot, {
       smartCast,
       worldPoint: worldPt,
+      ownerSample: lastSample,
+      currentOwner: () => lastSample,
       remotes: metrics.remotes ?? [],
     });
   },
@@ -926,7 +938,10 @@ joystick = new VirtualJoystick({
     dragGoal = pendingRoute = null;
     goal = null;
     if (!moving) send(0);
-    else send(1, vx, vy);
+    else {
+      const v = viewMove(view, vx, vy);
+      send(1, v.x, v.y);
+    }
   },
 });
 
@@ -936,7 +951,7 @@ skillPad = new MobileSkillPad({
     const btn = padEl?.querySelector?.(`[data-pad-slot="${slot}"]`);
     btn?.classList?.toggle?.('canceling', canceled);
   },
-  onCast: slot => {
+  onCast: (slot, aim) => {
     const btn = padEl?.querySelector?.(`[data-pad-slot="${slot}"]`);
     btn?.classList?.remove?.('canceling');
     if (!battlePanel || !client?.ready) return;
@@ -949,6 +964,9 @@ skillPad = new MobileSkillPad({
     }
     battlePanel.triggerSkillSlot?.(Number(slot), {
       smartCast: true,
+      ownerSample: lastSample,
+      drag: aim,
+      view,
       remotes: metrics.remotes ?? [],
     });
   },
@@ -1147,6 +1165,7 @@ $('export').onclick = () => {
 
 async function activateScene(bundle, generation) {
   const nextScene = bundle.scene;
+  nextScene.targetRadius = targetRadius(nextScene.targetRadius);
   const battle = nextScene.mode === 'battle';
   // Instantiate WASM linear memory ONCE and reuse across all map cutovers via init_battle_map / init_map!
   const [battleMod, { BattlePanel }, extension, instance] = await Promise.all([

@@ -332,18 +332,69 @@ impl CollisionMap {
     /// Equal distances use row-major order. Requires prepare_target_selection
     /// for blocked targets. After incremental edits the first blocked click rebuilds labels.
     pub fn select_nearby_target(&self,start:GridPosition,target:GridPosition,radius:u8)->Option<GridPosition>{
-        if !self.is_walkable(start)||radius>32{return None;}if self.is_walkable(target){return Some(target);}
-        let labels=self.target_labels()?;let source=self.nav_cell(start)?;
-        if !self.segment_is_clear(start,self.nav_center(source)){return None;}
-        let label=labels[source as usize];if label==u32::MAX{return None;}
-        let size=i64::from(self.cell_size);let ox=i64::from(target.x)-i64::from(self.origin.x);let oy=i64::from(target.y)-i64::from(self.origin.y);
-        let(gx,gy)=if let Some(row)=self.row_height{let gy=(oy+i64::from(row/2)).div_euclid(i64::from(row));((ox-gy.rem_euclid(2)*(size/2)+size/2).div_euclid(size),gy)}else{(ox.div_euclid(size),oy.div_euclid(size))};
-        let r=i64::from(radius);let mut best:Option<(u128,u32,GridPosition)>=None;
-        for y in (gy-r).max(0)..=(gy+r).min(i64::from(self.height)-1){for x in (gx-r).max(0)..=(gx+r).min(i64::from(self.width)-1){
-            let cell=(y*i64::from(self.width)+x)as u32;if labels[cell as usize]!=label{continue;}
-            let point=self.nav_center(cell);let dx=i128::from(point.x)-i128::from(target.x);let dy=i128::from(point.y)-i128::from(target.y);let distance=(dx*dx+dy*dy)as u128;
-            if best.is_none_or(|b|(distance,cell)<(b.0,b.1)){best=Some((distance,cell,point));}
-        }}best.map(|b|b.2)
+        if radius > 32 || !self.is_walkable(start) { return None; }
+        if self.is_walkable(target) { return Some(target); }
+        self.select_reachable_target(start, target, radius, false)
+    }
+
+    /// Select a route in the start component. Unlike select_nearby_target, an
+    /// open but disconnected destination cannot bypass connectivity checks.
+    /// Requires prepare_target_selection. Shoreline fallback is opt-in for
+    /// movement. Interactions should additionally enforce their range.
+    pub fn select_reachable_target(
+        &self, start: GridPosition, target: GridPosition, radius: u8, shoreline: bool,
+    ) -> Option<GridPosition> {
+        if radius > 32 || !self.is_walkable(start) { return None; }
+        let source = self.nav_cell(start)?;
+        if !self.segment_is_clear(start, self.nav_center(source)) { return None; }
+        let labels = self.target_labels()?;
+        let component = labels[source as usize];
+        if component == u32::MAX { return None; }
+        if let Some(cell) = self.nav_cell(target) {
+            if labels[cell as usize] == component && self.is_walkable(target)
+                && self.segment_is_clear(self.nav_center(cell), target)
+            {
+                return Some(target);
+            }
+        }
+
+        let size = i64::from(self.cell_size);
+        let ox = i64::from(target.x) - i64::from(self.origin.x);
+        let oy = i64::from(target.y) - i64::from(self.origin.y);
+        let (gx, gy) = if let Some(row) = self.row_height {
+            let gy = (oy + i64::from(row / 2)).div_euclid(i64::from(row));
+            ((ox - gy.rem_euclid(2) * (size / 2) + size / 2).div_euclid(size), gy)
+        } else {
+            (ox.div_euclid(size), oy.div_euclid(size))
+        };
+        let r = i64::from(radius);
+        let mut best: Option<(u128, u32, GridPosition)> = None;
+        let consider = |cell: u32, best: &mut Option<(u128, u32, GridPosition)>| {
+            let point = self.nav_center(cell);
+            let dx = i128::from(point.x) - i128::from(target.x);
+            let dy = i128::from(point.y) - i128::from(target.y);
+            let distance = (dx * dx + dy * dy) as u128;
+            if best.is_none_or(|b| (distance, cell) < (b.0, b.1)) {
+                *best = Some((distance, cell, point));
+            }
+        };
+        for y in (gy - r).max(0)..=(gy + r).min(i64::from(self.height) - 1) {
+            for x in (gx - r).max(0)..=(gx + r).min(i64::from(self.width) - 1) {
+                let cell = (y * i64::from(self.width) + x) as u32;
+                if labels[cell as usize] == component { consider(cell, &mut best); }
+            }
+        }
+        if shoreline && best.is_none() {
+            // A missing edge marks a boundary. Reuse the already validated
+            // navigation stencil instead of flooding every edge again in JS.
+            let edges = self.navigation_edges.as_ref()?;
+            for (cell, &label) in labels.iter().enumerate() {
+                if label == component && edges[cell] != u8::MAX {
+                    consider(cell as u32, &mut best);
+                }
+            }
+        }
+        best.map(|b| b.2)
     }
 
     pub(crate) fn nav_cell(&self, point: GridPosition) -> Option<u32> {

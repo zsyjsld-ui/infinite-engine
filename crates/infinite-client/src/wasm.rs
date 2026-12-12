@@ -1001,12 +1001,21 @@ pub extern "C" fn display_segment_clear(ax: i32, ay: i32, bx: i32, by: i32) -> u
 
 #[unsafe(no_mangle)]
 pub extern "C" fn select_goal(x: i32, y: i32, radius: u32) -> i32 {
+    resolve_goal(x, y, radius, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn select_route_goal(x: i32, y: i32, radius: u32) -> i32 {
+    resolve_goal(x, y, radius, true)
+}
+
+fn resolve_goal(x: i32, y: i32, radius: u32, shoreline: bool) -> i32 {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if radius > 32 {
             return failure(&mut s, "target radius");
         }
-        let Some(p) = s.client.as_ref().and_then(|c| c.select_goal(GridPosition { x, y }, radius as u8)) else {
+        let Some(p) = s.client.as_ref().and_then(|c| c.select_route_goal(GridPosition { x, y }, radius as u8, shoreline)) else {
             return 0;
         };
         s.output.clear();

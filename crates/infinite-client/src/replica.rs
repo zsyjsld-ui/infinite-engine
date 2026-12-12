@@ -461,7 +461,10 @@ impl Client{
         self.time(now)?;self.advance(now)?;let Some(r)=&mut self.remotes else{return Ok(Vec::new());};let(out,used)=r.sample(self.world.collision_map().unwrap(),now,8192-self.work_in_slot).map_err(|_|Error::Protocol("visible sample"))?;self.work_in_slot+=used;self.total_work+=u64::from(used);Ok(out)
     }
     pub fn select_goal(&self,target:GridPosition,radius:u8)->Option<GridPosition>{
-        self.world.collision_map().unwrap().select_nearby_target(self.auth.as_ref()?.position,target,radius)
+        self.select_route_goal(target, radius, false)
+    }
+    pub fn select_route_goal(&self, target: GridPosition, radius: u8, shoreline: bool) -> Option<GridPosition> {
+        self.world.collision_map()?.select_reachable_target(self.auth.as_ref()?.position, target, radius, shoreline)
     }
     /// Synchronize a dynamic obstacle change (such as a TD tower placement/sale or destructible gate)
     /// onto the local client prediction/display world, re-queuing active predicted goal navigation if cut.
