@@ -6,6 +6,11 @@ use std::{fs, path::PathBuf, process::Command as Process};
 mod adaptive_tests;
 #[path = "admission_tests.rs"]
 mod admission_tests;
+#[cfg(feature = "fault-injection")]
+#[path = "backfill_load.rs"]
+mod backfill_load;
+#[path = "backfill_tests.rs"]
+mod backfill_tests;
 #[path = "batch_tests.rs"]
 mod batch_tests;
 #[path = "control_tests.rs"]

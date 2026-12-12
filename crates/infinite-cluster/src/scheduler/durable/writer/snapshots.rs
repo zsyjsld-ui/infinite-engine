@@ -108,6 +108,18 @@ impl SnapshotBuffer {
         result
     }
 
+    // Advisory only. A concurrent producer can change either credit before
+    // admission, so the ordinary nonblocking checks still apply to each write.
+    pub(super) fn writer_space(&self) -> usize {
+        let Ok(state) = self.client.admission_lock() else {
+            return 0;
+        };
+        if state.stats.pending == self.client.options.max_pending {
+            return 0;
+        }
+        self.client.options.max_pending_bytes - state.stats.pending_bytes
+    }
+
     // Pool scheduling separates collecting a receipt from assigning a new
     // slot. Only the shutdown path may pass a blocking timeout.
     pub(super) fn receive(

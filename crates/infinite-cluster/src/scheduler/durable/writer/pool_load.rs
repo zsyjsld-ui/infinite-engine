@@ -23,23 +23,7 @@ fn run(window: usize) {
     let dir = path("pool-load");
     let (mut writer, stamps) = setup(&dir);
     let client = writer.submitter();
-    let fired = Arc::new(AtomicBool::new(false));
-    let paused = fired.clone();
-    writer
-        .control(move |c, _| {
-            let pause_at = c.journal.mark().sequence + 8;
-            c.journal.set_fault_hook(Some(Arc::new(move |point| {
-                if point.kind == FrameKind::Transaction
-                    && point.sequence == pause_at
-                    && point.stage == IoStage::AfterWrite
-                {
-                    paused.store(true, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Ok(())
-            })));
-        })
-        .unwrap();
+    let fired = pause_after_eight(&mut writer);
     let channels: Vec<_> = stamps.iter().map(|&s| (s, SIZE)).collect();
     let budget = (MAPS + window) * SIZE;
     let mut pool = (window != 0).then(|| client.snapshot_pool(&channels, budget).unwrap());
@@ -147,4 +131,25 @@ fn run(window: usize) {
     );
     drop(c);
     fs::remove_dir_all(dir).unwrap();
+}
+
+pub(super) fn pause_after_eight(writer: &mut MapWriter) -> Arc<AtomicBool> {
+    let fired = Arc::new(AtomicBool::new(false));
+    let paused = fired.clone();
+    writer
+        .control(move |c, _| {
+            let pause_at = c.journal.mark().sequence + 8;
+            c.journal.set_fault_hook(Some(Arc::new(move |point| {
+                if point.kind == FrameKind::Transaction
+                    && point.sequence == pause_at
+                    && point.stage == IoStage::AfterWrite
+                {
+                    paused.store(true, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Ok(())
+            })));
+        })
+        .unwrap();
+    fired
 }

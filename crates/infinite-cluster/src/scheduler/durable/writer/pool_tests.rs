@@ -116,7 +116,7 @@ fn every_ready_channel_gets_a_turn_even_when_all_images_keep_changing() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn fixture(dir: &Path, n: u32, budget: usize) -> (MapWriter, Vec<ImageStamp>) {
+pub(super) fn fixture(dir: &Path, n: u32, budget: usize) -> (MapWriter, Vec<ImageStamp>) {
     let (mut c, owners) = maps(dir, n);
     let stamps = owners
         .iter()
