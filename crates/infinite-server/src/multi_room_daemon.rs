@@ -425,7 +425,9 @@ struct EdgeDaemonShared {
     next_session_epoch: AtomicU64,
     last_redirect_expires_ms: AtomicU64,
     consumed_handshakes: Mutex<ConsumedHandshakeRegistry>,
-    bytes_sent_delta: AtomicU64,
+    bytes_sent_total: AtomicU64,
+    last_heartbeat_bytes: AtomicU64,
+    egress_health: Mutex<crate::EgressHealth>,
     bytes_rcvd_delta: AtomicU64,
     sim_busy_us_delta: AtomicU64,
     tick_health: Mutex<crate::TickHealth>,
@@ -519,13 +521,14 @@ impl EdgeDaemonShared {
     }
 
     fn flush_telemetry_deltas(&self, now_ms: u64) {
-        let tx = self.bytes_sent_delta.swap(0, Ordering::Relaxed) as usize;
+        let Ok(mut edge) = self.edge.lock() else { return };
+        let sent = self.bytes_sent_total.load(Ordering::Relaxed);
+        let previous = self.last_heartbeat_bytes.swap(sent, Ordering::Relaxed);
+        let tx = sent.wrapping_sub(previous) as usize;
         let rx = self.bytes_rcvd_delta.swap(0, Ordering::Relaxed) as usize;
         let cpu_us = self.sim_busy_us_delta.swap(0, Ordering::Relaxed);
         if tx > 0 || rx > 0 || cpu_us > 0 {
-            if let Ok(mut edge) = self.edge.lock() {
-                edge.record_step_metrics(now_ms, cpu_us, tx, rx);
-            }
+            edge.record_step_metrics(now_ms, cpu_us, tx, rx);
         }
     }
 
@@ -733,6 +736,7 @@ impl MultiRoomEdgeServer {
             None => u64::from(config.node_id.0.max(1)) * 1_000_000,
         };
         let pool = MultiWorldWorkerPool::new(config.worker_threads);
+        let mut egress = crate::egress::EgressController::new(config.capacity.safe_egress_ceiling_kbps());
 
         let shared = Arc::new(EdgeDaemonShared {
             node_id: config.node_id,
@@ -759,7 +763,9 @@ impl MultiRoomEdgeServer {
             next_session_epoch: AtomicU64::new(1),
             last_redirect_expires_ms: AtomicU64::new(0),
             consumed_handshakes: Mutex::new(ConsumedHandshakeRegistry::default()),
-            bytes_sent_delta: AtomicU64::new(0),
+            bytes_sent_total: AtomicU64::new(0),
+            last_heartbeat_bytes: AtomicU64::new(0),
+            egress_health: Mutex::new(egress.health),
             bytes_rcvd_delta: AtomicU64::new(0),
             sim_busy_us_delta: AtomicU64::new(0),
             tick_health: Mutex::new(crate::TickHealth::default()),
@@ -858,12 +864,16 @@ impl MultiRoomEdgeServer {
                     break;
                 }
                 let started = Instant::now();
-                let wake = pacer.wake(tick_shared.now_ms());
+                let now_ms = tick_shared.now_ms();
+                let wake = pacer.wake(now_ms);
+                egress.sample(now_ms, tick_shared.bytes_sent_total.load(Ordering::Relaxed));
+                *tick_shared.egress_health.lock().expect("egress health") = egress.health;
                 tick_shared.retire_migrations();
                 let mut busy_ns;
                 {
                     let Ok(mut pool) = tick_shared.pool.lock() else { break };
                     pool.set_tick_pressure(pacer.health.under_pressure);
+                    pool.set_coordinate_stride(egress.health.coordinate_stride);
                     busy_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
                     if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
                         busy_ns = busy_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
@@ -1896,6 +1906,10 @@ impl MultiRoomEdgeServer {
         self.shared.motion_stream_fallbacks.load(Ordering::Relaxed)
     }
 
+    pub fn egress_health(&self) -> crate::EgressHealth {
+        *self.shared.egress_health.lock().expect("egress health")
+    }
+
     pub fn tick_health(&self) -> crate::TickHealth {
         *self.shared.tick_health.lock().expect("tick health")
     }
@@ -1906,6 +1920,9 @@ impl MultiRoomEdgeServer {
         let health = self.tick_health();
         let mut edge = self.shared.edge.lock().expect("edge lock");
         let mut hb = edge.build_heartbeat(now_ms);
+        if self.egress_health().saturated {
+            hb.reserved_egress_kbps = hb.reserved_egress_kbps.max(edge.capacity().total_egress_kbps);
+        }
         if health.under_pressure {
             hb.reserved_cpu_millicores = hb.reserved_cpu_millicores.max(edge.capacity().total_cpu_millicores);
         }
@@ -2007,7 +2024,7 @@ async fn handle_edge_tcp_connection(
             )
             .await;
             shared.bytes_rcvd_delta.fetch_add(rx, Ordering::Relaxed);
-            shared.bytes_sent_delta.fetch_add(tx, Ordering::Relaxed);
+            shared.bytes_sent_total.fetch_add(tx, Ordering::Relaxed);
             return Ok(());
         }
     }
@@ -2141,7 +2158,7 @@ async fn handle_edge_ws_connection(
                 }
             }
             shared
-                .bytes_sent_delta
+                .bytes_sent_total
                 .fetch_add(w_len, Ordering::Relaxed);
             (
                 identity,
@@ -2190,7 +2207,7 @@ async fn handle_edge_ws_connection(
                 return Err("relay welcome send io");
             }
             shared
-                .bytes_sent_delta
+                .bytes_sent_total
                 .fetch_add(w_len, Ordering::Relaxed);
             shared
                 .active_relayed_sessions
@@ -2257,7 +2274,7 @@ async fn handle_edge_ws_connection(
                 let Ok(packet)=shared.prepare_outbound(&mut session_guard,raw) else {break;};
                 let len=packet.len() as u64;
                 if !matches!(timeout(WS_SEND_TIMEOUT,ws.send(Message::Binary(packet.into()))).await,Ok(Ok(()))){break;}
-                shared.bytes_sent_delta.fetch_add(len,Ordering::Relaxed);
+                shared.bytes_sent_total.fetch_add(len,Ordering::Relaxed);
             }
             _ = &mut superseded => break,
             _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
@@ -2265,7 +2282,7 @@ async fn handle_edge_ws_connection(
                     if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
                         let out_len = sealed.len() as u64;
                         if matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed.into()))).await, Ok(Ok(()))) {
-                            shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                            shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                         } else {
                             break;
                         }
@@ -2285,7 +2302,7 @@ async fn handle_edge_ws_connection(
                 {
                     break;
                 }
-                shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
             }
             maybe_in = ws.next() => {
                 match maybe_in {
@@ -2324,7 +2341,7 @@ async fn handle_edge_ws_connection(
                                         ) {
                                             break;
                                         }
-                                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                                        shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                                         continue;
                                     }
                                 }
@@ -2563,7 +2580,7 @@ async fn handle_edge_wt_connection(
                 }
             }
             shared
-                .bytes_sent_delta
+                .bytes_sent_total
                 .fetch_add(w_len, Ordering::Relaxed);
             (
                 identity,
@@ -2631,7 +2648,7 @@ async fn handle_edge_wt_connection(
                     .await;
                 return Err("wt relay welcome send io");
             }
-            shared.bytes_sent_delta.fetch_add(w_len, Ordering::Relaxed);
+            shared.bytes_sent_total.fetch_add(w_len, Ordering::Relaxed);
             shared
                 .active_relayed_sessions
                 .fetch_add(1, Ordering::Relaxed);
@@ -2709,7 +2726,7 @@ async fn handle_edge_wt_connection(
                 if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &packet)).await, Ok(Ok(()))) {
                     break;
                 }
-                shared.bytes_sent_delta.fetch_add(len, Ordering::Relaxed);
+                shared.bytes_sent_total.fetch_add(len, Ordering::Relaxed);
             }
             _ = &mut superseded => break,
             _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
@@ -2717,7 +2734,7 @@ async fn handle_edge_wt_connection(
                     if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
                         let out_len = sealed.len() as u64;
                         if matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
-                            shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                            shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                         } else {
                             break;
                         }
@@ -2763,7 +2780,7 @@ async fn handle_edge_wt_connection(
                     if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
                         break;
                     }
-                    shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                    shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                 }
 
                 if let Some(unrel_pkt) = datagram {
@@ -2773,7 +2790,7 @@ async fn handle_edge_wt_connection(
                     let framed = encode_h3_datagram(quarter_stream_id, &sealed_dgram);
                     let out_len = framed.len() as u64;
                     if quinn_conn.send_datagram(framed).is_ok() {
-                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                        shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                     } else {
                         datagram_health.failed(shared.now_ms());
                     }
@@ -2801,7 +2818,7 @@ async fn handle_edge_wt_connection(
                                 if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &pong)).await, Ok(Ok(()))) {
                                     break;
                                 }
-                                shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                                shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                                 continue;
                             }
                         }
@@ -2865,7 +2882,7 @@ async fn handle_edge_wt_connection(
                                     let framed = encode_h3_datagram(quarter_stream_id, &pong);
                                     let out_len = framed.len() as u64;
                                     if quinn_conn.send_datagram(framed).is_ok() {
-                                        shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                                        shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                                     }
                                 }
                                 continue;

@@ -73,12 +73,16 @@ struct Slot {generation:u32,peer:Option<Peer>}
 /// namespace after process restart and authenticates every connection/ACK.
 /// observe must admit every CombatFrame in order, including during disconnect;
 /// on backpressure the host retains/retries that frame or starts explicit recovery.
-pub struct CombatConnections {config:NetworkConfig,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,motion_lod:Option<crate::MotionLodPolicy>}
+pub struct CombatConnections {config:NetworkConfig,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,coordinate_stride:u8,motion_lod:Option<crate::MotionLodPolicy>}
 impl CombatConnections {
     pub fn new(first_stream:u64,config:NetworkConfig)->Result<Self,NetworkError>{
         if config.connections==0||config.connections>MAX_NETWORK_CONNECTIONS||config.quantum_bytes==0||config.quantum_bytes>crate::MAX_COMBAT_SYNC_PACKET_BYTES+4||config.retry_ms==0||config.ack_timeout_ms<config.retry_ms||config.blocked_timeout_ms==0{return Err(NetworkError::InvalidConfig);}
         if config.combat.pending_events==0||config.combat.pending_events>crate::MAX_PENDING_COMBAT_EVENTS||config.combat.events_per_packet==0||config.combat.events_per_packet>crate::MAX_COMBAT_EVENTS_PER_PACKET||config.combat.events_per_packet>config.combat.pending_events{return Err(NetworkError::InvalidConfig);}
-        Ok(Self{config,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,motion_lod:None})
+        Ok(Self{config,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,coordinate_stride:1,motion_lod:None})
+    }
+    /// Applied at the next motion poll, including connections opened after the change.
+    pub fn set_coordinate_stride(&mut self, ticks: u8) {
+        self.coordinate_stride = ticks.max(1);
     }
     pub fn configure_motion_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<crate::MotionLodPolicy>){
         self.motion_v3=compact_v3;self.motion_lod=lod;
@@ -225,7 +229,9 @@ impl CombatConnections {
             if p.components.is_some()&&selected.is_none(){continue;}
             if selected==Some(2){if let Some(kind)=p.components.as_mut().unwrap().poll(components,frame,now,self.config,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if !p.components.as_ref().unwrap().partial(){p.next_channel=0;}continue;}
             let motion_turn=if p.components.is_some(){selected==Some(1)}else{!combat_partial&&p.motion.as_ref().is_some_and(|m|m.partial()||(m.ready(frame,now,self.config)&&(p.prefer_motion||!combat_ready)))};
-            if motion_turn{let before=r.packets;if let Some(kind)=p.motion.as_mut().unwrap().poll(frame,now,self.config,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if r.packets>before{p.prefer_motion=false;}if !p.motion.as_ref().unwrap().partial(){p.next_channel=2;}continue;}
+            if motion_turn{
+                p.motion.as_mut().unwrap().sender.set_coordinate_stride(self.coordinate_stride);
+                let before=r.packets;if let Some(kind)=p.motion.as_mut().unwrap().poll(frame,now,self.config,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if r.packets>before{p.prefer_motion=false;}if !p.motion.as_ref().unwrap().partial(){p.next_channel=2;}continue;}
             p.next_channel=1;
             if p.window.is_some(){let before=r.packets;poll_window(p,id,now,self.config,budget,&mut r,notices,write);if r.packets>before{p.prefer_motion=true;}continue;}
             let reason=if p.first_sent.is_some_and(|t|now.saturating_sub(t)>=self.config.ack_timeout_ms){Some(NetworkNoticeKind::AckTimeout)}

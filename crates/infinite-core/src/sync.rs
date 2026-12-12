@@ -595,6 +595,7 @@ pub struct SyncSender {
     changes: Vec<SyncChange>, packet: Vec<u8>, pending: Option<SyncHeader>,
     visible:VisibleRows,
     compact_v3: bool,
+    coordinate_stride: u8,
     lod: Option<MotionLodPolicy>,
     last_outer_tick: Option<Tick>,
     pending_outer_tick: Option<Tick>,
@@ -622,7 +623,7 @@ impl SyncSender {
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
             baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default(),
-            compact_v3:false,lod:None,last_outer_tick:None,pending_outer_tick:None,
+            compact_v3:false,coordinate_stride:1,lod:None,last_outer_tick:None,pending_outer_tick:None,
             window_capacity:1,in_flight:VecDeque::new(),
             datagram_mode:false,datagram_base_seq:0,last_issued_staged:Vec::new(),sent_states:VecDeque::new() }
     }
@@ -678,6 +679,12 @@ impl SyncSender {
         self.compact_v3 = compact_v3;
         self.lod = lod;
     }
+    /// Spread replaceable position updates across streams under node egress pressure.
+    /// Lifecycle, motion state, revision changes and already issued packets are unaffected.
+    pub fn set_coordinate_stride(&mut self, ticks: u8) {
+        self.coordinate_stride = ticks.max(1);
+    }
+
     pub fn is_compact_v3(&self) -> bool { self.compact_v3 }
     pub fn lod_policy(&self) -> Option<MotionLodPolicy> { self.lod }
     pub fn prepare(&mut self, frame: &SpatialFrame, view: ViewRect) -> Result<Option<&[u8]>,SyncError> {
@@ -710,26 +717,36 @@ impl SyncSender {
                 || stride < 2
                 || self.last_outer_tick.is_none_or(|last| tick.0.saturating_sub(last.0) >= stride)
         });
-        let lod_skip_outer = self.lod.filter(|_| !allow_outer).map(|lod| lod.inner_rect(view));
+        let stride = u64::from(self.coordinate_stride);
+        let defer_inner = has_baseline && stride > 1 && tick.0.wrapping_add(self.stream) % stride != 0;
+        // Use one cadence per entity. Intersecting two schedules could postpone
+        // a coordinate until the least common multiple of their periods.
+        let separate_outer = self.lod.filter(|lod| u64::from(lod.outer_stride_ticks) > stride);
+        let inner = separate_outer.filter(|_| defer_inner || !allow_outer).map(|lod| lod.inner_rect(view));
         let mut old = 0; let mut new = 0;
         while old < self.baseline.len() || new < self.staged.len() {
             let a = self.baseline.get(old); let b = self.staged.get(new);
             match (a,b) {
                 (Some(a),Some(b)) if key(a.entity) == key(b.entity) => {
-                    if let Some(inner) = lod_skip_outer {
-                        if a.movement == b.movement
-                            && a.motion_revision == b.motion_revision
-                            && !inner.contains(a.position)
-                            && !inner.contains(b.position)
-                        {
-                            // Defer outer-ring coordinate micro-step until `stride` ticks have elapsed;
-                            // preserve client's known position in `staged` so baseline never drifts!
-                            self.staged[new].position = a.position;
-                            old += 1;
-                            new += 1;
-                            continue;
+                    let outer = inner.is_some_and(|rect| !rect.contains(a.position) && !rect.contains(b.position));
+                    if (if outer { !allow_outer } else { defer_inner })
+                        && a.movement == b.movement && a.motion_revision == b.motion_revision
+                    {
+                        // Datagram deltas reference the last ACK. Reuse the last *issued*
+                        // position on a skipped tick to avoid reversing an unacked move.
+                        let held = if datagram {
+                            self.last_issued_staged.get(new).filter(|last| {
+                                last.entity == b.entity && last.movement == b.movement
+                                    && last.motion_revision == b.motion_revision
+                            }).map(|last| last.position)
+                        } else {
+                            Some(a.position)
+                        };
+                        if let Some(position) = held {
+                            self.staged[new].position = position;
                         }
                     }
+                    let b = &self.staged[new];
                     let x = AxisChange::between(a.position.x,b.position.x);
                     let y = AxisChange::between(a.position.y,b.position.y);
                     let movement = (a.movement != b.movement).then_some(b.movement);

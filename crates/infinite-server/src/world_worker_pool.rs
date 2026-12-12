@@ -83,6 +83,8 @@ pub trait ManagedWorldShard: Send + 'static {
     }
     /// Reduce optional work without changing the authoritative simulation step.
     fn set_tick_pressure(&mut self, _pressured: bool) {}
+    /// Only replaceable position deltas may be deferred when the node is busy.
+    fn set_coordinate_stride(&mut self, _ticks: u8) {}
     fn step_tick(&mut self, tick: u64, now_ms: u64, work_budget: u32) -> Result<ShardStepStats, String>;
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
@@ -1313,6 +1315,10 @@ impl BattleWorldShard {
 }
 
 impl ManagedWorldShard for BattleWorldShard {
+    fn set_coordinate_stride(&mut self, ticks: u8) {
+        self.visibility.set_coordinate_stride(ticks);
+    }
+
     fn set_tick_pressure(&mut self, pressured: bool) {
         self.visibility.set_tick_pressure(pressured);
     }
@@ -1820,6 +1826,7 @@ pub struct ShardFailure {
 
 pub struct MultiWorldWorkerPool {
     failures: BTreeMap<u64, ShardFailure>,
+    coordinate_stride: u8,
     tick: u64,
     under_pressure: bool,
     shards: BTreeMap<u64, Arc<ShardSlot>>,
@@ -1921,6 +1928,7 @@ impl MultiWorldWorkerPool {
         Self {
             tick: 0,
             failures: BTreeMap::new(),
+            coordinate_stride: 1,
             shards: BTreeMap::new(),
             last_shard: BTreeMap::new(),
             shard_accounts: BTreeMap::new(),
@@ -1928,6 +1936,16 @@ impl MultiWorldWorkerPool {
             under_pressure: false,
             sync,
             helpers,
+        }
+    }
+
+    pub(crate) fn set_coordinate_stride(&mut self, ticks: u8) {
+        if self.coordinate_stride == ticks { return; }
+        self.coordinate_stride = ticks;
+        for slot in self.shards.values() {
+            if !self.failures.contains_key(&slot.shard_id) {
+                slot.shard.lock().expect("shard mutex").set_coordinate_stride(ticks);
+            }
         }
     }
 
@@ -1967,6 +1985,7 @@ impl MultiWorldWorkerPool {
         }
         shard.notify_mounted(self.tick);
         shard.set_tick_pressure(self.under_pressure);
+        shard.set_coordinate_stride(self.coordinate_stride);
         let initial_wake = shard.next_wake_tick(self.tick.saturating_add(1));
         self.shards.insert(
             id,

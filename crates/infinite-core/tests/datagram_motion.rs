@@ -55,3 +55,53 @@ fn long_ack_gap_recovers_before_the_receiver_evicts_the_base() {
         exercise(compact, &steps);
     }
 }
+
+#[test]
+fn reduced_coordinate_rate_keeps_unacked_moves_and_sends_discontinuities_immediately() {
+    for datagram in [false, true] {
+        let mut world = World::default();
+        let at = |x| GridPosition { x, y: 8 };
+        let entity = world.spawn(at(0)).unwrap();
+        let view = ViewRect { min: at(0), max: at(1024) };
+        let mut frame = SpatialFrame::new(NonZeroU32::new(256).unwrap());
+        let mut sender = SyncSender::new_compact_v3(6, None);
+        let mut replica = Replica::new(6);
+        sender.set_datagram_mode(datagram);
+        replica.set_datagram_mode(datagram);
+        sender.set_coordinate_stride(3);
+        frame.capture(&world).unwrap();
+        let start = replica.apply(sender.prepare(&frame, view).unwrap().unwrap()).unwrap();
+        sender.acknowledge_packet(&start.acknowledgement()).unwrap();
+
+        for tick in 1..=6 {
+            world.advance_tick().unwrap();
+            world.set_position(entity, at(tick * 7)).unwrap();
+            frame.capture(&world).unwrap();
+            let packet = sender.prepare(&frame, view).unwrap();
+            if tick % 3 == 0 {
+                let state = replica.apply(packet.unwrap()).unwrap();
+                if !datagram || tick == 6 {
+                    sender.acknowledge_packet(&state.acknowledgement()).unwrap();
+                }
+            } else {
+                assert!(packet.is_none());
+            }
+            assert_eq!(replica.states()[0].position, at((tick / 3) * 21));
+        }
+        for x in [777, 2000, 100] {
+            world.advance_tick().unwrap();
+            world.relocate(entity, at(x)).unwrap();
+            frame.capture(&world).unwrap();
+            let state = replica.apply(sender.prepare(&frame, view).unwrap().unwrap()).unwrap();
+            sender.acknowledge_packet(&state.acknowledgement()).unwrap();
+            assert_eq!(replica.states().len(), usize::from(x <= 1024));
+            if x <= 1024 { assert_eq!(replica.states()[0].position, at(x)); }
+        }
+        sender.set_coordinate_stride(1);
+        world.advance_tick().unwrap();
+        world.set_position(entity, at(101)).unwrap();
+        frame.capture(&world).unwrap();
+        replica.apply(sender.prepare(&frame, view).unwrap().unwrap()).unwrap();
+        assert_eq!(replica.states()[0].position, at(101));
+    }
+}

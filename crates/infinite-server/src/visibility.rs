@@ -276,6 +276,9 @@ impl BattleVisibility{
    policy
   })
  }
+ pub(crate) fn set_coordinate_stride(&mut self, ticks:u8) {
+  self.net.set_coordinate_stride(ticks);
+ }
  pub(crate) fn set_tick_pressure(&mut self, pressured:bool) {
   if self.under_pressure != pressured {
    self.under_pressure = pressured;
