@@ -125,6 +125,37 @@ cargo run -p infinite-store --example background
 cargo test --locked --release -p infinite-cluster --features fault-injection --lib writer:: -- --nocapture
 ~~~
 
+### 慢盘时保留最新完整快照
+
+适用于新快照能完全替代旧快照、允许跳过中间修订号的分线。首次写入并取得确认凭据后，应用可为该分线创建一个 `submitter.snapshot_buffer(confirmed)`，交给唯一生产者跨帧持有。**增量事件、交易、结算及要求每版确认的保存必须继续逐笔处理。** 写入器不会自动丢弃已经接收的请求。
+
+1. 采集完整的不可变 `Arc<[u8]>`，调用 `buffer.stage(revision, &bytes)`。版本必须高于已确认、在途和待发的版本。返回 `Some(old_revision)` 表示一份尚未入队的快照被替代。无效、超限或过期输入会报错，原快照不变。
+2. 每个模拟帧调用一次 `buffer.poll()`，没有新快照时也应继续轮询。每次最多检查一张回执并尝试一次提交。收到成功回执后，写入器才会用新确认的凭据构造下一次替换。用 `buffer.confirmed()` 读取已确认版本。应用需要自己控制采集、序列化及释放旧图像的成本。
+3. `SnapshotState::Pending` 表示仍有在途写入。`Retry(Busy)` 或 `Retry(Full)` 表示保留待发快照，后续帧再试。`Idle` 表示没有在途和待发工作。切换分线或停止写入器前，先停止采集，继续轮询到 `Idle` 并核对最终版本。直接丢弃缓冲会丢失未入队的数据。
+4. 如果 `poll()` 返回错误，缓冲会停止推进。`submitted()` 和 `staged()` 可分别取回最后提交的图像和仍在本地的图像。遇到断开或发布状态不明时，重新打开原日志并逐张对账，确认权威、代次、版本及内容后再建新缓冲。不要直接把旧快照套到新代次上。
+
+每个缓冲最多持有一份已提交图像和一份待发图像，均受单张快照大小及配置字节上限约束。已提交图像与队列共享内容。待发图像在队列预算之外，宿主还需按分线总数控制内存。未确认的最新状态可能在故障后丢失。
+
+[慢盘对照测试](../crates/infinite-cluster/src/scheduler/durable/writer/snapshot_load.rs)每 20 毫秒产生一张 8 KiB 完整快照，独立线程每 4 毫秒提交心跳和路由。第八笔事务写入后人为暂停日志线程 250 毫秒。对照逐帧等回执、异步保存全部版本和仅保留最新待发版本三种方式。输出中的 `missed` 按模拟帧返回时间计，`superseded` 是被新图像替代的待发版本数，`peak` 是帧末仍保留的快照数，`max_lag` 是采集与确认版本最大差值，`drain_ms` 是末帧后排空耗时。最后重开日志，校验最终版本与所有字节。
+
+~~~sh
+cargo test --locked --release -p infinite-cluster --features fault-injection --lib snapshot_stall -- --ignored --nocapture
+~~~
+
+### 区分地图准备和磁盘等待
+
+从监控线程读取 `submitter.commit_stats()`。它记录返回结果的物理地图事务次数 `attempts`、最后一笔 `last`、最早请求等待最久的那一笔 `slowest`，以及检查点维护操作在调度线程和日志线程间的最长往返时间 `max_maintenance`。无事务时两个样本均为 `None`。错误结果也会计数，检查 `confirmed` 判断是否成功。没有实际写入的幂等重试、准备时已被拒绝的请求及未能返回的异常中断不计入。检查点维护往返时间不包含异步准备或裁剪任务的完整生存期。
+
+| 事务字段 | 计时范围 |
+| --- | --- |
+| `oldest` | 本笔最早提交的请求从入队到调度线程更新统计，包含队列等待 |
+| `prepare` | 本批候选地图的准备时间总和，包含复核时被剔除的候选 |
+| `handoff`、`resume` | 从调度线程交出任务到日志线程开工，以及日志线程完成到调度线程收到结果 |
+| `journal` | 日志操作总耗时，包括编码、写入、同步、发布和记录更新 |
+| `io.create_write`、`io.file_sync`、`io.rename`、`io.directory_sync` | 分别计时创建与写入临时文件、文件同步、重命名和目录同步，均已包含在 `journal` 中 |
+
+`slowest` 的各字段来自同一笔事务。不同字段的分位数不能相加。所有计时都包含执行期间可能的线程暂停，`resume` 还可能包含调度线程处理优先请求的时间。同步接口可用 `journal.commit_timed(expected, changes)` 取得原提交结果和本次操作的分段计时。未执行的操作为零，非 Unix 平台的目录同步为零，原有持久性保证不变。
+
 ### 同一帧保存多张地图
 
 将同一帧已准备好的请求放在一个切片里，调用 `submitter.try_submit_batch(&writes)`。写入器只在入队时检查一次队列并发送一条命令。提交侧保留请求和一张 `MapBatchTicket`。整组处理完后，票据返回 `Vec<MapOutcome>`，顺序与输入一致。每一项分别是确认凭据或错误。需要尽早知道每张地图的结果时，继续使用 `try_submit`。
@@ -143,7 +174,7 @@ cargo test --locked --release -p infinite-cluster --features fault-injection --l
 - 连续八个间隔均至少 8 毫秒且无上述争用，恢复默认方式。空闲至少一秒后，首次成功入队的组会重置判断。两种方式都不等候凑批，不会将逐张请求推迟到下一帧。`start_fixed` 固定的是后台事务的批量上限，入队优化仍生效。
 - `submitter.admission_stats()` 的 `direct` 和 `prepacked` 记录两条路径各自接纳的多地图组数，`contended` 记录出现过争用的非空闲间隔数，`prepack` 表示当前策略倾向。空切片和单张请求不计入组数。频率和锁争用是本地观测，无法直接测量虚拟机被抢占的时间。
 
-[切换与容量测试](../crates/infinite-cluster/src/scheduler/durable/writer/admission_tests.rs)覆盖切换、空闲重置、冲突重试和在途分线释放。[整组提交测试](../crates/infinite-cluster/src/scheduler/durable/writer/batch_tests.rs) 覆盖拒绝、重复、拆批、部分成功和关闭。[固定频率负载测试](../crates/infinite-cluster/src/scheduler/durable/writer/paced_load.rs) 对比逐张与整组提交。每帧保存 16 张地图，独立线程每 4 毫秒提交一对心跳和路由。下方命令每 20 毫秒安排一帧，共 256 帧。若上一帧未完成，保留原定的下一帧时间并记录延误。用 `paced_load::stress_` 可另跑每毫秒一帧的 4,096 帧压力测试，建议在隔离的临时内存盘中运行。结果中的 `missed` 表示越过下一帧计划时刻才完成的帧数，`priority_p99_us` 覆盖整轮心跳和路由的排队时间，`recent_priority_p99_us` 只覆盖最后 256 次优先请求。完整样本仅在该负载测试期间采集。
+[切换与容量测试](../crates/infinite-cluster/src/scheduler/durable/writer/admission_tests.rs)覆盖切换、空闲重置、冲突重试和在途分线释放。[整组提交测试](../crates/infinite-cluster/src/scheduler/durable/writer/batch_tests.rs) 覆盖拒绝、重复、拆批、部分成功和关闭。[固定频率负载测试](../crates/infinite-cluster/src/scheduler/durable/writer/paced_load.rs) 对比逐张与整组提交。每帧保存 16 张地图，独立线程每 4 毫秒提交一对心跳和路由。下方命令每 20 毫秒安排一帧，共 256 帧。若上一帧未完成，保留原定的下一帧时间并记录延误。用 `paced_load::stress_` 可另跑每毫秒一帧的 4,096 帧压力测试，建议在隔离的临时内存盘中运行。结果中的 `missed` 表示越过下一帧计划时刻才完成的帧数，`priority_p99_us` 覆盖整轮心跳和路由的排队时间，`recent_priority_p99_us` 只覆盖最后 256 次优先请求。测试还会打印物理事务分段 P99、日志和文件同步各自达到 20 毫秒的次数，以及等待最久的那笔事务的明细。完整样本仅在该负载测试期间采集。
 
 ~~~sh
 cargo test --locked --release -p infinite-cluster --features fault-injection --lib paced_load::paced_ -- --ignored --nocapture --test-threads=1

@@ -15,13 +15,17 @@ pub use admission::AdmissionStats;
 use admission::{Admission, Hints};
 mod images;
 mod priority;
+mod snapshots;
 mod storage;
+pub use snapshots::{SnapshotBuffer, SnapshotError, SnapshotState};
+mod timing;
 pub use adaptive::{BatchStats, Latency, WriterLatency};
 use adaptive::{Tuning, Windows};
 use images::Images;
 pub use priority::ControlStats;
 use priority::{Dispatch, FAST_LIMIT, Fast};
 use storage::Storage;
+pub use timing::{MapCommitStats, MapCommitTiming};
 #[cfg(test)]
 mod tests;
 
@@ -214,6 +218,9 @@ struct State {
     control: ControlStats,
     batch: BatchStats,
     latencies: Windows,
+    commits: MapCommitStats,
+    #[cfg(all(test, feature = "fault-injection"))]
+    commit_samples: Option<Vec<MapCommitTiming>>,
     #[cfg(all(test, feature = "fault-injection"))]
     priority_samples: Option<Vec<Duration>>,
     checkpoint_error: Option<Arc<JournalError>>,
@@ -408,6 +415,9 @@ impl MapWriter {
                 control: ControlStats::default(),
                 batch: tuning.stats,
                 latencies: Default::default(),
+                commits: Default::default(),
+                #[cfg(all(test, feature = "fault-injection"))]
+                commit_samples: None,
                 #[cfg(all(test, feature = "fault-injection"))]
                 priority_samples: None,
                 checkpoint_error: None,
@@ -663,7 +673,8 @@ impl Worker {
             return c;
         }
         changes.sort_unstable_by_key(|change| change.key);
-        let (c, outcome, elapsed) = storage.commit(c, changes, dispatch, client);
+        let (c, outcome, mut sample) = storage.commit(c, changes, dispatch, client);
+        let elapsed = sample.journal;
         let outcome = outcome.map_err(Arc::new);
         if c.journal.stopped() {
             client.close();
@@ -682,6 +693,15 @@ impl Worker {
         }
         {
             let mut state = client.state.lock().unwrap();
+            sample.prepare = batch.prep;
+            sample.maps = acknowledgements.len();
+            sample.confirmed = outcome.is_ok();
+            sample.oldest = acknowledgements[0].0.queued.elapsed();
+            state.commits.record(sample);
+            #[cfg(all(test, feature = "fault-injection"))]
+            if let Some(samples) = &mut state.commit_samples {
+                samples.push(sample);
+            }
             state.batch = self.tuning.stats;
             let stats = &mut state.stats;
             if outcome.is_ok() {

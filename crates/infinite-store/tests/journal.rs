@@ -78,3 +78,38 @@ fn mid_prune_crash_with_unpruned_and_new_logs_recovers_and_cleans_up_without_hig
  assert_eq!(reopened.retained_log_files(),0);
  reopened.close().unwrap();
 }
+
+#[test]
+fn timed_commit_preserves_bytes_and_never_reuses_previous_timings() {
+    let a = dir("plain-commit");
+    let b = dir("timed-commit");
+    let opts = JournalOptions::default();
+    let mut plain = Journal::create(&a, [23; 16], opts).unwrap();
+    let mut measured = Journal::create(&b, [23; 16], opts).unwrap();
+    let changes = [put(1, b"saved"), put(2, b"next")];
+    let original = measured.mark();
+    let first = plain.commit(original, &changes).unwrap();
+    let begin = std::time::Instant::now();
+    let (result, io) = measured.commit_timed(original, &changes);
+    let elapsed = begin.elapsed();
+    let second = result.unwrap();
+    assert_eq!(first.mark, second.mark);
+    assert_eq!(first.bytes, second.bytes);
+    assert_eq!(first.durability, second.durability);
+    assert!(io.create_write + io.file_sync + io.rename + io.directory_sync <= elapsed);
+    #[cfg(not(unix))]
+    assert_eq!(io.directory_sync, std::time::Duration::ZERO);
+    let (rejected, io) = measured.commit_timed(original, &changes);
+    assert!(matches!(rejected, Err(JournalError::Codec(StoreError::ChainMismatch))));
+    assert_eq!(io.create_write + io.file_sync + io.rename + io.directory_sync, std::time::Duration::ZERO);
+    assert!(!measured.stopped());
+    plain.close().unwrap();
+    measured.close().unwrap();
+    let file = "00000000000000000001.txn";
+    assert_eq!(fs::read(a.join(file)).unwrap(), fs::read(b.join(file)).unwrap());
+    let restored = recover(&b, opts).unwrap();
+    assert_eq!(restored.mark, first.mark);
+    assert_eq!(restored.replayed, 1);
+    fs::remove_dir_all(a).unwrap();
+    fs::remove_dir_all(b).unwrap();
+}

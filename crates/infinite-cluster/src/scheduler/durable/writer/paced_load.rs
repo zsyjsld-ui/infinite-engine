@@ -41,6 +41,43 @@ fn stress_group() {
     run_paced(true, 1, 4096);
 }
 
+fn print_timings(samples: &[MapCommitTiming], maintenance: Duration) {
+    let percentile =
+        |f: fn(&MapCommitTiming) -> Duration| p99(&mut samples.iter().map(f).collect::<Vec<_>>());
+    let slow = samples.iter().max_by_key(|s| s.oldest).unwrap();
+    let n = |f: fn(&MapCommitTiming) -> Duration| {
+        samples
+            .iter()
+            .filter(|s| f(s) >= Duration::from_millis(20))
+            .count()
+    };
+    println!(
+        "timings tx={} prepare_p99_us={} handoff_p99_us={} journal_p99_us={} sync_p99_us={} resume_p99_us={} maintenance_max_us={} journal_20ms={} sync_20ms={}",
+        samples.len(),
+        percentile(|s| s.prepare),
+        percentile(|s| s.handoff),
+        percentile(|s| s.journal),
+        percentile(|s| s.io.file_sync),
+        percentile(|s| s.resume),
+        maintenance.as_micros(),
+        n(|s| s.journal),
+        n(|s| s.io.file_sync)
+    );
+    println!(
+        "slowest maps={} oldest_us={} prepare_us={} handoff_us={} journal_us={} write_us={} sync_us={} rename_us={} dir_us={} resume_us={}",
+        slow.maps,
+        slow.oldest.as_micros(),
+        slow.prepare.as_micros(),
+        slow.handoff.as_micros(),
+        slow.journal.as_micros(),
+        slow.io.create_write.as_micros(),
+        slow.io.file_sync.as_micros(),
+        slow.io.rename.as_micros(),
+        slow.io.directory_sync.as_micros(),
+        slow.resume.as_micros()
+    );
+}
+
 fn run_paced(group: bool, period_ms: u64, frames: u64) {
     let dir = path("writer-paced");
     let (c, owners) = maps(&dir, MAPS as u32);
@@ -87,6 +124,7 @@ fn run_paced(group: bool, period_ms: u64, frames: u64) {
     let mut late = Vec::new();
     let mut missed = 0;
     let before = client.stats();
+    client.state.lock().unwrap().commit_samples = Some(Vec::with_capacity(frames as usize));
     for frame in 0..frames {
         let due = start + Duration::from_millis(frame * period_ms);
         wait_until(due);
@@ -127,6 +165,22 @@ fn run_paced(group: bool, period_ms: u64, frames: u64) {
         admission.direct + admission.prepacked,
         if group { frames } else { 0 }
     );
+    let samples = client.state.lock().unwrap().commit_samples.take().unwrap();
+    assert_eq!(
+        samples.len() as u64,
+        after.transactions - before.transactions
+    );
+    assert_eq!(
+        samples.iter().map(|s| s.maps).sum::<usize>(),
+        MAPS * frames as usize
+    );
+    for sample in &samples {
+        let io = sample.io;
+        assert!(sample.confirmed);
+        assert!(io.create_write + io.file_sync + io.rename + io.directory_sync <= sample.journal);
+        assert!(sample.handoff + sample.journal + sample.resume <= sample.oldest);
+    }
+    print_timings(&samples, client.commit_stats().max_maintenance);
     let priority = client.control_stats();
     let recent = client.latency();
     let mut priority_samples = client

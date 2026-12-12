@@ -146,6 +146,11 @@ fn failed_publication_closes_the_shared_status_and_does_not_ack_the_image() {
         MapSubmitError::Closed
     );
     assert_eq!(client.stats().committed, 0);
+    let stats = client.commit_stats();
+    assert_eq!(stats.attempts, 1);
+    let sample = stats.last.unwrap();
+    assert!(!sample.confirmed);
+    assert_eq!(sample.io.directory_sync, Duration::ZERO);
     drop(writer.shutdown().unwrap());
     assert_eq!(open(&dir).map_image(owners[0].key).unwrap().bytes, b"value");
     fs::remove_dir_all(dir).unwrap();
@@ -268,5 +273,57 @@ fn interrupted_group_returns_no_partial_vector_and_reopens_at_the_confirmed_spli
         Err(ControlError::MissingImage)
     ));
     drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn blocked_snapshot_keeps_one_successor_and_uses_only_confirmed_predecessors() {
+    let dir = path("snapshot-pause");
+    let (mut c, owners) = maps(&dir, 1);
+    let stamp = c.save_map_image(owners[0], 1, &[1], 0).unwrap();
+    let (blocked, release) = stall(&mut c, FrameKind::Transaction, IoStage::AfterWrite);
+    let mut writer = MapWriter::start(c, 0, Default::default()).unwrap();
+    let client = writer.submitter();
+    let mut buffer = client.snapshot_buffer(stamp);
+    buffer.stage(2, &Arc::from([2])).unwrap();
+    assert_eq!(buffer.poll().unwrap(), SnapshotState::Pending);
+    wait(blocked);
+    let since = Instant::now();
+    for revision in 3..=100 {
+        let replaced = buffer
+            .stage(revision, &Arc::from([revision as u8]))
+            .unwrap();
+        assert_eq!(replaced, (revision > 3).then_some(revision - 1));
+        assert_eq!(buffer.poll().unwrap(), SnapshotState::Pending);
+        assert_eq!(buffer.confirmed(), stamp);
+    }
+    assert_eq!(client.stats().pending, 1);
+    assert_eq!(buffer.submitted().unwrap().0, 2);
+    assert_eq!(buffer.staged().unwrap().0, 100);
+    assert!(wait(retry(|| client.try_heartbeat(heartbeat(1)))));
+    assert!(wait(retry(|| client.try_route(MapId(1), None))).is_some());
+    let paused = since.elapsed();
+    release.send(()).unwrap();
+    writer.control(|_, _| ()).unwrap();
+    let first = client.commit_stats().last.unwrap();
+    assert!(first.confirmed);
+    // The fault hook is outside the measured filesystem operations.
+    let io = first.io;
+    assert!(
+        first.journal >= paused + io.create_write + io.file_sync + io.rename + io.directory_sync
+    );
+    assert_eq!(buffer.poll().unwrap(), SnapshotState::Pending);
+    assert_eq!(buffer.confirmed().revision, 2);
+    assert_eq!(buffer.submitted().unwrap().0, 100);
+    drop(writer.shutdown().unwrap());
+    assert_eq!(buffer.poll().unwrap(), SnapshotState::Idle);
+    assert_eq!(buffer.confirmed().revision, 100);
+    let stats = client.commit_stats();
+    assert_eq!(stats.attempts, 2);
+    assert!(stats.slowest.unwrap().oldest >= first.oldest);
+    assert_eq!(client.stats().committed, 2);
+    let image = open(&dir).map_image(stamp.authority.key).unwrap();
+    assert_eq!(image.bytes, [100]);
+    assert_eq!(image.stamp, buffer.confirmed());
     fs::remove_dir_all(dir).unwrap();
 }

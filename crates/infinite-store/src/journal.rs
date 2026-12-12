@@ -192,12 +192,71 @@ impl WriterLock{
  }
 }
 impl Drop for WriterLock{fn drop(&mut self){let _=self.release();}}
-fn publish(lock:&WriterLock,directory:&Path,sequence:u64,kind:FileKind,bytes:&[u8],mark:JournalMark)->Result<Durability,JournalError>{
- let target=directory.join(file_name(sequence,kind));if target.try_exists()?{return Err(JournalError::ForeignEntry);}let temporary=directory.join(format!("{}.tmp",file_name(sequence,kind)));
- point(lock,kind,sequence,IoStage::BeforeCreate)?;let mut file=OpenOptions::new().write(true).create_new(true).open(&temporary)?;
- let result=(||{file.write_all(bytes)?;point(lock,kind,sequence,IoStage::AfterWrite)?;file.sync_all()?;point(lock,kind,sequence,IoStage::AfterFileSync)?;drop(file);point(lock,kind,sequence,IoStage::BeforePublish)?;fs::rename(&temporary,&target)})();// No overwrite under the exclusive writer lock.
- if let Err(primary)=result{if let Err(cleanup)=point(lock,kind,sequence,IoStage::BeforeCleanup).and_then(|_|fs::remove_file(&temporary)){return Err(JournalError::Cleanup{primary,cleanup});}return Err(JournalError::Io(primary));}
- point(lock,kind,sequence,IoStage::AfterPublish).and_then(|_|point(lock,kind,sequence,IoStage::BeforeDirectorySync)).and_then(|_|sync_directory(directory)).map_err(|error|JournalError::Published{mark,error})
+/// Wall time inside individual transaction filesystem operations. Includes
+/// descheduling during the call. Unreached operations and unsupported directory
+/// syncs are zero. The outer commit also includes encoding and bookkeeping.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommitTiming {
+    pub create_write: Duration,
+    pub file_sync: Duration,
+    pub rename: Duration,
+    pub directory_sync: Duration,
+}
+
+fn timed<T>(slot: Option<&mut Duration>, op: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let Some(slot) = slot else { return op() };
+    let start = std::time::Instant::now();
+    let result = op();
+    *slot += start.elapsed();
+    result
+}
+
+fn publish(
+    lock: &WriterLock,
+    directory: &Path,
+    sequence: u64,
+    kind: FileKind,
+    bytes: &[u8],
+    mark: JournalMark,
+    mut timing: Option<&mut CommitTiming>,
+) -> Result<Durability, JournalError> {
+    let name = file_name(sequence, kind);
+    let target = directory.join(&name);
+    if target.try_exists()? {
+        return Err(JournalError::ForeignEntry);
+    }
+    let temporary = directory.join(format!("{name}.tmp"));
+    point(lock, kind, sequence, IoStage::BeforeCreate)?;
+    // An open failure does not give us ownership of the temporary file.
+    let mut file = timed(timing.as_deref_mut().map(|t| &mut t.create_write), || {
+        OpenOptions::new().write(true).create_new(true).open(&temporary)
+    })?;
+    let result = (|| {
+        timed(timing.as_deref_mut().map(|t| &mut t.create_write), || file.write_all(bytes))?;
+        point(lock, kind, sequence, IoStage::AfterWrite)?;
+        timed(timing.as_deref_mut().map(|t| &mut t.file_sync), || file.sync_all())?;
+        point(lock, kind, sequence, IoStage::AfterFileSync)?;
+        drop(file);
+        point(lock, kind, sequence, IoStage::BeforePublish)?;
+        timed(timing.as_deref_mut().map(|t| &mut t.rename), || fs::rename(&temporary, &target))
+    })();
+    if let Err(primary) = result {
+        if let Err(cleanup) = point(lock, kind, sequence, IoStage::BeforeCleanup)
+            .and_then(|_| fs::remove_file(&temporary))
+        {
+            return Err(JournalError::Cleanup { primary, cleanup });
+        }
+        return Err(JournalError::Io(primary));
+    }
+    point(lock, kind, sequence, IoStage::AfterPublish)
+        .and_then(|_| point(lock, kind, sequence, IoStage::BeforeDirectorySync))
+        .and_then(|_| {
+            #[cfg(unix)]
+            { timed(timing.map(|t| &mut t.directory_sync), || sync_directory(directory)) }
+            #[cfg(not(unix))]
+            { sync_directory(directory) }
+        })
+        .map_err(|error| JournalError::Published { mark, error })
 }
 /// An immutable committed snapshot. Its lease keeps the exclusive writer lock
 /// alive even if the caller drops the Journal while this job is running.
@@ -273,7 +332,7 @@ impl Journal {
   let changes:Vec<_>=records.iter().map(|(&key,value)|Change{key,value:Some(Arc::clone(value))}).collect();
   let live_bytes=next_size(&Records::new(),0,&changes,options)?;let bytes=encode_checkpoint(mark,&changes,options.limits)?;
   let directory=directory.as_ref();fs::create_dir(directory)?;let absolute=fs::canonicalize(directory)?;let directory=absolute.as_path();let lock=Arc::new(WriterLock::acquire(directory)?);
-  publish(&lock,directory,0,FileKind::Checkpoint,&bytes,mark)?;if let Some(parent)=directory.parent(){sync_directory(parent)?;}
+  publish(&lock,directory,0,FileKind::Checkpoint,&bytes,mark,None)?;if let Some(parent)=directory.parent(){sync_directory(parent)?;}
   Ok(Self{background:Default::default(),directory:directory.to_owned(),options,lock,mark,records,live_bytes,logs:BTreeMap::new(),log_bytes:0,checkpoint_sequence:0})
  } /// A stale writer.lock is not automatically stolen. After process failure the
  /// operator must establish that its owner has exited before removing that lock.
@@ -320,10 +379,25 @@ impl Journal {
  pub(crate) fn limits(&self)->Limits{self.options.limits}
  pub(crate) fn fail_stop(&mut self){self.lock.stopped.store(true,Ordering::Release);}
  pub fn commit(&mut self,expected:JournalMark,changes:&[Change])->Result<CommitReceipt,JournalError>{
+  self.commit_inner(expected, changes, None)
+ }
+
+ /// Identical commit and error semantics, with fresh per-call timings even on failure.
+ pub fn commit_timed(
+     &mut self,
+     expected: JournalMark,
+     changes: &[Change],
+ ) -> (Result<CommitReceipt, JournalError>, CommitTiming) {
+     let mut timing = CommitTiming::default();
+     let result = self.commit_inner(expected, changes, Some(&mut timing));
+     (result, timing)
+ }
+
+ fn commit_inner(&mut self,expected:JournalMark,changes:&[Change],timing:Option<&mut CommitTiming>)->Result<CommitReceipt,JournalError>{
   if self.stopped(){return Err(JournalError::Stopped);}if expected!=self.mark{return Err(StoreError::ChainMismatch.into());}
   let(bytes,next)=encode_transaction(self.mark,changes,self.options.limits)?;let live=next_size(&self.records,self.live_bytes,changes,self.options)?;if self.logs.len()>=self.options.max_log_files||self.log_bytes+bytes.len()as u64>self.options.max_log_bytes{return Err(JournalError::HighWater);}
   let _=self.lock.refresh_heartbeat();
-  let result=publish(&self.lock,&self.directory,next.sequence,FileKind::Transaction,&bytes,next);
+  let result=publish(&self.lock,&self.directory,next.sequence,FileKind::Transaction,&bytes,next,timing);
   let published=result.is_ok()||matches!(result,Err(JournalError::Published{..}));if published{apply(&mut self.records,changes);self.live_bytes=live;self.mark=next;self.logs.insert(next.sequence,bytes.len()as u64);self.log_bytes+=bytes.len()as u64;}
   match result{Ok(durability)=>Ok(CommitReceipt{mark:next,bytes:bytes.len(),durability}),Err(e)=>{self.fail_stop();Err(e)}}
  }

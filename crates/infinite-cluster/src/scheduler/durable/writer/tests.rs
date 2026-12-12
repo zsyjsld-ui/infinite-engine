@@ -20,6 +20,11 @@ mod paced_load;
 #[path = "priority_load.rs"]
 mod priority_load;
 #[cfg(feature = "fault-injection")]
+#[path = "snapshot_load.rs"]
+mod snapshot_load;
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
+#[cfg(feature = "fault-injection")]
 #[path = "storage_tests.rs"]
 mod storage_tests;
 

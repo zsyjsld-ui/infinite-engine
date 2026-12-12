@@ -14,20 +14,30 @@ type Outcome = std::result::Result<bool, JournalError>;
 struct Job {
     journal: Journal,
     op: Operation,
+    submitted: Instant,
 }
 
 struct Done {
     journal: Journal,
     outcome: Outcome,
-    elapsed: Duration,
+    timing: MapCommitTiming,
+    finished: Instant,
 }
 
 impl Job {
     fn run(self) -> Done {
         let mut journal = self.journal;
         let start = Instant::now();
+        let mut timing = MapCommitTiming {
+            handoff: start.duration_since(self.submitted),
+            ..Default::default()
+        };
         let outcome = match self.op {
-            Operation::Commit(changes) => journal.commit(journal.mark(), &changes).map(|_| false),
+            Operation::Commit(changes) => {
+                let (result, io) = journal.commit_timed(journal.mark(), &changes);
+                timing.io = io;
+                result.map(|_| false)
+            }
             Operation::Maintain => journal.poll_background_checkpoint().and_then(|finished| {
                 if checkpoint_due(&journal) && !journal.background_checkpoint_pending() {
                     journal.start_background_checkpoint()?;
@@ -35,10 +45,13 @@ impl Job {
                 Ok(finished)
             }),
         };
+        let finished = Instant::now();
+        timing.journal = finished.duration_since(start);
         Done {
             journal,
             outcome,
-            elapsed: start.elapsed(),
+            timing,
+            finished,
         }
     }
 }
@@ -86,7 +99,7 @@ impl Storage {
         op: Operation,
         dispatch: &mut Dispatch,
         client: &MapSubmitter,
-    ) -> (DurableCluster, Outcome, Duration) {
+    ) -> (DurableCluster, Outcome, MapCommitTiming) {
         let status = c.journal.status();
         self.jobs
             .as_ref()
@@ -94,14 +107,16 @@ impl Storage {
             .send(Job {
                 journal: c.journal,
                 op,
+                submitted: Instant::now(),
             })
             .expect("journal worker exited");
         loop {
             match self.results.try_recv() {
                 Ok(result) => {
-                    let done = result.unwrap_or_else(|cause| panic::resume_unwind(cause));
+                    let mut done = result.unwrap_or_else(|cause| panic::resume_unwind(cause));
                     c.journal = done.journal;
-                    return (c, done.outcome, done.elapsed);
+                    done.timing.resume = done.finished.elapsed();
+                    return (c, done.outcome, done.timing);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => panic!("journal worker exited"),
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -134,7 +149,12 @@ impl Storage {
         {
             return c;
         }
-        let (c, outcome, _) = self.execute(c, Operation::Maintain, dispatch, client);
+        let (c, outcome, timing) = self.execute(c, Operation::Maintain, dispatch, client);
+        {
+            let mut state = client.state.lock().unwrap();
+            let duration = timing.handoff + timing.journal + timing.resume;
+            state.commits.max_maintenance = state.commits.max_maintenance.max(duration);
+        }
         client.checkpoint_result(outcome);
         if c.journal.stopped() {
             client.close();
@@ -148,9 +168,9 @@ impl Storage {
         changes: Vec<Change>,
         dispatch: &mut Dispatch,
         client: &MapSubmitter,
-    ) -> (DurableCluster, Result<()>, Duration) {
-        let (c, outcome, elapsed) = self.execute(c, Operation::Commit(changes), dispatch, client);
-        (c, outcome.map(|_| ()).map_err(ControlError::from), elapsed)
+    ) -> (DurableCluster, Result<()>, MapCommitTiming) {
+        let (c, outcome, timing) = self.execute(c, Operation::Commit(changes), dispatch, client);
+        (c, outcome.map(|_| ()).map_err(ControlError::from), timing)
     }
 }
 
