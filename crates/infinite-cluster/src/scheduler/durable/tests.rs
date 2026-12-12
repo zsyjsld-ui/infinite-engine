@@ -67,6 +67,40 @@ pub(super) fn install_primary(c: &mut DurableCluster) -> (Authority, Inventory) 
 }
 
 #[test]
+fn pressure_channel_waits_for_inventory_and_never_moves_the_primary() {
+    let dir = path("channel-pressure");
+    let mut c = create(&dir);
+    let (primary, live) = install_primary(&mut c);
+    registered(&mut c, B, 0);
+    c.observe_map(primary, MapChannelObservation {
+        map_id: KEY.map, channel_id: KEY.channel, active_players: 40,
+        active_monsters: 4, measured_cpu_mcpu: 200,
+    }, 1).unwrap();
+    assert!(c.open_channel_if_needed(KEY.map, 1).unwrap().is_none());
+    assert!(c.ingest_heartbeat_at(EdgeHeartbeatWire {
+        node_id: A.0, timestamp_ms: 1, lifecycle_code: 0,
+        measured_cpu_millicores: 200, measured_egress_kbps: 1800,
+        measured_ingress_kbps: 0, used_memory_mib: 0, active_match_rooms: 0,
+        active_gateway_conns: 40, reserved_cpu_millicores: 0, reserved_egress_kbps: 5000,
+    }, 2));
+    let extra = c.open_channel_if_needed(KEY.map, 2).unwrap().unwrap();
+    assert_eq!(extra.node, B);
+    assert_eq!(c.route(KEY.map, None, 3).unwrap().authority_node, A);
+    assert!(c.open_channel_if_needed(KEY.map, 3).unwrap().is_none());
+    drop(c);
+    let mut c = open(&dir);
+    assert_eq!(c.authority(KEY), Some(primary));
+    assert_eq!(c.authority(extra.key), Some(extra));
+    admit(&mut c, &live, &[], 4).unwrap();
+    assert!(c.open_channel_if_needed(KEY.map, 4).unwrap().is_none());
+    let mut second = Inventory::empty(B);
+    second.maps.insert(extra.key, extra.epoch);
+    admit(&mut c, &second, &[], 5).unwrap();
+    assert_eq!(c.route(KEY.map, Some(extra.key.channel), 5).unwrap().authority_node, B);
+    assert!(c.open_channel_if_needed(KEY.map, 5).unwrap().is_none());
+}
+
+#[test]
 fn process_exit_after_dispatch_never_reuses_a_released_id_or_epoch() {
     const CHILD: &str = "INFINITE_CONTROL_CRASH_DIR";
     if let Some(dir) = std::env::var_os(CHILD) {

@@ -123,6 +123,13 @@ pub struct ClusterUtilizationSummary {
     pub active_gateway_leases: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelPressure {
+    Normal,
+    Elevated,
+    Saturated,
+}
+
 #[derive(Clone)]
 struct NodeEntry {
     node_id: NodeId,
@@ -298,6 +305,48 @@ impl ClusterDirector {
                 || node.reported_egress_reservation.max(node.measured_egress_kbps)
                     >= node.capacity.safe_egress_ceiling_kbps()
         })
+    }
+
+    /// Only fresh resource reports can lower a map's population threshold.
+    /// Reservations at the ceiling include explicit node protection signals.
+    fn channel_pressure(&self, node: NodeId, now_ms: u64) -> ChannelPressure {
+        let Some(n) = self.nodes.get(&node).filter(|n| self.active_at(n, now_ms)) else {
+            return ChannelPressure::Normal;
+        };
+        if n.last_report_ms.is_none() {
+            return ChannelPressure::Normal;
+        }
+        if self.ingress_pressure(node) == Some(true) {
+            return ChannelPressure::Saturated;
+        }
+        let near = |used: u32, ceiling: u32| u64::from(used) * 5 >= u64::from(ceiling) * 4;
+        if near(n.measured_cpu_mcpu, n.capacity.safe_cpu_ceiling_mcpu())
+            || near(n.measured_egress_kbps, n.capacity.safe_egress_ceiling_kbps())
+        {
+            return ChannelPressure::Elevated;
+        }
+        ChannelPressure::Normal
+    }
+
+    pub(crate) fn channel_soft_limit(&self, node: NodeId, soft: u16, now_ms: u64) -> u16 {
+        match self.channel_pressure(node, now_ms) {
+            ChannelPressure::Normal => soft,
+            ChannelPressure::Elevated => soft - soft / 4,
+            ChannelPressure::Saturated => soft.div_ceil(2),
+        }
+    }
+
+    /// Early expansion may only use spare capacity. Do not displace a
+    /// gateway or add another process to the node that raised the alarm.
+    pub(crate) fn spare_channel_target(&self, demand: WorkloadDemand, now_ms: u64) -> Option<NodeId> {
+        self.nodes.values()
+            .filter(|n| self.active_at(n, now_ms) && self.channel_pressure(n.node_id, now_ms) == ChannelPressure::Normal)
+            .filter_map(|n| {
+                let score = Self::score_candidate(&n.snapshot(), &demand)?;
+                Some((score.total_score, std::cmp::Reverse(n.node_id)))
+            })
+            .max()
+            .map(|(_, id)| id.0)
     }
 
     pub fn node_snapshot(&self, node_id: NodeId) -> Option<NodeSnapshot> {

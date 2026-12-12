@@ -12,7 +12,6 @@ use infinite_runtime::{BattleInput, BattleRuntime, ControlToken, Input};
 use std::collections::VecDeque;
 use tokio::sync::mpsc;
 
-const PLAYERS: usize = 64;
 const LINK_KBPS: u64 = 2000;
 const REJOIN: u64 = 101;
 const LAST: u64 = 240;
@@ -56,23 +55,31 @@ struct Peer {
     client: BattleClient,
     outbound: mpsc::Receiver<Vec<u8>>,
     inbound: mpsc::Sender<Vec<u8>>,
-    acks: VecDeque<(u64, Vec<u8>)>,
+    acks: VecDeque<(u64, Vec<u8>, bool)>,
+    #[cfg(feature = "webtransport")]
+    path: crate::datagram_health::DatagramHealth,
 }
 
 #[test]
 fn shared_fifo_drains_after_join_and_simultaneous_direction_changes() {
-    exercise(false);
+    exercise::<64>(false, false);
 }
 
 #[test]
 fn shared_fifo_survives_datagram_loss_cpu_stalls_and_reentry_below_nominal_bandwidth() {
-    exercise(true);
+    exercise::<64>(true, false);
 }
 
-fn exercise(stress: bool) {
+#[cfg(feature = "webtransport")]
+#[test]
+fn shared_fifo_bounds_owner_gaps_when_coalesced_datagrams_drop() {
+    exercise::<96>(true, true);
+}
+
+fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
     let half_rtt = if stress { 80_000 } else { 40_000 };
     let target = if stress { 5000 } else { LINK_KBPS };
-    let resident = if stress { PLAYERS / 2 } else { PLAYERS };
+    let resident = if stress { PLAYERS - 32 } else { PLAYERS };
     let pack = include_str!("../../tests/fixtures/lifecycle_map.toml")
         .replace("width = 24", "width = 128")
         .replace("height = 24", "height = 128")
@@ -84,7 +91,7 @@ fn exercise(stress: bool) {
     let hp = spec.default_player_max_health;
     let atk = spec.default_attack;
     let mut shard = BattleWorldShard::from_spec(1, "link", spec, Box::new(App(0))).unwrap();
-    shard.set_worker_coalesce(!stress);
+    shard.set_worker_coalesce(!stress || mixed);
     let mut peers = Vec::new();
     let attach = |shard: &mut BattleWorldShard, i: usize, epoch| {
         let id = i as u64 + 1;
@@ -104,6 +111,8 @@ fn exercise(stress: bool) {
                 outbound,
                 inbound: shard.peer_inbound_sender(id).unwrap(),
                 acks: VecDeque::new(),
+                #[cfg(feature = "webtransport")]
+                path: Default::default(),
             },
             welcome,
         )
@@ -124,7 +133,9 @@ fn exercise(stress: bool) {
     let mut last_owner = vec![None; resident];
     let mut worst_gap = 0;
     let mut max_join = 0;
-    let mut wire = VecDeque::<(u64, usize, Vec<u8>)>::new();
+    let mut wire = VecDeque::<(u64, usize, Vec<u8>, bool)>::new();
+    let mut protected = false;
+    let mut gaps = Vec::new();
     let (mut departure, mut arrival, mut bytes, mut peak) = (0u64, 0u64, 0u64, 0u64);
     for tick in 1..=LAST + 60 {
         // Six 150 ms scheduling stalls. Queued packets can keep draining
@@ -140,11 +151,11 @@ fn exercise(stress: bool) {
                 departure =
                     departure.max(now) + ((welcome.len() as u64 + 28) * 8000).div_ceil(LINK_KBPS);
                 arrival = arrival.max(departure + half_rtt);
-                wire.push_back((arrival, i, welcome));
+                wire.push_back((arrival, i, welcome, false));
             }
         }
         while wire.front().is_some_and(|p| p.0 <= now) {
-            let (at, i, packet) = wire.pop_front().unwrap();
+            let (at, i, packet, lossy) = wire.pop_front().unwrap();
             let p = &mut peers[i];
             let prev = p.client.movement().authority().map(|a| a.tick);
             let (_, ack) = p.client.receive_coalesced(&packet, at).unwrap();
@@ -155,16 +166,22 @@ fn exercise(stress: bool) {
                 } else if i < resident && (51..=LAST).contains(&a.tick) && prev != Some(a.tick) {
                     if let Some(last) = last_owner[i].replace(at) {
                         worst_gap = worst_gap.max(at - last);
+                        gaps.push(at - last);
                     }
                 }
             }
             if let Some(a) = ack {
-                p.acks.push_back((at + half_rtt, a));
+                p.acks.push_back((at + half_rtt, a, lossy));
             }
         }
         for (i, p) in peers.iter_mut().enumerate() {
             while p.acks.front().is_some_and(|a| a.0 <= now) {
-                p.inbound.try_send(p.acks.pop_front().unwrap().1).unwrap();
+                let (_, ack, _lossy) = p.acks.pop_front().unwrap();
+                #[cfg(feature = "webtransport")]
+                if mixed && _lossy {
+                    p.path.observe(&ack);
+                }
+                p.inbound.try_send(ack).unwrap();
             }
             let first = if i >= resident { 151 } else { 31 };
             if (i != 0 || stress) && (first..=LAST + 1).contains(&tick) && (tick - first) % 10 == 0
@@ -183,28 +200,40 @@ fn exercise(stress: bool) {
             }
         }
         meter.sample(now / 1000, bytes);
-        shard.set_coordinate_stride(meter.health.coordinate_stride);
+        let health = meter.effective_health();
+        protected |= health.saturated && health.payload_kbps < health.target_kbps;
+        shard.set_coordinate_stride(health.coordinate_stride);
         shard.step_tick(tick, now / 1000, 262144).unwrap();
         assert_eq!(shard.player_count(), peers.len());
+        if mixed {
+            meter.record_motion(shard.player_count(), shard.delayed_motion_players());
+        }
         for offset in 0..peers.len() {
             let i = (offset + tick as usize) % peers.len();
             while let Ok(packet) = peers[i].outbound.try_recv() {
-                let cost = packet.len() as u64 + 28;
-                bytes += if stress { packet.len() as u64 } else { cost };
-                departure = departure.max(now) + (cost * 8000).div_ceil(LINK_KBPS);
-                let jitter = (tick * 731 + i as u64 * 113) % 15_000;
-                arrival = arrival.max(departure + half_rtt + jitter);
-                // Resets travel on the reliable stream. Lost visibility
-                // deltas still occupy bandwidth on the shared egress.
-                if stress
-                    && packet.starts_with(b"IS")
-                    && packet[3] == 0
-                    && ((tick * 17 + i as u64 * 11) % 13 < 2 || (105..=111).contains(&tick))
-                {
-                    dropped += 1;
+                let mut enqueue = |packet: Vec<u8>, lossy: bool| {
+                    let payload = packet.len() as u64 + if mixed { 36 } else { 0 };
+                    let cost = payload + 28;
+                    bytes += if stress { payload } else { cost };
+                    departure = departure.max(now) + (cost * 8000).div_ceil(LINK_KBPS);
+                    let jitter = (tick * 731 + i as u64 * 113) % 15_000;
+                    arrival = arrival.max(departure + half_rtt + jitter);
+                    // A lost datagram still occupies capacity on the shared egress.
+                    if lossy && ((tick * 17 + i as u64 * 11) % 13 < 2 || (105..=111).contains(&tick)) {
+                        dropped += 1;
+                    } else {
+                        wire.push_back((arrival, i, packet, lossy));
+                    }
+                };
+                #[cfg(feature = "webtransport")]
+                if mixed {
+                    let (parts, _) = peers[i].path.split(packet, 1100, now / 1000).unwrap();
+                    if let Some(p) = parts.reliable { enqueue(p, false); }
+                    if let Some(p) = parts.datagram { enqueue(p, true); }
                     continue;
                 }
-                wire.push_back((arrival, i, packet));
+                let lossy = stress && packet.starts_with(b"IS") && packet[3] == 0;
+                enqueue(packet, lossy);
             }
         }
         peak = peak.max(departure.saturating_sub(now));
@@ -218,6 +247,12 @@ fn exercise(stress: bool) {
             worst_gap > 0 && worst_gap < 900_000,
             "owner gap {worst_gap} us"
         );
+    }
+    if mixed {
+        assert!(protected);
+        gaps.sort_unstable();
+        let p99 = gaps[(gaps.len() * 99).div_ceil(100) - 1];
+        assert!(p99 < 550_000, "owner P99 gap {p99} us");
     }
     assert!(peak >= 200_000 && peak < 1_000_000, "peak queue {peak} us");
     assert!(departure.saturating_sub((LAST + 60) * 50_000 + paused) < 50_000);

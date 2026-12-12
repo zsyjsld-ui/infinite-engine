@@ -823,14 +823,17 @@ impl MultiRoomEdgeServer {
                     let now_ms = tick_shared.now_ms();
                     let wake = pacer.wake(now_ms);
                     egress.sample(now_ms, tick_shared.bytes_sent_total.load(Ordering::Relaxed));
-                    *tick_shared.egress_health.lock().expect("egress health") = egress.health;
+                    let health = egress.effective_health();
+                    *tick_shared.egress_health.lock().expect("egress health") = health;
                     tick_shared.retire_migrations();
                     let mut busy_ns;
                     {
                         let Ok(mut pool) = tick_shared.pool.lock() else { break };
                         pool.set_tick_pressure(pacer.health.under_pressure);
-                        pool.set_coordinate_stride(egress.health.coordinate_stride);
+                        pool.set_coordinate_stride(health.coordinate_stride);
                         busy_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
+                        let (active, delayed) = pool.motion_feedback();
+                        egress.record_motion(active, delayed);
                         if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
                             busy_ns = busy_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
                         }
@@ -3725,6 +3728,9 @@ mod migration_pressure_tests {
         director.register_node(b, "ws://b", cap, 90_000);
         let gateway = WorkloadDemand::open_world_gateway_slice(25);
         assert_eq!(director.schedule_workload(gateway, 90_000).unwrap().target_node, a);
+        // Keep the live coordinator from publishing another sample between
+        // the injected pressure and the heartbeat that is supposed to read it.
+        let turn = srv.shared.simulation_turn.lock().await;
         srv.shared.tick_health.lock().unwrap().under_pressure = true;
         let hb = srv.sample_heartbeat(100);
         assert_eq!(hb.reserved_cpu_millicores, cap.total_cpu_millicores);
@@ -3743,7 +3749,52 @@ mod migration_pressure_tests {
         assert!(!director.ingest_heartbeat_at(wire, 90_220));
         assert_eq!(director.node_snapshot(a).unwrap().reserved_cpu_millicores, gateway.cpu_millicores);
         assert_eq!(director.schedule_workload(room, 90_230).unwrap().target_node, a);
+        drop(turn);
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_ack_delay_can_open_a_second_channel_below_the_advertised_rate() {
+        use infinite_cluster::{
+            ChannelId, ClusterDirector, MapChannelObservation, MapId, MapScalingMode,
+            WorldMapTopologyController,
+        };
+        let config = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), [7; 32]);
+        let cap = config.capacity;
+        let server = MultiRoomEdgeServer::start(config).await.unwrap();
+        let turn = server.shared.simulation_turn.lock().await;
+        let mut meter = crate::egress::EgressController::new(cap.safe_egress_ceiling_kbps());
+        let mut director = ClusterDirector::new(10_000);
+        for node in 1..=2 {
+            director.register_node(NodeId(node), format!("ws://edge{node}"), cap, 0);
+        }
+        let mut topology = WorldMapTopologyController::default();
+        let map = MapId(7);
+        topology.register_map(map, "valley", MapScalingMode::default_dynamic_channels(), NodeId(1), 4);
+        for i in 1..=8 {
+            for _ in 0..10 {
+                meter.record_motion(48, if i <= 2 { 37 } else { 0 });
+            }
+            let now = i * 500;
+            meter.sample(now, now * 200);
+            *server.shared.egress_health.lock().unwrap() = meter.effective_health();
+            let hb = server.sample_heartbeat(now);
+            assert!(hb.measured_egress_kbps < cap.safe_egress_ceiling_kbps());
+            assert_eq!(hb.reserved_egress_kbps == cap.total_egress_kbps, (2..8).contains(&i));
+            let wire = EdgeHeartbeatWire::decode(&hb.encode()).unwrap();
+            assert!(director.ingest_heartbeat_at(wire, now));
+            let changes = topology.reconcile_auto(&mut director, &[MapChannelObservation {
+                map_id: map, channel_id: ChannelId::PRIMARY, active_players: 48,
+                active_monsters: 4, measured_cpu_mcpu: 100,
+            }], now);
+            assert_eq!(changes.len(), usize::from(i == 2));
+            if i == 2 {
+                let entry = topology.route_player_to_map(&director, map, None).unwrap();
+                assert_eq!(entry.authority_node, NodeId(2));
+            }
+        }
+        drop(turn);
+        server.shutdown().await;
     }
 
     #[tokio::test]

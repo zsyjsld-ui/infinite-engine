@@ -617,6 +617,27 @@ impl DurableCluster {
         Ok(owner)
     }
 
+    /// Evaluate a dynamic map after applying fresh observations and heartbeats.
+    /// Like open_channel, this commits before dispatch. The caller must install
+    /// the returned authority and reconcile inventory before it can be routed.
+    pub fn open_channel_if_needed(&mut self, map: MapId, now_ms: u64) -> Result<Option<Authority>> {
+        self.ready()?;
+        let record = self.layout.topology.maps.get(&map).ok_or(ControlError::InvalidLayout)?;
+        let director = &self.layout.director;
+        for ch in record.channels.values() {
+            let key = ChannelKey { map, channel: ch.channel_id };
+            if self.pending_maps.contains(&key)
+                || !director.nodes.get(&ch.authority_node).is_some_and(|n| director.active_at(n, now_ms))
+            {
+                return Ok(None);
+            }
+        }
+        let Some(plan) = self.layout.topology.plan_channel_open(director, map, now_ms) else {
+            return Ok(None);
+        };
+        self.open_channel(map, plan.preferred, now_ms).map(Some)
+    }
+
     /// Add a parallel channel without displacing existing gateways. An
     /// unconfirmed channel is skipped when routing players to other channels.
     pub fn open_channel(

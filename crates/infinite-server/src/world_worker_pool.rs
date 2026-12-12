@@ -85,10 +85,14 @@ pub trait ManagedWorldShard: Send + 'static {
     fn set_tick_pressure(&mut self, _pressured: bool) {}
     /// Only replaceable position deltas may be deferred when the node is busy.
     fn set_coordinate_stride(&mut self, _ticks: u8) {}
+    /// Active players awaiting overdue motion ACKs at the last successful step.
+    fn delayed_motion_players(&self) -> usize { 0 }
     fn step_tick(&mut self, tick: u64, now_ms: u64, work_budget: u32) -> Result<ShardStepStats, String>;
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
+
+const SHARED_ACK_MARGIN_MS: u64 = 150;
 
 #[derive(Default)]
 struct ShardOwnerGate {
@@ -507,6 +511,7 @@ pub struct BattleWorldShard {
     player_entities_scratch: Vec<EntityId>,
     map_diff_scratch: Vec<(u32, u32, bool)>,
     owner_inner_scratch: Vec<u8>,
+    delayed_motion_players: usize,
     private_delta_scratch: Vec<PrivateDeltaEnvelope>,
     keep_awake_when_empty: bool,
     deadline_sleep_when_empty: bool,
@@ -593,6 +598,7 @@ impl BattleWorldShard {
             player_entities_scratch: Vec::new(),
             map_diff_scratch: Vec::new(),
             owner_inner_scratch: Vec::new(),
+            delayed_motion_players: 0,
             private_delta_scratch: Vec::new(),
             keep_awake_when_empty,
             deadline_sleep_when_empty: false,
@@ -1351,6 +1357,8 @@ impl BattleWorldShard {
 }
 
 impl ManagedWorldShard for BattleWorldShard {
+    fn delayed_motion_players(&self) -> usize { self.delayed_motion_players }
+
     fn set_coordinate_stride(&mut self, ticks: u8) {
         self.visibility.set_coordinate_stride(ticks);
     }
@@ -1495,6 +1503,7 @@ impl ManagedWorldShard for BattleWorldShard {
         _work_budget: u32,
     ) -> Result<ShardStepStats, String> {
         let t0 = Instant::now();
+        self.delayed_motion_players = 0;
         let skipped_pool_ticks = tick
             .saturating_sub(self.last_stepped_pool_tick)
             .saturating_sub(1);
@@ -1716,6 +1725,14 @@ impl ManagedWorldShard for BattleWorldShard {
 
                 let owner_meta: Owner = b_view.into();
                 let delayed = self.visibility.motion_delayed(peer.conn_id, now_ms);
+                // A high but steady RTT can be enough to thin an individual
+                // player's samples. Require extra age before counting that
+                // same outstanding window against the entire node.
+                if delayed && self.visibility.motion_delayed(
+                    peer.conn_id, now_ms.saturating_sub(SHARED_ACK_MARGIN_MS),
+                ) {
+                    self.delayed_motion_players += 1;
+                }
                 if peer.owner_gate.due(mv_view, owner_meta, delayed) {
                     if let Ok(cursor) = self.runtime.movement().checkpoint(peer.token.id) {
                         let full = wire::state(mv_view, cursor.as_ref(), sample_us);
@@ -1814,7 +1831,7 @@ struct ShardSlot {
     shard: Mutex<Box<dyn ManagedWorldShard>>,
     next_wake_tick: AtomicU64,
     last_elapsed_ns: AtomicU64,
-    last_result: Mutex<Option<Result<ShardStepStats, String>>>,
+    last_result: Mutex<Option<Result<(ShardStepStats, usize), String>>>,
 }
 
 struct DispatchState {
@@ -1873,6 +1890,7 @@ pub struct MultiWorldWorkerPool {
     last_shard: BTreeMap<ShardAccount, u64>,
     shard_accounts: BTreeMap<u64, BTreeSet<ShardAccount>>,
     active_scratch: Vec<Arc<ShardSlot>>,
+    motion_feedback: (usize, usize),
     sync: Arc<PoolSync>,
     helpers: Vec<JoinHandle<()>>,
 }
@@ -1882,7 +1900,9 @@ fn execute_shard_slot(slot: &ShardSlot, tick: u64, now_ms: u64) {
         let mut guard = slot.shard.lock().expect("shard mutex");
         // Keep an unwinding callback from stranding an active helper and its coordinator.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let r = guard.step_tick(tick, now_ms, slot.work_budget);
+            let r = guard.step_tick(tick, now_ms, slot.work_budget).map(|stats| {
+                (stats, guard.delayed_motion_players().min(stats.active_players))
+            });
             let w = if r.is_ok() {
                 guard.next_wake_tick(tick.saturating_add(1))
             } else {
@@ -1892,7 +1912,7 @@ fn execute_shard_slot(slot: &ShardSlot, tick: u64, now_ms: u64) {
         })).unwrap_or_else(|_| (Err("shard step panicked".into()), tick.saturating_add(1)))
     };
     slot.next_wake_tick.store(next_wake, Ordering::Release);
-    if let Ok(stats) = &res {
+    if let Ok((stats, _)) = &res {
         slot.last_elapsed_ns.store(stats.elapsed_ns, Ordering::Relaxed);
     }
     *slot.last_result.lock().expect("result mutex") = Some(res);
@@ -1973,6 +1993,7 @@ impl MultiWorldWorkerPool {
             last_shard: BTreeMap::new(),
             shard_accounts: BTreeMap::new(),
             active_scratch: Vec::new(),
+            motion_feedback: (0, 0),
             under_pressure: false,
             sync,
             helpers,
@@ -2154,7 +2175,13 @@ impl MultiWorldWorkerPool {
         self.step_batch(now_ms, true).0
     }
 
+    /// Aggregate counts from the last completed batch, excluding failed and dormant shards.
+    pub(crate) fn motion_feedback(&self) -> (usize, usize) {
+        self.motion_feedback
+    }
+
     fn step_batch(&mut self, now_ms: u64, isolate: bool) -> (PoolTickReport, Option<String>) {
+        self.motion_feedback = (0, 0);
         let wall_t0 = Instant::now();
         self.tick += 1;
         let tick = self.tick;
@@ -2247,7 +2274,7 @@ impl MultiWorldWorkerPool {
                 .expect("result mutex")
                 .take()
                 .unwrap_or_else(|| Err(format!("missing shard result {}", slot.shard_id)));
-            let stats = match res {
+            let (stats, delayed) = match res {
                 Ok(stats) => stats,
                 Err(reason) if isolate => {
                     slot.next_wake_tick.store(u64::MAX, Ordering::Release);
@@ -2270,6 +2297,8 @@ impl MultiWorldWorkerPool {
                     continue;
                 }
             };
+            self.motion_feedback.0 = self.motion_feedback.0.saturating_add(stats.active_players);
+            self.motion_feedback.1 = self.motion_feedback.1.saturating_add(delayed);
             sum_cpu_ns = sum_cpu_ns.saturating_add(stats.elapsed_ns);
             max_single_ns = max_single_ns.max(stats.elapsed_ns);
             shard_stats.push(stats);
@@ -2359,6 +2388,7 @@ mod dispatch_tests {
     impl ManagedWorldShard for CountingShard {
         fn shard_id(&self) -> u64 { self.id }
         fn label(&self) -> &str { "counting" }
+        fn delayed_motion_players(&self) -> usize { self.id as usize }
         fn is_dormant(&self) -> bool { false }
         fn as_any(&self) -> &dyn Any { self }
         fn as_any_mut(&mut self) -> &mut dyn Any { self }
@@ -2373,7 +2403,7 @@ mod dispatch_tests {
             }
             // Alternate parallel and inline dispatch to exercise late worker wakes.
             let elapsed_ns = if tick % 3 == 0 { 1 } else { 100_000 };
-            Ok(ShardStepStats { shard_id: self.id, elapsed_ns, ..Default::default() })
+            Ok(ShardStepStats { shard_id: self.id, elapsed_ns, active_players: 4, ..Default::default() })
         }
     }
 
@@ -2406,6 +2436,26 @@ mod dispatch_tests {
         }
         pool.remove_shard(0).unwrap();
         assert!(pool.last_shard.is_empty() && pool.shard_accounts.is_empty());
+    }
+
+    #[test]
+    fn motion_feedback_only_counts_successful_live_shards_once() {
+        for workers in [1, 3] {
+            let mut pool = MultiWorldWorkerPool::new(NonZeroUsize::new(workers).unwrap());
+            for id in [1, 9, 3] {
+                pool.insert_shard(Box::new(CountingShard {
+                    id, last: 0, fail_at: (id == 3).then_some(2),
+                }), 1).unwrap();
+            }
+            pool.step_isolated(50);
+            assert_eq!(pool.motion_feedback(), (12, 8));
+            pool.step_isolated(100);
+            assert_eq!(pool.motion_feedback(), (8, 5));
+            pool.remove_shard(1).unwrap();
+            pool.remove_shard(9).unwrap();
+            pool.step_isolated(150);
+            assert_eq!(pool.motion_feedback(), (0, 0));
+        }
     }
 
     #[test]

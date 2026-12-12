@@ -3,6 +3,7 @@
 
 const WINDOW_MS: u64 = 500;
 const MAX_STRIDE: u8 = 6;
+const SHARED_DELAY_STRIDE: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EgressHealth {
@@ -10,7 +11,7 @@ pub struct EgressHealth {
     pub payload_kbps: u32,
     pub target_kbps: u32,
     pub coordinate_stride: u8,
-    /// True if even the lowest optional update rate failed to clear pressure.
+    /// The lowest optional rate was insufficient or many players have sustained ACK delays.
     pub saturated: bool,
 }
 
@@ -20,6 +21,7 @@ pub(crate) struct EgressController {
     last_bytes: u64,
     hot: u8,
     cool: u8,
+    delay: SharedDelay,
 }
 
 impl EgressController {
@@ -35,7 +37,23 @@ impl EgressController {
             last_bytes: 0,
             hot: 0,
             cool: 0,
+            delay: SharedDelay::default(),
         }
+    }
+
+    /// One observation per simulation turn. Keep the byte-rate controller
+    /// independent so it can still raise or lower its own cadence.
+    pub fn record_motion(&mut self, active: usize, delayed: usize) {
+        self.delay.record(active, delayed);
+    }
+
+    pub fn effective_health(&self) -> EgressHealth {
+        let mut h = self.health;
+        if self.delay.busy && h.target_kbps > 0 {
+            h.saturated = true;
+            h.coordinate_stride = SHARED_DELAY_STRIDE;
+        }
+        h
     }
 
     /// A cumulative counter makes this independent of heartbeat sampling.
@@ -46,6 +64,7 @@ impl EgressController {
         }
         let bytes = total_bytes.wrapping_sub(self.last_bytes);
         self.last_ms = now_ms;
+        self.delay.finish_window();
         self.last_bytes = total_bytes;
         let rate = (bytes.saturating_mul(8) / elapsed).min(u64::from(u32::MAX));
         let h = &mut self.health;
@@ -94,9 +113,113 @@ impl EgressController {
     }
 }
 
+// Count player observations rather than shards. One slow session, one
+// late wake, and a short join burst must not take a whole node out of rotation.
+#[derive(Default)]
+struct SharedDelay {
+    turns: u64,
+    active: u64,
+    delayed: u64,
+    hot: u8,
+    cool: u8,
+    busy: bool,
+}
+
+impl SharedDelay {
+    fn record(&mut self, active: usize, delayed: usize) {
+        self.turns = self.turns.saturating_add(1);
+        self.active = self.active.saturating_add(active as u64);
+        self.delayed = self.delayed.saturating_add(delayed.min(active) as u64);
+    }
+
+    fn finish_window(&mut self) {
+        let enough = self.turns >= 2 && self.active >= self.turns.saturating_mul(8);
+        if enough && self.delayed.saturating_mul(2) >= self.active {
+            self.cool = 0;
+            self.hot = self.hot.saturating_add(1);
+            if self.hot >= 2 {
+                self.busy = true;
+            }
+        } else {
+            self.hot = 0;
+            if self.active == 0 || self.active < self.turns.saturating_mul(8)
+                || self.delayed.saturating_mul(4) < self.active
+            {
+                self.cool = self.cool.saturating_add(1);
+                if self.cool >= 6 {
+                    self.busy = false;
+                }
+            } else {
+                self.cool = 0;
+            }
+        }
+        self.turns = 0;
+        self.active = 0;
+        self.delayed = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_delay_detects_hidden_queues_without_penalizing_one_peer_or_one_wake() {
+        let mut c = EgressController::new(4400);
+        let mut now = 0;
+        let mut window = |active, delayed, turns| {
+            for _ in 0..turns {
+                c.record_motion(active, delayed);
+            }
+            now += WINDOW_MS;
+            c.sample(now, now * 200); // 1.6 Mbps, well below the advertised ceiling
+            c.effective_health()
+        };
+        for _ in 0..3 {
+            assert!(!window(6, 6, 10).saturated);
+        }
+        for _ in 0..3 {
+            assert!(!window(80, 1, 10).saturated);
+        }
+        assert!(!window(80, 80, 1).saturated);
+        assert!(!window(80, 80, 10).saturated);
+        assert!(!window(80, 0, 10).saturated);
+        assert!(!window(80, 40, 10).saturated);
+        let h = window(80, 40, 10);
+        assert!(h.saturated);
+        assert_eq!((h.payload_kbps, h.coordinate_stride), (1600, 8));
+        for _ in 0..8 {
+            assert!(window(80, 20, 10).saturated);
+        }
+        for _ in 0..5 {
+            assert!(window(80, 19, 10).saturated);
+        }
+        let h = window(80, 0, 10);
+        assert!(!h.saturated);
+        assert_eq!(h.coordinate_stride, 1);
+    }
+
+    #[test]
+    fn shared_delay_uses_player_weight_and_preserves_rate_control() {
+        for target in [0, 4400] {
+            let mut c = EgressController::new(target);
+            for window in 1..=4 {
+                for _ in 0..5 {
+                    c.record_motion(64, 64);
+                    c.record_motion(8, 0);
+                }
+                c.sample(window * WINDOW_MS, window * 320_000);
+            }
+            assert_eq!(c.effective_health().saturated, target > 0);
+            let rate_stride = c.health.coordinate_stride;
+            for window in 5..=10 {
+                c.record_motion(0, 0);
+                c.sample(window * WINDOW_MS, 4 * 320_000 + (window - 4) * 240_000);
+            }
+            assert_eq!(c.effective_health(), c.health);
+            assert_eq!(c.health.coordinate_stride, rate_stride);
+        }
+    }
 
     #[test]
     fn bursts_sustained_load_and_recovery_do_not_toggle_every_window() {

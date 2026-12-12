@@ -229,6 +229,10 @@ pub(crate) struct ManagedMapRecord {
     pub(crate) channels: BTreeMap<ChannelId, MapChannelInstance>,
 }
 
+pub(crate) struct ChannelPlan {
+    pub(crate) preferred: Option<NodeId>,
+}
+
 /// Coordinates automatic & manual persistent Open-World map isolation, VPC bandwidth borrowing,
 /// and dynamic parallel channel splitting on top of `ClusterDirector`.
 pub struct WorldMapTopologyController {
@@ -501,6 +505,44 @@ impl WorldMapTopologyController {
         }
     }
 
+    /// Returns a normal placement or a specific cool host for an early split.
+    /// The configured hard cap and the live authority never change here.
+    pub(crate) fn plan_channel_open(
+        &self,
+        director: &ClusterDirector,
+        map_id: MapId,
+        now_ms: u64,
+    ) -> Option<ChannelPlan> {
+        let map = self.maps.get(&map_id)?;
+        let MapScalingMode::DynamicChannelSplit {
+            soft_players_per_channel: soft, max_channels, ..
+        } = map.scaling_mode else { return None; };
+        if map.control_policy == MapControlPolicy::ManualPinnedColocated
+            || map.channels.len() >= usize::from(max_channels) || map.next_channel_num == u16::MAX
+        {
+            return None;
+        }
+        let mut any = false;
+        let mut early = false;
+        for channel in map.channels.values().filter(|c| !c.draining) {
+            any = true;
+            if channel.active_players < soft {
+                let limit = director.channel_soft_limit(channel.authority_node, soft, now_ms);
+                if channel.active_players < limit { return None; }
+                early = true;
+            }
+        }
+        if !any { return None; }
+        let preferred = if early {
+            let monsters = map.channels.get(&ChannelId::PRIMARY)?.active_monsters;
+            let demand = WorkloadDemand::dedicated_open_world_map(soft / 2, monsters, soft / 2);
+            Some(director.spare_channel_target(demand, now_ms)?)
+        } else {
+            None
+        };
+        Some(ChannelPlan { preferred })
+    }
+
     /// Ingest live per-map observations and automatically execute any needed hot-map splits,
     /// VPC overflow bandwidth relays, parallel channel spawns/retirements, or off-peak remerges.
     pub fn reconcile_auto(
@@ -662,25 +704,9 @@ impl WorldMapTopologyController {
                         rem -= take;
                     }
                 }
-                MapScalingMode::DynamicChannelSplit {
-                    soft_players_per_channel,
-                    max_channels,
-                    empty_retire_ms,
-                    ..
-                } => {
-                    // 1) Spawn a new channel if ALL non-draining channels are >= soft_players_per_channel!
-                    let (all_crowded, cur_len) = {
-                        let m = &self.maps[&map_id];
-                        let non_draining: Vec<_> =
-                            m.channels.values().filter(|c| !c.draining).collect();
-                        let crowded = !non_draining.is_empty()
-                            && non_draining
-                                .iter()
-                                .all(|c| c.active_players >= soft_players_per_channel);
-                        (crowded, m.channels.len() as u16)
-                    };
-                    if all_crowded && cur_len < max_channels && policy != MapControlPolicy::ManualPinnedColocated {
-                        if let Ok(tr) = self.spawn_extra_channel(director, map_id, None, now_ms) {
+                MapScalingMode::DynamicChannelSplit { empty_retire_ms, .. } => {
+                    if let Some(plan) = self.plan_channel_open(director, map_id, now_ms) {
+                        if let Ok(tr) = self.spawn_extra_channel(director, map_id, plan.preferred, now_ms) {
                             transitions.push(tr);
                         }
                     }
@@ -1136,6 +1162,78 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn pressure_opens_channels_early_only_on_spare_nodes() {
+        let map = MapId(70);
+        let cap = NodeCapacity::default();
+        let mut director = ClusterDirector::new(1000);
+        let mut topo = WorldMapTopologyController::default();
+        director.register_node(NodeId(1), "ws://first", cap, 0);
+        topo.register_map(map, "valley", MapScalingMode::default_dynamic_channels(), NodeId(1), 20);
+        let obs = |active_players| MapChannelObservation {
+            map_id: map, channel_id: ChannelId::PRIMARY,
+            active_players, active_monsters: 20, measured_cpu_mcpu: 200,
+        };
+        let report = |director: &mut ClusterDirector, t, kbps, cpu| {
+            assert!(director.ingest_heartbeat(infinite_protocol::cluster::EdgeHeartbeatWire {
+                node_id: 1, timestamp_ms: t, lifecycle_code: 0,
+                reserved_cpu_millicores: 0, measured_cpu_millicores: cpu,
+                measured_egress_kbps: kbps, measured_ingress_kbps: 0, used_memory_mib: 0,
+                active_match_rooms: 0, active_gateway_conns: 60, reserved_egress_kbps: 0,
+            }));
+        };
+        let near = cap.safe_egress_ceiling_kbps() * 4 / 5;
+        report(&mut director, 1, near, 0);
+        // There is room for a small lease here, but no independent exit.
+        assert!(topo.reconcile_auto(&mut director, &[obs(60)], 1).is_empty());
+        director.register_node(NodeId(2), "ws://second", cap, 2);
+        report(&mut director, 2, near - 1, 0);
+        assert!(topo.reconcile_auto(&mut director, &[obs(79)], 2).is_empty());
+        report(&mut director, 3, 0, cap.safe_cpu_ceiling_mcpu() * 4 / 5);
+        assert!(topo.reconcile_auto(&mut director, &[obs(59)], 3).is_empty());
+        assert_eq!(director.channel_soft_limit(NodeId(1), 80, 3), 60);
+        report(&mut director, 4, near, 0);
+        report_load(&mut director, NodeId(2), 4, true);
+        assert!(topo.reconcile_auto(&mut director, &[obs(60)], 4).is_empty());
+        report_load(&mut director, NodeId(2), 5, false);
+        let transitions = topo.reconcile_auto(&mut director, &[obs(60)], 5);
+        assert!(matches!(transitions.as_slice(), [TopologyTransition::ChannelSpawned {
+            authority_node: NodeId(2), channel_id: ChannelId(2), ..
+        }]));
+        assert!(topo.reconcile_auto(&mut director, &[obs(79)], 6).is_empty());
+        assert_eq!(topo.route_player_to_map(&director, map, None).unwrap().authority_node, NodeId(2));
+        let party = topo.route_player_to_map(&director, map, Some(ChannelId::PRIMARY)).unwrap();
+        assert_eq!(party.authority_node, NodeId(1));
+        assert_eq!(director.channel_soft_limit(NodeId(1), 80, 1005), 80);
+    }
+
+    #[test]
+    fn pressure_respects_map_policy_population_and_stale_targets() {
+        let map = MapId(71);
+        let mut director = ClusterDirector::new(1000);
+        for i in 1..=2 {
+            director.register_node(NodeId(i), format!("ws://node{i}"), NodeCapacity::default(), 0);
+        }
+        let mut topo = WorldMapTopologyController::default();
+        topo.register_map(map, "valley", MapScalingMode::default_dynamic_channels(), NodeId(1), 20);
+        report_load(&mut director, NodeId(1), 1010, true);
+        let mut obs = MapChannelObservation {
+            map_id: map, channel_id: ChannelId::PRIMARY,
+            active_players: 40, active_monsters: 20, measured_cpu_mcpu: 200,
+        };
+        assert!(topo.reconcile_auto(&mut director, std::slice::from_ref(&obs), 1010).is_empty());
+        report_load(&mut director, NodeId(2), 1011, false);
+        obs.active_players = 39;
+        assert!(topo.reconcile_auto(&mut director, std::slice::from_ref(&obs), 1011).is_empty());
+        obs.active_players = 40;
+        topo.set_control_policy(map, MapControlPolicy::ManualPinnedColocated).unwrap();
+        assert!(topo.reconcile_auto(&mut director, std::slice::from_ref(&obs), 1012).is_empty());
+        topo.set_control_policy(map, MapControlPolicy::Auto).unwrap();
+        assert_eq!(topo.reconcile_auto(&mut director, &[obs], 1013).len(), 1);
+        report_load(&mut director, NodeId(1), 1014, false);
+        assert_eq!(director.channel_soft_limit(NodeId(1), 80, 1014), 80);
     }
 
     #[test]

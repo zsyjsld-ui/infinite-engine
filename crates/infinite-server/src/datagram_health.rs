@@ -2,12 +2,15 @@
 use infinite_protocol::{battle, bundle::{self, CombinedAck}};
 
 const ACK_GRACE_MS: u64 = 1200;
+// A further loss after a skipped sample can leave the client without
+// an authoritative position for several hundred milliseconds.
+const SPARSE_OWNER_MS: u64 = 150;
 const MIN_COOLDOWN_MS: u64 = 8000;
 const MAX_COOLDOWN_MS: u64 = 60_000;
 
 #[derive(Default)]
 pub(crate) struct DatagramHealth {
-    initial_owner_sent: bool,
+    last_owner_ms: Option<u64>,
     pending_since: Option<u64>,
     sent: u32,
     window_start: Option<u64>,
@@ -29,29 +32,37 @@ impl DatagramHealth {
         max_datagram: usize,
         now: u64,
     ) -> Result<(bundle::SplitFrames, bool), bundle::BundleError> {
-        let mut has_owner = self.initial_owner_sent;
+        let mut last_owner = self.last_owner_ms;
         let mut fallback = false;
+        let sparse = std::cell::Cell::new(false);
         let parts = bundle::split_for_datagram(
             packet,
             |frame| {
                 if !crate::webtransport_gateway::is_unreliable_motion_subframe(frame) {
                     return false;
                 }
-                if !has_owner && frame.starts_with(b"NB01") {
-                    has_owner = true;
-                    return false;
+                if frame.starts_with(b"NB01") {
+                    let Some(last) = last_owner.replace(now) else {
+                        return false; // First owner stays with the welcome.
+                    };
+                    if now.saturating_sub(last) >= SPARSE_OWNER_MS {
+                        sparse.set(true);
+                    }
                 }
                 true
             },
             |size| {
-                if max_datagram < 96 || size + 36 > max_datagram {
+                // Keep the sparse owner and its coalesced motion together on
+                // the stream. Splitting would add another envelope and packet
+                // at the exact moment the link is already falling behind.
+                if sparse.get() || max_datagram < 96 || size + 36 > max_datagram {
                     return false;
                 }
                 fallback = !self.try_send(now);
                 !fallback
             },
         )?;
-        self.initial_owner_sent = has_owner;
+        self.last_owner_ms = last_owner;
         Ok((parts, fallback))
     }
 
@@ -144,7 +155,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_first_owner_per_session_requires_the_welcome_stream() {
+    fn initial_owner_uses_the_welcome_stream_and_frequent_updates_use_datagrams() {
         for kind in [129, 131] {
             let mut path = DatagramHealth::default();
             let owner = [b'N', b'B', b'0', b'1', kind, 0, 0, 0];
@@ -172,6 +183,36 @@ mod tests {
             assert_eq!(first.reliable.unwrap(), owner);
             assert!(!fallback);
             assert_eq!(reconnect.attempts, 0);
+        }
+    }
+
+    #[test]
+    fn sparse_owner_is_protected_without_spending_the_next_datagram_probe() {
+        for kind in [129, 131] {
+            let mut path = DatagramHealth::default();
+            let owner = [b'N', b'B', b'0', b'1', kind, 0, 0, 0];
+            let motion = b"IS\x03\x00";
+            let batch = bundle::encode_coalesced_or_single(&[&owner[..], motion]).unwrap();
+            path.split(owner.to_vec(), 1100, 0).unwrap();
+            assert!(path.split(owner.to_vec(), 1100, 149).unwrap().0.datagram.is_some());
+            path.failed(150);
+            // An invalid packet cannot move the sampling clock.
+            assert!(path.split(b"ITB1".to_vec(), 1100, 8100).is_err());
+            let (protected, fallback) = path.split(owner.to_vec(), 1100, 8150).unwrap();
+            assert_eq!(protected.reliable.unwrap(), owner);
+            assert!(!fallback);
+            assert_eq!(path.attempts, 0);
+            let (parts, fallback) = path.split(batch.clone(), 1100, 8300).unwrap();
+            assert!(!fallback);
+            assert_eq!(parts.reliable.unwrap(), batch);
+            assert!(parts.datagram.is_none());
+            assert_eq!(path.attempts, 0);
+            let (probe, _) = path.split(motion.to_vec(), 1100, 8350).unwrap();
+            assert_eq!(probe.datagram.unwrap(), motion);
+            assert_eq!(path.attempts, 1);
+            let ack = CombinedAck { stream_id: 1, motion_ia_seq: Some(2), ..Default::default() };
+            path.observe(&ack.ia_frame().unwrap());
+            assert!(path.split(owner.to_vec(), 1100, 8400).unwrap().0.datagram.is_some());
         }
     }
 
