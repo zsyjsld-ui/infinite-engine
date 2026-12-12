@@ -257,3 +257,126 @@ fn late_daily_honor_matches_ordered_settlement_after_pruning_and_restart() {
     assert_eq!(b.active_day_bucket, 2);
     ledger.shutdown().unwrap();
 }
+
+#[test]
+fn overflow_keeps_the_same_visa_redeemable_after_a_rate_change() {
+    let dir = temp_dir("overflow");
+    let home = RealmId(1);
+    let host = RealmId(2);
+    let mut home_reg = FederationPeerRegistry::new(home, [1; 32]);
+    let mut host_reg = FederationPeerRegistry::new(host, [2; 32]);
+    home_reg.upsert_peer(host, "host", [3; 32], RealmTrustTier::NormalizedMegaEvent);
+    host_reg.upsert_peer(home, "home", [3; 32], RealmTrustTier::NormalizedMegaEvent);
+    let open = |currency, xp| {
+        DurableSovereignLedger::open_or_create(
+            &dir,
+            [9; 16],
+            home,
+            HomeRewardPolicy {
+                local_currency_per_honor: currency,
+                local_xp_per_honor: xp,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut ledger = open(1, 1);
+    let mut batch = Vec::new();
+    for day in 1..=2 {
+        let (_, p) = ledger
+            .stage_issue_passport(
+                &home_reg,
+                7,
+                "p".into(),
+                host,
+                1,
+                GameArchetype::HeroDefense,
+                CrossRealmMode::FairTemplate,
+                0,
+                CarriedCharacterSummary::empty_template(),
+                1,
+                1000,
+            )
+            .unwrap();
+        let mut att = FederatedAttestationWire {
+            attestation_id: p.outbound_grant_id,
+            outbound_grant_id: p.outbound_grant_id,
+            host_realm: host,
+            player: p.player,
+            target_lease_id: p.target_lease_id,
+            archetype_code: p.archetype_code,
+            mode: p.mode,
+            placement_rank: 1,
+            waves_or_objectives_cleared: 1,
+            raw_honor_points: 60,
+            mmr_delta: 0,
+            duration_ms: 100,
+            completed_ms: day * 86_400_000,
+            host_to_home_mac: [0; 32],
+        };
+        host_reg.sign_outbound_attestation(&mut att).unwrap();
+        batch.push(att);
+    }
+    ledger.shutdown().unwrap();
+    assert!(matches!(
+        DurableSovereignLedger::open_or_create(&dir, [8; 16], home, Default::default()),
+        Err(StoreLedgerError::WrongHistory)
+    ));
+    let mut ledger = open(2, 3);
+    ledger
+        .stage_redeem_attestation(&home_reg, &batch[0])
+        .unwrap();
+    ledger.shutdown().unwrap();
+    // Test both multiplication overflow and a valid product that cannot fit
+    // alongside yesterday's credits. No failed attempt may reserve the visa.
+    for rate in [u64::MAX, u64::MAX / 60] {
+        for (currency, xp) in [(1, rate), (rate, 1)] {
+            let mut ledger = open(currency, xp);
+            let mark = ledger.confirmed_mark();
+            for _ in 0..2 {
+                assert!(matches!(
+                    ledger.stage_redeem_attestation(&home_reg, &batch[1]),
+                    Err(StoreLedgerError::BalanceOverflow)
+                ));
+            }
+            assert_eq!(ledger.confirmed_open_visa_count(), 1);
+            assert_eq!(ledger.confirmed_balance(7).total_currency, 120);
+            assert_eq!(ledger.confirmed_mark(), mark);
+            assert!(ledger.shutdown().unwrap().is_empty());
+        }
+    }
+    let mut ledger = open(5, 7);
+    ledger
+        .stage_redeem_attestation(&home_reg, &batch[1])
+        .unwrap();
+    ledger.shutdown().unwrap();
+    let mut ledger = open(9, 11);
+    assert!(
+        ledger
+            .stage_prune_redeemed_before(u64::MAX, 32)
+            .unwrap()
+            .is_some()
+    );
+    ledger.shutdown().unwrap();
+    let mut ledger = open(0, 0);
+    let balance = ledger.confirmed_balance(7);
+    assert_eq!(
+        (
+            balance.total_honor,
+            balance.total_currency,
+            balance.total_xp
+        ),
+        (120, 420, 600)
+    );
+    assert_eq!(ledger.confirmed_open_visa_count(), 0);
+    for att in &batch {
+        assert!(matches!(
+            ledger.stage_redeem_attestation(&home_reg, att),
+            Err(StoreLedgerError::Redeem(
+                SovereignRedeemError::UnknownOrAlreadyRedeemedVisa
+            ))
+        ));
+    }
+    ledger.shutdown().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}

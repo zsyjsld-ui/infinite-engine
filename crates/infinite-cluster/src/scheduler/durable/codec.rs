@@ -17,10 +17,10 @@ pub(super) const IMAGE: u16 = 6;
 const BLOCK: usize = 65536;
 const MAX_IMAGE: usize = 32 * BLOCK;
 
-fn packed(k: ChannelKey) -> u64 {
+pub(super) fn packed(k: ChannelKey) -> u64 {
     u64::from(k.map.0) << 16 | u64::from(k.channel.0)
 }
-fn unpack(id: u64) -> Result<ChannelKey> {
+pub(super) fn unpack(id: u64) -> Result<ChannelKey> {
     if id >> 48 != 0 || id as u16 == 0 {
         return Err(Bad);
     }
@@ -500,11 +500,18 @@ pub(super) fn read_image(records: &Records, authority: Authority) -> Result<MapI
 pub(super) fn validate_images(layout: &Layout, records: &Records) -> Result<()> {
     let mut expected = 0;
     let mut actual = 0;
-    for key in records.keys().filter(|k| k.table >= IMAGE) {
+    for key in records
+        .keys()
+        .filter(|k| (IMAGE..super::events::HEAD).contains(&k.table))
+    {
         actual += 1;
         if key.table == IMAGE {
             let owner = layout.authority(unpack(key.id)?).ok_or(BadImage)?;
-            expected += 1 + read_image(records, owner)?.bytes.len().div_ceil(BLOCK);
+            // Verify the base and replay any tail once, even on cold start.
+            expected += 1 + super::events::read(records, owner)?
+                .bytes
+                .len()
+                .div_ceil(BLOCK);
         }
     }
     if expected != actual {

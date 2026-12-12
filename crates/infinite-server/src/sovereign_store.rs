@@ -40,30 +40,44 @@ struct DailyHonor {
     account: u64,
     day: u64,
     used: u32,
+    currency: u64,
+    xp: u64,
 }
 
 impl DailyHonor {
     fn change(self) -> Change {
-        let mut bytes = Vec::with_capacity(20);
+        let mut bytes = Vec::with_capacity(36);
         bytes.extend_from_slice(&self.account.to_le_bytes());
         bytes.extend_from_slice(&self.day.to_le_bytes());
         bytes.extend_from_slice(&self.used.to_le_bytes());
+        bytes.extend_from_slice(&self.currency.to_le_bytes());
+        bytes.extend_from_slice(&self.xp.to_le_bytes());
         Change { key: RecordKey { table: TABLE_DAILY_HONOR, id: self.row_id }, value: Some(bytes.into()) }
     }
 
     fn decode(row_id: u64, bytes: &[u8]) -> Result<Self, StoreLedgerError> {
-        if bytes.len() != 20 { return Err(StoreLedgerError::CorruptRecord); }
-        Ok(Self { row_id, account: u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+        if !matches!(bytes.len(), 20 | 36) { return Err(StoreLedgerError::CorruptRecord); }
+        Ok(Self {
+            row_id,
+            account: u64::from_le_bytes(bytes[..8].try_into().unwrap()),
             day: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            used: u32::from_le_bytes(bytes[16..].try_into().unwrap()) })
+            used: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            currency: if bytes.len() == 20 { 0 } else { u64::from_le_bytes(bytes[20..28].try_into().unwrap()) },
+            xp: if bytes.len() == 20 { 0 } else { u64::from_le_bytes(bytes[28..36].try_into().unwrap()) },
+        })
     }
 }
 
-// Old, pruned receipts can leave some pre-upgrade honor without a date.
-// Keep that uncertainty with the account rather than restoring an unearned allowance.
-#[derive(Clone, Copy, Default)]
-struct LegacyHonorGap { before_day: u64, amount: u32 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct OpeningBalance {
+    before_day: u64,
+    undated_honor: u64,
+    currency: u64,
+    xp: u64,
+}
 
+mod projection;
+use projection::Projection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DurableVisaEntry {
@@ -169,10 +183,12 @@ impl SovereignPlayerBalance {
         }
     }
 
-    fn encode(self, gap: LegacyHonorGap) -> Arc<[u8]> {
-        let mut b = [0u8; 52];
-        b[40..48].copy_from_slice(&gap.before_day.to_le_bytes());
-        b[48..52].copy_from_slice(&gap.amount.to_le_bytes());
+    fn encode(self, start: OpeningBalance) -> Arc<[u8]> {
+        let mut b = [0u8; 72];
+        b[40..48].copy_from_slice(&start.before_day.to_le_bytes());
+        b[48..56].copy_from_slice(&start.undated_honor.to_le_bytes());
+        b[56..64].copy_from_slice(&start.currency.to_le_bytes());
+        b[64..72].copy_from_slice(&start.xp.to_le_bytes());
         b[0..8].copy_from_slice(&self.total_currency.to_le_bytes());
         b[8..16].copy_from_slice(&self.total_xp.to_le_bytes());
         b[16..24].copy_from_slice(&self.total_honor.to_le_bytes());
@@ -183,7 +199,7 @@ impl SovereignPlayerBalance {
     }
 
     fn decode(local_account_id: u64, b: &[u8]) -> Result<Self, StoreLedgerError> {
-        if b.len() != 40 && b.len() != 52 {
+        if !matches!(b.len(), 40 | 52 | 72) {
             return Err(StoreLedgerError::CorruptRecord);
         }
         Ok(Self {
@@ -208,6 +224,8 @@ pub enum StoreLedgerError {
     GrantAlreadyInFlight,
     GrantIdExhausted,
     AccountSettlementBusy,
+    BalanceOverflow,
+    WrongHistory,
     CorruptRecord,
     CommitFailures {
         committed: Vec<ConfirmedSovereignEvent>,
@@ -338,7 +356,7 @@ pub struct DurableSovereignLedger {
     confirmed_balances: HashMap<u64, SovereignPlayerBalance>,
     days: HashMap<(u64, u64), DailyHonor>,
     next_day_id: u64,
-    legacy_gaps: HashMap<u64, LegacyHonorGap>,
+    opening: HashMap<u64, OpeningBalance>,
     in_flight_visas: HashSet<u64>,
     in_flight_redemptions: HashSet<u64>,
     in_flight_accounts: HashSet<u64>,
@@ -405,90 +423,21 @@ impl DurableSovereignLedger {
             Journal::create(&dir, history_id, j_opts).map_err(StoreLedgerError::Journal)?
         };
 
-        let mut confirmed_open_visas = HashMap::new();
-        let mut confirmed_redeemed = HashMap::new();
-        let mut confirmed_balances = HashMap::new();
-        let mut days = HashMap::new();
-        let mut next_day_id = 0u64;
-        let mut legacy = HashSet::new();
-        let mut legacy_gaps = HashMap::new();
-        let mut max_grant_id = 0u64;
-
-        // Project from the same locked journal that will accept future commits.
-        for (key, val) in journal.records() {
-            match key.table {
-                TABLE_OPEN_VISA => {
-                    let v = DurableVisaEntry::decode(key.id, val)?;
-                    max_grant_id = max_grant_id.max(v.grant_id);
-                    confirmed_open_visas.insert(v.grant_id, v);
-                }
-                TABLE_REDEEMED_GRANT => {
-                    let (r, mac) = DurableRedeemedRecord::decode(key.id, val)?;
-                    max_grant_id = max_grant_id.max(r.grant_id);
-                    confirmed_redeemed.insert(r.grant_id, (r, mac));
-                }
-                TABLE_SOVEREIGN_ACCOUNT => {
-                    let b = SovereignPlayerBalance::decode(key.id, val)?;
-                    if val.len() == 40 {
-                        legacy.insert(key.id);
-                    } else {
-                        let gap = LegacyHonorGap { before_day: u64::from_le_bytes(val[40..48].try_into().unwrap()),
-                            amount: u32::from_le_bytes(val[48..52].try_into().unwrap()) };
-                        if gap.amount > 0 { legacy_gaps.insert(key.id, gap); }
-                    }
-                    confirmed_balances.insert(b.local_account_id, b);
-                }
-                TABLE_DAILY_HONOR => {
-                    let row = DailyHonor::decode(key.id, val)?;
-                    next_day_id = next_day_id.max(row.row_id);
-                    if days.insert((row.account, row.day), row).is_some() { return Err(StoreLedgerError::CorruptRecord); }
-                }
-                _ => {}
-            }
+        if journal.mark().history != history_id {
+            return Err(StoreLedgerError::WrongHistory);
         }
-
-        if !legacy.is_empty() {
-            let mut totals = HashMap::<u64, BTreeMap<u64, u32>>::new();
-            for receipt in confirmed_redeemed.values().map(|(r, _)| r).filter(|r| legacy.contains(&r.local_account_id)) {
-                let used = totals.entry(receipt.local_account_id).or_default()
-                    .entry(receipt.completed_ms / MILLIS_PER_DAY).or_default();
-                *used = used.saturating_add(receipt.accepted_honor);
-            }
-            // Each row is restartable. Write the upgraded account marker last.
-            let mut persist = |change: Change| -> Result<(), StoreLedgerError> {
-                match journal.commit(journal.mark(), std::slice::from_ref(&change)) {
-                    Ok(_) => (),
-                    Err(JournalError::HighWater) => {
-                        journal.checkpoint().map_err(StoreLedgerError::Journal)?;
-                        journal.commit(journal.mark(), &[change]).map_err(StoreLedgerError::Journal)?;
-                    }
-                    Err(err) => return Err(StoreLedgerError::Journal(err)),
+        let Projection {
+            confirmed_open_visas, confirmed_redeemed, confirmed_balances, days,
+            next_day_id, opening, max_grant_id, migration,
+        } = Projection::read(journal.records())?;
+        for change in migration {
+            match journal.commit(journal.mark(), std::slice::from_ref(&change)) {
+                Ok(_) => (),
+                Err(JournalError::HighWater) => {
+                    journal.checkpoint().map_err(StoreLedgerError::Journal)?;
+                    journal.commit(journal.mark(), &[change]).map_err(StoreLedgerError::Journal)?;
                 }
-                Ok(())
-            };
-            for account in legacy {
-                let balance = confirmed_balances.get_mut(&account).expect("legacy account");
-                let mut usage = totals.remove(&account).unwrap_or_default();
-                let active = usage.entry(balance.active_day_bucket).or_default();
-                *active = (*active).max(balance.day_honor_used);
-                let known: u64 = usage.values().map(|&n| u64::from(n)).sum();
-                let gap = LegacyHonorGap { before_day: balance.active_day_bucket,
-                    amount: balance.total_honor.saturating_sub(known).min(u64::from(u32::MAX)) as u32 };
-                if gap.amount != 0 { legacy_gaps.insert(account, gap); }
-                for (day, used) in usage {
-                    if !days.contains_key(&(account, day)) {
-                        next_day_id = next_day_id.checked_add(1).ok_or(StoreLedgerError::CorruptRecord)?;
-                        let row = DailyHonor { row_id: next_day_id, account, day, used };
-                        persist(row.change())?;
-                        days.insert((account, day), row);
-                    }
-                    if day >= balance.active_day_bucket {
-                        balance.active_day_bucket = day;
-                        balance.day_honor_used = used;
-                    }
-                }
-                persist(Change { key: RecordKey { table: TABLE_SOVEREIGN_ACCOUNT, id: account },
-                    value: Some(balance.encode(gap)) })?;
+                Err(err) => return Err(StoreLedgerError::Journal(err)),
             }
         }
 
@@ -511,7 +460,7 @@ impl DurableSovereignLedger {
             confirmed_open_visas,
             confirmed_redeemed,
             confirmed_balances,
-            days, next_day_id, legacy_gaps,
+            days, next_day_id, opening,
             in_flight_visas: HashSet::new(),
             in_flight_redemptions: HashSet::new(),
             in_flight_accounts: HashSet::new(),
@@ -545,131 +494,29 @@ impl DurableSovereignLedger {
         initial_records: &Records,
         client: SharedStoreClient,
     ) -> Result<Self, StoreLedgerError> {
-        let mut confirmed_open_visas = HashMap::new();
-        let mut confirmed_redeemed = HashMap::new();
-        let mut confirmed_balances = HashMap::new();
-        let mut days = HashMap::new();
-        let mut next_day_id = 0u64;
-        let mut legacy = HashSet::new();
-        let mut legacy_gaps = HashMap::new();
-        let mut max_grant_id = 0u64;
-
-        for (key, val) in initial_records {
-            match key.table {
-                TABLE_OPEN_VISA => {
-                    let v = DurableVisaEntry::decode(key.id, val)?;
-                    max_grant_id = max_grant_id.max(v.grant_id);
-                    confirmed_open_visas.insert(v.grant_id, v);
-                }
-                TABLE_REDEEMED_GRANT => {
-                    let (r, mac) = DurableRedeemedRecord::decode(key.id, val)?;
-                    max_grant_id = max_grant_id.max(r.grant_id);
-                    confirmed_redeemed.insert(r.grant_id, (r, mac));
-                }
-                TABLE_SOVEREIGN_ACCOUNT => {
-                    let b = SovereignPlayerBalance::decode(key.id, val)?;
-                    if val.len() == 40 {
-                        legacy.insert(key.id);
-                    } else {
-                        let gap = LegacyHonorGap {
-                            before_day: u64::from_le_bytes(val[40..48].try_into().unwrap()),
-                            amount: u32::from_le_bytes(val[48..52].try_into().unwrap()),
-                        };
-                        if gap.amount > 0 {
-                            legacy_gaps.insert(key.id, gap);
-                        }
-                    }
-                    confirmed_balances.insert(b.local_account_id, b);
-                }
-                TABLE_DAILY_HONOR => {
-                    let row = DailyHonor::decode(key.id, val)?;
-                    next_day_id = next_day_id.max(row.row_id);
-                    if days.insert((row.account, row.day), row).is_some() {
-                        return Err(StoreLedgerError::CorruptRecord);
+        let Projection {
+            confirmed_open_visas, confirmed_redeemed, confirmed_balances, days,
+            next_day_id, opening, max_grant_id, mut migration,
+        } = Projection::read(initial_records)?;
+        if !migration.is_empty() {
+            migration.sort_by_key(|c| c.key);
+            let mig_tx = client
+                .stage(migration)
+                .map_err(|_| StoreLedgerError::Submit(SubmitError::Full))?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let _ = client.flush_batches();
+                let outs = client.poll_outcomes().map_err(StoreLedgerError::Service)?;
+                if let Some(done) = outs.into_iter().find(|o| o.tx_id == mig_tx) {
+                    match done.result {
+                        Ok(_) | Err(JournalError::Published { .. }) => break,
+                        Err(e) => return Err(StoreLedgerError::Journal(e)),
                     }
                 }
-                _ => {}
-            }
-        }
-
-        if !legacy.is_empty() {
-            let mut totals = HashMap::<u64, BTreeMap<u64, u32>>::new();
-            for receipt in confirmed_redeemed
-                .values()
-                .map(|(r, _)| r)
-                .filter(|r| legacy.contains(&r.local_account_id))
-            {
-                let used = totals
-                    .entry(receipt.local_account_id)
-                    .or_default()
-                    .entry(receipt.completed_ms / MILLIS_PER_DAY)
-                    .or_default();
-                *used = used.saturating_add(receipt.accepted_honor);
-            }
-            let mut migration_changes = Vec::new();
-            for account in legacy {
-                let balance = confirmed_balances.get_mut(&account).expect("legacy account");
-                let mut usage = totals.remove(&account).unwrap_or_default();
-                let active = usage.entry(balance.active_day_bucket).or_default();
-                *active = (*active).max(balance.day_honor_used);
-                let known: u64 = usage.values().map(|&n| u64::from(n)).sum();
-                let gap = LegacyHonorGap {
-                    before_day: balance.active_day_bucket,
-                    amount: balance
-                        .total_honor
-                        .saturating_sub(known)
-                        .min(u64::from(u32::MAX)) as u32,
-                };
-                if gap.amount != 0 {
-                    legacy_gaps.insert(account, gap);
+                if std::time::Instant::now() >= deadline {
+                    return Err(StoreLedgerError::Submit(SubmitError::Full));
                 }
-                for (day, used) in usage {
-                    if !days.contains_key(&(account, day)) {
-                        next_day_id = next_day_id
-                            .checked_add(1)
-                            .ok_or(StoreLedgerError::CorruptRecord)?;
-                        let row = DailyHonor {
-                            row_id: next_day_id,
-                            account,
-                            day,
-                            used,
-                        };
-                        migration_changes.push(row.change());
-                        days.insert((account, day), row);
-                    }
-                    if day >= balance.active_day_bucket {
-                        balance.active_day_bucket = day;
-                        balance.day_honor_used = used;
-                    }
-                }
-                migration_changes.push(Change {
-                    key: RecordKey {
-                        table: TABLE_SOVEREIGN_ACCOUNT,
-                        id: account,
-                    },
-                    value: Some(balance.encode(gap)),
-                });
-            }
-            if !migration_changes.is_empty() {
-                migration_changes.sort_by_key(|c| c.key);
-                let mig_tx = client
-                    .stage(migration_changes)
-                    .map_err(|_| StoreLedgerError::Submit(SubmitError::Full))?;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    let _ = client.flush_batches();
-                    let outs = client.poll_outcomes().map_err(StoreLedgerError::Service)?;
-                    if let Some(done) = outs.into_iter().find(|o| o.tx_id == mig_tx) {
-                        match done.result {
-                            Ok(_) | Err(JournalError::Published { .. }) => break,
-                            Err(e) => return Err(StoreLedgerError::Journal(e)),
-                        }
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(StoreLedgerError::Submit(SubmitError::Full));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
 
@@ -684,7 +531,7 @@ impl DurableSovereignLedger {
             confirmed_balances,
             days,
             next_day_id,
-            legacy_gaps,
+            opening,
             in_flight_visas: HashSet::new(),
             in_flight_redemptions: HashSet::new(),
             in_flight_accounts: HashSet::new(),
@@ -811,7 +658,7 @@ impl DurableSovereignLedger {
     }
 
     /// Validate a returned `FederatedAttestationWire` (`NF01` HMAC + one-time `grant_id` + daily
-    /// Honor firewall) and stage atomic `[Delete(OPEN_VISA), Insert(REDEEMED_GRANT), Upsert(ACCOUNT)]`
+    /// Honor firewall) and stage atomic changes to the visa, receipt, balance and daily totals
     /// into Group Commit. Concurrent redemptions for distinct players coalesce into **1 `fsync`**!
     pub fn stage_redeem_attestation(
         &mut self,
@@ -860,31 +707,35 @@ impl DurableSovereignLedger {
         let account = visa.local_account_id;
         let mut daily = match self.days.get(&(account, day)) {
             Some(row) => *row,
-            None => {
-                self.next_day_id = self.next_day_id.checked_add(1).ok_or(StoreLedgerError::CorruptRecord)?;
-                DailyHonor { row_id: self.next_day_id, account, day, used: 0 }
-            }
+            None => DailyHonor {
+                row_id: self.next_day_id.checked_add(1).ok_or(StoreLedgerError::CorruptRecord)?,
+                account, day, used: 0, currency: 0, xp: 0,
+            },
         };
-        let gap = self.legacy_gaps.get(&account).copied().unwrap_or_default();
-        let uncertain = if day < gap.before_day { gap.amount } else { 0 };
+        let start = self.opening.get(&account).copied().unwrap_or_default();
+        let uncertain = if day < start.before_day {
+            start.undated_honor.min(u64::from(u32::MAX)) as u32
+        } else { 0 };
         let remaining_daily = self.policy.daily_honor_cap_per_player
             .saturating_sub(daily.used.saturating_add(uncertain));
         let accepted_honor = attestation
             .raw_honor_points
             .min(self.policy.max_honor_per_attestation)
             .min(remaining_daily);
-        let currency_add =
-            u64::from(accepted_honor).saturating_mul(self.policy.local_currency_per_honor);
-        let xp_add = u64::from(accepted_honor).saturating_mul(self.policy.local_xp_per_honor);
-
-        daily.used = daily.used.saturating_add(accepted_honor);
+        // Compute the whole transaction before reserving the account or visa.
+        use StoreLedgerError::BalanceOverflow as Overflow;
+        let honor = u64::from(accepted_honor);
+        let (currency_add, xp_add) = self.policy.checked_rewards(accepted_honor).ok_or(Overflow)?;
+        daily.used = daily.used.checked_add(accepted_honor).ok_or(Overflow)?;
+        daily.currency = daily.currency.checked_add(currency_add).ok_or(Overflow)?;
+        daily.xp = daily.xp.checked_add(xp_add).ok_or(Overflow)?;
         if day >= bal.active_day_bucket {
             bal.active_day_bucket = day;
             bal.day_honor_used = daily.used;
         }
-        bal.total_honor = bal.total_honor.saturating_add(u64::from(accepted_honor));
-        bal.total_currency = bal.total_currency.saturating_add(currency_add);
-        bal.total_xp = bal.total_xp.saturating_add(xp_add);
+        bal.total_honor = bal.total_honor.checked_add(honor).ok_or(Overflow)?;
+        bal.total_currency = bal.total_currency.checked_add(currency_add).ok_or(Overflow)?;
+        bal.total_xp = bal.total_xp.checked_add(xp_add).ok_or(Overflow)?;
         bal.mmr_rating =
             (i64::from(bal.mmr_rating) + i64::from(attestation.mmr_delta)).clamp(100, 10_000) as u32;
 
@@ -923,11 +774,12 @@ impl DurableSovereignLedger {
                     table: TABLE_SOVEREIGN_ACCOUNT,
                     id: visa.local_account_id,
                 },
-                value: Some(bal.encode(gap)),
+                value: Some(bal.encode(start)),
             },
             daily.change(),
         ])?;
 
+        self.next_day_id = self.next_day_id.max(daily.row_id);
         self.in_flight_redemptions.insert(grant_id);
         self.in_flight_accounts.insert(visa.local_account_id);
         self.pending_ops.insert(
@@ -1182,7 +1034,7 @@ mod daily_honor_tests {
         assert_eq!(recovered.confirmed_balance(7), balance);
         assert_eq!(recovered.days[&(7,3)].used, 60);
         assert_eq!(recovered.days[&(7,5)].used, 50);
-        assert_eq!(recovered.legacy_gaps[&7].amount, 20);
+        assert_eq!(recovered.opening[&7].undated_honor, 20);
         recovered.shutdown().unwrap();
     }
 }

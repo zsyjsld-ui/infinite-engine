@@ -2,16 +2,16 @@ use super::*;
 use crate::MapChannelObservation;
 use std::{fs, path::PathBuf, process::Command};
 
-const HISTORY: [u8; 16] = [37; 16];
-const A: NodeId = NodeId(1);
-const B: NodeId = NodeId(2);
+pub(super) const HISTORY: [u8; 16] = [37; 16];
+pub(super) const A: NodeId = NodeId(1);
+pub(super) const B: NodeId = NodeId(2);
 const C: NodeId = NodeId(3);
-const KEY: ChannelKey = ChannelKey {
+pub(super) const KEY: ChannelKey = ChannelKey {
     map: MapId(42),
     channel: ChannelId::PRIMARY,
 };
 
-fn path(tag: &str) -> PathBuf {
+pub(super) fn path(tag: &str) -> PathBuf {
     let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/control-tests");
     fs::create_dir_all(&parent).unwrap();
     let stamp = std::time::SystemTime::now()
@@ -20,7 +20,7 @@ fn path(tag: &str) -> PathBuf {
         .as_nanos();
     parent.join(format!("{tag}-{}-{stamp}", std::process::id()))
 }
-fn create(path: &Path) -> DurableCluster {
+pub(super) fn create(path: &Path) -> DurableCluster {
     DurableCluster::create(
         path,
         HISTORY,
@@ -29,10 +29,15 @@ fn create(path: &Path) -> DurableCluster {
     )
     .unwrap()
 }
-fn open(path: &Path) -> DurableCluster {
+pub(super) fn open(path: &Path) -> DurableCluster {
     DurableCluster::open(path, HISTORY, Duration::from_millis(1)).unwrap()
 }
-fn admit(c: &mut DurableCluster, live: &Inventory, images: &[ImageStamp], time: u64) -> Result<()> {
+pub(super) fn admit(
+    c: &mut DurableCluster,
+    live: &Inventory,
+    images: &[ImageStamp],
+    time: u64,
+) -> Result<()> {
     c.reconcile_node(
         live.node,
         format!("ws://node{}", live.node.0),
@@ -42,10 +47,10 @@ fn admit(c: &mut DurableCluster, live: &Inventory, images: &[ImageStamp], time: 
         time,
     )
 }
-fn registered(c: &mut DurableCluster, node: NodeId, time: u64) {
+pub(super) fn registered(c: &mut DurableCluster, node: NodeId, time: u64) {
     admit(c, &Inventory::empty(node), &[], time).unwrap();
 }
-fn install_primary(c: &mut DurableCluster) -> (Authority, Inventory) {
+pub(super) fn install_primary(c: &mut DurableCluster) -> (Authority, Inventory) {
     let owner = c
         .register_map(
             KEY.map,

@@ -16,6 +16,8 @@ use std::{
 };
 
 mod codec;
+mod events;
+pub use events::MapEdit;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +32,8 @@ pub enum ControlError {
     Unavailable,
     MissingImage,
     InvalidImage,
+    InvalidEvent,
+    RevisionConflict,
 }
 
 impl From<JournalError> for ControlError {
@@ -165,6 +169,8 @@ impl Layout {
 pub struct DurableCluster {
     layout: Layout,
     journal: Journal,
+    // Only the last successful append. A full stamp match is required for reuse.
+    last_append: Option<MapImage>,
     // Cold start makes every owner offline. These finer-grained gates keep
     // unrelated rooms usable during installations on a running node.
     pending_leases: BTreeSet<LeaseId>,
@@ -176,6 +182,7 @@ impl DurableCluster {
         Self {
             layout,
             journal,
+            last_append: None,
             pending_leases: BTreeSet::new(),
             pending_maps: BTreeSet::new(),
         }
@@ -208,6 +215,7 @@ impl DurableCluster {
         }
         let layout = codec::decode(journal.records())?;
         codec::validate_images(&layout, journal.records())?;
+        events::validate(&layout, journal.records())?;
         Ok(Self::cold(layout, journal))
     }
 
@@ -284,7 +292,7 @@ impl DurableCluster {
                     .layout
                     .authority(key)
                     .ok_or(ControlError::InvalidLayout)?;
-                if let Some(stamp) = codec::stamp(self.journal.records(), authority)? {
+                if let Some(stamp) = events::latest(self.journal.records(), authority)? {
                     required.insert(key, stamp);
                 }
             }
@@ -611,15 +619,13 @@ impl DurableCluster {
         now_ms: u64,
     ) -> Result<ImageStamp> {
         self.verify_live_owner(owner, now_ms)?;
-        let (stamp, changes) = codec::save_image(self.journal.records(), owner, revision, bytes)?;
-        self.commit(&changes)?;
-        Ok(stamp)
+        self.save_checked(owner, None, revision, bytes)
     }
 
     pub fn map_image(&self, key: ChannelKey) -> Result<MapImage> {
         self.ready()?;
         let owner = self.authority(key).ok_or(ControlError::StaleOwner)?;
-        codec::read_image(self.journal.records(), owner)
+        events::read(self.journal.records(), owner)
     }
 
     /// The caller must fence the old machine first. Reserve a fresh map epoch

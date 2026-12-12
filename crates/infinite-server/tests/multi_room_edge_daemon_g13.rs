@@ -924,7 +924,7 @@ async fn live_liquid_gateway_displacement_and_map_cutover_perform_zero_drop_ws_h
 
 #[tokio::test]
 async fn cold_director_restores_a_live_world_on_another_host_before_issuing_routes() {
-    use infinite_cluster::durable::{DurableCluster, Inventory};
+    use infinite_cluster::durable::{DurableCluster, Inventory, MapEdit};
     use infinite_cluster::{ClusterDirector, MapScalingMode, WorldMapTopologyController};
     use infinite_core::EntityId;
     use infinite_runtime::{BattleRuntime, ControlToken, TargetedAttack};
@@ -1045,8 +1045,25 @@ async fn cold_director_restores_a_live_world_on_another_host_before_issuing_rout
         })
         .unwrap()
     };
+    let original = capture(&first);
+    let base = control.save_map_image(owner, 36, &original, 1).unwrap();
+    first
+        .with_world_map_shard_mut(map, channel, |shard| {
+            shard
+                .runtime_mut()
+                .apply_trusted_damage(ControlToken { id: 89, epoch: 1 }, 44)
+                .unwrap();
+        })
+        .unwrap();
     let bytes = capture(&first);
-    control.save_map_image(owner, 36, &bytes, 1).unwrap();
+    assert_eq!(bytes[8..], 93u32.to_le_bytes());
+    let event = [MapEdit {
+        offset: 8,
+        expected: &original[8..],
+        replacement: &bytes[8..],
+    }];
+    let latest = control.append_map_event(base, &event, 2).unwrap();
+    assert_eq!(control.append_map_event(base, &event, 3).unwrap(), latest);
     let old_ticket = first
         .issue_direct_map_entry_session(33, 500, map, channel, 60_000)
         .unwrap();
@@ -1067,6 +1084,9 @@ async fn cold_director_restores_a_live_world_on_another_host_before_issuing_rout
         .unwrap();
     let next = control.reassign_fenced_map(owner, Some(dst), 1).unwrap();
     assert_eq!(next.stamp.authority.node, dst);
+    assert_eq!(next.stamp.revision, 37);
+    assert_eq!(next.stamp.digest, latest.digest);
+    assert_eq!(next.bytes, bytes);
     let demand = control.map_lease(owner.key).unwrap().demand;
     assert!(
         second
@@ -1095,7 +1115,10 @@ async fn cold_director_restores_a_live_world_on_another_host_before_issuing_rout
                 second.ws_endpoint(),
                 config(dst).capacity,
                 &inventory,
-                &[],
+                &[infinite_cluster::durable::ImageStamp {
+                    authority: next.stamp.authority,
+                    ..base
+                }],
                 1
             )
             .is_err()

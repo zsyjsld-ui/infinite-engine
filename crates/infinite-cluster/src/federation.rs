@@ -387,6 +387,17 @@ pub struct HomeRewardPolicy {
     pub local_xp_per_honor: u64,
 }
 
+impl HomeRewardPolicy {
+    /// Convert capped honor to (currency, XP) without silent truncation.
+    pub fn checked_rewards(self, accepted_honor: u32) -> Option<(u64, u64)> {
+        let honor = u64::from(accepted_honor);
+        Some((
+            honor.checked_mul(self.local_currency_per_honor)?,
+            honor.checked_mul(self.local_xp_per_honor)?,
+        ))
+    }
+}
+
 impl Default for HomeRewardPolicy {
     fn default() -> Self {
         Self {
@@ -412,6 +423,7 @@ pub enum SovereignRedeemError {
     Auth(FederationAuthError),
     UnknownOrAlreadyRedeemedVisa,
     VisaIdentityMismatch,
+    RewardOverflow,
 }
 
 struct OutboundVisaEntry {
@@ -510,7 +522,7 @@ impl HomeRealmSovereignVault {
         }
         let visa = self
             .open_visas
-            .remove(&attestation.outbound_grant_id)
+            .get(&attestation.outbound_grant_id)
             .ok_or(SovereignRedeemError::UnknownOrAlreadyRedeemedVisa)?;
 
         if visa.local_account_id != attestation.player.local_account_id
@@ -520,9 +532,6 @@ impl HomeRealmSovereignVault {
         {
             return Err(SovereignRedeemError::VisaIdentityMismatch);
         }
-
-        self.redeemed_grants
-            .insert(attestation.outbound_grant_id, attestation.attestation_id);
 
         // Enforce per-match & per-day Honor firewalls!
         let day_bucket = attestation.completed_ms / 86_400_000;
@@ -540,18 +549,23 @@ impl HomeRealmSovereignVault {
             .min(self.policy.max_honor_per_attestation)
             .min(remaining_daily);
 
+        let (local_currency_granted, local_xp_granted) = self.policy
+            .checked_rewards(accepted_honor)
+            .ok_or(SovereignRedeemError::RewardOverflow)?;
+        let local_account_id = visa.local_account_id;
+        self.open_visas.remove(&attestation.outbound_grant_id);
+        self.redeemed_grants
+            .insert(attestation.outbound_grant_id, attestation.attestation_id);
         self.daily_honor_ledger.insert(
-            (day_bucket, visa.local_account_id),
-            used_today.saturating_add(accepted_honor),
+            (day_bucket, local_account_id),
+            used_today + accepted_honor,
         );
 
         Ok(SovereignHomeCredit {
-            local_account_id: visa.local_account_id,
+            local_account_id,
             accepted_honor,
-            local_currency_granted: u64::from(accepted_honor)
-                .saturating_mul(self.policy.local_currency_per_honor),
-            local_xp_granted: u64::from(accepted_honor)
-                .saturating_mul(self.policy.local_xp_per_honor),
+            local_currency_granted,
+            local_xp_granted,
             mmr_delta: attestation.mmr_delta,
         })
     }
@@ -956,6 +970,17 @@ mod tests {
         };
         reg_b.sign_outbound_attestation(&mut att).unwrap();
 
+        let mut mismatch = att.clone();
+        mismatch.player.local_account_id += 1;
+        reg_b.sign_outbound_attestation(&mut mismatch).unwrap();
+        assert_eq!(vault_a.redeem_attestation(&reg_a, &mismatch),
+            Err(SovereignRedeemError::VisaIdentityMismatch));
+        let policy = vault_a.policy;
+        vault_a.policy.local_xp_per_honor = u64::MAX;
+        assert_eq!(vault_a.redeem_attestation(&reg_a, &att),
+            Err(SovereignRedeemError::RewardOverflow));
+        assert!(vault_a.daily_honor_ledger.is_empty());
+        vault_a.policy = policy;
         let credit = vault_a.redeem_attestation(&reg_a, &att).unwrap();
         assert_eq!(credit.accepted_honor, 150);
         assert_eq!(credit.local_currency_granted, 750);
