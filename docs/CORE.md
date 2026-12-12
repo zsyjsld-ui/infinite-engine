@@ -236,6 +236,15 @@ if let Some(report) = host.capacity_assessment() {
 
 运行 `cargo run --locked --release -p infinite-core --example target_selection_bench`，可在合成的开阔地、单通道和分散障碍场景中测量初始化、开关障碍及首次选点耗时。`navigation_cache_bytes()` 统计导航边、分块与连通表保留的堆内存，具体用量随地形变化。
 
+同一批格子一起封闭或开放时，用 `World::mutate_dynamic_obstacles_batch` 一次提交。引擎自动合并密集区域或相邻行段的通行边重算，按整批结果复核通路和占用情况。校验失败会恢复原有地形和版本号。偶数边长方格和允许共享边界的错行网格可用逐行相连的通行段证明块内连通，无法证明时仍执行完整的块内搜索。
+
+可在仓库根目录运行下列命令验证客户端接收地形变化后的选点。基准使用 1024×1024 合成网格，每种分布预热 8 次，再交替封闭和开放 32 次。`receiveP50` 仅测消息接收，`totalP50` 和 `totalP95` 还包含网页场景同步及首次移动选点。单位为毫秒，未计网络等待和画面渲染。
+
+```sh
+cargo build --locked --release -p infinite-client --target wasm32-unknown-unknown --target-dir target
+node crates/infinite-client/examples/map_delta_bench.mjs
+```
+
 浏览器 `NativeClient.selectGoal(point, radius, shoreline = false)` 使用 1/16 像素的整数位置。搜索半径按格计，默认 24，加载时限制到 0 到 32。新的 `select_route_goal` WASM 导出只为移动启用全图回退。配套更新 JS 与 WASM 才能使用完整的连通性检查。导航受理后才保留交互动作，换代、改点、失败、离场或超时要取消旧动作。
 
 门户的 `x/y` 与 `hitRadiusPx` 决定可点击区域，`approach` 是停步点，`trigger` 与 `triggerRadiusPx` 是触发区域，均以逻辑像素填写。未填触发中心时使用停步点，再回退到门牌位置。多个同距入口由应用的 `scene.resolvePortal(candidates, point)` 返回其中一个对象，未决定时不自动进门。服务端根据所在地图、角色位置、入口 ID、去向和权限复核并选择落地。共享碰撞哈希的世界仍各自维护交互和实例状态。

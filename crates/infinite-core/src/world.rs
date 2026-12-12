@@ -473,14 +473,9 @@ impl World {
             }
         }
 
-        let mut prior_states: Vec<((u32, u32), bool)> = Vec::with_capacity(cells.len());
         {
             let map = self.collision.as_mut().unwrap();
-            for &(cx, cy) in cells {
-                let was = map.is_cell_blocked(cx, cy).unwrap();
-                prior_states.push(((cx, cy), was));
-            }
-            map.try_set_blocked_batch_with_paths(
+            let flipped = map.edit_obstacle_batch(
                 cells,
                 blocked,
                 paths,
@@ -491,10 +486,7 @@ impl World {
             if blocked {
                 for &(dense, pos) in &near_entities {
                     if !map.is_walkable(pos) {
-                        for ((cx, cy), was) in prior_states.into_iter().rev() {
-                            let _ = map.set_blocked_incremental(cx, cy, was);
-                        }
-                        map.restore_geometry_epoch(initial_epoch);
+                        map.rollback_new_blocks(&flipped, initial_epoch);
                         let slot_idx = self.entity_slots[dense];
                         let entity = EntityId {
                             index: slot_idx,

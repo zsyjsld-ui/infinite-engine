@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 
 use crate::{GridPosition, NavigationBudget, PathError};
 mod components;
+mod edges;
 mod staggered;
 use staggered::StaggeredScan;
 mod connected;
@@ -275,30 +276,12 @@ impl CollisionMap {
         (self.width, self.height)
     }
 
-    /// Optional load-time preparation for immutable maps: one byte per cell,
-    /// one bit per directed neighbour. Uses the SAME exact collision predicate
-    /// as uncached search. Not part of a simulation tick; O(cells * 8) work.
-    /// Occupancy edits invalidate this table; uncached navigation remains valid.
+    /// Prepare one byte per cell, one bit per directed neighbour. Incremental
+    /// edits maintain this cache. Static configuration via set_blocked drops it.
     pub fn prepare_navigation(&mut self) {
-        let mut edges = vec![0u8; self.width as usize * self.height as usize];
-        for y in 0..self.height {
-            for x in 0..self.width {
-                if !self.cell_is_open(i64::from(x), i64::from(y)) { continue; }
-                let cell = y * self.width + x;
-                // These are geometric centre-to-centre segments. Test each
-                // pair once and store both directions of the same edge.
-                for (direction, reverse) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
-                    let (dx, dy, _) = NAV_STEPS[direction];
-                    let (nx, ny) = (i64::from(x) + dx, i64::from(y) + dy);
-                    if !self.cell_is_open(nx, ny) { continue; }
-                    let next = ny as u32 * self.width + nx as u32;
-                    if self.nav_edge_is_clear_uncached(cell, next) {
-                        edges[cell as usize] |= 1 << direction;
-                        edges[next as usize] |= 1 << reverse;
-                    }
-                }
-            }
-        }
+        let mut edges = self.navigation_edges.take()
+            .unwrap_or_else(|| vec![0; self.width as usize * self.height as usize]);
+        self.build_edges(&mut edges);
         self.navigation_edges = Some(edges);
     }
 
@@ -518,11 +501,6 @@ impl CollisionMap {
         true
     }
 
-    #[inline]
-    pub(crate) fn restore_geometry_epoch(&mut self, epoch: u64) {
-        self.geometry_epoch = epoch;
-    }
-
     /// Conservative inclusive world-space bounding box `(min, max)` whose walkability or
     /// segment clearance can be affected by toggling cell `(x, y)`.
     pub fn cell_touch_bounds(&self, x: u32, y: u32) -> Result<(GridPosition, GridPosition), MapError> {
@@ -558,62 +536,21 @@ impl CollisionMap {
         if x >= self.width || y >= self.height {
             return Err(MapError::CellOutOfBounds);
         }
-        let index = y as usize * self.width as usize + x as usize;
-        let mask = 1u8 << (index & 7);
-        let was_blocked = (self.blocked[index >> 3] & mask) != 0;
-        if was_blocked == blocked {
-            return Ok(());
-        }
-        if blocked {
-            self.blocked[index >> 3] |= mask;
-        } else {
-            self.blocked[index >> 3] &= !mask;
-        }
-        self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
-        if let Some(mut edges) = self.navigation_edges.take() {
-            // Odd sizes round centres toward the top left. A diagonal can
-            // miss a corner, or start on it for size one. Use the full scan.
-            let pure_square = self.row_height.is_none() && !self.connected_boundaries
-                && self.cell_size % 2 == 0;
-            let radius = if pure_square { 1 } else { 2 };
-            let min_x = x.saturating_sub(radius);
-            let max_x = (x + radius).min(self.width - 1);
-            let min_y = y.saturating_sub(radius);
-            let max_y = (y + radius).min(self.height - 1);
-            if let Some(cache) = &mut self.target_components {
-                cache.invalidate(min_x, min_y, max_x, max_y);
-            }
-            for cy in min_y..=max_y {
-                for cx in min_x..=max_x {
-                    let cell = cy * self.width + cx;
-                    let mut cell_mask = 0u8;
-                    if self.cell_is_open(i64::from(cx), i64::from(cy)) {
-                        for (direction, &(dx, dy, _)) in NAV_STEPS.iter().enumerate() {
-                            let (nx, ny) = (i64::from(cx) + dx, i64::from(cy) + dy);
-                            if !self.cell_is_open(nx, ny) {
-                                continue;
-                            }
-                            let clear = if pure_square {
-                                // Exact O(1) square-grid stencil: cardinal steps between open centres
-                                // are always clear; diagonal steps require both orthogonal corner guards open.
-                                (dx == 0 || dy == 0)
-                                    || (self.cell_is_open(i64::from(cx) + dx, i64::from(cy))
-                                        && self.cell_is_open(i64::from(cx), i64::from(cy) + dy))
-                            } else {
-                                let next = ny as u32 * self.width + nx as u32;
-                                self.nav_edge_is_clear_uncached(cell, next)
-                            };
-                            if clear {
-                                cell_mask |= 1 << direction;
-                            }
-                        }
-                    }
-                    edges[cell as usize] = cell_mask;
-                }
-            }
-            self.navigation_edges = Some(edges);
+        if self.change_bit(x, y, blocked) {
+            self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
+            self.refresh_edges(&[(x, y)]);
         }
         Ok(())
+    }
+
+    /// Coordinates must have been validated before any mutation in a batch.
+    fn change_bit(&mut self, x: u32, y: u32, blocked: bool) -> bool {
+        let index = (y * self.width + x) as usize;
+        let mask = 1u8 << (index & 7);
+        let byte = &mut self.blocked[index >> 3];
+        if (*byte & mask != 0) == blocked { return false; }
+        *byte ^= mask;
+        true
     }
 
     /// Bounded multi-source reverse BFS verifying that every cell in `origins` can
@@ -860,6 +797,18 @@ impl CollisionMap {
         paths: ObstaclePaths<'_>,
         max_visited_cells: usize,
     ) -> Result<bool, DynamicObstacleError> {
+        self.edit_obstacle_batch(cells, blocked, paths, max_visited_cells)
+            .map(|changes| !changes.is_empty())
+    }
+
+    /// Return only cells that really changed, for a possible occupant veto.
+    pub(crate) fn edit_obstacle_batch(
+        &mut self,
+        cells: &[(u32, u32)],
+        blocked: bool,
+        paths: ObstaclePaths<'_>,
+        max_visited_cells: usize,
+    ) -> Result<Vec<(u32, u32)>, DynamicObstacleError> {
         for &(x, y) in cells {
             if x >= self.width || y >= self.height {
                 return Err(DynamicObstacleError::Map(MapError::CellOutOfBounds));
@@ -869,45 +818,32 @@ impl CollisionMap {
             }
         }
         let prev_epoch = self.geometry_epoch;
-        let mut flipped: Vec<(u32, u32)> = Vec::with_capacity(cells.len());
+        let mut flipped = Vec::with_capacity(cells.len());
         for &(x, y) in cells {
-            let was = self.is_cell_blocked(x, y).map_err(DynamicObstacleError::Map)?;
-            if was != blocked {
-                self.set_blocked_incremental(x, y, blocked)
-                    .map_err(DynamicObstacleError::Map)?;
+            if self.change_bit(x, y, blocked) {
                 flipped.push((x, y));
             }
         }
-        if flipped.is_empty() {
-            if blocked && !paths.reachable(self, max_visited_cells)? {
-                return Err(DynamicObstacleError::BlocksRequiredPath);
-            }
-            return Ok(false);
-        }
-        if !blocked {
+        if !flipped.is_empty() {
+            self.refresh_edges(&flipped);
             self.geometry_epoch = prev_epoch.wrapping_add(1);
-            return Ok(true);
         }
-        match paths.reachable(self, max_visited_cells) {
-            Ok(true) => {
-                self.geometry_epoch = prev_epoch.wrapping_add(1);
-                Ok(true)
-            }
-            Ok(false) => {
-                for (rx, ry) in flipped.into_iter().rev() {
-                    let _ = self.set_blocked_incremental(rx, ry, false);
-                }
-                self.geometry_epoch = prev_epoch;
-                Err(DynamicObstacleError::BlocksRequiredPath)
-            }
-            Err(err) => {
-                for (rx, ry) in flipped.into_iter().rev() {
-                    let _ = self.set_blocked_incremental(rx, ry, false);
-                }
-                self.geometry_epoch = prev_epoch;
-                Err(err)
-            }
+        if !blocked { return Ok(flipped); }
+        let reason = match paths.reachable(self, max_visited_cells) {
+            Ok(true) => return Ok(flipped),
+            Ok(false) => DynamicObstacleError::BlocksRequiredPath,
+            Err(reason) => reason,
+        };
+        self.rollback_new_blocks(&flipped, prev_epoch);
+        Err(reason)
+    }
+
+    pub(crate) fn rollback_new_blocks(&mut self, flipped: &[(u32, u32)], epoch: u64) {
+        for &(x, y) in flipped {
+            self.change_bit(x, y, false);
         }
+        self.refresh_edges(flipped);
+        self.geometry_epoch = epoch;
     }
 }
 

@@ -516,7 +516,19 @@ impl Client{
         }
         let mut to_block = Vec::new();
         let mut to_unblock = Vec::new();
-        for c in &delta.changes {
+        // The normal server bitset diff is already in row order. Keep the last
+        // write per cell before splitting by polarity, just like the JS scene.
+        let key = |c: &infinite_protocol::map_delta::MapCellDelta| (c.cell_y, c.cell_x);
+        let mut sorted;
+        let changes = if delta.changes.is_sorted_by_key(key) {
+            &delta.changes
+        } else {
+            sorted = delta.changes.clone();
+            sorted.sort_by_key(key);
+            &sorted
+        };
+        for writes in changes.chunk_by(|a, b| key(a) == key(b)) {
+            let c = writes.last().unwrap();
             if c.blocked {
                 to_block.push((c.cell_x, c.cell_y));
             } else {

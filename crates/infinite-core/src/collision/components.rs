@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 #[cfg(test)]
 mod tests;
 
-const SIDE: u32 = 32;
+const SIDE: u32 = u32::BITS; // One bit per cell in RegionIds::OpenRows.
 const EMPTY: u16 = u16::MAX;
 
 #[derive(Default)]
@@ -20,7 +20,23 @@ struct Regions {
     height: u32,
     count: u32,
     boundary: bool,
-    ids: Box<[u16]>,
+    ids: RegionIds,
+}
+
+enum RegionIds {
+    Uniform,
+    OpenRows(Box<[u32]>),
+    Cells(Box<[u16]>),
+}
+
+impl RegionIds {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Uniform => 0,
+            Self::OpenRows(rows) => size_of_val(&**rows),
+            Self::Cells(ids) => size_of_val(&**ids),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +122,12 @@ impl Components {
         }
         let (left, right) = (x0 / SIDE, x1 / SIDE);
         let (top, bottom) = (y0 / SIDE, y1 / SIDE);
+        // A previously discarded block already lost all neighbouring links.
+        if left == right && top == bottom
+            && self.blocks[(top * self.cols + left) as usize].regions.get().is_none()
+        {
+            return;
+        }
         for by in top.saturating_sub(1)..=(bottom + 1).min(self.rows - 1) {
             for bx in left.saturating_sub(1)..=(right + 1).min(self.cols - 1) {
                 let block = &mut self.blocks[(by * self.cols + bx) as usize];
@@ -114,7 +136,7 @@ impl Components {
                 }
                 if (left..=right).contains(&bx) && (top..=bottom).contains(&by) {
                     if let Some(regions) = block.regions.take() {
-                        self.retained -= size_of_val(&*regions.ids);
+                        self.retained -= regions.ids.bytes();
                     }
                 }
             }
@@ -141,7 +163,7 @@ impl Components {
                 });
                 bases.push(count);
                 count += r.count;
-                block_bytes += size_of_val(&*r.ids);
+                block_bytes += r.ids.bytes();
             }
             // Rejoin from scratch so removing a bridge splits even a region
             // spanning the entire map. No per-cell flood crosses a block edge.
@@ -210,10 +232,42 @@ fn root(parents: &mut [u32], mut i: u32) -> u32 {
 impl Regions {
     #[inline]
     fn id(&self, x: u32, y: u32) -> u16 {
-        if self.ids.is_empty() {
-            return if self.count == 0 { EMPTY } else { 0 };
+        match &self.ids {
+            RegionIds::Uniform => if self.count == 0 { EMPTY } else { 0 },
+            RegionIds::OpenRows(rows) => if rows[y as usize] & (1 << x) == 0 { EMPTY } else { 0 },
+            RegionIds::Cells(ids) => ids[(y * self.width + x) as usize],
         }
-        self.ids[(y * self.width + x) as usize]
+    }
+
+    // A single horizontal run can seed both halves of the block. If every
+    // run in the next row touches the previous row, all open cells connect
+    // using only cardinal edges. Failing this proof requires the full flood.
+    fn connected_rows(map: &CollisionMap, x: u32, y: u32, w: u32, h: u32) -> Option<Box<[u32]>> {
+        if !map.local_edges() { return None; }
+        let mut storage = [0u32; SIDE as usize];
+        let rows = &mut storage[..h as usize];
+        let mask = u32::MAX >> (32 - w);
+        for (dy, row) in rows.iter_mut().enumerate() {
+            let bit = ((y + dy as u32) * map.width + x) as usize;
+            // Up to five bytes for an unaligned 32-bit row at the map tail.
+            let bytes = &map.blocked[bit / 8..];
+            let mut word = [0u8; 8];
+            let n = bytes.len().min(5);
+            word[..n].copy_from_slice(&bytes[..n]);
+            *row = !(u64::from_le_bytes(word) >> (bit % 8)) as u32 & mask;
+        }
+        let seed = rows.iter().position(|&row| row != 0 && (row & !(row << 1)).is_power_of_two())?;
+        for i in (0..seed).rev().chain(seed + 1..rows.len()) {
+            let previous = if i < seed { rows[i + 1] } else { rows[i - 1] };
+            let mut bits = rows[i];
+            while bits != 0 {
+                // Adding the lowest set bit clears the lowest run of ones.
+                let remaining = bits & bits.wrapping_add(bits & bits.wrapping_neg());
+                if (bits ^ remaining) & previous == 0 { return None; }
+                bits = remaining;
+            }
+        }
+        Some(rows.to_vec().into_boxed_slice())
     }
 
     fn build(map: &CollisionMap, edges: &[u8], x0: u32, y0: u32) -> Self {
@@ -229,7 +283,10 @@ impl Regions {
             boundary |= row.iter().any(|&mask| mask != u8::MAX);
             (y == 0 || row[0] & (1 << 3) != 0) && row[1..].iter().all(|&mask| mask & (1 << 2) != 0)
         }) {
-            return Self { width, height, count: 1, boundary, ids: Box::default() };
+            return Self { width, height, count: 1, boundary, ids: RegionIds::Uniform };
+        }
+        if let Some(rows) = Self::connected_rows(map, x0, y0, width, height) {
+            return Self { width, height, count: 1, boundary: true, ids: RegionIds::OpenRows(rows) };
         }
         let mut ids = vec![EMPTY; (width * height) as usize].into_boxed_slice();
         let mut queue = [0u16; (SIDE * SIDE) as usize];
@@ -260,9 +317,7 @@ impl Regions {
             }
             count += 1;
         }
-        if count == 0 {
-            ids = Box::default();
-        }
+        let ids = if count == 0 { RegionIds::Uniform } else { RegionIds::Cells(ids) };
         Self { width, height, count: u32::from(count), boundary: count != 0, ids }
     }
 }

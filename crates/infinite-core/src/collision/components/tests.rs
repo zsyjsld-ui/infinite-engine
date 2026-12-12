@@ -199,3 +199,82 @@ fn opening_one_cell_in_a_solid_external_block_joins_only_its_neighbours() {
         assert_eq!(map.select_reachable_target(a, b, 0, false), (!closed).then_some(b));
     }
 }
+
+#[test]
+fn every_three_by_three_pattern_matches_uncached_edges_and_components() {
+    let origin = GridPosition::default();
+    for mut map in [
+        CollisionMap::new(origin, n(3), n(3), n(64)).unwrap(),
+        CollisionMap::new_staggered_connected(origin, n(3), n(3), n(48), n(12)).unwrap(),
+    ] {
+        for pattern in 0..512u16 {
+            assert_eq!(map.reset_blocked_from_bitset(&pattern.to_le_bytes()), pattern != 0);
+            map.prepare_target_selection();
+            check(&map);
+        }
+    }
+}
+
+#[test]
+fn dense_sparse_and_repeated_batches_match_whole_map_on_unaligned_rows() {
+    let origin = GridPosition { x: -100, y: -40 };
+    for (w, h) in [(67, 65), (33, 7), (1, 67), (99, 1)] {
+        for mut map in [
+            CollisionMap::new(origin, n(w), n(h), n(1)).unwrap(),
+            CollisionMap::new(origin, n(w), n(h), n(3)).unwrap(),
+            CollisionMap::new(origin, n(w), n(h), n(32)).unwrap(),
+            CollisionMap::new_staggered(origin, n(w), n(h), n(48), n(12)).unwrap(),
+            CollisionMap::new_staggered_connected(origin, n(w), n(h), n(48), n(12)).unwrap(),
+        ] {
+            map.prepare_target_selection();
+            let dense: Vec<_> = (0..h).flat_map(|y| (0..w.min(34)).map(move |x| (x, y))).collect();
+            let mut state = 91u32;
+            let mut scattered: Vec<_> = (0..w * h).filter_map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state % 6 == 0).then_some(((state >> 8) % w, (state >> 16) % h))
+            }).collect();
+            scattered.extend([(w - 1, h - 1), (0, 0), (w - 1, h - 1)]);
+            for batch in [&dense, &scattered] {
+                let epoch = map.geometry_epoch();
+                for (closed, changed, step) in [(true, true, 1), (true, false, 1), (false, true, 2)] {
+                    assert_eq!(
+                        map.try_set_blocked_batch_preserving_paths(batch, closed, &[], &[], 1),
+                        Ok(changed),
+                    );
+                    assert_eq!(map.geometry_epoch(), epoch + step);
+                    check(&map);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_batches_keep_existing_walls_edges_and_epoch() {
+    use crate::{DynamicObstacleError as Error, DynamicWorldObstacleError, World};
+    let mut map = CollisionMap::new(GridPosition::default(), n(67), n(35), n(10)).unwrap();
+    map.set_blocked(32, 7, true).unwrap();
+    map.prepare_target_selection();
+    let before = map.blocked_bitset().to_owned();
+    let epoch = map.geometry_epoch();
+    let mut cells: Vec<_> = (0..35).map(|y| (32, y)).collect();
+    cells.extend([(32, 6), (32, 7)]);
+    for (limit, error) in [(1, Error::ValidationBudgetExceeded), (5000, Error::BlocksRequiredPath)] {
+        assert_eq!(map.try_set_blocked_batch_preserving_paths(
+            &cells, true, &[(1, 6)], &[(60, 6)], limit,
+        ), Err(error));
+        assert_eq!(map.geometry_epoch(), epoch);
+        assert_eq!(map.blocked_bitset(), before);
+        check(&map);
+    }
+    let mut world = World::with_map(n(50), map);
+    let occupant = world.spawn(GridPosition { x: 325, y: 65 }).unwrap();
+    assert_eq!(
+        world.mutate_dynamic_obstacles_batch(&cells, true, &[], &[], 1, false),
+        Err(DynamicWorldObstacleError::EntityOccupiesCell(occupant)),
+    );
+    let map = world.collision_map().unwrap();
+    assert_eq!(map.geometry_epoch(), epoch);
+    assert_eq!(map.blocked_bitset(), before);
+    check(map);
+}

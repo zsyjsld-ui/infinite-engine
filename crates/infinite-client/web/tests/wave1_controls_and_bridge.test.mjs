@@ -86,6 +86,16 @@ test('WASM goal selection follows a single passage closing and reopening at a bl
   assert.ok(shore && shore.x < 32 * 768);
   client.receive(Uint8Array.of(73, 77, 1, 0, 3, 96, 1, 64), 1300);
   assert.deepEqual(client.selectGoal(goal, 24), goal);
+  // A cell can appear more than once. The JS scene and Rust prediction must
+  // both keep the final value, including across chunks of the same epoch.
+  const scene = { gridWidth: 96, navigation: { blocked: new Uint8Array(96 * 64) } };
+  for (const [i, edits] of [[65, 7, 64], [64, 6, 65], [64]].entries()) {
+    const delta = Uint8Array.of(73, 77, 1, 0, 4, 96, edits.length, ...edits);
+    const update = client.receive(delta, 1400 + i * 100);
+    applyMapDeltaToScene(scene, update.mapDelta);
+    assert.equal(scene.navigation.blocked[32], i === 1 ? 1 : 0);
+    assert.deepEqual(client.selectGoal(goal, 24), i === 1 ? null : goal);
+  }
 });
 
 function makeDomNode(tag = 'div') {
