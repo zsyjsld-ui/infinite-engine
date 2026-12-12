@@ -363,14 +363,21 @@ export class NativeClient {
         }
         return;
       }
-      state.retries += 1;
-      if (state.retries <= 10 && typeof socket.sendUnreliable === 'function' &&
-          performance.now() >= (socket.preferStreamUntil ?? 0) &&
+      // A held direction must reach the server before a later stop replaces it.
+      // After three retries, order the tail on the stream (310–365 ms). A
+      // single delayed ACK need not penalize a healthy high-RTT path for 8 s.
+      const now = performance.now();
+      const stalled = now - state.started >= 1000;
+      const retryDatagram = ++state.retries <= 3 && !stalled;
+      if (retryDatagram && typeof socket.sendUnreliable === 'function' &&
+          now >= (socket.preferStreamUntil ?? 0) &&
           socket.sendUnreliable(this.sealDatagram(state.packet))) {
         this._unackedMoveTimer = setTimeout(pulse, 90);
       } else {
         // Once queued on the stream, later datagrams must not overtake this input.
-        socket.preferStreamUntil = performance.now() + 8000;
+        if (retryDatagram || stalled) {
+          socket.preferStreamUntil = now + 8000;
+        }
         this.lastOrderedSeq = seq;
         socket.send(this.sealWire(state.packet));
         this.unackedMove = null;

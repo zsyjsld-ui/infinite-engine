@@ -108,27 +108,75 @@ pub fn inspect_writer_lock(directory:impl AsRef<Path>)->Result<Option<WriterLock
  let mtime_ms=fs::metadata(&lock_path).ok().and_then(|m|m.modified().ok()).and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map_or(0,|d|d.as_millis()as u64);
  parse_lock_lease(&bytes,mtime_ms).map(Some).ok_or(JournalError::ForeignEntry)
 }
-struct WriterLock{path:PathBuf,file:Mutex<Option<File>>,pid:u32,lease_nonce:u64,owned:bool,cleanup_failed:AtomicBool,#[cfg(feature="fault-injection")]hook:std::sync::Mutex<Option<FaultHook>>}
+// The directory inode survives removal and recreation of writer.lock. Keep
+// its advisory lock for the entire writer lifetime, including checkpoint jobs.
+#[cfg(unix)]
+fn lock_directory(directory: &Path) -> Result<File, JournalError> {
+    let directory = File::open(directory)?;
+    match fs2::FileExt::try_lock_exclusive(&directory) {
+        Ok(()) => Ok(directory),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(JournalError::Locked),
+        Err(error) => Err(JournalError::Io(error)),
+    }
+}
+
+struct WriterLock {
+    #[cfg(unix)]
+    _directory_lock: File,
+    path: PathBuf,
+    file: Mutex<Option<File>>,
+    pid: u32,
+    lease_nonce: u64,
+    owned: bool,
+    cleanup_failed: AtomicBool,
+    #[cfg(feature="fault-injection")]
+    hook: std::sync::Mutex<Option<FaultHook>>,
+}
 impl WriterLock{
  fn acquire(directory:&Path)->Result<Self,JournalError>{
   static NEXT_NONCE:AtomicU64=AtomicU64::new(1);
   let path=directory.join("writer.lock");
-  let mut file=OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(|e|if e.kind()==io::ErrorKind::AlreadyExists{JournalError::Locked}else{JournalError::Io(e)})?;
+  #[cfg(unix)]
+  let directory_lock = lock_directory(directory)?;
+  let mut options = OpenOptions::new();
+  options.read(true).write(true).create_new(true);
+  #[cfg(windows)]
+  {
+      // Allow heartbeat readers, but deny writes and deletion until close.
+      use std::os::windows::fs::OpenOptionsExt;
+      options.share_mode(1); // FILE_SHARE_READ
+  }
+  let mut file = options.open(&path).map_err(|error| {
+      if error.kind() == io::ErrorKind::AlreadyExists
+          || (cfg!(windows) && error.raw_os_error() == Some(32))
+      {
+          JournalError::Locked
+      } else {
+          JournalError::Io(error)
+      }
+  })?;
   let pid=std::process::id();
   let now_ms=now_unix_ms();
   let seq=NEXT_NONCE.fetch_add(1,Ordering::Relaxed);
   let lease_nonce=(u64::from(pid)<<32)^(now_ms.wrapping_mul(0x9E37_79B9_7F4A_7C15))^seq;
-  write!(file,"IWLOCK1 pid={pid} nonce={lease_nonce} hb_ms={now_ms}\n")?;
+  write!(file,"IWLOCK1 pid={pid} nonce={lease_nonce} hb_ms={now_ms:020}\n")?;
   file.sync_all()?;
-  Ok(Self{path,file:Mutex::new(Some(file)),pid,lease_nonce,owned:true,cleanup_failed:AtomicBool::new(false),#[cfg(feature="fault-injection")]hook:std::sync::Mutex::new(None)})
+  Ok(Self {
+      #[cfg(unix)]
+      _directory_lock: directory_lock,
+      path, file: Mutex::new(Some(file)), pid, lease_nonce,
+      owned: true, cleanup_failed: AtomicBool::new(false),
+      #[cfg(feature="fault-injection")]
+      hook: std::sync::Mutex::new(None),
+  })
  }
  fn refresh_heartbeat(&self)->io::Result<()>{
   if let Ok(mut guard)=self.file.lock(){
    if let Some(file)=guard.as_mut(){
     let hb=now_unix_ms();
     file.seek(SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    write!(file,"IWLOCK1 pid={} nonce={} hb_ms={hb}\n",self.pid,self.lease_nonce)?;
+    // Never expose an empty marker to a concurrent reader during refresh.
+    write!(file,"IWLOCK1 pid={} nonce={} hb_ms={hb:020}\n",self.pid,self.lease_nonce)?;
     file.flush()?;
    }
   }
@@ -222,37 +270,38 @@ impl Journal {
  } /// A stale writer.lock is not automatically stolen. After process failure the
  /// operator must establish that its owner has exited before removing that lock.
  pub fn open(directory:impl AsRef<Path>,options:JournalOptions)->Result<Self,JournalError>{let options=options.validate()?;let directory=directory.as_ref();let metadata=fs::symlink_metadata(directory)?;if !metadata.is_dir()||metadata.file_type().is_symlink(){return Err(JournalError::ForeignEntry);}let absolute=fs::canonicalize(directory)?;let directory=absolute.as_path();let lock=Arc::new(WriterLock::acquire(directory)?);let recovered=recover(directory,options)?;let list=entries(directory,options)?;let checkpoint_sequence=list.iter().filter(|e|e.kind==FileKind::Checkpoint).map(|e|e.sequence).max().unwrap();let mut logs=BTreeMap::new();let mut log_bytes=0;for e in list {if e.kind==FileKind::Temporary||(e.kind==FileKind::Transaction&&e.sequence<=checkpoint_sequence)||(e.kind==FileKind::Checkpoint&&e.sequence<checkpoint_sequence){fs::remove_file(e.path)?;}else if e.kind==FileKind::Transaction{log_bytes+=e.bytes;logs.insert(e.sequence,e.bytes);}}sync_directory(directory)?;Ok(Self{directory:directory.to_owned(),options,lock,mark:recovered.mark,records:recovered.records,live_bytes:recovered.live_bytes,logs,log_bytes,checkpoint_sequence,stopped:false})}
- /// Unattended 24x7 exclusive open with lease-heartbeat staleness verification:
- /// reclaims `writer.lock` ONLY when its recorded heartbeat is older than `stale_lease_timeout`
- /// and remains unchanged across verification, keeping active writers 100% protected.
- pub fn open_with_lease_recovery(directory:impl AsRef<Path>,options:JournalOptions,stale_lease_timeout:Duration)->Result<Self,JournalError>{
-  let dir=directory.as_ref();
-  match Self::open(dir,options){
-   Ok(j)=>Ok(j),
-   Err(JournalError::Locked)=>{
-    let lock_path=dir.join("writer.lock");
-    let raw1=match fs::read(&lock_path){
-     Ok(b)=>b,
-     Err(e) if e.kind()==io::ErrorKind::NotFound=>return Self::open(dir,options),
-     Err(_)=>return Err(JournalError::Locked),
-    };
-    let mtime_ms=fs::metadata(&lock_path).ok().and_then(|m|m.modified().ok()).and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map_or(0,|d|d.as_millis()as u64);
-    let Some(lease)=parse_lock_lease(&raw1,mtime_ms)else{return Err(JournalError::ForeignEntry);};
-    let min_stale_ms=stale_lease_timeout.as_millis().max(1)as u64;
-    if now_unix_ms().saturating_sub(lease.heartbeat_unix_ms)<min_stale_ms{
-     return Err(JournalError::Locked);
-    }
-    let raw2=fs::read(&lock_path).map_err(|_|JournalError::Locked)?;
-    if raw2!=raw1{
-     return Err(JournalError::Locked);
-    }
-    if fs::remove_file(&lock_path).is_err(){
-     return Err(JournalError::Locked);
-    }
-    Self::open(dir,options)
-   }
-   Err(other)=>Err(other),
-  }
+ /// Reclaim an unchanged, expired marker only if no live writer holds the
+ /// local OS lock. A paused process can miss heartbeats indefinitely.
+ pub fn open_with_lease_recovery(
+     directory: impl AsRef<Path>,
+     options: JournalOptions,
+     stale_lease_timeout: Duration,
+ ) -> Result<Self, JournalError> {
+     let dir = directory.as_ref();
+     match Self::open(dir, options) {
+         Err(JournalError::Locked) => {}
+         result => return result,
+     }
+     {
+         #[cfg(unix)]
+         let _recovery_guard = lock_directory(dir)?;
+         if !cfg!(any(unix, windows)) {
+             return Err(JournalError::Locked);
+         }
+         if let Some(lease) = inspect_writer_lock(dir)? {
+             let min_stale_ms = stale_lease_timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+             if now_unix_ms().saturating_sub(lease.heartbeat_unix_ms) < min_stale_ms {
+                 return Err(JournalError::Locked);
+             }
+             if inspect_writer_lock(dir)? != Some(lease) {
+                 return Err(JournalError::Locked);
+             }
+             // On Windows an existing writer's open handle denies deletion.
+             fs::remove_file(dir.join("writer.lock")).map_err(|_| JournalError::Locked)?;
+         }
+     }
+     // Competing recovery attempts must still win the ordinary exclusive open.
+     Self::open(dir, options)
  }
  pub fn mark(&self)->JournalMark{self.mark}
  pub fn records(&self)->&Records{&self.records}

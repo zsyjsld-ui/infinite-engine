@@ -735,6 +735,26 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_live_writer_outlives_the_recovery_timeout() {
+        let path = temp_dir("idle-lock");
+        let opts = JournalOptions::default();
+        let mut writer = Journal::create(&path, [0x45; 16], opts).unwrap();
+        let lease = inspect_writer_lock(&path).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let timeout = Duration::from_millis(1);
+        assert!(matches!(
+            Journal::open_with_lease_recovery(&path, opts, timeout),
+            Err(JournalError::Locked)
+        ));
+        assert_eq!(inspect_writer_lock(&path).unwrap().unwrap().lease_nonce, lease.lease_nonce);
+        let mark = writer.commit(writer.mark(), &[change(8)]).unwrap().mark;
+        writer.close().unwrap();
+        let reopened = Journal::open(&path, opts).unwrap();
+        assert_eq!(reopened.mark(), mark);
+        reopened.close().unwrap();
+    }
+
+    #[test]
     fn writer_lock_lease_heartbeat_protects_live_writer_and_recovers_expired_crash_lock() {
         let path = temp_dir("lease-lock");
         let opts = JournalOptions::default();

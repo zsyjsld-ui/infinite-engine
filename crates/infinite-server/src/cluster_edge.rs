@@ -145,6 +145,24 @@ pub struct HostedWorldMapShard {
     pub demand: WorkloadDemand,
 }
 
+/// One room slot is reserved before play and held through durable acknowledgement.
+/// The bound counts rooms, not the number of players or reward bytes in each room.
+pub const DEFAULT_SETTLEMENT_ROOM_LIMIT: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettlementBacklog {
+    pub active_rooms: usize,
+    pub pending_local: usize,
+    pub pending_federated: usize,
+    pub room_limit: usize,
+}
+
+impl SettlementBacklog {
+    pub fn at_capacity(&self) -> bool {
+        self.active_rooms + self.pending_local + self.pending_federated >= self.room_limit
+    }
+}
+
 /// Dual-role edge sub-server controller maximizing CPU + 5M bandwidth value on a single CVM.
 pub struct HybridEdgeNode {
     node_id: NodeId,
@@ -154,6 +172,7 @@ pub struct HybridEdgeNode {
     drain_epoch: u64,
     meter: SlidingBandwidthMeter,
     matches: BTreeMap<LeaseId, HostedMatch>,
+    settlement_room_limit: usize,
     local_receipts: BTreeMap<(LeaseId, u64), MatchSettlementReceipt>,
     settlements:BTreeMap<LeaseId,FrozenSettlement>,
     lease_versions:BTreeMap<LeaseId,(WorkloadLeaseWire,Option<String>)>,
@@ -182,6 +201,7 @@ impl HybridEdgeNode {
             meter: SlidingBandwidthMeter::new(),
             matches: BTreeMap::new(),
             settlements:BTreeMap::new(),
+            settlement_room_limit: DEFAULT_SETTLEMENT_ROOM_LIMIT,
             local_receipts: BTreeMap::new(),
             lease_versions:BTreeMap::new(),
             world_map_shards: BTreeMap::new(),
@@ -212,6 +232,20 @@ impl HybridEdgeNode {
         channel_id: ChannelId,
     ) -> Option<&HostedWorldMapShard> {
         self.world_map_shards.get(&(map_id, channel_id))
+    }
+
+    /// Lowering the limit never evicts a running match or an unacknowledged receipt.
+    pub fn set_settlement_room_limit(&mut self, limit: std::num::NonZeroUsize) {
+        self.settlement_room_limit = limit.get();
+    }
+
+    pub fn settlement_backlog(&self) -> SettlementBacklog {
+        SettlementBacklog {
+            active_rooms: self.matches.len(),
+            pending_local: self.local_receipts.len(),
+            pending_federated: self.settlements.len(),
+            room_limit: self.settlement_room_limit,
+        }
     }
 
     pub fn active_match_count(&self) -> usize {
@@ -265,6 +299,9 @@ impl HybridEdgeNode {
         }
         if self.lifecycle != NodeLifecycle::Active {
             return Err("node is draining".into());
+        }
+        if !wire.migratable && !self.matches.contains_key(&id) && self.settlement_backlog().at_capacity() {
+            return Err("settlement room limit reached".into());
         }
         Ok(false)
     }
@@ -856,6 +893,11 @@ impl HybridEdgeNode {
             r_mem = r_mem.saturating_add(demand.memory_mib);
         }
 
+        // Advertise backpressure using the existing reservation signal. Keep
+        // serving current sessions and replaying receipts while intake pauses.
+        if self.settlement_backlog().at_capacity() {
+            r_cpu = r_cpu.max(self.capacity.total_cpu_millicores);
+        }
         let total_rooms = self.matches.len() + self.world_map_shards.len();
         EdgeHeartbeatWire {
             node_id: self.node_id.0,
@@ -877,6 +919,83 @@ impl HybridEdgeNode {
 mod tests {
     use super::*;
     use infinite_cluster::{SettlementDisposition, SettlementLedger};
+
+    #[test]
+    fn settlement_slots_survive_backlog_retransmits_and_out_of_order_acks() {
+        use infinite_cluster::{ClusterDirector, HomeRealmSovereignVault, HomeRewardPolicy, RealmTrustTier};
+        use infinite_protocol::federation::{CarriedCharacterSummary, RealmId};
+        let id = NodeId(1);
+        let cap = NodeCapacity::standard_2c_5m();
+        let mut edge = HybridEdgeNode::new(id, cap, [0x4a; 32], 64);
+        let mut director = ClusterDirector::new(5000);
+        director.register_node(id, "ws://first", cap, 0);
+        let mut registry = FederationPeerRegistry::new(RealmId(1), [4; 32]);
+        let mut home = FederationPeerRegistry::new(RealmId(2), [5; 32]);
+        registry.upsert_peer(RealmId(2), "home", [6; 32], RealmTrustTier::NormalizedMegaEvent);
+        home.upsert_peer(RealmId(1), "host", [6; 32], RealmTrustTier::NormalizedMegaEvent);
+        let mut vault = HomeRealmSovereignVault::new(RealmId(2), HomeRewardPolicy::default());
+        let demand = WorkloadDemand::moba_arena(2);
+        let room = |lease_id| WorkloadLeaseWire {
+            lease_id, target_node_id: id.0, archetype_code: demand.archetype.to_code(),
+            expected_players: 2, cpu_millicores: 1, egress_kbps: 1, memory_mib: 1,
+            migratable: false, lease_epoch: 7,
+        };
+        edge.set_settlement_room_limit(std::num::NonZeroUsize::new(128).unwrap());
+        for i in 1..=128 {
+            assert!(edge.install_workload_lease(room(i), 1));
+        }
+        assert!(edge.install_workload_lease(room(1), 2));
+        assert!(!edge.install_workload_lease(room(129), 2));
+        for i in 1..=128 {
+            if i % 2 == 0 {
+                let rewards = vec![PlayerSettlementReward {
+                    account_id: i, currency_delta: 10, experience_delta: 5, rating_delta: 2,
+                }];
+                let receipt = edge.complete_match_room(LeaseId(i), 7, 3, rewards).unwrap();
+                assert_eq!(edge.complete_match_room(LeaseId(i), 7, 4, vec![]), Some(receipt));
+            } else {
+                let passport = vault.issue_passport(
+                    &home, i, format!("guest-{i}"), RealmId(1), i, GameArchetype::MobaArena,
+                    CrossRealmMode::FairTemplate, 0, 1000,
+                    CarriedCharacterSummary {
+                        profession_code: 1, level: 1, raw_max_hp: 100, raw_attack: 10, raw_defense: 5, move_speed_bps: 10000,
+                    },
+                    1, 60_000,
+                ).unwrap();
+                edge.admit_federated_passport(&registry, &StatClampEnvelope::default(), &passport, 2).unwrap();
+                let results = edge.complete_federated_match_attestations(
+                    &registry, LeaseId(i), 7, i, 3, |_| (1, 2, 100, 10),
+                ).unwrap();
+                assert_eq!(results.len(), 1);
+                home.verify_inbound_attestation(&results[0]).unwrap();
+            }
+        }
+        let backlog = edge.settlement_backlog();
+        assert_eq!((backlog.active_rooms, backlog.pending_local, backlog.pending_federated), (0, 64, 64));
+        assert!(director.ingest_heartbeat(edge.build_heartbeat(5)));
+        assert!(director.schedule_workload(demand, 5).is_err());
+        assert!(!edge.acknowledge_local_settlement(LeaseId(128), 6));
+        assert!(!edge.install_workload_lease(room(129), 5));
+        assert!(edge.acknowledge_local_settlement(LeaseId(128), 7));
+        assert!(!edge.acknowledge_local_settlement(LeaseId(128), 7));
+        assert!(director.ingest_heartbeat(edge.build_heartbeat(6)));
+        assert!(director.schedule_workload(demand, 6).is_ok());
+        assert!(edge.install_workload_lease(room(129), 6));
+        for i in (1..128).rev() {
+            if i % 2 == 0 {
+                assert!(edge.acknowledge_local_settlement(LeaseId(i), 7));
+            } else {
+                let replay = edge.complete_federated_match_attestations(
+                    &registry, LeaseId(i), 7, 0, 8, |_| unreachable!(),
+                ).unwrap();
+                assert_eq!(replay[0].attestation_id, i);
+                vault.redeem_attestation(&home, &replay[0]).unwrap();
+                assert!(vault.redeem_attestation(&home, &replay[0]).is_err());
+                assert!(edge.acknowledge_federated_settlement(LeaseId(i), 7));
+            }
+        }
+        assert!(!edge.settlement_backlog().at_capacity());
+    }
 
     #[test]
     fn hybrid_edge_cohosts_athena_and_liquid_gateway_then_drains_cleanly() {
@@ -1077,6 +1196,9 @@ mod tests {
         edge.matches.get_mut(&LeaseId(777)).unwrap().active.federated_guests.push(second);
         assert!(edge.complete_federated_match_attestations(&reg_host,LeaseId(777),1,1000,900_000,|_|(1,1,200,25)).is_none());
         assert!(!edge.acknowledge_federated_settlement(LeaseId(777),1));
+        edge.set_settlement_room_limit(std::num::NonZeroUsize::MIN);
+        assert!(edge.settlement_backlog().at_capacity());
+        assert_eq!(edge.settlement_backlog().pending_federated, 1);
         assert!(edge.complete_federated_match_attestations(&reg_host, LeaseId(777), 2, 0, 0, |_| unreachable!()).is_none());
         reg_host.set_peer_enabled(RealmId(1),false);
         reg_host.upsert_peer(RealmId(3),"Home3",[3;32],RealmTrustTier::NormalizedMegaEvent);
@@ -1087,6 +1209,7 @@ mod tests {
         assert_eq!(edge.complete_federated_match_attestations(&reg_host,LeaseId(777),1,0,0,|_|unreachable!()).unwrap(),attestations);
         assert!(!edge.acknowledge_federated_settlement(LeaseId(777),2));
         assert!(edge.acknowledge_federated_settlement(LeaseId(777),1));
+        assert!(!edge.settlement_backlog().at_capacity());
         let credit = vault_home
             .redeem_attestation(&reg_home, &attestations[0])
             .unwrap();

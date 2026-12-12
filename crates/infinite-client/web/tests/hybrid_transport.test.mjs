@@ -119,3 +119,31 @@ test('a refused tail retry immediately reseals on the stream and resets WASM mod
   client.disconnect();
   assert.deepEqual(modes, [1, 0]);
 });
+
+test('a silent datagram path cannot erase a held direction when stop supersedes it', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, socket, writes } = createPair();
+  client.send(socket, 1, 32767, 0, 10);
+  t.mock.timers.tick(95);
+  for (let i = 0; i < 6; i++) t.mock.timers.tick(90);
+  client.send(socket, 0, 0, 0, 700010);
+  assert.deepEqual(writes.filter(([path]) => path === 'stream'), [
+    ['stream', 1, 1], ['stream', 2, 0],
+  ]);
+  t.mock.timers.tick(2000);
+  assert.equal(writes.filter(([path]) => path === 'stream').length, 2);
+  client.disconnect();
+});
+
+test('timely motion acknowledgements prevent extra stream traffic', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, socket, writes } = createPair();
+  client.send(socket, 1, 32767, 0, 10);
+  t.mock.timers.tick(95);
+  client.lastAckedServerSeq = 1n;
+  t.mock.timers.tick(90);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(writes, [['udp', 1, 1], ['udp', 1, 1]]);
+  assert.equal(client.unackedMove, null);
+  client.disconnect();
+});

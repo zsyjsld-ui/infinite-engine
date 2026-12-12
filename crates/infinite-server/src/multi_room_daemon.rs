@@ -63,7 +63,7 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    cluster_edge::{EdgeAdmissionError, HostedWorldMapShard, HybridEdgeNode},
+    cluster_edge::{EdgeAdmissionError, HostedWorldMapShard, HybridEdgeNode, SettlementBacklog},
     guard_session::{InboundFrameOutcome, ServerGuardConfig, SessionGuardContext},
     pack_loader::{PackInstanceHandle, PackLoaderError, PackMatchOutcome, PackMatchSnapshot, PackRegistry},
     world_worker_pool::{
@@ -1517,6 +1517,15 @@ impl MultiRoomEdgeServer {
             }
         }
         Some(wire)
+    }
+
+    /// Bound active and unacknowledged match rooms together, without evicting existing work.
+    pub fn set_settlement_room_limit(&self, limit: NonZeroUsize) {
+        self.shared.edge.lock().expect("edge lock").set_settlement_room_limit(limit);
+    }
+
+    pub fn settlement_backlog(&self) -> SettlementBacklog {
+        self.shared.edge.lock().expect("edge lock").settlement_backlog()
     }
 
     /// Apply a smooth scale-in `DrainDirectiveWire`.

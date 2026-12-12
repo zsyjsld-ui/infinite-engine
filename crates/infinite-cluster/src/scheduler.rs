@@ -111,6 +111,9 @@ struct NodeEntry {
     lifecycle: NodeLifecycle,
     measured_cpu_mcpu: u32,
     reported_cpu_reservation: u32,
+    reported_egress_reservation: u32,
+    // Lease totals already accounted for when the last heartbeat arrived.
+    leases_at_report: (u32, u32, u32),
     last_report_ms: Option<u64>,
     edge_ready_to_terminate: bool,
     measured_egress_kbps: u32,
@@ -158,15 +161,24 @@ impl NodeEntry {
     fn snapshot(&self) -> NodeSnapshot {
         let (r_cpu, r_bw, r_mem, mig_cpu, mig_bw, matches, gateways) =
             self.recompute_reservations();
+        // A heartbeat may include edge-local workloads. New placements must
+        // consume the remaining headroom even when the director's own leases
+        // are still smaller than the last observation.
+        let budget = |current: u32, previous: u32, reported: u32, measured: u32| {
+            let added = current.saturating_sub(previous);
+            let floor = if added == 0 { reported } else { reported.max(measured) };
+            current.max(floor.saturating_add(added))
+        };
+        let (cpu, bw, memory) = self.leases_at_report;
         NodeSnapshot {
             node_id: self.node_id,
             lifecycle: self.lifecycle,
             capacity: self.capacity,
             measured_cpu_millicores: self.measured_cpu_mcpu,
             measured_egress_kbps: self.measured_egress_kbps,
-            reserved_cpu_millicores: r_cpu.max(self.reported_cpu_reservation),
-            reserved_egress_kbps: r_bw,
-            reserved_memory_mib: r_mem.max(self.measured_memory_mib),
+            reserved_cpu_millicores: budget(r_cpu, cpu, self.reported_cpu_reservation, self.measured_cpu_mcpu),
+            reserved_egress_kbps: budget(r_bw, bw, self.reported_egress_reservation, self.measured_egress_kbps),
+            reserved_memory_mib: budget(r_mem, memory, self.measured_memory_mib, 0),
             migratable_cpu_millicores: mig_cpu,
             migratable_egress_kbps: mig_bw,
             active_matches: matches,
@@ -218,6 +230,11 @@ impl ClusterDirector {
             existing.last_report_ms = None;
             existing.edge_ready_to_terminate = false;
             existing.reported_cpu_reservation = 0;
+            existing.reported_egress_reservation = 0;
+            existing.measured_cpu_mcpu = 0;
+            existing.measured_egress_kbps = 0;
+            existing.measured_memory_mib = 0;
+            existing.leases_at_report = (0, 0, 0);
             return;
         }
         self.nodes.insert(
@@ -229,6 +246,8 @@ impl ClusterDirector {
                 lifecycle: NodeLifecycle::Active,
                 measured_cpu_mcpu: 0,
                 reported_cpu_reservation: 0,
+                reported_egress_reservation: 0,
+                leases_at_report: (0, 0, 0),
                 last_report_ms: None,
                 edge_ready_to_terminate: false,
                 measured_egress_kbps: 0,
@@ -249,7 +268,8 @@ impl ClusterDirector {
         (node.lifecycle == NodeLifecycle::Active).then(|| {
             node.reported_cpu_reservation.max(node.measured_cpu_mcpu)
                 >= node.capacity.safe_cpu_ceiling_mcpu()
-                || node.measured_egress_kbps >= node.capacity.safe_egress_ceiling_kbps()
+                || node.reported_egress_reservation.max(node.measured_egress_kbps)
+                    >= node.capacity.safe_egress_ceiling_kbps()
         })
     }
 
@@ -288,13 +308,26 @@ impl ClusterDirector {
             node.lifecycle = NodeLifecycle::Draining;
         }
         node.last_report_ms = Some(hb.timestamp_ms);
+        let (cpu, egress, memory, ..) = node.recompute_reservations();
+        node.leases_at_report = (cpu, egress, memory);
         node.reported_cpu_reservation = hb.reserved_cpu_millicores;
+        node.reported_egress_reservation = hb.reserved_egress_kbps;
         node.measured_cpu_mcpu = hb.measured_cpu_millicores;
         node.measured_egress_kbps = hb.measured_egress_kbps;
         node.measured_memory_mib = hb.used_memory_mib;
         node.last_heartbeat_ms = received_ms;
         node.refresh_drain_completion();
         true
+    }
+
+    // Avoid routing new work to a stale node between maintenance passes.
+    // Leave expiry notifications and the existing leases for the caller.
+    fn timed_out(&self, node: &NodeEntry, now_ms: u64) -> bool {
+        now_ms.saturating_sub(node.last_heartbeat_ms) > self.heartbeat_timeout_ms
+    }
+
+    fn active_at(&self, node: &NodeEntry, now_ms: u64) -> bool {
+        node.lifecycle == NodeLifecycle::Active && !self.timed_out(node, now_ms)
     }
 
     /// Mark nodes whose heartbeats timed out as `Offline`.
@@ -457,7 +490,7 @@ impl ClusterDirector {
         // 1) If manual preferred_node is specified and fits, honor operator override immediately!
         if let Some(pref_id) = preferred_node {
             if exclude_node != Some(pref_id) {
-                if let Some(pref_node) = self.nodes.get(&pref_id) {
+                if let Some(pref_node) = self.nodes.get(&pref_id).filter(|node| self.active_at(node, now_ms)) {
                     let snap = pref_node.snapshot();
                     if let Some(score) = Self::score_candidate(&snap, &demand) {
                         return Ok(self.commit_placement(pref_id, demand, score, Vec::new(), now_ms));
@@ -473,7 +506,7 @@ impl ClusterDirector {
         let mut any_mem_fit = false;
 
         for node in self.nodes.values() {
-            if node.lifecycle != NodeLifecycle::Active || exclude_node == Some(node.node_id) {
+            if !self.active_at(node, now_ms) || exclude_node == Some(node.node_id) {
                 continue;
             }
             active_count += 1;
@@ -536,7 +569,7 @@ impl ClusterDirector {
             .nodes
             .values()
             .filter(|n| {
-                if n.lifecycle != NodeLifecycle::Active {
+                if !self.active_at(n, now_ms) {
                     return false;
                 }
                 let snap = n.snapshot();
@@ -574,7 +607,7 @@ impl ClusterDirector {
             let mut virtual_snaps: BTreeMap<NodeId, NodeSnapshot> = self
                 .nodes
                 .iter()
-                .filter(|(_, n)| n.lifecycle == NodeLifecycle::Active)
+                .filter(|(_, n)| self.active_at(n, now_ms))
                 .map(|(&id, n)| (id, n.snapshot()))
                 .collect();
 
@@ -688,7 +721,7 @@ impl ClusterDirector {
             // Find the most BW-skewed donor node holding migratable gateway slices (`u_bw - u_cpu >= 2500 bps`).
             let mut donor_pick: Option<(NodeId, LeaseId, WorkloadDemand, i64)> = None;
             for node in self.nodes.values() {
-                if node.lifecycle != NodeLifecycle::Active {
+                if !self.active_at(node, now_ms) {
                     continue;
                 }
                 let snap = node.snapshot();
@@ -709,7 +742,7 @@ impl ClusterDirector {
             // Find the best CPU-skewed RPG server (`u_cpu - u_bw >= 2000 bps`) that welcomes this BW ballast!
             let mut receiver_pick: Option<(NodeId, i64)> = None;
             for node in self.nodes.values() {
-                if node.lifecycle != NodeLifecycle::Active || node.node_id == donor_id {
+                if !self.active_at(node, now_ms) || node.node_id == donor_id {
                     continue;
                 }
                 let snap = node.snapshot();
@@ -754,6 +787,7 @@ impl ClusterDirector {
         let gw_ids: Vec<(LeaseId, WorkloadDemand)> = self
             .nodes
             .get(&draining_id)
+            .filter(|node| !self.timed_out(node, now_ms))
             .map(|n| {
                 n.leases
                     .values()
@@ -768,7 +802,7 @@ impl ClusterDirector {
         for (lease_id, demand) in gw_ids {
             let mut best_dest: Option<(NodeId, i64)> = None;
             for node in self.nodes.values() {
-                if node.lifecycle != NodeLifecycle::Active || node.node_id == draining_id {
+                if !self.active_at(node, now_ms) || node.node_id == draining_id {
                     continue;
                 }
                 let snap = node.snapshot();
@@ -991,16 +1025,10 @@ mod tests {
     use super::*;
     use crate::workload::ResourceQuadrant;
 
-    #[test]
-    fn heartbeat_draining_requires_both_local_release_and_edge_confirmation() {
-        let mut director = ClusterDirector::new(5000);
-        let id = NodeId(1);
-        director.register_node(id, "ws://node", NodeCapacity::default(), 0);
-        let demand = WorkloadDemand::hero_defense_athena(4, 600);
-        let lease = director.schedule_workload(demand, 0).unwrap().lease_id;
-        let mut report = EdgeHeartbeatWire {
+    fn heartbeat(id: NodeId, time: u64) -> EdgeHeartbeatWire {
+        EdgeHeartbeatWire {
             node_id: id.0,
-            timestamp_ms: 1,
+            timestamp_ms: time,
             lifecycle_code: NodeLifecycle::Active as u8,
             reserved_cpu_millicores: 0,
             measured_cpu_millicores: 0,
@@ -1010,7 +1038,115 @@ mod tests {
             active_match_rooms: 0,
             active_gateway_conns: 0,
             reserved_egress_kbps: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn edge_bandwidth_and_new_leases_share_the_same_budget() {
+        let mut d = ClusterDirector::new(1000);
+        let id = NodeId(1);
+        let cap = NodeCapacity::standard_2c_5m();
+        d.register_node(id, "ws://first", cap, 0);
+        let mut hb = heartbeat(id, 1);
+        let slice = WorkloadDemand::open_world_gateway_slice(5);
+        hb.reserved_egress_kbps = cap.safe_egress_ceiling_kbps() - slice.egress_kbps;
+        assert!(d.ingest_heartbeat(hb));
+        let first = d.schedule_workload(slice, 2).unwrap();
+        assert!(d.schedule_workload(slice, 2).is_err());
+        hb.timestamp_ms = 2;
+        hb.reserved_egress_kbps = cap.safe_egress_ceiling_kbps();
+        assert!(d.ingest_heartbeat(hb));
+        assert_eq!(d.ingress_pressure(id), Some(true));
+        assert_eq!(d.node_snapshot(id).unwrap().reserved_egress_kbps, hb.reserved_egress_kbps);
+        d.release_lease(first.lease_id).unwrap();
+        hb.timestamp_ms = 3;
+        hb.reserved_egress_kbps = 0;
+        assert!(d.ingest_heartbeat(hb));
+        assert!(d.schedule_workload(slice, 4).is_ok());
+    }
+
+    #[test]
+    fn heartbeat_headroom_counts_each_new_placement_once() {
+        let mut d = ClusterDirector::new(1000);
+        let id = NodeId(1);
+        let cap = NodeCapacity::standard_2c_5m();
+        let demand = WorkloadDemand::open_world_gateway_slice(5);
+        d.register_node(id, "ws://node", cap, 0);
+        let mut hb = heartbeat(id, 1);
+        hb.measured_cpu_millicores = cap.safe_cpu_ceiling_mcpu() - 2 * demand.cpu_millicores;
+        hb.used_memory_mib = cap.safe_memory_ceiling_mib() - 2 * demand.memory_mib;
+        assert!(d.ingest_heartbeat(hb));
+        d.schedule_workload(demand, 2).unwrap();
+        d.schedule_workload(demand, 3).unwrap();
+        let snapshot = d.node_snapshot(id).unwrap();
+        assert_eq!(snapshot.effective_cpu_mcpu(), cap.safe_cpu_ceiling_mcpu());
+        assert_eq!(snapshot.reserved_memory_mib, cap.safe_memory_ceiling_mib());
+        assert!(d.schedule_workload(demand, 4).is_err());
+        hb.timestamp_ms = 5;
+        hb.measured_cpu_millicores = 0;
+        hb.reserved_cpu_millicores = 2 * demand.cpu_millicores;
+        hb.used_memory_mib = 2 * demand.memory_mib;
+        assert!(d.ingest_heartbeat(hb));
+        let snapshot = d.node_snapshot(id).unwrap();
+        assert_eq!(snapshot.reserved_cpu_millicores, hb.reserved_cpu_millicores);
+        assert_eq!(snapshot.reserved_memory_mib, hb.used_memory_mib);
+        assert!(d.schedule_workload(demand, 6).is_ok());
+    }
+
+    #[test]
+    fn stale_placement_skips_preferred_node_without_consuming_expiry_event() {
+        let mut d = ClusterDirector::new(1000);
+        let a = NodeId(1);
+        let b = NodeId(2);
+        let cap = NodeCapacity::standard_2c_5m();
+        let slice = WorkloadDemand::open_world_gateway_slice(5);
+        d.register_node(a, "ws://first", cap, 0);
+        assert!(d.ingest_heartbeat_at(heartbeat(a, 90_000), 100));
+        let original = d.schedule_workload(slice, 1100).unwrap();
+        d.register_node(b, "ws://second", cap, 1101);
+        assert_eq!(d.schedule_workload_preferring(slice, Some(a), None, 1101).unwrap().target_node, b);
+        assert!(d.begin_draining_node(b, 1101).is_empty());
+        assert_eq!(d.expire_stale_nodes(1101), vec![a]);
+        assert!(!d.remove_terminated_node(a));
+        d.release_lease(original.lease_id).unwrap();
+        assert!(d.remove_terminated_node(a));
+        d.register_node(a, "ws://replacement", cap, 1200);
+        assert!(d.ingest_heartbeat_at(heartbeat(a, 1), 1201));
+        assert_eq!(d.plan_gateway_rebalance(1, 1201).len(), 1);
+    }
+
+    #[test]
+    fn re_registration_clears_old_samples_but_keeps_outstanding_leases() {
+        let mut d = ClusterDirector::new(1000);
+        let id = NodeId(1);
+        let cap = NodeCapacity::standard_2c_5m();
+        d.register_node(id, "ws://first", cap, 0);
+        let demand = WorkloadDemand::hero_defense_athena(2, 5);
+        let lease = d.schedule_workload(demand, 1).unwrap();
+        let mut hb = heartbeat(id, 90_000);
+        hb.measured_cpu_millicores = cap.total_cpu_millicores;
+        hb.measured_egress_kbps = cap.total_egress_kbps;
+        hb.used_memory_mib = cap.total_memory_mib;
+        assert!(d.ingest_heartbeat_at(hb, 10));
+        assert_eq!(d.expire_stale_nodes(1011), vec![id]);
+        d.register_node(id, "ws://replacement", cap, 1012);
+        let snapshot = d.node_snapshot(id).unwrap();
+        assert_eq!(snapshot.measured_cpu_millicores, 0);
+        assert_eq!(snapshot.measured_egress_kbps, 0);
+        assert_eq!(snapshot.reserved_memory_mib, demand.memory_mib);
+        assert!(d.ingest_heartbeat_at(heartbeat(id, 1), 1013));
+        assert_eq!(d.node_snapshot(id).unwrap().active_matches, 1);
+        assert!(d.release_lease(lease.lease_id).is_some());
+    }
+
+    #[test]
+    fn heartbeat_draining_requires_both_local_release_and_edge_confirmation() {
+        let mut director = ClusterDirector::new(5000);
+        let id = NodeId(1);
+        director.register_node(id, "ws://node", NodeCapacity::default(), 0);
+        let demand = WorkloadDemand::hero_defense_athena(4, 600);
+        let lease = director.schedule_workload(demand, 0).unwrap().lease_id;
+        let mut report = heartbeat(id, 1);
         assert!(director.ingest_heartbeat(report));
         director.begin_draining_node(id, 1);
         report.timestamp_ms = 2;
