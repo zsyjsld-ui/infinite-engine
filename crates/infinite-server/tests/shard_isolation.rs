@@ -106,7 +106,7 @@ fn mount(host: &UnifiedEdgeHost, map_id: u32, epoch: u64, app: &Arc<App>) -> Res
 
 async fn open(host: &UnifiedEdgeHost, token: Vec<u8>, accept: bool) -> WebSocketStream<TcpStream> {
     let tcp = TcpStream::connect(host.local_addr()).await.unwrap();
-    let (mut ws, _) = client_async(format!("{}/ws", host.ws_endpoint()), tcp)
+    let (mut ws, _) = client_async(host.ws_endpoint(), tcp)
         .await
         .unwrap();
     ws.send(Message::Binary(token.into())).await.unwrap();
@@ -202,7 +202,7 @@ async fn http_completes_while_simulation_and_a_new_admission_wait() {
         .issue_direct_map_entry_session(1, 1, MapId(1), ChannelId::PRIMARY, 60000)
         .unwrap();
     let tcp = TcpStream::connect(host.local_addr()).await.unwrap();
-    let (mut ws, _) = client_async(format!("{}/ws", host.ws_endpoint()), tcp)
+    let (mut ws, _) = client_async(host.ws_endpoint(), tcp)
         .await
         .unwrap();
     let (entered, wait) = tokio::sync::oneshot::channel();
@@ -282,3 +282,6 @@ fn repeated_reentry_releases_perception_history_and_preserves_offline_state() {
 
 #[path = "shard_isolation/recovery.rs"]
 mod recovery;
+
+#[path = "shard_isolation/process.rs"]
+mod process;

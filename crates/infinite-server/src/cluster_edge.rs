@@ -766,16 +766,18 @@ impl HybridEdgeNode {
         }
     }
 
+    pub(crate) fn accepts_map_epoch(&self, map: MapId, channel: ChannelId, epoch: u64) -> bool {
+        let key = (map, channel);
+        let last_epoch = self.world_map_shards.get(&key).map(|active| active.map_epoch)
+            .or_else(|| self.retired_map_epochs.get(&key).copied());
+        self.lifecycle == NodeLifecycle::Active && last_epoch.is_none_or(|old| epoch > old)
+    }
+
     /// Mount an isolated persistent Open-World map shard (`单列热点地图` or `分线实例`) with
     /// monotonic `map_epoch` validation.
     pub fn mount_world_map_shard(&mut self, shard: HostedWorldMapShard) -> bool {
-        if self.lifecycle != NodeLifecycle::Active {
-            return false;
-        }
         let key = (shard.map_id, shard.channel_id);
-        let last_epoch = self.world_map_shards.get(&key).map(|active| active.map_epoch)
-            .or_else(|| self.retired_map_epochs.get(&key).copied());
-        if last_epoch.is_some_and(|epoch| shard.map_epoch <= epoch) {
+        if !self.accepts_map_epoch(key.0, key.1, shard.map_epoch) {
             return false;
         }
         self.retired_map_epochs.remove(&key);

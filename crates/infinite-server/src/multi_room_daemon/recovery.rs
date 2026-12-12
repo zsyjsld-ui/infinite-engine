@@ -1,10 +1,11 @@
-//! Trusted in-process control worker for failed world channels.
+//! Trusted management operations for failed world channels.
 //! Call outside the socket executor and simulation callbacks.
 use super::{BattleWorldShard, HostedWorldMapShard, MultiRoomEdgeServer, NodeLifecycle};
 use crate::{WorldShardSpec, battle_application::BattleApplication};
 use infinite_cluster::durable::{
-    Authority, ChannelKey, ControlError, DurableCluster, ImageStamp, MapImage,
+    Authority, ChannelKey, ControlError, DurableCluster, ImageStamp, MapImage, RecoveryPhase,
 };
+use infinite_cluster::{ChannelId, MapId, WorkloadDemand};
 use std::collections::BTreeMap;
 
 #[derive(Debug)]
@@ -25,6 +26,70 @@ impl From<ControlError> for RecoveryError {
 pub struct RecoveryOutcome {
     pub key: ChannelKey,
     pub result: Result<ImageStamp, RecoveryError>,
+}
+
+type Pair = (MapId, ChannelId);
+
+#[derive(Default)]
+pub(super) struct Installations(BTreeMap<Pair, Installation>);
+
+struct Installation {
+    stamp: ImageStamp,
+    demand: WorkloadDemand,
+    state: State,
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Loading,
+    Parked(u64),
+    Active(u64),
+}
+
+impl Installations {
+    pub(super) fn check_mount(&self, key: Pair) -> Result<(), String> {
+        if self
+            .0
+            .get(&key)
+            .is_some_and(|i| !matches!(i.state, State::Active(_)))
+        {
+            return Err("world map recovery in progress".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn forget(&mut self, key: Pair) {
+        self.0.remove(&key);
+    }
+}
+
+// Application code and management round trips must never hold a host lock.
+// Drop the reservation if initialization fails or unwinds.
+struct Preparing<'a> {
+    host: &'a MultiRoomEdgeServer,
+    key: Pair,
+    parked: bool,
+}
+
+impl Drop for Preparing<'_> {
+    fn drop(&mut self) {
+        if self.parked {
+            return;
+        }
+        let mut installs = self
+            .host
+            .shared
+            .map_installation
+            .lock()
+            .expect("map installation lock");
+        if installs
+            .0
+            .get(&self.key)
+            .is_some_and(|i| matches!(i.state, State::Loading))
+        {
+            installs.forget(self.key);
+        }
+    }
 }
 
 impl MultiRoomEdgeServer {
@@ -61,107 +126,177 @@ impl MultiRoomEdgeServer {
             .collect()
     }
 
-    fn install_recovery(
+    /// Prepare a trusted recovery request without admitting clients or ticking.
+    /// Return this stamp to the director. An exact retransmission on the same
+    /// host does not initialize a second application. A concurrent request
+    /// during initialization must retry. Loaders must be free of side effects.
+    pub fn prepare_world_recovery(
         &self,
-        control: &mut DurableCluster,
-        stamp: ImageStamp,
-        spec: WorldShardSpec,
-        app: Box<dyn BattleApplication>,
-        now_ms: &impl Fn() -> u64,
-    ) -> Result<(), RecoveryError> {
+        image: &MapImage,
+        demand: WorkloadDemand,
+        reconcile: impl FnOnce(&MapImage) -> Result<(), String>,
+        load: impl FnOnce(&MapImage) -> Result<(WorldShardSpec, Box<dyn BattleApplication>), String>,
+    ) -> Result<ImageStamp, RecoveryError> {
+        let stamp = image.stamp;
         let owner = stamp.authority;
-        let key = owner.key;
-        let demand = control
-            .map_lease(key)
-            .ok_or(ControlError::StaleOwner)?
-            .demand;
-        let meta = HostedWorldMapShard {
-            map_id: key.map,
-            channel_id: key.channel,
-            map_epoch: owner.epoch,
-            demand,
+        let pair = (owner.key.map, owner.key.channel);
+        if owner.node != self.node_id() || owner.epoch == 0 || !image.verify() {
+            return Err(ControlError::InvalidImage.into());
+        }
+        {
+            let mut installs = self
+                .shared
+                .map_installation
+                .lock()
+                .expect("map installation lock");
+            if self.lifecycle() != NodeLifecycle::Active || *self.shared.stopping.borrow() {
+                return Err(ControlError::Unavailable.into());
+            }
+            if let Some(slot) = installs.0.get(&pair) {
+                if slot.stamp != stamp || slot.demand != demand {
+                    return Err(ControlError::InventoryMismatch.into());
+                }
+                return match slot.state {
+                    State::Parked(_) => Ok(stamp),
+                    State::Loading | State::Active(_) => Err(ControlError::Unavailable.into()),
+                };
+            }
+            let edge = self.shared.edge.lock().expect("edge lock");
+            if edge.world_map_epoch(pair.0, pair.1).is_some()
+                || !edge.accepts_map_epoch(pair.0, pair.1, owner.epoch)
+            {
+                return Err(ControlError::StaleOwner.into());
+            }
+            installs.0.insert(
+                pair,
+                Installation {
+                    stamp,
+                    demand,
+                    state: State::Loading,
+                },
+            );
+        }
+        let mut reservation = Preparing {
+            host: self,
+            key: pair,
+            parked: false,
         };
+        reconcile(image).map_err(RecoveryError::Reconciliation)?;
+        let (spec, app) = load(image).map_err(RecoveryError::Application)?;
         let id = self
             .shared
             .allocate_shard_id()
             .map_err(RecoveryError::Installation)?;
-        let label = format!("app-map-{}-ch-{}", key.map.0, key.channel.0);
+        let label = format!("app-map-{}-ch-{}", pair.0.0, pair.1.0);
         let mut shard = BattleWorldShard::from_spec(id, label, spec, app)
             .map_err(RecoveryError::Application)?;
         shard.set_worker_coalesce(true);
         shard.set_guard_config(self.shared.guard_config.clone());
 
-        // Reserve the key against competing mounts. Keep the backing id
-        // unpublished until the durable confirmation. Both public and relay
-        // admissions require that id, and unmount cannot find it either.
-        let _mount = self
+        let mut installs = self
             .shared
             .map_installation
             .lock()
             .expect("map installation lock");
-        let pair = (key.map, key.channel);
-        let live = {
-            let _change = self.shared.topology.lock().expect("topology lock");
-            let mut edge = self.shared.edge.lock().expect("edge lock");
-            if edge.world_map_epoch(key.map, key.channel).is_some()
-                || self
-                    .shared
-                    .world_map_backing_shards
-                    .lock()
-                    .expect("map backing lock")
-                    .contains_key(&pair)
-            {
-                return Err(RecoveryError::Installation("map already mounted".into()));
-            }
-            let mut pool = self.shared.pool.lock().expect("pool lock");
-            pool.insert_recovering(shard)
-                .map_err(RecoveryError::Installation)?;
-            if !edge.mount_world_map_shard(meta) {
-                pool.remove_shard(id);
-                return Err(RecoveryError::Installation(
-                    "edge rejected installation".into(),
-                ));
-            }
-            edge.control_inventory()
-        };
-        let result = live
-            .as_ref()
-            .ok_or(ControlError::InventoryMismatch)
-            .and_then(|live| {
-                control.confirm_map_recovery(stamp, live, self.ws_endpoint(), now_ms())
-            });
-        let change = self.shared.topology.lock().expect("topology lock");
-        let result = result.and_then(|()| {
-            if self.lifecycle() == NodeLifecycle::Active && !*self.shared.stopping.borrow() {
-                Ok(())
-            } else {
-                Err(ControlError::Unavailable)
-            }
-        });
-        if let Err(error) = result {
-            self.shared
-                .edge
-                .lock()
-                .expect("edge lock")
-                .unmount_world_map_shard(key.map, key.channel, owner.epoch);
-            self.shared.pool.lock().expect("pool lock").remove_shard(id);
-            drop(change);
-            // The edge has retired this epoch. A later attempt needs a new one.
-            control.fence_map(owner)?;
-            return Err(error.into());
+        let _change = self.shared.topology.lock().expect("topology lock");
+        let mut edge = self.shared.edge.lock().expect("edge lock");
+        if edge.world_map_epoch(pair.0, pair.1).is_some() || *self.shared.stopping.borrow() {
+            return Err(ControlError::Unavailable.into());
+        }
+        let mut pool = self.shared.pool.lock().expect("pool lock");
+        pool.insert_recovering(shard)
+            .map_err(RecoveryError::Installation)?;
+        if !edge.mount_world_map_shard(HostedWorldMapShard {
+            map_id: pair.0,
+            channel_id: pair.1,
+            map_epoch: owner.epoch,
+            demand,
+        }) {
+            pool.remove_shard(id);
+            return Err(RecoveryError::Installation(
+                "edge rejected installation".into(),
+            ));
+        }
+        installs.0.get_mut(&pair).unwrap().state = State::Parked(id);
+        reservation.parked = true;
+        Ok(stamp)
+    }
+
+    /// Call only on a fresh, authenticated command after authorize_map_activation
+    /// succeeded. A lost response can be recovered by repeating this command.
+    /// Never recreate an absent shard on an activation retry.
+    pub fn activate_world_recovery(&self, stamp: ImageStamp) -> Result<ImageStamp, RecoveryError> {
+        let owner = stamp.authority;
+        let pair = (owner.key.map, owner.key.channel);
+        let mut installs = self
+            .shared
+            .map_installation
+            .lock()
+            .expect("map installation lock");
+        let slot = installs
+            .0
+            .get_mut(&pair)
+            .filter(|s| s.stamp == stamp)
+            .ok_or(ControlError::StaleOwner)?;
+        let _change = self.shared.topology.lock().expect("topology lock");
+        let edge = self.shared.edge.lock().expect("edge lock");
+        if edge.lifecycle() != NodeLifecycle::Active
+            || *self.shared.stopping.borrow()
+            || edge.world_map_epoch(pair.0, pair.1) != Some(owner.epoch)
+        {
+            return Err(ControlError::Unavailable.into());
         }
         let mut maps = self
             .shared
             .world_map_backing_shards
             .lock()
             .expect("map backing lock");
-        self.shared
-            .pool
+        let mut pool = self.shared.pool.lock().expect("pool lock");
+        match slot.state {
+            State::Parked(id) if !maps.contains_key(&pair) => {
+                pool.activate_recovered(id);
+                maps.insert(pair, id);
+                slot.state = State::Active(id);
+            }
+            State::Active(id)
+                if maps.get(&pair) == Some(&id) && !pool.failures().contains_key(&id) => {}
+            _ => return Err(ControlError::Unavailable.into()),
+        }
+        Ok(stamp)
+    }
+
+    /// Retire a never-started generation. Only a positive response proves
+    /// cancellation. A delayed cancel cannot stop an active or newer shard.
+    pub fn cancel_world_recovery(&self, stamp: ImageStamp) -> bool {
+        let owner = stamp.authority;
+        let pair = (owner.key.map, owner.key.channel);
+        let mut installs = self
+            .shared
+            .map_installation
             .lock()
-            .expect("pool lock")
-            .activate_recovered(id);
-        maps.insert(pair, id);
-        Ok(())
+            .expect("map installation lock");
+        let Some(State::Parked(id)) = installs
+            .0
+            .get(&pair)
+            .filter(|s| s.stamp == stamp)
+            .map(|s| s.state)
+        else {
+            return false;
+        };
+        let _change = self.shared.topology.lock().expect("topology lock");
+        if self
+            .shared
+            .edge
+            .lock()
+            .expect("edge lock")
+            .unmount_world_map_shard(pair.0, pair.1, owner.epoch)
+            .is_none()
+        {
+            return false;
+        }
+        self.shared.pool.lock().expect("pool lock").remove_shard(id);
+        installs.forget(pair);
+        true
     }
 }
 
@@ -198,21 +333,48 @@ pub fn recover_world_maps(
         }
     }
     let mut outcomes = Vec::new();
-    for (owner, _) in control.map_recoveries()? {
+    for (owner, phase) in control.map_recoveries()? {
         let mut attempt = || -> Result<ImageStamp, RecoveryError> {
-            let image = control.plan_map_recovery(owner, now_ms(), |node, endpoint| {
-                available.get(&node).is_some_and(|host| {
-                    host.ws_endpoint() == endpoint && host.lifecycle() == NodeLifecycle::Active
-                })
-            })?;
-            let target = available[&image.stamp.authority.node];
-            if !image.verify() {
-                return Err(ControlError::InvalidImage.into());
-            }
-            reconcile(&image).map_err(RecoveryError::Reconciliation)?;
-            let (spec, app) = load(&image).map_err(RecoveryError::Application)?;
-            target.install_recovery(control, image.stamp, spec, app, &now_ms)?;
-            Ok(image.stamp)
+            let (target, stamp) = if phase == RecoveryPhase::Activating {
+                let target = *available
+                    .get(&owner.node)
+                    .ok_or(ControlError::Unavailable)?;
+                let stamp = control.map_image(owner.key)?.stamp;
+                control.authorize_map_activation(stamp, target.ws_endpoint(), now_ms())?;
+                (target, stamp)
+            } else {
+                let image = control.plan_map_recovery(owner, now_ms(), |node, endpoint| {
+                    available.get(&node).is_some_and(|host| {
+                        host.ws_endpoint() == endpoint && host.lifecycle() == NodeLifecycle::Active
+                    })
+                })?;
+                let target = available[&image.stamp.authority.node];
+                let demand = control
+                    .map_lease(owner.key)
+                    .ok_or(ControlError::StaleOwner)?
+                    .demand;
+                let stamp =
+                    target.prepare_world_recovery(&image, demand, &mut reconcile, &mut load)?;
+                if let Err(error) =
+                    control.authorize_map_activation(stamp, target.ws_endpoint(), now_ms())
+                {
+                    // A storage error has an unknown commit outcome. Keep the
+                    // paused installation for reconciliation after reopening.
+                    if !matches!(error, ControlError::Storage(_))
+                        && target.cancel_world_recovery(stamp)
+                    {
+                        control.fence_map(stamp.authority)?;
+                    }
+                    return Err(error.into());
+                }
+                (target, stamp)
+            };
+            let started = target.activate_world_recovery(stamp)?;
+            let live = target
+                .control_inventory()
+                .ok_or(ControlError::InventoryMismatch)?;
+            control.confirm_map_recovery(started, &live, target.ws_endpoint(), now_ms())?;
+            Ok(started)
         };
         let result = attempt();
         if let Err(RecoveryError::Control(error @ ControlError::Storage(_))) = result {

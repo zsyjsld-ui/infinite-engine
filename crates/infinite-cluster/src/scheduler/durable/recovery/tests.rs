@@ -235,3 +235,78 @@ fn concurrent_recoveries_share_headroom_across_eligible_nodes() {
     drop(c);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn activation_survives_lost_replies_without_publishing_on_reconciliation() {
+    let dir = path("activating");
+    let mut c = create(&dir);
+    let (owner, _) = install_primary(&mut c);
+    let sibling = c
+        .register_map(
+            MapId(71),
+            "other",
+            MapScalingMode::default_dynamic_channels(),
+            B,
+            1,
+        )
+        .unwrap();
+    let mut live = Inventory::empty(B);
+    live.maps.insert(sibling.key, sibling.epoch);
+    admit(&mut c, &live, &[], 0).unwrap();
+    c.save_map_image(owner, 1, b"state", 1).unwrap();
+    c.fence_map(owner).unwrap();
+    let image = c.plan_map_recovery(owner, 2, |_, _| true).unwrap();
+    let stamp = image.stamp;
+    let target = stamp.authority;
+    let lease = c.map_lease(KEY).unwrap().lease_id;
+    let wrong = ImageStamp {
+        digest: [0; 32],
+        ..stamp
+    };
+    assert!(c.authorize_map_activation(wrong, "ws://node2", 3).is_err());
+    assert!(c.authorize_map_activation(stamp, "ws://old", 3).is_err());
+    assert!(
+        c.authorize_map_activation(stamp, "ws://node2", 1002)
+            .is_err()
+    );
+    c.authorize_map_activation(stamp, "ws://node2", 3).unwrap();
+    let mark = c.journal.mark();
+    c.authorize_map_activation(stamp, "ws://node2", 4).unwrap();
+    assert_eq!(c.journal.mark(), mark);
+    c.journal.checkpoint().unwrap();
+    drop(c);
+    let mut c = open(&dir);
+    assert_eq!(
+        c.map_recoveries().unwrap(),
+        [(target, RecoveryPhase::Activating)]
+    );
+    // Request lost. Only the unrelated sibling is already running.
+    admit(&mut c, &live, &[], 5).unwrap();
+    assert!(
+        c.confirm_map_recovery(stamp, &live, "ws://node2", 5)
+            .is_err()
+    );
+    assert!(c.route(KEY.map, None, 5).is_none());
+    assert!(c.route(sibling.key.map, None, 5).is_some());
+    assert!(c.plan_map_recovery(target, 5, |_, _| true).is_err());
+    c.authorize_map_activation(stamp, "ws://node2", 5).unwrap();
+    // Reply lost. A live target is optional, but its proof is mandatory.
+    live.maps.insert(KEY, target.epoch);
+    assert!(admit(&mut c, &live, &[], 6).is_err());
+    assert!(admit(&mut c, &live, &[wrong], 6).is_err());
+    *live.maps.get_mut(&KEY).unwrap() += 1;
+    assert!(admit(&mut c, &live, &[stamp], 6).is_err());
+    live.maps.insert(KEY, target.epoch);
+    admit(&mut c, &live, &[stamp], 7).unwrap();
+    assert!(c.route(sibling.key.map, None, 7).is_some());
+    assert!(c.route(KEY.map, None, 7).is_none());
+    assert!(c.routable_lease(lease, 7).is_none());
+    assert!(c.save_map_image(target, 2, b"early", 7).is_err());
+    c.confirm_map_recovery(stamp, &live, "ws://node2", 8)
+        .unwrap();
+    assert!(c.routable_lease(lease, 8).is_some());
+    assert!(c.route(KEY.map, None, 8).is_some());
+    c.save_map_image(target, 2, b"next", 8).unwrap();
+    drop(c);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -275,7 +275,7 @@ async fn live_sibling_survives_two_failures_and_only_confirmed_settlement_is_res
             &mut c,
             &hosts,
             || {
-                if ready.get() {
+                if ready.replace(false) {
                     enter.send(()).unwrap();
                     resume.recv_timeout(Duration::from_secs(3)).unwrap();
                     assert_eq!(second.calls.load(Ordering::SeqCst), 0);
@@ -428,6 +428,144 @@ async fn a_destination_expiring_during_installation_never_simulates_or_admits() 
     assert_eq!(b.mounted_world_map_count(), 0);
     assert_eq!(app.calls.load(Ordering::SeqCst), 0);
     assert_eq!(b.pool_memory_and_dormancy_stats().0, 0);
+    b.shutdown().await;
+    drop(c);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn delayed_management_messages_cannot_replace_or_restart_a_generation() {
+    use infinite_cluster::durable::{ImageStamp, Inventory};
+    let path = std::env::temp_dir().join(format!(
+        "infinite-activation-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg = |id| UnifiedEdgeConfig::loopback_2c_5m(NodeId(id), [3; 32]);
+    let b = UnifiedEdgeHost::start(cfg(2)).await.unwrap();
+    let mut c = DurableCluster::create(
+        &path,
+        [26; 16],
+        ClusterDirector::new(1000),
+        WorldMapTopologyController::default(),
+    )
+    .unwrap();
+    let owner = c
+        .register_map(
+            MapId(1),
+            "world",
+            MapScalingMode::default_dynamic_channels(),
+            NodeId(1),
+            0,
+        )
+        .unwrap();
+    let mut source = Inventory::empty(owner.node);
+    source.maps.insert(owner.key, owner.epoch);
+    c.reconcile_node(owner.node, "ws://a", cfg(1).capacity, &source, &[], 0)
+        .unwrap();
+    c.reconcile_node(
+        b.node_id(),
+        b.ws_endpoint(),
+        cfg(2).capacity,
+        &b.control_inventory().unwrap(),
+        &[],
+        0,
+    )
+    .unwrap();
+    c.save_map_image(owner, 1, &137u32.to_le_bytes(), 1)
+        .unwrap();
+    c.fence_map(owner).unwrap();
+    let image = c.plan_map_recovery(owner, 2, |_, _| true).unwrap();
+    let stamp = image.stamp;
+    let demand = c.map_lease(owner.key).unwrap().demand;
+    let epoch = stamp.authority.epoch;
+    let app = Arc::new(App {
+        restore_hp: 137,
+        ..App::default()
+    });
+    let conflict = || {
+        assert!(mount(&b, 1, epoch + 1, &app).is_err());
+        assert!(
+            b.prepare_world_recovery(
+                &image,
+                demand,
+                |_| panic!("duplicate check"),
+                |_| panic!("duplicate load")
+            )
+            .is_err()
+        );
+    };
+    b.prepare_world_recovery(
+        &image,
+        demand,
+        |_| Ok(()),
+        |img| {
+            // A competing management operation during application initialization
+            // fails immediately, without deadlocking or replacing the reservation.
+            conflict();
+            load(img, &app)
+        },
+    )
+    .unwrap();
+    let wrong = ImageStamp {
+        revision: stamp.revision + 1,
+        ..stamp
+    };
+    assert!(b.activate_world_recovery(wrong).is_err());
+    assert!(!b.cancel_world_recovery(wrong));
+    assert!(mount(&b, 1, epoch + 1, &app).is_err());
+    assert!(
+        b.prepare_world_recovery(
+            &image,
+            WorkloadDemand::moba_arena(2),
+            |_| panic!(),
+            |_| panic!()
+        )
+        .is_err()
+    );
+    assert!(b.world_map_shard_id(MapId(1), ChannelId::PRIMARY).is_none());
+    assert_eq!(app.calls.load(Ordering::SeqCst), 0);
+    c.authorize_map_activation(stamp, b.ws_endpoint(), 3)
+        .unwrap();
+    drop(c);
+    // The start request never arrived. Reopen and let the regular worker
+    // complete the durable decision without invoking either callback again.
+    let mut c = DurableCluster::open(&path, [26; 16], Duration::from_secs(1)).unwrap();
+    c.reconcile_node(
+        b.node_id(),
+        b.ws_endpoint(),
+        cfg(2).capacity,
+        &b.control_inventory().unwrap(),
+        &[],
+        4,
+    )
+    .unwrap();
+    let outcome = recover_world_maps(
+        &mut c,
+        &[&b],
+        || 5,
+        |_| panic!("duplicate check"),
+        |_| panic!("duplicate load"),
+    )
+    .unwrap();
+    assert_eq!(outcome[0].result.as_ref().unwrap(), &stamp);
+    assert!(c.route(MapId(1), None, 6).is_some());
+    let id = b.world_map_shard_id(MapId(1), ChannelId::PRIMARY).unwrap();
+    assert_eq!(b.activate_world_recovery(stamp).unwrap(), stamp);
+    assert_eq!(b.world_map_shard_id(MapId(1), ChannelId::PRIMARY), Some(id));
+    assert!(!b.cancel_world_recovery(stamp));
+    assert!(b.unmount_open_world_pack_shard(MapId(1), ChannelId::PRIMARY, epoch));
+    assert!(
+        b.prepare_world_recovery(&image, demand, |_| panic!("retired"), |_| panic!("retired"))
+            .is_err()
+    );
+    assert!(b.activate_world_recovery(stamp).is_err());
+    mount(&b, 1, epoch + 1, &app).unwrap();
+    assert!(b.activate_world_recovery(stamp).is_err());
+    assert!(!b.cancel_world_recovery(stamp));
     b.shutdown().await;
     drop(c);
     fs::remove_dir_all(path).unwrap();

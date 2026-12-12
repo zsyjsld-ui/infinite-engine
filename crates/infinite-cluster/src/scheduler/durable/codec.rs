@@ -259,6 +259,7 @@ pub(super) fn encode(layout: &Layout) -> Result<Records> {
                 b.push(match phase {
                     RecoveryPhase::Isolated => 1,
                     RecoveryPhase::Restoring => 2,
+                    RecoveryPhase::Activating => 3,
                 });
             }
             rows.insert(RecordKey { table: CHANNEL, id }, b.into());
@@ -424,6 +425,7 @@ pub(super) fn decode(records: &Records) -> Result<Layout> {
                     let phase = match r.u8()? {
                         1 => RecoveryPhase::Isolated,
                         2 if lease != 0 => RecoveryPhase::Restoring,
+                        3 if lease != 0 => RecoveryPhase::Activating,
                         _ => return Err(Bad),
                     };
                     recovery.insert(k, phase);

@@ -362,7 +362,19 @@ impl DurableCluster {
         self.ready()?;
         let endpoint = endpoint.into();
         let verify = || -> Result<()> {
-            if endpoint.is_empty() || self.expected_inventory(node) != *live {
+            let mut expected = self.expected_inventory(node);
+            // Activation may have succeeded just before the reply was lost.
+            // Accept either observed state, still requiring exact image proofs.
+            // Never let reconciliation itself publish a pending generation.
+            for &key in live.maps.keys() {
+                if self.layout.recovery.get(&key) == Some(&RecoveryPhase::Activating) {
+                    let owner = self.layout.authority(key).ok_or(ControlError::InvalidLayout)?;
+                    if owner.node == node {
+                        expected.maps.insert(key, owner.epoch);
+                    }
+                }
+            }
+            if endpoint.is_empty() || expected != *live {
                 return Err(ControlError::InventoryMismatch);
             }
             let mut required = BTreeMap::new();
@@ -402,7 +414,9 @@ impl DurableCluster {
         }
         self.pending_leases
             .retain(|id| d.lease_index.get(id) != Some(&node));
-        self.pending_maps.retain(|k| !live.maps.contains_key(k));
+        self.pending_maps.retain(|k| {
+            self.layout.recovery.contains_key(k) || !live.maps.contains_key(k)
+        });
         // Dedicated map leases are absent from the general lease inventory.
         // Re-registering a healthy sibling must never open a recovery gate.
         for key in self.layout.recovery.keys() {

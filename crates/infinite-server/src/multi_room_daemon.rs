@@ -448,7 +448,7 @@ struct EdgeDaemonShared {
     pool: Mutex<MultiWorldWorkerPool>,
     // Mount serialization precedes topology. Network admission never takes
     // this mutex, including while a recovery is waiting on durable storage.
-    map_installation: Mutex<()>,
+    map_installation: Mutex<recovery::Installations>,
     topology: Mutex<()>,
     migration_pending:AtomicBool,
     gateway_controls:Mutex<BTreeMap<u64,tokio::sync::watch::Sender<Option<Vec<u8>>>>>,
@@ -789,7 +789,7 @@ impl MultiRoomEdgeServer {
             federation: RwLock::new(None),
             simulation_turn: AsyncMutex::new(()),
             pool: Mutex::new(pool),
-            map_installation: Mutex::new(()),
+            map_installation: Mutex::default(),
             topology: Mutex::new(()),
             migration_pending:AtomicBool::new(false),
             gateway_controls:Mutex::new(BTreeMap::new()),
@@ -1223,7 +1223,8 @@ impl MultiRoomEdgeServer {
         shard_meta: HostedWorldMapShard,
         pack_id: &str,
     ) -> Result<PackInstanceHandle, String> {
-        let _mount = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
+        let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
+        installs.check_mount((shard_meta.map_id, shard_meta.channel_id))?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let (shard_id, shard, handle) = self.shared.prepare_pack_shard(
             pack_id, format!("world-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0),
@@ -1237,6 +1238,7 @@ impl MultiRoomEdgeServer {
             pool.remove_shard(shard_id);
             return Err("edge rejected world map shard mount".into());
         }
+        installs.forget(key);
         if let Some(old) = backing.insert(key, shard_id) {
             pool.remove_shard(old);
         }
@@ -1251,7 +1253,8 @@ impl MultiRoomEdgeServer {
         spec: crate::world_worker_pool::WorldShardSpec,
         application: Box<dyn crate::battle_application::BattleApplication>,
     ) -> Result<u64, String> {
-        let _mount = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
+        let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
+        installs.check_mount((shard_meta.map_id, shard_meta.channel_id))?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let shard_id = self.shared.allocate_shard_id()?;
         let label = format!("app-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0);
@@ -1267,6 +1270,7 @@ impl MultiRoomEdgeServer {
             pool.remove_shard(shard_id);
             return Err("edge rejected world map shard mount".into());
         }
+        installs.forget(key);
         if let Some(old) = backing.insert(key, shard_id) {
             pool.remove_shard(old);
         }
@@ -1315,13 +1319,14 @@ impl MultiRoomEdgeServer {
             ),
         >,
     {
-        let _mount = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
+        let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let raw_items: Vec<_> = entries.into_iter().collect();
         let mut prepared = Vec::with_capacity(raw_items.len());
         let mut seen_keys = std::collections::BTreeSet::new();
         for (meta, spec, app) in raw_items {
             let key = (meta.map_id, meta.channel_id);
+            installs.check_mount(key)?;
             if !seen_keys.insert(key) {
                 return Err(format!(
                     "duplicate world map shard ({}, {}) in batch",
@@ -1362,6 +1367,7 @@ impl MultiRoomEdgeServer {
                 ));
             }
             pool.insert_shard(Box::new(shard), 262_144)?;
+            installs.forget(key);
             if let Some(old) = backing.insert(key, shard_id) {
                 pool.remove_shard(old);
             }
@@ -1486,11 +1492,13 @@ impl MultiRoomEdgeServer {
 
     /// Retire only the specified map generation, even if an earlier handover retries late.
     pub fn unmount_open_world_pack_shard(&self, map: MapId, channel: ChannelId, epoch: u64) -> bool {
+        let mut installs = self.shared.map_installation.lock().expect("map installation lock");
         let _change = self.shared.topology.lock().expect("topology lock");
         let mut edge = self.shared.edge.lock().expect("edge lock");
         let mut backing = self.shared.world_map_backing_shards.lock().expect("map backing lock");
         let Some(&id) = backing.get(&(map, channel)) else { return false };
         if edge.unmount_world_map_shard(map, channel, epoch).is_none() { return false; }
+        installs.forget((map, channel));
         backing.remove(&(map, channel));
         self.shared.pool.lock().expect("pool lock").remove_shard(id);
         true

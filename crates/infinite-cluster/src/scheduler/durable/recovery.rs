@@ -12,6 +12,8 @@ pub enum RecoveryPhase {
     Isolated,
     /// A new owner is reserved but has not proved it applied the image.
     Restoring,
+    /// The prepared owner may start. Routing still awaits a live acknowledgement.
+    Activating,
 }
 
 // A burst of displaced maps should not consume one warm node's entire
@@ -105,7 +107,8 @@ impl DurableCluster {
                 self.check_destination(owner, now_ms, eligible)?;
                 self.map_image(owner.key)
             }
-            None => Err(ControlError::StaleOwner),
+            // Never reload an owner that might already be running.
+            Some(RecoveryPhase::Activating) | None => Err(ControlError::StaleOwner),
         }
     }
 
@@ -124,6 +127,49 @@ impl DurableCluster {
         Ok(())
     }
 
+    fn check_installation(
+        &self,
+        stamp: ImageStamp,
+        endpoint: &str,
+        now_ms: u64,
+    ) -> Result<RecoveryPhase> {
+        self.ready()?;
+        let owner = stamp.authority;
+        let phase = self
+            .layout
+            .recovery
+            .get(&owner.key)
+            .copied()
+            .ok_or(ControlError::StaleOwner)?;
+        if phase == RecoveryPhase::Isolated || self.authority(owner.key) != Some(owner) {
+            return Err(ControlError::StaleOwner);
+        }
+        self.check_destination(owner, now_ms, |_, registered| registered == endpoint)?;
+        if events::latest(self.journal.records(), owner)? != Some(stamp) {
+            return Err(ControlError::InventoryMismatch);
+        }
+        Ok(phase)
+    }
+
+    /// Persist permission to start a prepared remote shard. Use the stamp
+    /// returned by the authenticated destination. Retry on that same host
+    /// until it proves activation or is positively fenced. This does not
+    /// open routes, writes, or the lease.
+    pub fn authorize_map_activation(
+        &mut self,
+        prepared: ImageStamp,
+        endpoint: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        if self.check_installation(prepared, endpoint, now_ms)? == RecoveryPhase::Activating {
+            return Ok(());
+        }
+        let mut next = self.layout.fork();
+        next.recovery
+            .insert(prepared.authority.key, RecoveryPhase::Activating);
+        self.publish(next)
+    }
+
     /// Confirm only this installation. An unrelated map or lease in another
     /// installation must remain pending. Does not refresh heartbeat liveness.
     pub fn confirm_map_recovery(
@@ -133,18 +179,9 @@ impl DurableCluster {
         endpoint: &str,
         now_ms: u64,
     ) -> Result<()> {
-        self.ready()?;
+        self.check_installation(stamp, endpoint, now_ms)?;
         let owner = stamp.authority;
-        if self.authority(owner.key) != Some(owner)
-            || self.layout.recovery.get(&owner.key) != Some(&RecoveryPhase::Restoring)
-        {
-            return Err(ControlError::StaleOwner);
-        }
-        self.check_destination(owner, now_ms, |_, registered| registered == endpoint)?;
-        if live.node != owner.node
-            || live.maps.get(&owner.key) != Some(&owner.epoch)
-            || events::latest(self.journal.records(), owner)? != Some(stamp)
-        {
+        if live.node != owner.node || live.maps.get(&owner.key) != Some(&owner.epoch) {
             return Err(ControlError::InventoryMismatch);
         }
         let id = self
