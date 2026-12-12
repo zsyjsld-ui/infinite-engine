@@ -4,6 +4,9 @@ use super::{ClusterDirector, NodeId};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+mod allocation;
+pub use allocation::EgressShare;
+
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +22,11 @@ pub struct SharedEgressStatus {
 impl SharedEgressStatus {
     pub fn remaining_kbps(self) -> u32 {
         u64::from(self.safe_kbps).saturating_sub(self.used_kbps) as u32
+    }
+
+    /// Additional usable kbps needed to admit this demand on the link.
+    pub fn shortfall_kbps(self, added: u32) -> u64 {
+        self.used_kbps.saturating_add(u64::from(added)).saturating_sub(u64::from(self.safe_kbps))
     }
 
     pub(super) fn peak_after(self, added: u32) -> u64 {
@@ -57,6 +65,13 @@ impl SharedLinks {
 }
 
 impl ClusterDirector {
+    /// Configure a shared uplink in whole Mbps using the default safety margin.
+    pub fn set_shared_egress_mbps(&mut self, group_id: u32, mbps: u32, members: &[NodeId]) -> bool {
+        crate::NodeCapacity::default().with_egress_mbps(mbps).is_some_and(|cap| {
+            self.set_shared_egress(group_id, cap.safe_egress_ceiling_kbps(), members)
+        })
+    }
+
     /// Create or replace one link atomically. Group ID and usable kbps
     /// must be positive. Invalid or overlapping membership leaves it unchanged.
     /// Members may be configured before they register.
@@ -111,7 +126,7 @@ impl ClusterDirector {
 
     pub(super) fn link_fits(&self, node: NodeId, kbps: u32) -> bool {
         self.shared_egress(node).is_none_or(|link| {
-            link.used_kbps + u64::from(kbps) <= u64::from(link.safe_kbps)
+            link.shortfall_kbps(kbps) == 0
         })
     }
 

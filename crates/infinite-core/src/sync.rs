@@ -754,7 +754,13 @@ impl SyncSender {
         };
         let stride = u64::from(stride);
         let defer_inner = has_baseline && stride > 1 && tick.0.wrapping_add(self.stream) % stride != 0;
-        let congested = congested && (!datagram || defer_inner);
+        // Under node-wide pressure, the confirmed base can still predate
+        // a transition even before this individual receiver's ACK is late.
+        let congested = if datagram {
+            defer_inner && (congested || stride >= u64::from(DELAYED_DATAGRAM_STRIDE))
+        } else {
+            congested
+        };
         let allow_outer = !congested && self.lod.is_none_or(|lod| {
             let stride = u64::from(lod.outer_stride_ticks);
             !has_baseline

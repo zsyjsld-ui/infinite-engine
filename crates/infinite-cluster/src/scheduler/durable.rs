@@ -348,6 +348,22 @@ impl DurableCluster {
         Ok(())
     }
 
+    /// Configure once using advertised Mbps, with the default safety margin.
+    pub fn set_shared_egress_mbps(
+        &mut self,
+        group_id: u32,
+        mbps: u32,
+        members: &[NodeId],
+    ) -> Result<()> {
+        let cap = NodeCapacity::default().with_egress_mbps(mbps)
+            .ok_or(ControlError::InvalidLayout)?;
+        self.set_shared_egress(group_id, cap.safe_egress_ceiling_kbps(), members)
+    }
+
+    pub fn egress_shares(&self, group_id: u32) -> Vec<super::EgressShare> {
+        self.layout.director.egress_shares(group_id)
+    }
+
     /// Journal a complete group definition before changing admission policy.
     /// Existing work is not evicted when a smaller ceiling is configured.
     pub fn set_shared_egress(

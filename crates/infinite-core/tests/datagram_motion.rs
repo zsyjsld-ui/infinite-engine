@@ -149,3 +149,39 @@ fn delayed_reset_after_history_eviction_only_repeats_the_latest_ack() {
         assert_eq!(sender.in_flight_count(), 0);
     }
 }
+
+#[test]
+fn burst_cadence_keeps_unconfirmed_relocations_immediate() {
+    let at = |x| GridPosition { x, y: 8 };
+    let view = ViewRect { min: at(0), max: at(1024) };
+    let mut world = World::default();
+    let entity = world.spawn(at(0)).unwrap();
+    let mut frame = SpatialFrame::new(NonZeroU32::new(256).unwrap());
+    let mut sender = SyncSender::new_compact_v3(12, None);
+    let mut replica = Replica::new(12);
+    sender.set_datagram_mode(true);
+    replica.set_datagram_mode(true);
+    sender.set_coordinate_stride(12);
+    frame.capture(&world).unwrap();
+    let base = replica.apply(sender.prepare(&frame, view).unwrap().unwrap()).unwrap();
+    sender.acknowledge_packet(&base.acknowledgement()).unwrap();
+
+    // The receiver has seen the relocation, but its ACK has not arrived.
+    world.advance_tick().unwrap();
+    world.relocate(entity, at(500)).unwrap();
+    frame.capture(&world).unwrap();
+    replica.apply(sender.prepare(&frame, view).unwrap().unwrap()).unwrap();
+    assert_eq!(replica.states()[0].position, at(500));
+    world.advance_tick().unwrap();
+    world.set_position(entity, at(505)).unwrap();
+    frame.capture(&world).unwrap();
+    assert!(sender.prepare(&frame, view).unwrap().is_none());
+
+    world.advance_tick().unwrap();
+    world.relocate(entity, at(900)).unwrap();
+    frame.capture(&world).unwrap();
+    let next = replica.apply(sender.prepare(&frame, view).unwrap().unwrap()).unwrap();
+    assert_eq!(replica.states()[0].position, at(900));
+    sender.acknowledge_packet(&next.acknowledgement()).unwrap();
+    assert_eq!(sender.in_flight_count(), 0);
+}

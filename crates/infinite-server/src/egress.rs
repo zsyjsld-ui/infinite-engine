@@ -1,7 +1,13 @@
 //! Node-wide feedback for replaceable motion. Reliable traffic and already
 //! issued frames never compete for a hard token quota with coordinate samples.
 
+mod notice;
+pub use notice::{BandwidthNotice, BandwidthState};
+use infinite_cluster::EgressShare;
+
 const WINDOW_MS: u64 = 500;
+pub(crate) const BURST_STRIDE: u8 = 12;
+pub(crate) const SHARE_TTL_MS: u64 = 3000;
 const MAX_STRIDE: u8 = 6;
 const SHARED_DELAY_STRIDE: u8 = 8;
 
@@ -22,6 +28,10 @@ pub(crate) struct EgressController {
     hot: u8,
     cool: u8,
     delay: SharedDelay,
+    ceiling: u32,
+    share: Option<EgressShare>,
+    queue: QueueEstimate,
+    alerts: notice::Alerts,
 }
 
 impl EgressController {
@@ -38,6 +48,10 @@ impl EgressController {
             hot: 0,
             cool: 0,
             delay: SharedDelay::default(),
+            ceiling: target_kbps,
+            share: None,
+            queue: QueueEstimate::default(),
+            alerts: notice::Alerts::default(),
         }
     }
 
@@ -53,14 +67,34 @@ impl EgressController {
             h.saturated = true;
             h.coordinate_stride = SHARED_DELAY_STRIDE;
         }
+        if self.queue.active() {
+            h.coordinate_stride = BURST_STRIDE;
+        }
         h
     }
 
+    pub fn current_share(&self) -> Option<EgressShare> {
+        self.share
+    }
+
+    // No control traffic is required for a standalone host. After a
+    // controller outage, borrowed headroom expires on the edge clock.
+    pub fn set_share(&mut self, share: Option<EgressShare>, now_ms: u64) {
+        self.share = share.filter(|s| now_ms.saturating_sub(s.report_ms) <= SHARE_TTL_MS);
+        let limit = match (self.share, share) {
+            (Some(current), _) => current.target_kbps,
+            (None, Some(old)) => old.fair_kbps,
+            (None, None) => self.ceiling,
+        };
+        self.health.target_kbps = self.ceiling.min(limit.max(1));
+    }
+
     /// A cumulative counter makes this independent of heartbeat sampling.
-    pub fn sample(&mut self, now_ms: u64, total_bytes: u64) {
+    pub fn sample(&mut self, now_ms: u64, total_bytes: u64) -> Option<BandwidthState> {
+        self.queue.observe(now_ms, total_bytes, self.health.target_kbps);
         let elapsed = now_ms.saturating_sub(self.last_ms);
         if elapsed < WINDOW_MS {
-            return;
+            return None;
         }
         let bytes = total_bytes.wrapping_sub(self.last_bytes);
         self.last_ms = now_ms;
@@ -71,7 +105,7 @@ impl EgressController {
         h.payload_kbps = rate as u32;
         let target = u64::from(h.target_kbps);
         if target == 0 {
-            return;
+            return None;
         }
         let stride = u64::from(h.coordinate_stride);
         // Once pressure is confirmed, leave room for non-replaceable traffic.
@@ -110,6 +144,47 @@ impl EgressController {
                 h.saturated = false;
             }
         }
+        self.alerts.observe(
+            self.effective_health(), self.share, self.delay.busy, self.queue.high,
+        )
+    }
+}
+
+// Virtual service time based on bytes submitted, not a measurement of the
+// kernel queue. Limit the debt so a single download cannot stall recovery.
+#[derive(Default)]
+struct QueueEstimate {
+    last_ms: u64,
+    last_bytes: u64,
+    bits: u64,
+    hold_until: u64,
+    high: bool,
+}
+
+impl QueueEstimate {
+    fn observe(&mut self, now: u64, total: u64, target: u32) {
+        let elapsed = now.saturating_sub(self.last_ms);
+        let bytes = total.wrapping_sub(self.last_bytes);
+        self.last_ms = now;
+        self.last_bytes = total;
+        // A full sampling interval without a turn provides no information
+        // about when its bytes were sent. Leave it to the rate controller.
+        if elapsed >= WINDOW_MS || target == 0 {
+            self.bits = 0;
+            self.high = false;
+            return;
+        }
+        let rate = u64::from(target);
+        self.bits = self.bits.saturating_sub(elapsed.saturating_mul(rate))
+            .saturating_add(bytes.saturating_mul(8)).min(rate * 1000);
+        self.high = self.bits > rate.saturating_mul(elapsed.max(85));
+        if self.high {
+            self.hold_until = now.saturating_add(850);
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.last_ms < self.hold_until
     }
 }
 

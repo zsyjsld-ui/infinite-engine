@@ -100,7 +100,7 @@ struct ShardOwnerGate {
 }
 
 impl ShardOwnerGate {
-    fn due(&self, view: ActorView, owner: Owner, delayed: bool) -> bool {
+    fn due(&self, view: ActorView, owner: Owner, delayed: bool, queued: bool) -> bool {
         let Some((old, old_owner)) = self.last else {
             return true;
         };
@@ -128,7 +128,7 @@ impl ShardOwnerGate {
         }
         // Only thin periodic samples after all semantic changes, input
         // acknowledgements and expiring direction leases have been handled.
-        let stride = if !active_motion { 20 } else if delayed { 5 } else { 2 };
+        let stride = if !active_motion { 20 } else if delayed { 5 } else if queued { 4 } else { 2 };
         view.tick.0.saturating_sub(old.tick.0) >= stride
     }
 
@@ -511,6 +511,7 @@ pub struct BattleWorldShard {
     player_entities_scratch: Vec<EntityId>,
     map_diff_scratch: Vec<(u32, u32, bool)>,
     owner_inner_scratch: Vec<u8>,
+    burst_pressure: bool,
     delayed_motion_players: usize,
     private_delta_scratch: Vec<PrivateDeltaEnvelope>,
     keep_awake_when_empty: bool,
@@ -598,6 +599,7 @@ impl BattleWorldShard {
             player_entities_scratch: Vec::new(),
             map_diff_scratch: Vec::new(),
             owner_inner_scratch: Vec::new(),
+            burst_pressure: false,
             delayed_motion_players: 0,
             private_delta_scratch: Vec::new(),
             keep_awake_when_empty,
@@ -1360,6 +1362,7 @@ impl ManagedWorldShard for BattleWorldShard {
     fn delayed_motion_players(&self) -> usize { self.delayed_motion_players }
 
     fn set_coordinate_stride(&mut self, ticks: u8) {
+        self.burst_pressure = ticks >= crate::egress::BURST_STRIDE;
         self.visibility.set_coordinate_stride(ticks);
     }
 
@@ -1733,7 +1736,7 @@ impl ManagedWorldShard for BattleWorldShard {
                 ) {
                     self.delayed_motion_players += 1;
                 }
-                if peer.owner_gate.due(mv_view, owner_meta, delayed) {
+                if peer.owner_gate.due(mv_view, owner_meta, delayed, self.burst_pressure) {
                     if let Ok(cursor) = self.runtime.movement().checkpoint(peer.token.id) {
                         let full = wire::state(mv_view, cursor.as_ref(), sample_us);
                         if peer

@@ -74,6 +74,7 @@ use crate::{
 };
 
 pub mod recovery;
+mod bandwidth;
 
 const WS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -430,6 +431,7 @@ struct EdgeDaemonShared {
     bytes_sent_total: AtomicU64,
     last_heartbeat_bytes: AtomicU64,
     egress_health: Mutex<crate::EgressHealth>,
+    bandwidth: bandwidth::Bandwidth,
     bytes_rcvd_delta: AtomicU64,
     sim_busy_us_delta: AtomicU64,
     tick_health: Mutex<crate::TickHealth>,
@@ -774,6 +776,7 @@ impl MultiRoomEdgeServer {
             bytes_sent_total: AtomicU64::new(0),
             last_heartbeat_bytes: AtomicU64::new(0),
             egress_health: Mutex::new(egress.health),
+            bandwidth: bandwidth::Bandwidth::default(),
             bytes_rcvd_delta: AtomicU64::new(0),
             sim_busy_us_delta: AtomicU64::new(0),
             tick_health: Mutex::new(crate::TickHealth::default()),
@@ -822,9 +825,19 @@ impl MultiRoomEdgeServer {
                     if *tick_shared.stopping.borrow() { break; }
                     let now_ms = tick_shared.now_ms();
                     let wake = pacer.wake(now_ms);
-                    egress.sample(now_ms, tick_shared.bytes_sent_total.load(Ordering::Relaxed));
+                    let share = tick_shared.bandwidth.current_share();
+                    egress.set_share(share, now_ms);
+                    let event = egress.sample(now_ms, tick_shared.bytes_sent_total.load(Ordering::Relaxed));
                     let health = egress.effective_health();
                     *tick_shared.egress_health.lock().expect("egress health") = health;
+                    if let Some(state) = event {
+                        tick_shared.bandwidth.publish(crate::BandwidthNotice {
+                            node_id: tick_shared.node_id,
+                            state,
+                            health,
+                            shared: egress.current_share(),
+                        });
+                    }
                     tick_shared.retire_migrations();
                     let mut busy_ns;
                     {

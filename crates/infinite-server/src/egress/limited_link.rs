@@ -1,4 +1,4 @@
-//! A single deterministic FIFO for the entire shard. Each packet, including
+//! A single deterministic FIFO for one or more independent hosts. Each packet, including
 //! retries, takes real link capacity in virtual time. No wall-clock sleeps.
 use super::EgressController;
 use crate::{
@@ -6,7 +6,8 @@ use crate::{
     world_worker_pool::{BattleWorldShard, ManagedWorldShard, WorldShardSpec},
 };
 use infinite_client::battle::BattleClient;
-use infinite_cluster::GamePackManifest;
+use infinite_cluster::{ClusterDirector, GamePackManifest, NodeCapacity, NodeId, SlidingBandwidthMeter};
+use infinite_protocol::cluster::EdgeHeartbeatWire;
 use infinite_core::{EntityId, GridPosition};
 use infinite_runtime::{BattleInput, BattleRuntime, ControlToken, Input};
 use std::collections::VecDeque;
@@ -62,21 +63,37 @@ struct Peer {
 
 #[test]
 fn shared_fifo_drains_after_join_and_simultaneous_direction_changes() {
-    exercise::<64>(false, false);
+    simulate::<64, 1>(LINK_KBPS, false, false);
 }
 
 #[test]
 fn shared_fifo_survives_datagram_loss_cpu_stalls_and_reentry_below_nominal_bandwidth() {
-    exercise::<64>(true, false);
+    simulate::<64, 1>(LINK_KBPS, true, false);
 }
 
 #[cfg(feature = "webtransport")]
 #[test]
 fn shared_fifo_bounds_owner_gaps_when_coalesced_datagrams_drop() {
-    exercise::<96>(true, true);
+    simulate::<96, 1>(LINK_KBPS, true, true);
 }
 
-fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
+#[cfg(feature = "webtransport")]
+#[test]
+fn shared_fifo_bounds_two_hosts_under_pressure_and_recovers() {
+    simulate::<128, 2>(2000, true, true);
+}
+
+#[cfg(feature = "webtransport")]
+#[test]
+fn shared_fifo_two_hosts_avoid_false_alarms_with_more_headroom() {
+    for link in [3000, 5000] {
+        simulate::<128, 2>(link, true, true);
+    }
+}
+
+fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, mixed: bool) {
+    let share = HOSTS > 1;
+    let end = LAST + if share { 200 } else { 60 };
     let half_rtt = if stress { 80_000 } else { 40_000 };
     let target = if stress { 5000 } else { LINK_KBPS };
     let resident = if stress { PLAYERS - 32 } else { PLAYERS };
@@ -86,18 +103,26 @@ fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
         .replace("cell_size = 128", "cell_size = 256");
     let manifest = GamePackManifest::parse_toml(&pack).unwrap();
     let map = || manifest.build_map_asset().unwrap();
-    let mut spec = WorldShardSpec::new(map());
-    spec.reconnect_grace = std::time::Duration::from_secs(60);
-    let hp = spec.default_player_max_health;
-    let atk = spec.default_attack;
-    let mut shard = BattleWorldShard::from_spec(1, "link", spec, Box::new(App(0))).unwrap();
-    shard.set_worker_coalesce(!stress || mixed);
+    let spec = || {
+        let mut spec = WorldShardSpec::new(map());
+        spec.reconnect_grace = std::time::Duration::from_secs(60);
+        spec
+    };
+    let hp = spec().default_player_max_health;
+    let atk = spec().default_attack;
+    let mut shards: [_; HOSTS] = std::array::from_fn(|host| {
+        let mut shard = BattleWorldShard::from_spec(
+            host as u64 + 1, "link", spec(), Box::new(App(0)),
+        ).unwrap();
+        shard.set_worker_coalesce(!stress || mixed);
+        shard
+    });
     let mut peers = Vec::new();
     let attach = |shard: &mut BattleWorldShard, i: usize, epoch| {
         let id = i as u64 + 1;
         let (tx, outbound) = mpsc::channel(512);
         shard
-            .attach_player(id, ControlToken { id, epoch }, spawn(i), 3200, hp, atk, tx)
+            .attach_player(id, ControlToken { id, epoch }, spawn(i / HOSTS), 3200, hp, atk, tx)
             .unwrap();
         if stress {
             shard.set_peer_datagram_mode(id, true).unwrap();
@@ -118,15 +143,28 @@ fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
         )
     };
     for i in 0..PLAYERS {
-        let (mut peer, welcome) = attach(&mut shard, i, 1);
+        let (mut peer, welcome) = attach(&mut shards[i % HOSTS], i, 1);
         if i >= resident {
-            shard.detach_player(i as u64 + 1).unwrap();
+            shards[i % HOSTS].detach_player(i as u64 + 1).unwrap();
         } else {
             peer.client.receive(&welcome, 0).unwrap();
             peers.push(peer);
         }
     }
-    let mut meter = EgressController::new((target * 88 / 100) as u32);
+    let mut director = ClusterDirector::new(10_000);
+    let ids: Vec<_> = (1..=HOSTS as u32).map(NodeId).collect();
+    let mut samples = [const { SlidingBandwidthMeter::new() }; HOSTS];
+    let mut previous = [0; HOSTS];
+    let mut warnings = [0; HOSTS];
+    let mut recoveries = [0; HOSTS];
+    if share {
+        assert!(director.set_shared_egress_mbps(1, (link / 1000) as u32, &ids));
+        for &id in &ids {
+            director.register_node(id, "ws://local", NodeCapacity::default(), 0);
+        }
+    }
+    let mut meters: [_; HOSTS] =
+        std::array::from_fn(|_| EgressController::new((target * 88 / 100) as u32));
     let mut paused = 0;
     let mut dropped = 0;
     let mut joined = 0;
@@ -136,20 +174,26 @@ fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
     let mut wire = VecDeque::<(u64, usize, Vec<u8>, bool)>::new();
     let mut protected = false;
     let mut gaps = Vec::new();
-    let (mut departure, mut arrival, mut bytes, mut peak) = (0u64, 0u64, 0u64, 0u64);
-    for tick in 1..=LAST + 60 {
+    let (mut departure, mut arrival, mut peak) = (0u64, 0u64, 0u64);
+    let mut bytes = [0u64; HOSTS];
+    let mut ages = Vec::new();
+    let mut times = [0; LAST as usize + 1];
+    for tick in 1..=end {
         // Six 150 ms scheduling stalls. Queued packets can keep draining
         // during each gap, while the simulation does not advance.
         if stress && matches!(tick, 101..=103 | 211..=213) {
             paused += 150_000;
         }
         let now = tick * 50_000 + paused;
+        if tick <= LAST {
+            times[tick as usize] = now;
+        }
         if stress && tick == REJOIN {
             for i in resident..PLAYERS {
-                let (peer, welcome) = attach(&mut shard, i, 2);
+                let (peer, welcome) = attach(&mut shards[i % HOSTS], i, 2);
                 peers.push(peer);
                 departure =
-                    departure.max(now) + ((welcome.len() as u64 + 28) * 8000).div_ceil(LINK_KBPS);
+                    departure.max(now) + ((welcome.len() as u64 + 28) * 8000).div_ceil(link);
                 arrival = arrival.max(departure + half_rtt);
                 wire.push_back((arrival, i, welcome, false));
             }
@@ -164,6 +208,7 @@ fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
                     joined += 1;
                     max_join = max_join.max(at - REJOIN * 50_000);
                 } else if i < resident && (51..=LAST).contains(&a.tick) && prev != Some(a.tick) {
+                    ages.push(at - times[a.tick as usize]);
                     if let Some(last) = last_owner[i].replace(at) {
                         worst_gap = worst_gap.max(at - last);
                         gaps.push(at - last);
@@ -187,7 +232,7 @@ fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
             if (i != 0 || stress) && (first..=LAST + 1).contains(&tick) && (tick - first) % 10 == 0
             {
                 let seq = 1 + (tick - first) / 10;
-                let mut goal = spawn(i);
+                let mut goal = spawn(i / HOSTS);
                 goal.x += if seq % 2 == 1 { 1400 } else { -1400 };
                 let input = if tick > LAST {
                     Input::Stop
@@ -199,23 +244,56 @@ fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
                 p.inbound.try_send(cmd).unwrap();
             }
         }
-        meter.sample(now / 1000, bytes);
-        let health = meter.effective_health();
-        protected |= health.saturated && health.payload_kbps < health.target_kbps;
-        shard.set_coordinate_stride(health.coordinate_stride);
-        shard.step_tick(tick, now / 1000, 262144).unwrap();
-        assert_eq!(shard.player_count(), peers.len());
-        if mixed {
-            meter.record_motion(shard.player_count(), shard.delayed_motion_players());
+        if share && (tick == 1 || tick % 10 == 0) {
+            let ms = now / 1000;
+            for (i, id) in ids.iter().enumerate() {
+                samples[i].record_traffic(ms, (bytes[i] - previous[i]) as usize, 0);
+                previous[i] = bytes[i];
+                let (_, measured_egress_kbps, _) = samples[i].sample(ms);
+                let hb = EdgeHeartbeatWire {
+                    node_id: id.0,
+                    timestamp_ms: ms,
+                    lifecycle_code: 0,
+                    measured_cpu_millicores: 0,
+                    measured_egress_kbps,
+                    measured_ingress_kbps: 0,
+                    used_memory_mib: 0,
+                    active_match_rooms: 1,
+                    active_gateway_conns: 0,
+                    reserved_cpu_millicores: 0,
+                    reserved_egress_kbps: if meters[i].effective_health().saturated { 5000 } else { 0 },
+                };
+                assert!(director.ingest_heartbeat(hb));
+            }
+            for target in director.egress_shares(1) {
+                meters[target.node_id.0 as usize - 1].set_share(Some(target), ms);
+            }
         }
+        for (h, (shard, meter)) in shards.iter_mut().zip(&mut meters).enumerate() {
+            if let Some(state) = meter.sample(now / 1000, bytes[h]) {
+                if state == super::BandwidthState::Healthy {
+                    recoveries[h] += 1;
+                } else {
+                    warnings[h] += 1;
+                }
+            }
+            let health = meter.effective_health();
+            protected |= health.saturated && health.payload_kbps < health.target_kbps;
+            shard.set_coordinate_stride(health.coordinate_stride);
+            shard.step_tick(tick, now / 1000, 262144).unwrap();
+            if mixed {
+                meter.record_motion(shard.player_count(), shard.delayed_motion_players());
+            }
+        }
+        assert_eq!(shards.iter().map(|s| s.player_count()).sum::<usize>(), peers.len());
         for offset in 0..peers.len() {
             let i = (offset + tick as usize) % peers.len();
             while let Ok(packet) = peers[i].outbound.try_recv() {
                 let mut enqueue = |packet: Vec<u8>, lossy: bool| {
                     let payload = packet.len() as u64 + if mixed { 36 } else { 0 };
                     let cost = payload + 28;
-                    bytes += if stress { payload } else { cost };
-                    departure = departure.max(now) + (cost * 8000).div_ceil(LINK_KBPS);
+                    bytes[i % HOSTS] += if stress { payload } else { cost };
+                    departure = departure.max(now) + (cost * 8000).div_ceil(link);
                     let jitter = (tick * 731 + i as u64 * 113) % 15_000;
                     arrival = arrival.max(departure + half_rtt + jitter);
                     // A lost datagram still occupies capacity on the shared egress.
@@ -249,17 +327,41 @@ fn exercise<const PLAYERS: usize>(stress: bool, mixed: bool) {
         );
     }
     if mixed {
-        assert!(protected);
+        if !share {
+            assert!(protected);
+        }
         gaps.sort_unstable();
         let p99 = gaps[(gaps.len() * 99).div_ceil(100) - 1];
         assert!(p99 < 550_000, "owner P99 gap {p99} us");
     }
-    assert!(peak >= 200_000 && peak < 1_000_000, "peak queue {peak} us");
-    assert!(departure.saturating_sub((LAST + 60) * 50_000 + paused) < 50_000);
+    if share {
+        ages.sort_unstable();
+        let p99 = ages[(ages.len() * 99).div_ceil(100) - 1];
+        let gap = gaps[(gaps.len() * 99).div_ceil(100) - 1];
+        eprintln!(
+            "{link} kbps, owner P99 age {p99} us, P99 gap {gap} us, max gap {worst_gap} us, \
+             peak queue {peak} us, last rejoin {max_join} us"
+        );
+        let (age_limit, queue_limit) = match link {
+            2000 => (620_000, 700_000),
+            3000 => (400_000, 400_000),
+            _ => (260_000, 230_000),
+        };
+        assert!(p99 < age_limit && peak < queue_limit);
+        assert!(gap < 520_000 && worst_gap < 700_000 && max_join < 600_000);
+        assert_eq!(warnings, [usize::from(link == 2000); HOSTS]);
+        assert_eq!(recoveries, warnings);
+        assert!(meters.iter().all(|m| m.effective_health().coordinate_stride == 1));
+        assert!(wire.is_empty());
+    } else {
+        assert!(peak >= 200_000 && peak < 1_000_000, "peak queue {peak} us");
+    }
+    assert!(departure.saturating_sub(end * 50_000 + paused) < 50_000);
     for (i, p) in peers.iter().enumerate() {
         let id = i as u64 + 1;
         let first = if i >= resident { REJOIN } else { 0 };
         assert_eq!(p.client.private_sequence(), LAST / 40 - first / 40);
+        let shard = &shards[i % HOSTS];
         assert_eq!(shard.unacked_private_delta_count(id), 0);
         assert_eq!(shard.pending_private_delta_count(id), 0);
         if i != 0 || stress {

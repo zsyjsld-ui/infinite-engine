@@ -67,6 +67,16 @@ impl NodeCapacity {
         }
     }
 
+    /// Change only the advertised uplink. Retain this node's CPU, memory
+    /// and safety margins. Reject zero and overflowing Mbps values.
+    pub fn with_egress_mbps(mut self, mbps: u32) -> Option<Self> {
+        if mbps == 0 {
+            return None;
+        }
+        self.total_egress_kbps = mbps.checked_mul(1000)?;
+        Some(self)
+    }
+
     #[inline]
     pub const fn safe_cpu_ceiling_mcpu(&self) -> u32 {
         ((self.total_cpu_millicores as u64 * self.safe_cpu_watermark_bps as u64) / 10_000) as u32

@@ -196,3 +196,78 @@ fn scale_in_preserves_a_link_still_served_by_another_member() {
     let gw = WorkloadDemand::open_world_gateway_slice(10);
     assert_eq!(d.schedule_workload_preferring(gw, Some(A), None, 2).unwrap().target_node, B);
 }
+
+#[test]
+fn shared_egress_mbps_lends_idle_capacity_and_honors_cold_members() {
+    let mut d = pair();
+    assert!(d.set_shared_egress_mbps(1, 5, &[B, A]));
+    assert!(!d.set_shared_egress_mbps(1, 0, &[A]));
+    assert!(!d.set_shared_egress_mbps(1, u32::MAX, &[A]));
+    assert!(d.egress_shares(1).is_empty());
+    report(&mut d, A, 10, 3800);
+    let cold = d.egress_shares(1);
+    assert_eq!(cold.len(), 1);
+    assert_eq!(cold[0].target_kbps, 2200);
+    report(&mut d, B, 11, 100);
+    let plan = d.egress_shares(1);
+    assert_eq!(plan[0].node_id, B);
+    assert_eq!(plan[0].target_kbps, 1100);
+    assert_eq!(plan[1].target_kbps, 3300);
+    assert_eq!(plan[1].report_ms, 10);
+    assert_eq!(plan[1].group_measured_kbps, 3900);
+    assert_eq!(plan[1].group_safe_kbps, 4400);
+    assert_eq!(d.shared_egress(A).unwrap().remaining_kbps(), 500);
+    report(&mut d, B, 12, 3000);
+    assert!(d.egress_shares(1).iter().all(|s| s.target_kbps == 2200));
+    report(&mut d, A, 13, 100);
+    report(&mut d, B, 14, 0);
+    assert!(d.egress_shares(1).iter().all(|s| s.target_kbps == 2200));
+    assert!(d.remove_shared_egress(1));
+    assert!(d.egress_shares(1).is_empty());
+}
+
+#[test]
+fn shared_egress_fractional_and_large_budgets_never_assign_the_same_kbps_twice() {
+    let mut d = pair();
+    register(&mut d, C);
+    for (i, (budget, rates)) in [
+        (1001, [0, 0, 0]),
+        (1001, [300, 100, 900]),
+        (u32::MAX, [u32::MAX, u32::MAX, 0]),
+    ].into_iter().enumerate() {
+        assert!(d.set_shared_egress(1, budget, &[A, B, C]));
+        for (id, kbps) in [A, B, C].into_iter().zip(rates) {
+            report(&mut d, id, i as u64 + 1, kbps);
+        }
+        let plan = d.egress_shares(1);
+        assert_eq!(plan.len(), 3);
+        assert!(plan.iter().all(|s| s.target_kbps >= (budget / 3).div_ceil(2)));
+        assert!(plan.iter().map(|s| u64::from(s.target_kbps)).sum::<u64>() <= u64::from(budget));
+    }
+    let custom = NodeCapacity { safe_egress_watermark_bps: 8000, ..Default::default() };
+    assert_eq!(custom.with_egress_mbps(10).unwrap().safe_egress_ceiling_kbps(), 8000);
+}
+
+#[test]
+fn stale_members_keep_their_floor_without_replaying_old_measurements() {
+    let mut d = pair();
+    let send = |d: &mut ClusterDirector, id, uptime, receive, kbps| {
+        let mut hb = heartbeat(id, uptime);
+        hb.measured_egress_kbps = kbps;
+        assert!(d.ingest_heartbeat_at(hb, receive));
+    };
+    send(&mut d, A, 20, 10_000, 3800);
+    send(&mut d, B, 999_000, 10_001, 100);
+    assert_eq!(d.egress_shares(1)[1].target_kbps, 3300);
+    send(&mut d, A, 4020, 14_000, 3800);
+    let plan = d.egress_shares(1);
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].target_kbps, 2200);
+    assert_eq!(plan[0].group_measured_kbps, 3800);
+    // Admission still counts B's 100 kbps.
+    let status = d.shared_egress(A).unwrap();
+    assert_eq!(status.shortfall_kbps(500), 0);
+    assert_eq!(status.shortfall_kbps(800), 300);
+    send(&mut d, B, 1_003_000, 14_001, 100);
+    assert_eq!(d.egress_shares(1)[1].target_kbps, 3300);
+}

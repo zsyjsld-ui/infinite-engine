@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "persistence")]
 pub mod durable;
 mod shared_egress;
-pub use shared_egress::SharedEgressStatus;
+pub use shared_egress::{EgressShare, SharedEgressStatus};
 
 use infinite_protocol::cluster::EdgeHeartbeatWire;
 

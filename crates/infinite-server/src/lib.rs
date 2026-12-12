@@ -18,7 +18,7 @@ pub mod edge_http;
 pub mod webtransport_gateway;
 mod adaptive;
 mod egress;
-pub use egress::EgressHealth;
+pub use egress::{BandwidthNotice, BandwidthState, EgressHealth};
 mod edge_outbox;
 #[cfg(feature = "webtransport")]
 mod datagram_health;

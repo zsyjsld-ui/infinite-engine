@@ -81,9 +81,25 @@ cargo run -p infinite-store --example background
 
 ### 共享出口配置
 
-控制进程可调用 `cluster.set_shared_egress(1, 4400, &[NodeId(1), NodeId(2)])?`。参数含义和负载规则见[多节点共享公网出口](CORE.md#多节点共享公网出口)。生产配置应使用部署端核实的节点列表和可用带宽。通过 `MapWriter` 管理时，在 `control` 回调中执行配置变更。
+控制进程可调用 `cluster.set_shared_egress_mbps(1, 5, &[NodeId(1), NodeId(2)])?` 配置一条共用的 5 Mbps 出口。若已计算安全预算，也可以用 `cluster.set_shared_egress(1, 4400, &[NodeId(1), NodeId(2)])?`。参数含义和负载规则见[多节点共享公网出口](CORE.md#多节点共享公网出口)。生产配置应使用部署端核实的节点列表和可用带宽。通过 `MapWriter` 管理时，在 `control` 回调中执行配置变更。
 
 设置或移除整组配置会先提交日志再生效。成员冲突、重复、空组、零组号或零带宽返回 `ControlError::InvalidLayout`。用 `cluster.shared_egress(node)` 查询所属组、上限和当前用量。重启后保留组定义和已提交租约，丢弃旧的瞬时采样。完成清单对账并持续上报各节点心跳，才能反映控制端租约以外的流量。若永久下线节点，应先可靠隔离并处理遗留任务，再更新成员列表。
+
+**同进程自动分配。** 完成节点对账后，在现有心跳循环中每 0.5 至 1 秒执行一次以下调用，替代这组节点原来的单独采样和上报。配置只需在创建或变更时写入。
+
+~~~rust
+// a、b 是已启动的 UnifiedEdgeHost，received_ms 使用控制端单调时钟。
+let updated = UnifiedEdgeHost::refresh_shared_egress(
+    &mut cluster, 1, &[&a, &b], received_ms,
+);
+if updated < 2 {
+    eprintln!("共享出口本轮只更新了 {updated} 台节点，请检查对账和心跳时间");
+}
+~~~
+
+**不同进程。** 宿主以 `host.sample_heartbeat(host.now_ms())` 采样，控制端以自己的接收时间调用 `ingest_heartbeat_at`。每批结束后调用 `cluster.egress_shares(1)`，通过应用已有的可信管理通道向各节点返回对应的 `EgressShare`，在接收端调用 `host.apply_egress_share(share)`。此接口不新增公网监听或心跳字段。宿主重启后应重新对账并隔离旧连接的回复。移除成员时同时调用 `host.clear_egress_share()` 恢复本机目标。
+
+**自动保护。** 额度根据实测与预留需求分配，受本机上限约束，只用于调节可替换的移动更新。无数据的成员保留均分份额。心跳接收时间比组内最新报告落后超过 1.5 秒时，暂停借用该成员的额度，准入仍保留其历史用量。宿主拒绝节点不符、重复、倒序、未来或超过 3 秒的报告。控制中断超过 3 秒后，已接到额度的节点按均分值运行，直到收到新额度或解除分组。恢复配置后应尽快完成首轮刷新，在此之前宿主按本机目标运行。参见[带宽不足提示](CORE.md#带宽不足提示)。
 
 未配置的日志沿用原格式。已配置的组写入独立元数据记录，普通租约分配不重写分组。旧控制程序无法读入带分组的日志。回退前在新版本调用 `remove_shared_egress(group_id)` 移除全部组，并确保不会在失去共享限制后继续超额调度。
 
