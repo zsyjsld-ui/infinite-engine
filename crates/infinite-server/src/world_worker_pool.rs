@@ -2178,6 +2178,16 @@ impl MultiWorldWorkerPool {
         previous
     }
 
+    /// Transfer the location index to a different pool under the host's
+    /// cross-group transaction. Old-room cleanup must not erase a new visit.
+    pub(crate) fn forget_attachment(&mut self, account: ShardAccount) -> Option<u64> {
+        let old = self.last_shard.remove(&account)?;
+        if let Some(accounts) = self.shard_accounts.get_mut(&old) {
+            accounts.remove(&account);
+        }
+        Some(old)
+    }
+
     pub fn remove_shard(&mut self, shard_id: u64) -> Option<Box<dyn ManagedWorldShard>> {
         let slot = self.shards.remove(&shard_id)?;
         self.failures.remove(&shard_id);

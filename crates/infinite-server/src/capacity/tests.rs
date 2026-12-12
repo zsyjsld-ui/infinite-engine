@@ -188,6 +188,34 @@ fn separated_stalls_freeze_growth_and_expire_without_recounting_old_misses() {
 }
 
 #[test]
+fn healthy_group_reports_cannot_hide_a_stall_or_inflate_its_population() {
+    let telemetry = Telemetry::default();
+    telemetry.set_logging(false);
+    let mut monitor = monitor();
+    for now in (50..=8000).step_by(50) {
+        let stalled = matches!(now, 2500 | 3500);
+        // One group reports on time, another has no completed step yet.
+        monitor.observe_groups(Turn {
+            now, tick: TickHealth::default(), worker_us: 5000, players: 64,
+            delayed: 0, bytes: now * 100,
+            egress: crate::egress::EgressController::new(4400).health,
+            share: None, shards: Default::default(),
+        }, &telemetry, Some(if stalled { (600, 16) } else { (50, 0) }));
+        if now == 5000 {
+            let report = telemetry.report(now).unwrap();
+            let d = report.diagnostics;
+            assert_eq!((d.stalled_windows, d.max_turn_gap_ms, d.affected_players), (2, 600, 16));
+            assert_eq!((report.estimate.players, report.estimate.payload_kbps), (64, 800));
+            assert_eq!(report.estimate.pressure, Some(CapacityPressure::Scheduling));
+            assert_eq!(report.estimate.additional_players(), Some(0));
+        }
+    }
+    let report = telemetry.report(8000).unwrap();
+    assert_eq!(report.diagnostics.stalled_windows, 1);
+    assert_eq!(report.estimate.additional_players(), Some(32));
+}
+
+#[test]
 fn dense_fanout_limits_growth_without_spending_other_nodes_spare_capacity() {
     let mut shards = ShardPeaks::default();
     let busy = ShardSample { shard_id: 7, players: 60, work_us: 1200, gap_us: 50_000,

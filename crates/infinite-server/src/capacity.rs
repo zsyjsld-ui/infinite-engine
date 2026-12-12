@@ -11,7 +11,7 @@ use infinite_cluster::{EgressShare, NodeCapacity, NodeId};
 use paths::Paths;
 #[cfg(feature = "webtransport")]
 pub(crate) use paths::PathSampler;
-use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicU8, Ordering}};
 
 const WINDOWS: usize = 5;
 const MIN_PLAYERS: u32 = 8;
@@ -107,9 +107,9 @@ impl std::fmt::Display for CapacityReport {
                 d.stalled_windows, d.missed_deadlines, d.recovered_steps, d.max_turn_gap_ms)?;
         }
         if d.recurring_stalls() {
-            write!(f, "，停顿前后活跃约 {} 人", d.affected_players)?;
+            write!(f, "，单个停顿调度组活跃峰值约 {} 人", d.affected_players)?;
             if let Some(s) = d.shards.slowest {
-                write!(f, "，最慢分片 {} 单步 {} μs", s.shard_id, s.work_us)?;
+                write!(f, "，已完成单步耗时峰值 {} μs（分片 {}，不含尚未返回的回调）", s.work_us, s.shard_id)?;
             }
         }
         if d.dense_combat() {
@@ -127,9 +127,19 @@ pub(crate) struct Telemetry {
     paths: Mutex<Paths>,
     latest: Mutex<Option<CapacityReport>>,
     muted: AtomicBool,
+    stalled: AtomicU8,
 }
 
 impl Telemetry {
+    pub fn set_stalled_groups(&self, mask: u8) {
+        self.stalled.store(mask, Ordering::Relaxed);
+    }
+
+    pub fn stalled_groups(&self) -> Vec<usize> {
+        let mask = self.stalled.load(Ordering::Relaxed);
+        (0..u8::BITS as usize).filter(|&i| mask & (1 << i) != 0).collect()
+    }
+
     #[cfg(feature = "webtransport")]
     pub fn record(&self, sampler: &mut PathSampler, now: u64, path: quinn_proto::PathStats) {
         let rtt = path.rtt.as_millis().min(u128::from(u32::MAX)) as u32;
@@ -156,9 +166,12 @@ impl Telemetry {
         if old.map(state).unwrap_or_default() == state(report) || self.muted.load(Ordering::Relaxed) {
             return;
         }
+        let stalled = self.stalled_groups();
         tokio::task::spawn_blocking(move || {
             use std::io::Write;
-            let _ = writeln!(std::io::stderr().lock(), "[infinite] 节点 {} {report}", node.0);
+            let pending = if stalled.is_empty() { String::new() }
+                else { format!("，采样时仍未推进的调度组 {stalled:?}") };
+            let _ = writeln!(std::io::stderr().lock(), "[infinite] 节点 {} {report}{pending}", node.0);
         });
     }
 }
@@ -280,6 +293,12 @@ impl Monitor {
     }
 
     pub fn observe(&mut self, t: Turn, telemetry: &Telemetry) {
+        self.observe_groups(t, telemetry, None);
+    }
+
+    /// A node with independent clocks provides its actual maximum group
+    /// interval and affected population. Do not attribute one stall to all.
+    pub fn observe_groups(&mut self, t: Turn, telemetry: &Telemetry, groups: Option<(u64, usize)>) {
         let a = &mut self.totals;
         let d = &mut a.diagnostics;
         d.shards.merge(t.shards);
@@ -289,12 +308,12 @@ impl Monitor {
             let recovered = t.tick.recovered_steps.saturating_sub(tick.recovered_steps);
             d.missed_deadlines = d.missed_deadlines.saturating_add(missed);
             d.recovered_steps = d.recovered_steps.saturating_add(recovered);
+            let stalled = missed > recovered || gap >= self.period_ms.saturating_mul(2);
+            let (gap, active) = groups.unwrap_or((gap, if stalled { t.players.min(players) } else { 0 }));
             d.max_turn_gap_ms = d.max_turn_gap_ms.max(gap);
-            // Count a stall once on the next primary wake. Do not count the
-            // slow callback itself again across a window boundary. Catch-up
-            // can restore steps but cannot undo a long wait experienced live.
-            let active = t.players.min(players);
-            if active > 0 && (missed > recovered || gap >= self.period_ms.saturating_mul(2)) {
+            // At most one mark per window, including prolonged group stalls.
+            // Catch-up cannot undo a long wait experienced live.
+            if active > 0 {
                 d.stalled_windows = 1;
                 d.affected_players = d.affected_players.max(active);
             }

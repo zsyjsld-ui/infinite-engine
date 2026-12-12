@@ -75,6 +75,8 @@ use crate::{
 
 pub mod recovery;
 mod bandwidth;
+mod groups;
+mod scheduling;
 pub(crate) mod packing;
 pub use packing::PackingStats;
 
@@ -202,6 +204,7 @@ pub struct MultiRoomEdgeConfig {
     pub vpc_bind_addr: Option<SocketAddr>,
     pub capacity: NodeCapacity,
     pub cluster_secret: [u8; 32],
+    /// Total simulation threads, including group coordinators. Capped at 64.
     pub worker_threads: NonZeroUsize,
     pub tick_interval_ms: u64,
     pub max_connections: usize,
@@ -450,8 +453,8 @@ struct EdgeDaemonShared {
     packs: RwLock<PackRegistry>,
     federation: RwLock<Option<(FederationPeerRegistry, StatClampEnvelope)>>,
     // Transport tasks await their turn before entering the synchronous pool.
-    simulation_turn: AsyncMutex<()>,
-    pool: Mutex<MultiWorldWorkerPool>,
+    simulation_turn: groups::Turns,
+    pool: groups::Groups,
     // Mount serialization precedes topology. Network admission never takes
     // this mutex, including while a recovery is waiting on durable storage.
     map_installation: Mutex<recovery::Installations>,
@@ -676,7 +679,7 @@ pub struct MultiRoomEdgeServer {
     #[cfg(feature = "webtransport")]
     wt_accept_task: Option<JoinHandle<()>>,
     vpc_accept_task: Option<JoinHandle<()>>,
-    tick_task: Option<std::thread::JoinHandle<()>>,
+    tick_tasks: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl MultiRoomEdgeServer {
@@ -688,7 +691,7 @@ impl MultiRoomEdgeServer {
 
     /// Configure how long disconnected players retain their live entity on hosted shards.
     pub async fn start_with_reconnect_grace(config: MultiRoomEdgeConfig, reconnect_grace: Duration) -> Result<Self, String> {
-        Self::start_inner(config, reconnect_grace, None).await
+        Self::start_inner(config, reconnect_grace, None, groups::MAX_GROUPS).await
     }
 
     /// Restore all pending generations before admitting connections.
@@ -697,13 +700,27 @@ impl MultiRoomEdgeServer {
         reconnect_grace: Duration,
         outbox: FederatedOutbox,
     ) -> Result<Self, String> {
-        Self::start_inner(config, reconnect_grace, Some(outbox)).await
+        Self::start_inner(config, reconnect_grace, Some(outbox), groups::MAX_GROUPS).await
+    }
+
+    /// Limit independent scheduling groups without changing the worker budget.
+    /// A limit of one selects the original shared barrier. Passing no grace
+    /// uses the default reconnect grace. Other constructors allow four groups.
+    pub async fn start_with_group_limit(
+        config: MultiRoomEdgeConfig,
+        limit: NonZeroUsize,
+        reconnect_grace: Option<Duration>,
+        outbox: Option<FederatedOutbox>,
+    ) -> Result<Self, String> {
+        Self::start_inner(config, reconnect_grace.unwrap_or(crate::world_worker_pool::DEFAULT_RECONNECT_GRACE),
+            outbox, limit.get()).await
     }
 
     async fn start_inner(
         config: MultiRoomEdgeConfig,
         reconnect_grace: Duration,
         outbox: Option<FederatedOutbox>,
+        group_limit: usize,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(config.bind_addr)
             .await
@@ -751,8 +768,8 @@ impl MultiRoomEdgeServer {
                 .map_err(|e| format!("restore federated outbox {e:?}"))?,
             None => u64::from(config.node_id.0.max(1)) * 1_000_000,
         };
-        let pool = MultiWorldWorkerPool::new(config.worker_threads);
-        let mut egress = crate::egress::EgressController::new(config.capacity.safe_egress_ceiling_kbps());
+        let pool = groups::Groups::new(config.worker_threads, group_limit);
+        let egress = crate::egress::EgressController::new(config.capacity.safe_egress_ceiling_kbps());
 
         let shared = Arc::new(EdgeDaemonShared {
             node_id: config.node_id,
@@ -798,8 +815,8 @@ impl MultiRoomEdgeServer {
             edge: Mutex::new(edge),
             packs: RwLock::new(PackRegistry::new()),
             federation: RwLock::new(None),
-            simulation_turn: AsyncMutex::new(()),
-            pool: Mutex::new(pool),
+            simulation_turn: groups::Turns::new(pool.len()),
+            pool,
             map_installation: Mutex::default(),
             topology: Mutex::new(()),
             migration_pending:AtomicBool::new(false),
@@ -813,80 +830,10 @@ impl MultiRoomEdgeServer {
         });
 
         let tick_ms = config.tick_interval_ms.max(10);
-        let mut monitor = crate::capacity::Monitor::new(
+        let monitor = crate::capacity::Monitor::new(
             config.node_id, tick_ms, config.capacity, config.max_connections,
         );
-        let tick_shared = Arc::clone(&shared);
-        let runtime = tokio::runtime::Handle::current();
-        // One fixed coordinator participates in the worker batch. Neither an inline
-        // simulation nor the barrier for parallel maps occupies the socket executor.
-        let tick_task = std::thread::Builder::new()
-            .name("world-coordinator".into())
-            .spawn(move || {
-                let _runtime = runtime.enter();
-                let mut pacer = crate::adaptive::TickPacer::new(tick_ms, tick_shared.now_ms());
-                let mut packing = packing::Controller::default();
-                while !*tick_shared.stopping.borrow() {
-                    let delay = pacer.next_ms.saturating_sub(tick_shared.now_ms());
-                    if delay != 0 {
-                        std::thread::park_timeout(Duration::from_millis(delay));
-                        continue;
-                    }
-                    let started = Instant::now();
-                    let _turn = tick_shared.simulation_turn.blocking_lock();
-                    if *tick_shared.stopping.borrow() { break; }
-                    let now_ms = tick_shared.now_ms();
-                    let wake = pacer.wake(now_ms);
-                    let share = tick_shared.bandwidth.current_share();
-                    egress.set_share(share, now_ms);
-                    let bytes = tick_shared.bytes_sent_total.load(Ordering::Relaxed);
-                    let event = egress.sample(now_ms, bytes);
-                    let health = egress.effective_health();
-                    packing.observe(&tick_shared.packing, now_ms, bytes, health, pacer.defer_packing());
-                    *tick_shared.egress_health.lock().expect("egress health") = health;
-                    if let Some(state) = event {
-                        tick_shared.bandwidth.publish(crate::BandwidthNotice {
-                            node_id: tick_shared.node_id,
-                            state,
-                            health,
-                            shared: egress.current_share(),
-                        });
-                    }
-                    tick_shared.retire_migrations();
-                    let mut busy_ns;
-                    let mut shards;
-                    let (active, delayed);
-                    {
-                        let Ok(mut pool) = tick_shared.pool.lock() else { break };
-                        pool.set_tick_pressure(pacer.health.under_pressure);
-                        pool.set_coordinate_stride(health.coordinate_stride);
-                        busy_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
-                        shards = pool.step_peaks;
-                        (active, delayed) = pool.motion_feedback();
-                        egress.record_motion(active, delayed);
-                        if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
-                            busy_ns = busy_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
-                            shards.merge(pool.step_peaks);
-                        }
-                    }
-                    tick_shared.sim_busy_us_delta.fetch_add(busy_ns.div_ceil(1000), Ordering::Relaxed);
-                    pacer.finish(tick_shared.now_ms(), started.elapsed().as_micros() as u64);
-                    *tick_shared.tick_health.lock().expect("tick health") = pacer.health;
-                    drop(_turn);
-                    monitor.observe(crate::capacity::Turn {
-                        shards,
-                        now: now_ms,
-                        tick: pacer.health,
-                        worker_us: busy_ns.div_ceil(1000),
-                        players: active,
-                        delayed,
-                        bytes,
-                        egress: health,
-                        share: egress.current_share(),
-                    }, &tick_shared.assessment);
-                }
-            })
-            .map_err(|e| format!("spawn world coordinator: {e}"))?;
+        let tick_tasks = scheduling::start(&shared, tick_ms, monitor, egress)?;
 
         let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(8)));
         #[cfg(feature = "webtransport")]
@@ -963,7 +910,7 @@ impl MultiRoomEdgeServer {
             #[cfg(feature = "webtransport")]
             wt_accept_task,
             vpc_accept_task,
-            tick_task: Some(tick_task),
+            tick_tasks,
         })
     }
 
@@ -1053,7 +1000,7 @@ impl MultiRoomEdgeServer {
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let map_epoch = {
             let id = self.world_map_shard_id(map_id, channel_id).ok_or("unmounted world map shard")?;
-            if self.shared.pool.lock().map_err(|_| "pool lock")?.failures().contains_key(&id) {
+            if self.shared.pool.lock().map_err(|_| "pool lock")?.failed(id) {
                 return Err("world map shard quarantined".into());
             }
             let edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
@@ -1432,17 +1379,31 @@ impl MultiRoomEdgeServer {
         let gateways = self.shared.gateway_backing_shards.lock().ok()?;
         let pool = self.shared.pool.lock().ok()?;
         inventory.maps.retain(|key, _| maps.get(&(key.map, key.channel))
-            .is_some_and(|id| !pool.failures().contains_key(id)));
+            .is_some_and(|id| !pool.failed(*id)));
         inventory.leases.retain(|lease, _| {
             rooms.get(&lease.0).map(|room| &room.shard_id).or_else(|| gateways.get(&lease.0))
-                .is_none_or(|id| !pool.failures().contains_key(id))
+                .is_none_or(|id| !pool.failed(*id))
         });
         Some(inventory)
     }
 
     /// First error per quarantined generation. Reasons can contain application diagnostics.
     pub fn shard_failures(&self) -> Vec<crate::world_worker_pool::ShardFailure> {
-        self.shared.pool.lock().expect("pool lock").failures().values().cloned().collect()
+        self.shared.pool.lock().expect("pool lock").failures()
+    }
+
+    /// Each scheduling group owns at least one of the configured workers.
+    pub fn scheduling_group_count(&self) -> usize { self.shared.pool.len() }
+
+    /// Zero-based group index. This lookup never waits for the shard to step.
+    pub fn shard_group(&self, shard_id: u64) -> Option<usize> {
+        self.shared.pool.location(shard_id)
+    }
+
+    /// Active groups without progress at the last host sample. Requires
+    /// at least one group to keep sampling. No callback lock is acquired.
+    pub fn stalled_scheduling_groups(&self) -> Vec<usize> {
+        self.shared.assessment.stalled_groups()
     }
 
     pub fn mounted_world_map_count(&self) -> usize {
@@ -1627,7 +1588,7 @@ impl MultiRoomEdgeServer {
         if route.authority_node == self.shared.node_id {
             let id = self.world_map_shard_id(route.map_id, route.channel_id)?;
             if edge.world_map_epoch(route.map_id, route.channel_id) != Some(route.map_epoch)
-                || self.shared.pool.lock().ok()?.failures().contains_key(&id)
+                || self.shared.pool.lock().ok()?.failed(id)
             {
                 return None;
             }
@@ -2008,6 +1969,8 @@ impl MultiRoomEdgeServer {
         self.shared.assessment.set_logging(enabled);
     }
 
+    /// Sums cumulative group counters. Lateness and duration are interval
+    /// maxima. Pressure is set if any group's pacer reports pressure.
     pub fn tick_health(&self) -> crate::TickHealth {
         *self.shared.tick_health.lock().expect("tick health")
     }
@@ -2030,7 +1993,7 @@ impl MultiRoomEdgeServer {
     /// Gracefully shut down the TCP listener, connection coroutines, and `MultiWorldWorkerPool`.
     pub async fn shutdown(mut self) {
         self.shared.stopping.send_replace(true);
-        if let Some(t) = &self.tick_task { t.thread().unpark(); }
+        for t in &self.tick_tasks { t.thread().unpark(); }
         #[cfg(feature = "webtransport")]
         if let Some(ep) = self.wt_quinn_endpoint.take() {
             ep.close(0u32.into(), b"shutdown");
@@ -2045,9 +2008,10 @@ impl MultiRoomEdgeServer {
         if let Some(t) = self.vpc_accept_task.take() {
             let _ = t.await;
         }
-        if let Some(t) = self.tick_task.take() {
-            let _ = tokio::task::spawn_blocking(move || t.join()).await;
-        }
+        let tasks = std::mem::take(&mut self.tick_tasks);
+        let _ = tokio::task::spawn_blocking(move || {
+            for t in tasks { let _ = t.join(); }
+        }).await;
         self.shared.stopping.closed().await;
         if let Ok(mut pool) = self.shared.pool.lock() {
             pool.stop_workers();
@@ -2058,7 +2022,7 @@ impl MultiRoomEdgeServer {
 impl Drop for MultiRoomEdgeServer {
     fn drop(&mut self) {
         self.shared.stopping.send_replace(true);
-        if let Some(t) = &self.tick_task { t.thread().unpark(); }
+        for t in &self.tick_tasks { t.thread().unpark(); }
         #[cfg(feature = "webtransport")]
         if let Some(ep) = self.wt_quinn_endpoint.take() {
             ep.close(0u32.into(), b"drop");

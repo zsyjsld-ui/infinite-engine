@@ -116,7 +116,7 @@ impl MultiRoomEdgeServer {
         let pool = self.shared.pool.lock().expect("pool lock");
         maps.iter()
             .filter_map(|(&(map, channel), id)| {
-                pool.failures().get(id)?;
+                if !pool.failed(*id) { return None; }
                 Some(Authority {
                     key: ChannelKey { map, channel },
                     node: self.node_id(),
@@ -259,7 +259,7 @@ impl MultiRoomEdgeServer {
                 slot.state = State::Active(id);
             }
             State::Active(id)
-                if maps.get(&pair) == Some(&id) && !pool.failures().contains_key(&id) => {}
+                if maps.get(&pair) == Some(&id) && !pool.failed(id) => {}
             _ => return Err(ControlError::Unavailable.into()),
         }
         Ok(stamp)

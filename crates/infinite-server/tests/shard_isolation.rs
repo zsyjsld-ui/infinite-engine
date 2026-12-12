@@ -27,6 +27,7 @@ struct App {
     restore_hp: u32,
     fail: AtomicBool,
     calls: AtomicUsize,
+    ticks: Option<std::sync::Mutex<Vec<u64>>>,
     pause: std::sync::Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -66,7 +67,10 @@ impl BattleApplication for LocalApp {
     fn projections(&self) -> &[OwnerProjection] {
         &[]
     }
-    fn before_step(&mut self, _: &mut BattleRuntime, _: &[EntityId]) -> Result<(), String> {
+    fn before_step(&mut self, runtime: &mut BattleRuntime, _: &[EntityId]) -> Result<(), String> {
+        if let Some(ticks) = &self.0.ticks {
+            ticks.lock().unwrap().push(runtime.movement().tick().0);
+        }
         self.0.calls.fetch_add(1, Ordering::SeqCst);
         if let Some((entered, resume)) = self.0.pause.lock().unwrap().take() {
             let _ = entered.send(());
@@ -181,7 +185,10 @@ async fn a_failed_map_closes_sessions_rejects_outstanding_grants_and_requires_a_
     let fresh = Arc::new(App::default());
     assert!(mount(&host, 1, 1, &fresh).is_err());
     assert!(grant(1, 6).is_err());
-    assert_ne!(mount(&host, 1, 2, &fresh).unwrap(), bad);
+    let replacement = mount(&host, 1, 2, &fresh).unwrap();
+    assert_ne!(replacement, bad);
+    assert_eq!(host.shard_group(bad), None);
+    assert!(host.shard_group(replacement).is_some());
     assert!(host.shard_failures().is_empty());
     assert_eq!(host.control_inventory().unwrap().maps.len(), 2);
     let _stale = open(&host, old, false).await;
@@ -235,6 +242,83 @@ async fn http_completes_while_simulation_and_a_new_admission_wait() {
     ));
     assert!(host.shard_failures().is_empty());
     host.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_blocked_target_does_not_stop_the_source_world_during_handoff() {
+    let mut config = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [5; 32]);
+    config.worker_threads = std::num::NonZeroUsize::new(2).unwrap();
+    let host = UnifiedEdgeHost::start(config).await.unwrap();
+    let tracked = || Arc::new(App { ticks: Some(Default::default()), ..Default::default() });
+    let source = tracked();
+    let target = tracked();
+    let first = mount(&host, 1, 1, &source).unwrap();
+    let second = mount(&host, 2, 1, &target).unwrap();
+    assert_eq!(host.scheduling_group_count(), 2);
+    assert_eq!(host.shard_group(first), Some(0));
+    assert_eq!(host.shard_group(second), Some(1));
+    let grant = |map, nonce| {
+        host.issue_direct_map_entry_session(7, nonce, MapId(map), ChannelId::PRIMARY, 60000)
+            .unwrap().token_bytes
+    };
+    let players = |map| {
+        host.with_world_map_shard_mut(MapId(map), ChannelId::PRIMARY, |s| s.player_count())
+            .unwrap()
+    };
+    let _original = open(&host, grant(1, 1001), true).await;
+    let resident = host.issue_direct_map_entry_session(8, 1004, MapId(2), ChannelId::PRIMARY, 60000)
+        .unwrap();
+    let _resident = open(&host, resident.token_bytes, true).await;
+    // Establish the target's active population before stalling its callback.
+    let joined = target.calls.load(Ordering::SeqCst);
+    timeout(Duration::from_secs(1), async {
+        while target.calls.load(Ordering::SeqCst) < joined + 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let transfer = grant(2, 1002);
+    let tcp = TcpStream::connect(host.local_addr()).await.unwrap();
+    let (mut ws, _) = client_async(host.ws_endpoint(), tcp).await.unwrap();
+    let (entered, wait) = tokio::sync::oneshot::channel();
+    let (resume, hold) = std::sync::mpsc::channel();
+    *target.pause.lock().unwrap() = Some((entered, hold));
+    timeout(Duration::from_secs(2), wait).await.unwrap().unwrap();
+    let before = source.calls.load(Ordering::SeqCst);
+    ws.send(Message::Binary(transfer.into())).await.unwrap();
+    // Acquiring the source turn first and holding it while waiting for the
+    // target would freeze the entire source group until this test times out.
+    timeout(Duration::from_millis(1500), async {
+        while source.calls.load(Ordering::SeqCst) < before + 5
+            || host.stalled_scheduling_groups().is_empty()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(host.stalled_scheduling_groups(), vec![1]);
+    assert_eq!(host.shard_group(second), Some(1));
+    assert!(timeout(Duration::from_millis(20), ws.next()).await.is_err());
+    resume.send(()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), ws.next()).await.unwrap(),
+        Some(Ok(Message::Binary(_)))
+    ));
+    assert_eq!((players(1), players(2)), (0, 2));
+    let _returned = open(&host, grant(1, 1003), true).await;
+    assert_eq!((players(1), players(2)), (1, 1));
+    let resumed = target.calls.load(Ordering::SeqCst);
+    timeout(Duration::from_secs(1), async {
+        while target.calls.load(Ordering::SeqCst) < resumed + 2
+            || !host.stalled_scheduling_groups().is_empty()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(host.shard_failures().is_empty());
+    timeout(Duration::from_secs(2), host.shutdown()).await.unwrap();
+    for app in [source, target] {
+        let ticks = app.ticks.as_ref().unwrap().lock().unwrap();
+        assert!(ticks.len() >= 3 && ticks.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    }
 }
 
 #[test]

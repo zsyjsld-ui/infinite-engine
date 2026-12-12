@@ -65,7 +65,8 @@ pub struct CapacityDiagnostics {
     pub missed_deadlines: u64,
     pub recovered_steps: u64,
     pub max_turn_gap_ms: u64,
-    /// Peak of the smaller active population on either side of a stalled turn.
+    /// Peak for a single stalled scheduling group. Uses the smaller population
+    /// either side of a gap, or the last active count while still blocked.
     pub affected_players: usize,
     pub stalled_windows: u8,
     pub dense_combat_windows: u8,
