@@ -98,24 +98,49 @@ impl SnapshotBuffer {
         if let Some(error) = &self.stopped {
             return Err(error.clone());
         }
-        let result = self.advance();
+        if !self.receive(None)? {
+            return Ok(SnapshotState::Pending);
+        }
+        let result = self.submit_staged();
         if let Err(error) = &result {
             self.stopped = Some(error.clone());
         }
         result
     }
 
-    fn advance(&mut self) -> std::result::Result<SnapshotState, SnapshotError> {
-        use mpsc::TryRecvError;
-        if let Some((_, ticket)) = &self.submitted {
-            match ticket.try_recv() {
-                Err(TryRecvError::Empty) => return Ok(SnapshotState::Pending),
-                Err(TryRecvError::Disconnected) => return Err(SnapshotError::Disconnected),
-                Ok(Err(error)) => return Err(SnapshotError::Write(error)),
-                Ok(Ok(stamp)) => self.confirmed = stamp,
+    // Pool scheduling separates collecting a receipt from assigning a new
+    // slot. Only the shutdown path may pass a blocking timeout.
+    pub(super) fn receive(
+        &mut self,
+        wait: Option<Duration>,
+    ) -> std::result::Result<bool, SnapshotError> {
+        let Some((_, ticket)) = &self.submitted else {
+            return Ok(true);
+        };
+        let outcome = match wait {
+            Some(timeout) => match ticket.recv_timeout(timeout) {
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+                result => result.ok(),
+            },
+            None => match ticket.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return Ok(false),
+                result => result.ok(),
+            },
+        };
+        let error = match outcome {
+            Some(Ok(stamp)) => {
+                self.confirmed = stamp;
+                self.submitted = None;
+                return Ok(true);
             }
-            self.submitted = None;
-        }
+            Some(Err(e)) => SnapshotError::Write(e),
+            None => SnapshotError::Disconnected,
+        };
+        self.stopped = Some(error.clone());
+        Err(error)
+    }
+
+    fn submit_staged(&mut self) -> std::result::Result<SnapshotState, SnapshotError> {
         let Some(next) = &self.staged else {
             return Ok(SnapshotState::Idle);
         };

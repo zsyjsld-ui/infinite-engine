@@ -44,31 +44,8 @@ fn run(mode: Mode) {
     let client = writer.submitter();
     let mut buffer = client.snapshot_buffer(stamp);
     let mut queue = VecDeque::new();
-    let probe = client.clone();
     let count = TICKS * 5;
-    client.state.lock().unwrap().priority_samples = Some(Vec::with_capacity(count as usize * 2));
-    let start = Instant::now() + Duration::from_millis(50);
-    let monitor = thread::spawn(move || {
-        let mut pending = Vec::new();
-        for i in 0..count {
-            let due = start + Duration::from_millis(i * 4);
-            thread::sleep(due.saturating_duration_since(Instant::now()));
-            let hb = retry(|| probe.try_heartbeat(heartbeat(i + 1)));
-            let route = retry(|| probe.try_route(MapId(1), None));
-            pending.push((hb, route));
-        }
-        for (hb, route) in pending {
-            assert!(hb.recv_timeout(Duration::from_secs(5)).unwrap());
-            assert_eq!(
-                route
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                    .unwrap()
-                    .authority_node,
-                A
-            );
-        }
-    });
+    let (start, monitor) = probes(&client, count);
     let mut missed = 0;
     let mut peak = 0;
     let mut superseded = 0;
@@ -156,4 +133,32 @@ fn run(mode: Mode) {
     );
     drop(c);
     fs::remove_dir_all(dir).unwrap();
+}
+
+pub(super) fn probes(client: &MapSubmitter, count: u64) -> (Instant, thread::JoinHandle<()>) {
+    let probe = client.clone();
+    client.state.lock().unwrap().priority_samples = Some(Vec::with_capacity(count as usize * 2));
+    let start = Instant::now() + Duration::from_millis(50);
+    let monitor = thread::spawn(move || {
+        let mut pending = Vec::new();
+        for i in 0..count {
+            let due = start + Duration::from_millis(i * 4);
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+            let hb = retry(|| probe.try_heartbeat(heartbeat(i + 1)));
+            let route = retry(|| probe.try_route(MapId(1), None));
+            pending.push((hb, route));
+        }
+        for (hb, route) in pending {
+            assert!(hb.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert_eq!(
+                route
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap()
+                    .authority_node,
+                A
+            );
+        }
+    });
+    (start, monitor)
 }

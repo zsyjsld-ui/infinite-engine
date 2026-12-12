@@ -17,6 +17,11 @@ mod mixed_load;
 #[path = "paced_load.rs"]
 mod paced_load;
 #[cfg(feature = "fault-injection")]
+#[path = "pool_load.rs"]
+mod pool_load;
+#[path = "pool_tests.rs"]
+mod pool_tests;
+#[cfg(feature = "fault-injection")]
 #[path = "priority_load.rs"]
 mod priority_load;
 #[cfg(feature = "fault-injection")]

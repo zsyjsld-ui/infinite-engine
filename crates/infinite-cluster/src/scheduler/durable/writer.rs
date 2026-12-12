@@ -18,6 +18,8 @@ mod priority;
 mod snapshots;
 mod storage;
 pub use snapshots::{SnapshotBuffer, SnapshotError, SnapshotState};
+mod pool;
+pub use pool::{SnapshotPool, SnapshotPoolError, SnapshotPoolStats};
 mod timing;
 pub use adaptive::{BatchStats, Latency, WriterLatency};
 use adaptive::{Tuning, Windows};
