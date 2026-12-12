@@ -253,6 +253,14 @@ pub(super) fn encode(layout: &Layout) -> Result<Records> {
                 ch.measured_cpu_mcpu,
                 u8::from(ch.draining)
             );
+            // Ordinary channels keep their exact original representation.
+            // Legacy readers reject the extra byte instead of routing a failed map.
+            if let Some(phase) = layout.recovery.get(&ChannelKey { map, channel }) {
+                b.push(match phase {
+                    RecoveryPhase::Isolated => 1,
+                    RecoveryPhase::Restoring => 2,
+                });
+            }
             rows.insert(RecordKey { table: CHANNEL, id }, b.into());
             for relay in &ch.vpc_relays {
                 let lease = d.current_lease(relay.lease_id).ok_or(Bad)?;
@@ -311,6 +319,7 @@ pub(super) fn decode(records: &Records) -> Result<Layout> {
     });
     t.next_map_epoch = map_epoch;
     r.done()?;
+    let mut recovery = BTreeMap::new();
     for (&key, value) in records {
         if key == META || key.table >= IMAGE {
             continue;
@@ -411,6 +420,14 @@ pub(super) fn decode(records: &Records) -> Result<Layout> {
                         vpc_relays: Vec::new(),
                     },
                 );
+                if r.0.position() < value.len() as u64 {
+                    let phase = match r.u8()? {
+                        1 => RecoveryPhase::Isolated,
+                        2 if lease != 0 => RecoveryPhase::Restoring,
+                        _ => return Err(Bad),
+                    };
+                    recovery.insert(k, phase);
+                }
             }
             RELAY => {
                 let k = unpack(r.u64()?)?;
@@ -433,6 +450,7 @@ pub(super) fn decode(records: &Records) -> Result<Layout> {
         r.done()?;
     }
     let layout = Layout {
+        recovery,
         director: d,
         topology: t,
     };

@@ -17,6 +17,8 @@ use std::{
 
 mod codec;
 mod events;
+mod recovery;
+pub use recovery::RecoveryPhase;
 pub mod writer;
 pub use events::MapEdit;
 #[cfg(test)]
@@ -100,6 +102,7 @@ impl MapImage {
 }
 
 struct Layout {
+    recovery: BTreeMap<ChannelKey, RecoveryPhase>,
     director: ClusterDirector,
     topology: WorldMapTopologyController,
 }
@@ -157,6 +160,7 @@ impl Layout {
 
     fn fork(&self) -> Self {
         Self {
+            recovery: self.recovery.clone(),
             director: self.director.clone(),
             topology: self.topology.fork(),
         }
@@ -186,9 +190,12 @@ impl Layout {
         for (&map, record) in &self.topology.maps {
             for (&channel, ch) in &record.channels {
                 if ch.authority_node == node {
-                    result
-                        .maps
-                        .insert(ChannelKey { map, channel }, ch.map_epoch);
+                    let key = ChannelKey { map, channel };
+                    // Neither a failed shard nor its unconfirmed replacement
+                    // is required to bring the rest of this node online.
+                    if !self.recovery.contains_key(&key) {
+                        result.maps.insert(key, ch.map_epoch);
+                    }
                     if let Some(lease) = ch.dedicated_lease {
                         result.leases.remove(&lease);
                     }
@@ -234,12 +241,18 @@ pub struct DurableCluster {
 
 impl DurableCluster {
     fn cold(layout: Layout, journal: Journal) -> Self {
+        let pending_maps = layout.recovery.keys().copied().collect();
+        let pending_leases = layout
+            .recovery
+            .keys()
+            .filter_map(|key| layout.topology.maps[&key.map].channels[&key.channel].dedicated_lease)
+            .collect();
         Self {
             layout,
             journal,
             last_append: None,
-            pending_leases: BTreeSet::new(),
-            pending_maps: BTreeSet::new(),
+            pending_leases,
+            pending_maps,
         }
     }
 
@@ -251,7 +264,11 @@ impl DurableCluster {
         director: ClusterDirector,
         topology: WorldMapTopologyController,
     ) -> Result<Self> {
-        let records = codec::encode(&Layout { director, topology })?;
+        let records = codec::encode(&Layout {
+            director,
+            topology,
+            recovery: BTreeMap::new(),
+        })?;
         let layout = codec::decode(&records)?;
         let journal =
             Journal::create_with_records(path, history, records, JournalOptions::default())?;
@@ -386,6 +403,15 @@ impl DurableCluster {
         self.pending_leases
             .retain(|id| d.lease_index.get(id) != Some(&node));
         self.pending_maps.retain(|k| !live.maps.contains_key(k));
+        // Dedicated map leases are absent from the general lease inventory.
+        // Re-registering a healthy sibling must never open a recovery gate.
+        for key in self.layout.recovery.keys() {
+            if let Some(id) =
+                self.layout.topology.maps[&key.map].channels[&key.channel].dedicated_lease
+            {
+                self.pending_leases.insert(id);
+            }
+        }
         Ok(())
     }
 
@@ -682,15 +708,27 @@ impl DurableCluster {
         preferred: Option<NodeId>,
         now_ms: u64,
     ) -> Result<MapImage> {
+        self.reassign_matching(old, preferred, now_ms, |_, _| true)
+    }
+
+    fn reassign_matching(
+        &mut self,
+        old: Authority,
+        preferred: Option<NodeId>,
+        now_ms: u64,
+        eligible: impl Fn(NodeId, &str) -> bool,
+    ) -> Result<MapImage> {
         self.ready()?;
         self.layout.ensure_capacity(true, true)?;
+        let isolated = self.layout.recovery.get(&old.key) == Some(&RecoveryPhase::Isolated);
         if self.authority(old.key) != Some(old)
-            || !self
-                .layout
-                .director
-                .nodes
-                .get(&old.node)
-                .is_some_and(|n| n.lifecycle == NodeLifecycle::Offline)
+            || (!isolated
+                && !self
+                    .layout
+                    .director
+                    .nodes
+                    .get(&old.node)
+                    .is_some_and(|n| n.lifecycle == NodeLifecycle::Offline))
         {
             return Err(ControlError::StaleOwner);
         }
@@ -722,11 +760,20 @@ impl DurableCluster {
             demand.cpu_millicores = demand.cpu_millicores.max(ch.measured_cpu_mcpu);
             demand
         };
-        let (target, score) = choose(d, demand, preferred, now_ms, |node| {
-            !ch.vpc_relays.iter().any(|r| {
-                d.current_lease(r.lease_id)
-                    .is_some_and(|l| l.node_id == node)
-            })
+        let peak = |snapshot: &crate::NodeSnapshot| {
+            if isolated {
+                recovery::post_recovery_peak(snapshot, demand)
+            } else {
+                0
+            }
+        };
+        let (target, score) = choose_ranked(d, demand, preferred, now_ms, peak, |node| {
+            node != old.node
+                && eligible(node, &d.nodes[&node].ws_endpoint)
+                && !ch.vpc_relays.iter().any(|r| {
+                    d.current_lease(r.lease_id)
+                        .is_some_and(|l| l.node_id == node)
+                })
         })?;
         let lease = d.commit_placement(target, demand, score, vec![], None, now_ms);
         let epoch = next.topology.alloc_epoch();
@@ -752,6 +799,9 @@ impl DurableCluster {
             node: target,
             epoch,
         };
+        if let Some(phase) = next.recovery.get_mut(&old.key) {
+            *phase = RecoveryPhase::Restoring;
+        }
         self.publish(next)?;
         if let Some(id) = previous_lease {
             self.pending_leases.remove(&id);
@@ -769,18 +819,33 @@ fn choose(
     now_ms: u64,
     allow: impl Fn(NodeId) -> bool,
 ) -> Result<(NodeId, super::ComplementaryScore)> {
+    choose_ranked(d, demand, preferred, now_ms, |_| 0, allow)
+}
+
+fn choose_ranked(
+    d: &ClusterDirector,
+    demand: WorkloadDemand,
+    preferred: Option<NodeId>,
+    now_ms: u64,
+    pressure: impl Fn(&crate::NodeSnapshot) -> u64,
+    allow: impl Fn(NodeId) -> bool,
+) -> Result<(NodeId, super::ComplementaryScore)> {
     d.nodes
         .values()
         .filter(|n| d.active_at(n, now_ms) && allow(n.node_id))
         .filter_map(|n| {
-            ClusterDirector::score_candidate(&n.snapshot(), &demand).map(|score| (n.node_id, score))
+            let snapshot = n.snapshot();
+            let score = ClusterDirector::score_candidate(&snapshot, &demand)?;
+            Some((n.node_id, score, pressure(&snapshot)))
         })
-        .max_by_key(|(id, s)| {
+        .max_by_key(|(id, s, peak)| {
             (
                 Some(*id) == preferred,
+                std::cmp::Reverse(*peak),
                 s.total_score,
                 std::cmp::Reverse(*id),
             )
         })
+        .map(|(node, score, _)| (node, score))
         .ok_or(ControlError::Unavailable)
 }

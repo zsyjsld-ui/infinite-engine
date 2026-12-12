@@ -24,6 +24,7 @@ use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
 #[derive(Default)]
 struct App {
+    restore_hp: u32,
     fail: AtomicBool,
     calls: AtomicUsize,
     pause: std::sync::Mutex<
@@ -35,6 +36,21 @@ struct App {
 }
 struct LocalApp(Arc<App>);
 impl BattleApplication for LocalApp {
+    fn initialize(&mut self, runtime: &mut BattleRuntime) -> Result<(), String> {
+        if self.0.restore_hp != 0 {
+            runtime
+                .attach(
+                    infinite_runtime::ControlToken { id: 89, epoch: 1 },
+                    GridPosition { x: 1024, y: 1024 },
+                    1000,
+                    self.0.restore_hp,
+                    NonZeroU32::new(500).unwrap(),
+                    world_spec().default_attack,
+                )
+                .map_err(|e| format!("restore actor {e:?}"))?;
+        }
+        Ok(())
+    }
     fn can_spawn(&self, _: usize) -> bool {
         true
     }
@@ -65,13 +81,17 @@ impl BattleApplication for LocalApp {
     }
 }
 
-fn mount(host: &UnifiedEdgeHost, map_id: u32, epoch: u64, app: &Arc<App>) -> Result<u64, String> {
+fn world_spec() -> WorldShardSpec {
     let n = |v| NonZeroU32::new(v).unwrap();
     let mut spec = WorldShardSpec::new(MapAsset {
         map: CollisionMap::new(GridPosition::default(), n(32), n(32), n(256)).unwrap(),
         hash: [0x11; 32],
     });
     spec.keep_awake_when_empty = true;
+    spec
+}
+
+fn mount(host: &UnifiedEdgeHost, map_id: u32, epoch: u64, app: &Arc<App>) -> Result<u64, String> {
     host.mount_application_world_shard(
         HostedWorldMapShard {
             map_id: MapId(map_id),
@@ -79,7 +99,7 @@ fn mount(host: &UnifiedEdgeHost, map_id: u32, epoch: u64, app: &Arc<App>) -> Res
             channel_id: ChannelId::PRIMARY,
             demand: WorkloadDemand::dedicated_open_world_map(30, 20, 80),
         },
-        spec,
+        world_spec(),
         Box::new(LocalApp(app.clone())),
     )
 }
@@ -259,3 +279,6 @@ fn repeated_reentry_releases_perception_history_and_preserves_offline_state() {
         }
     }
 }
+
+#[path = "shard_isolation/recovery.rs"]
+mod recovery;

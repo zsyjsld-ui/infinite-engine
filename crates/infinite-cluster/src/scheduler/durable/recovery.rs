@@ -1,0 +1,161 @@
+//! Per-channel recovery. Only the trusted control worker may attest isolation
+//! or installation. Neither heartbeat expiry nor a missing inventory entry
+//! establishes that an old simulation has stopped.
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryPhase {
+    /// The previous generation is fenced. Its image is still readable.
+    Isolated,
+    /// A new owner is reserved but has not proved it applied the image.
+    Restoring,
+}
+
+// A burst of displaced maps should not consume one warm node's entire
+// egress allowance while other eligible nodes are idle. Compare the most
+// constrained resource after placement, relative to its own safe ceiling.
+pub(super) fn post_recovery_peak(node: &crate::NodeSnapshot, demand: WorkloadDemand) -> u64 {
+    let share = |used: u32, extra: u32, limit: u32| {
+        (u64::from(used) + u64::from(extra)) * 10_000 / u64::from(limit.max(1))
+    };
+    let cap = node.capacity;
+    let cpu = share(
+        node.effective_cpu_mcpu(),
+        demand.cpu_millicores,
+        cap.safe_cpu_ceiling_mcpu(),
+    );
+    let bandwidth = share(
+        node.effective_egress_kbps(),
+        demand.egress_kbps,
+        cap.safe_egress_ceiling_kbps(),
+    );
+    let memory = share(
+        node.reserved_memory_mib,
+        demand.memory_mib,
+        cap.safe_memory_ceiling_mib(),
+    );
+    cpu.max(bandwidth).max(memory)
+}
+
+impl DurableCluster {
+    /// A stale process with the same node id must not retire an owner
+    /// after its management endpoint has been replaced.
+    pub fn fence_reported_map(&mut self, owner: Authority, endpoint: &str) -> Result<()> {
+        self.ready()?;
+        if endpoint.is_empty() || self.layout.director.node_endpoint(owner.node) != Some(endpoint) {
+            return Err(ControlError::StaleOwner);
+        }
+        self.fence_map(owner)
+    }
+
+    /// Record an already isolated generation. Duplicate reports are harmless,
+    /// including when no spare node or committed image exists yet.
+    pub fn fence_map(&mut self, owner: Authority) -> Result<()> {
+        self.ready()?;
+        if self.authority(owner.key) != Some(owner) {
+            return Err(ControlError::StaleOwner);
+        }
+        if self.layout.recovery.get(&owner.key) == Some(&RecoveryPhase::Isolated) {
+            return Ok(());
+        }
+        let mut next = self.layout.fork();
+        next.recovery.insert(owner.key, RecoveryPhase::Isolated);
+        self.pending_maps.insert(owner.key);
+        if let Some(lease) = self.map_lease(owner.key) {
+            self.pending_leases.insert(lease.lease_id);
+        }
+        self.publish(next)
+    }
+
+    /// Includes work left by a previous control process. No simulation state
+    /// is taken from a failed worker or inferred from a heartbeat.
+    pub fn map_recoveries(&self) -> Result<Vec<(Authority, RecoveryPhase)>> {
+        self.ready()?;
+        self.layout
+            .recovery
+            .iter()
+            .map(|(&key, &phase)| {
+                let owner = self
+                    .layout
+                    .authority(key)
+                    .ok_or(ControlError::InvalidLayout)?;
+                Ok((owner, phase))
+            })
+            .collect()
+    }
+
+    /// Choose a registered, healthy destination reachable by this management
+    /// channel. Retrying restoration uses the exact reservation and image.
+    pub fn plan_map_recovery(
+        &mut self,
+        owner: Authority,
+        now_ms: u64,
+        eligible: impl Fn(NodeId, &str) -> bool,
+    ) -> Result<MapImage> {
+        self.ready()?;
+        if self.authority(owner.key) != Some(owner) {
+            return Err(ControlError::StaleOwner);
+        }
+        match self.layout.recovery.get(&owner.key) {
+            Some(RecoveryPhase::Isolated) => self.reassign_matching(owner, None, now_ms, eligible),
+            Some(RecoveryPhase::Restoring) => {
+                self.check_destination(owner, now_ms, eligible)?;
+                self.map_image(owner.key)
+            }
+            None => Err(ControlError::StaleOwner),
+        }
+    }
+
+    fn check_destination(
+        &self,
+        owner: Authority,
+        now_ms: u64,
+        eligible: impl Fn(NodeId, &str) -> bool,
+    ) -> Result<()> {
+        let director = &self.layout.director;
+        if !director.nodes.get(&owner.node).is_some_and(|node| {
+            director.active_at(node, now_ms) && eligible(owner.node, &node.ws_endpoint)
+        }) {
+            return Err(ControlError::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Confirm only this installation. An unrelated map or lease in another
+    /// installation must remain pending. Does not refresh heartbeat liveness.
+    pub fn confirm_map_recovery(
+        &mut self,
+        stamp: ImageStamp,
+        live: &Inventory,
+        endpoint: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.ready()?;
+        let owner = stamp.authority;
+        if self.authority(owner.key) != Some(owner)
+            || self.layout.recovery.get(&owner.key) != Some(&RecoveryPhase::Restoring)
+        {
+            return Err(ControlError::StaleOwner);
+        }
+        self.check_destination(owner, now_ms, |_, registered| registered == endpoint)?;
+        if live.node != owner.node
+            || live.maps.get(&owner.key) != Some(&owner.epoch)
+            || events::latest(self.journal.records(), owner)? != Some(stamp)
+        {
+            return Err(ControlError::InventoryMismatch);
+        }
+        let id = self
+            .map_lease(owner.key)
+            .ok_or(ControlError::InvalidLayout)?
+            .lease_id;
+        let mut next = self.layout.fork();
+        next.recovery.remove(&owner.key);
+        self.publish(next)?;
+        self.pending_maps.remove(&owner.key);
+        self.pending_leases.remove(&id);
+        Ok(())
+    }
+}

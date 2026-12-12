@@ -2041,6 +2041,21 @@ impl MultiWorldWorkerPool {
         Ok(id)
     }
 
+    /// Park an unpublished restoration until the control journal accepts it.
+    /// Its id is private to the topology change, so no attachment can wake it.
+    pub(crate) fn insert_recovering(&mut self, shard: BattleWorldShard) -> Result<u64, String> {
+        let id = self.insert_shard(Box::new(shard), 262_144)?;
+        self.shards[&id].next_wake_tick.store(u64::MAX, Ordering::Release);
+        Ok(id)
+    }
+
+    pub(crate) fn activate_recovered(&mut self, id: u64) {
+        let slot = &self.shards[&id];
+        let mut shard = slot.shard.lock().expect("shard mutex");
+        shard.notify_mounted(self.tick);
+        slot.next_wake_tick.store(shard.next_wake_tick(self.tick.saturating_add(1)), Ordering::Release);
+    }
+
     pub fn shard_next_wake_tick(&self, shard_id: u64) -> Option<u64> {
         self.shards
             .get(&shard_id)

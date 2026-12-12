@@ -73,6 +73,8 @@ use crate::{
     },
 };
 
+pub mod recovery;
+
 const WS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const OWNER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -444,6 +446,9 @@ struct EdgeDaemonShared {
     // Transport tasks await their turn before entering the synchronous pool.
     simulation_turn: AsyncMutex<()>,
     pool: Mutex<MultiWorldWorkerPool>,
+    // Mount serialization precedes topology. Network admission never takes
+    // this mutex, including while a recovery is waiting on durable storage.
+    map_installation: Mutex<()>,
     topology: Mutex<()>,
     migration_pending:AtomicBool,
     gateway_controls:Mutex<BTreeMap<u64,tokio::sync::watch::Sender<Option<Vec<u8>>>>>,
@@ -784,6 +789,7 @@ impl MultiRoomEdgeServer {
             federation: RwLock::new(None),
             simulation_turn: AsyncMutex::new(()),
             pool: Mutex::new(pool),
+            map_installation: Mutex::new(()),
             topology: Mutex::new(()),
             migration_pending:AtomicBool::new(false),
             gateway_controls:Mutex::new(BTreeMap::new()),
@@ -1217,6 +1223,7 @@ impl MultiRoomEdgeServer {
         shard_meta: HostedWorldMapShard,
         pack_id: &str,
     ) -> Result<PackInstanceHandle, String> {
+        let _mount = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let (shard_id, shard, handle) = self.shared.prepare_pack_shard(
             pack_id, format!("world-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0),
@@ -1244,6 +1251,7 @@ impl MultiRoomEdgeServer {
         spec: crate::world_worker_pool::WorldShardSpec,
         application: Box<dyn crate::battle_application::BattleApplication>,
     ) -> Result<u64, String> {
+        let _mount = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let shard_id = self.shared.allocate_shard_id()?;
         let label = format!("app-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0);
@@ -1307,6 +1315,7 @@ impl MultiRoomEdgeServer {
             ),
         >,
     {
+        let _mount = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let raw_items: Vec<_> = entries.into_iter().collect();
         let mut prepared = Vec::with_capacity(raw_items.len());
