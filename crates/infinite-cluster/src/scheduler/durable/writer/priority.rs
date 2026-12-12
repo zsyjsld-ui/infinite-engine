@@ -82,6 +82,7 @@ impl MapSubmitter {
 
     fn finish_priority(&self, accepted: Option<bool>, delay: Duration) {
         let mut state = self.state.lock().unwrap();
+        state.latencies.priority.push(delay);
         let stats = &mut state.control;
         stats.pending -= 1;
         stats.max_priority_delay = stats.max_priority_delay.max(delay);
@@ -216,6 +217,10 @@ impl Dispatch {
                 }
             }
         }
+    }
+
+    pub fn has_backlog(&self) -> bool {
+        !self.writes.is_empty()
     }
 
     pub fn next_write(&mut self, c: &mut DurableCluster, client: &MapSubmitter) -> Option<Job> {

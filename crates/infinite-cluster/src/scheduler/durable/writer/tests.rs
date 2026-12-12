@@ -2,8 +2,13 @@ use super::super::tests::{A, HISTORY, admit, open, path};
 use super::*;
 use std::{fs, path::PathBuf, process::Command as Process};
 
+#[path = "adaptive_tests.rs"]
+mod adaptive_tests;
 #[path = "control_tests.rs"]
 mod control_tests;
+#[cfg(feature = "fault-injection")]
+#[path = "mixed_load.rs"]
+mod mixed_load;
 
 fn maps(dir: &Path, n: u32) -> (DurableCluster, Vec<Authority>) {
     let mut c = DurableCluster::create(

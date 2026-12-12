@@ -204,7 +204,7 @@ impl DurableCluster {
     ) -> Result<ImageStamp> {
         self.verify_live_owner(previous.authority, now_ms)?;
         let event = encode_event(previous, edits)?;
-        let prepared = self.prepare_event(previous, event)?;
+        let prepared = self.prepare_event(previous, event, || None)?;
         self.commit(&prepared.changes)?;
         if prepared.image.is_some() {
             self.last_append = prepared.image;
@@ -216,6 +216,7 @@ impl DurableCluster {
         &mut self,
         previous: ImageStamp,
         event: Arc<[u8]>,
+        cached: impl FnOnce() -> Option<MapImage>,
     ) -> Result<Prepared> {
         let owner = previous.authority;
         let records = self.journal.records();
@@ -234,9 +235,9 @@ impl DurableCluster {
         if previous.revision == u64::MAX {
             return Err(ControlError::SequenceExhausted);
         }
-        // Reuse up to one image (2 MiB) on consecutive edits. Take it out
-        // before applying changes so a failed write cannot poison a retry.
-        let mut image = match self.last_append.take() {
+        // Consult caches only after checking the journal and predecessor.
+        // Take ownership before applying edits so failures cannot poison retries.
+        let mut image = match cached().or_else(|| self.last_append.take()) {
             Some(image) if image.stamp == previous => image,
             _ => read(records, owner)?,
         };

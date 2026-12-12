@@ -1,7 +1,7 @@
 use super::*;
 use crate::scheduler::durable::tests::{B, create, install_primary, registered};
 
-fn heartbeat(seq: u64) -> EdgeHeartbeatWire {
+pub(super) fn heartbeat(seq: u64) -> EdgeHeartbeatWire {
     EdgeHeartbeatWire {
         node_id: A.0,
         timestamp_ms: seq,

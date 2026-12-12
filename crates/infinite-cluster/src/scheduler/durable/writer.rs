@@ -9,7 +9,12 @@ use std::{
     time::Instant,
 };
 
+mod adaptive;
+mod images;
 mod priority;
+pub use adaptive::{BatchStats, Latency, WriterLatency};
+use adaptive::{Tuning, Windows};
+use images::Images;
 pub use priority::ControlStats;
 use priority::{Dispatch, FAST_LIMIT, Fast};
 #[cfg(test)]
@@ -96,10 +101,20 @@ impl MapWrite {
         })
     }
 
-    fn prepare(self, cluster: &mut DurableCluster, now: u64) -> Result<events::Prepared> {
+    fn prepare(
+        self,
+        cluster: &mut DurableCluster,
+        now: u64,
+        worker: &mut Worker,
+    ) -> Result<events::Prepared> {
         cluster.verify_live_owner(self.owner, now)?;
         match self.kind {
-            Kind::Event(previous) => cluster.prepare_event(previous, self.bytes),
+            Kind::Event(previous) => cluster.prepare_event(previous, self.bytes, || {
+                let image = worker.ready.take(previous)?;
+                let hits = &mut worker.tuning.stats.cache_hits;
+                *hits = hits.saturating_add(1);
+                Some(image)
+            }),
             Kind::Snapshot(revision, previous) => {
                 if previous.is_none()
                     && events::latest(cluster.journal.records(), self.owner)?
@@ -147,6 +162,8 @@ struct State {
     active: BTreeSet<ChannelKey>,
     stats: MapWriterStats,
     control: ControlStats,
+    batch: BatchStats,
+    latencies: Windows,
     checkpoint_error: Option<Arc<JournalError>>,
 }
 
@@ -234,6 +251,24 @@ impl MapWriter {
         now_ms: u64,
         options: MapWriterOptions,
     ) -> std::io::Result<Self> {
+        Self::launch(cluster, now_ms, options, true)
+    }
+
+    /// Disable automatic group sizing. Queue and journal limits still apply.
+    pub fn start_fixed(
+        cluster: DurableCluster,
+        now_ms: u64,
+        options: MapWriterOptions,
+    ) -> std::io::Result<Self> {
+        Self::launch(cluster, now_ms, options, false)
+    }
+
+    fn launch(
+        cluster: DurableCluster,
+        now_ms: u64,
+        options: MapWriterOptions,
+        adaptive: bool,
+    ) -> std::io::Result<Self> {
         if !(1..=4096).contains(&options.max_pending)
             || options.max_pending_bytes == 0
             || !(1..=32).contains(&options.max_batch)
@@ -243,6 +278,7 @@ impl MapWriter {
                 "map writer limits",
             ));
         }
+        let tuning = Tuning::new(options.max_batch.min(options.max_pending), adaptive);
         let clock = Clock {
             start: Instant::now(),
             base: now_ms,
@@ -255,6 +291,8 @@ impl MapWriter {
                 active: BTreeSet::new(),
                 stats: MapWriterStats::default(),
                 control: ControlStats::default(),
+                batch: tuning.stats,
+                latencies: Default::default(),
                 checkpoint_error: None,
             })),
             options,
@@ -263,7 +301,7 @@ impl MapWriter {
         let client = submitter.clone();
         let worker = thread::Builder::new()
             .name("map-writer".into())
-            .spawn(move || run(cluster, client, receiver, clock))?;
+            .spawn(move || run(cluster, client, receiver, tuning))?;
         Ok(Self {
             submitter,
             worker: Some(worker),
@@ -332,7 +370,7 @@ fn run(
     mut cluster: DurableCluster,
     client: MapSubmitter,
     rx: mpsc::Receiver<Command>,
-    clock: Clock,
+    tuning: Tuning,
 ) -> DurableCluster {
     // A panicking control callback must also close existing producer clones.
     struct CloseOnExit<'a>(&'a MapSubmitter);
@@ -343,31 +381,44 @@ fn run(
     }
     let _guard = CloseOnExit(&client);
     let mut dispatch = Dispatch::new(rx);
+    let mut worker = Worker {
+        tuning,
+        ready: Images::default(),
+        batch: Batch::default(),
+    };
     while dispatch.begin(&mut cluster, &client) {
-        let mut batch = Batch::default();
-        for _ in 0..client.options.max_batch {
+        let target = worker.tuning.begin(Instant::now());
+        for _ in 0..target {
             let Some(job) = dispatch.next_write(&mut cluster, &client) else {
                 break;
             };
             let ack = Ack {
                 key: job.write.owner.key,
                 bytes: job.write.bytes.len(),
+                queued: job.queued,
                 delay: job.queued.elapsed(),
                 reply: job.reply,
             };
-            match job.write.prepare(&mut cluster, clock.now()) {
+            let started = Instant::now();
+            match job
+                .write
+                .prepare(&mut cluster, client.now_ms(), &mut worker)
+            {
                 Err(e) => client.finish(ack, Err(Arc::new(e)), false),
                 Ok(p) if p.changes.is_empty() => client.finish(ack, Ok(p.stamp), true),
                 Ok(p) => {
-                    if !batch.fits(&p.changes) {
-                        batch.flush(&mut cluster, &client, &clock);
+                    let encoded = encoded_transaction_bytes(&p.changes).unwrap();
+                    let elapsed = started.elapsed();
+                    if !worker.batch.fits(p.changes.len(), encoded) {
+                        worker.flush(&mut cluster, &client, true);
                     }
-                    batch.add(ack, p);
+                    worker.batch.add(ack, p, encoded, elapsed);
+                    worker.ready.allow_for(&worker.batch.cache);
                 }
             }
         }
         dispatch.service(&mut cluster, &client);
-        batch.flush(&mut cluster, &client, &clock);
+        worker.flush(&mut cluster, &client, dispatch.has_backlog());
         dispatch.barrier(&mut cluster, &client);
         if cluster.journal.stopped() {
             client.close();
@@ -380,6 +431,7 @@ fn run(
 struct Ack {
     key: ChannelKey,
     bytes: usize,
+    queued: Instant,
     delay: Duration,
     reply: Reply,
 }
@@ -393,6 +445,8 @@ impl MapSubmitter {
     ) {
         let mut state = self.state.lock().unwrap();
         state.active.remove(&ack.key);
+        state.latencies.queue.push(ack.delay);
+        state.latencies.completion.push(ack.queued.elapsed());
         let stats = &mut state.stats;
         stats.pending -= 1;
         stats.pending_bytes -= ack.bytes;
@@ -413,31 +467,43 @@ impl MapSubmitter {
 #[derive(Default)]
 struct Batch {
     writes: Vec<(Ack, ImageStamp, Vec<Change>)>,
-    cache: Option<MapImage>,
+    cache: Images,
+    prep: Duration,
     bytes: usize,
     records: usize,
 }
 
 impl Batch {
-    fn fits(&self, changes: &[Change]) -> bool {
+    fn fits(&self, records: usize, encoded: usize) -> bool {
         let limits = Limits::default();
-        self.records + changes.len() <= limits.max_transaction_records
-            && self.bytes + encoded_transaction_bytes(changes).unwrap()
-                <= limits.max_transaction_bytes
+        self.records + records <= limits.max_transaction_records
+            && self.bytes + encoded <= limits.max_transaction_bytes
     }
 
-    fn add(&mut self, ack: Ack, p: events::Prepared) {
-        self.bytes += encoded_transaction_bytes(&p.changes).unwrap() - TRANSACTION_ENVELOPE_BYTES;
+    fn add(&mut self, ack: Ack, p: events::Prepared, encoded: usize, elapsed: Duration) {
+        self.bytes += encoded - TRANSACTION_ENVELOPE_BYTES;
+        self.prep += elapsed;
         self.records += p.changes.len();
-        self.cache = p.image;
+        if let Some(image) = p.image {
+            self.cache.insert(image);
+        }
         self.writes.push((ack, p.stamp, p.changes));
     }
+}
 
-    fn flush(&mut self, c: &mut DurableCluster, client: &MapSubmitter, clock: &Clock) {
-        if self.writes.is_empty() {
+struct Worker {
+    tuning: Tuning,
+    ready: Images,
+    batch: Batch,
+}
+
+impl Worker {
+    fn flush(&mut self, c: &mut DurableCluster, client: &MapSubmitter, backlog: bool) {
+        if self.batch.writes.is_empty() {
             return;
         }
-        let mut batch = std::mem::take(self);
+        let batch = std::mem::take(&mut self.batch);
+        let prepared = batch.writes.len();
         // Check each owner again after preparation, before building the transaction.
         client.maintain(c);
         if let Err(e) = c.ready() {
@@ -453,7 +519,7 @@ impl Batch {
         let mut changes = Vec::with_capacity(batch.records);
         let mut acknowledgements = Vec::with_capacity(batch.writes.len());
         for (ack, stamp, rows) in batch.writes {
-            match c.verify_live_owner(stamp.authority, clock.now()) {
+            match c.verify_live_owner(stamp.authority, client.now_ms()) {
                 Err(e) => client.finish(ack, Err(Arc::new(e)), false),
                 Ok(()) => {
                     changes.extend(rows);
@@ -472,14 +538,15 @@ impl Batch {
             client.close();
         }
         if outcome.is_ok() {
-            if let Some(image) = batch.cache.take() {
-                if acknowledgements.iter().any(|(_, s)| *s == image.stamp) {
-                    c.last_append = Some(image);
-                }
+            batch.cache.publish(&mut self.ready, &acknowledgements);
+            if prepared == acknowledgements.len() {
+                self.tuning
+                    .record(prepared, batch.prep, elapsed, backlog, Instant::now());
             }
         }
         {
             let mut state = client.state.lock().unwrap();
+            state.batch = self.tuning.stats;
             let stats = &mut state.stats;
             if outcome.is_ok() {
                 stats.transactions = stats.transactions.saturating_add(1);
