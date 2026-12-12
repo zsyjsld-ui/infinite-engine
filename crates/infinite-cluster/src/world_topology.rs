@@ -746,6 +746,8 @@ impl WorldMapTopologyController {
                 ..
             } => {
                 let ch = map.channels.get(&ChannelId::PRIMARY)?;
+                // A relay cannot replace an unavailable authoritative simulation.
+                director.ingress_pressure(ch.authority_node)?;
                 if ch.active_players < max_direct_public_players || ch.vpc_relays.is_empty() {
                     let ep = director.node_endpoint(ch.authority_node)?.to_owned();
                     return Some(MapEntryRoute {
@@ -758,27 +760,16 @@ impl WorldMapTopologyController {
                         via_vpc_overflow_relay: false,
                     });
                 }
-                // Pick among VPC overflow relays with the lowest `assigned_players`, breaking ties
-                // via atomic round-robin so burst arrivals spread evenly across all relays!
-                let min_assigned = ch
-                    .vpc_relays
-                    .iter()
-                    .map(|r| r.assigned_players)
-                    .min()
-                    .unwrap_or(0);
-                let tied_count = ch
-                    .vpc_relays
-                    .iter()
-                    .filter(|r| r.assigned_players == min_assigned)
-                    .count()
-                    .max(1);
+                // Prefer healthy links, then balance load across equivalent slices.
+                let ranked = ch.vpc_relays.iter().filter_map(|relay| {
+                    let busy = director.ingress_pressure(relay.relay_node)?;
+                    Some(((busy, relay.assigned_players), relay))
+                });
+                let best = ranked.clone().map(|(key, _)| key).min()?;
+                let mut tied = ranked.filter(|(key, _)| *key == best);
+                let tied_count = tied.clone().count();
                 let pick = self.relay_rr_cursor.fetch_add(1, Ordering::Relaxed) % tied_count;
-                let relay = ch
-                    .vpc_relays
-                    .iter()
-                    .filter(|r| r.assigned_players == min_assigned)
-                    .nth(pick)
-                    .unwrap_or(&ch.vpc_relays[0]);
+                let (_, relay) = tied.nth(pick)?;
                 let ep = director.node_endpoint(relay.relay_node)?.to_owned();
                 Some(MapEntryRoute {
                     map_id,
@@ -796,7 +787,10 @@ impl WorldMapTopologyController {
             } => {
                 if let Some(pref_cid) = preferred_channel {
                     if let Some(ch) = map.channels.get(&pref_cid) {
-                        if !ch.draining && ch.active_players < hard_players_per_channel {
+                        // Keep explicit party affinity on an active, non-full channel.
+                        if !ch.draining && ch.active_players < hard_players_per_channel
+                            && director.ingress_pressure(ch.authority_node).is_some()
+                        {
                             let ep = director.node_endpoint(ch.authority_node)?.to_owned();
                             return Some(MapEntryRoute {
                                 map_id,
@@ -813,9 +807,9 @@ impl WorldMapTopologyController {
                 let ch = map
                     .channels
                     .values()
-                    .filter(|c| !c.draining)
-                    .min_by_key(|c| (c.active_players, c.channel_id))
-                    .or_else(|| map.channels.get(&ChannelId::PRIMARY))?;
+                    .filter(|c| !c.draining && c.active_players < hard_players_per_channel)
+                    .filter_map(|c| Some((director.ingress_pressure(c.authority_node)?, c)))
+                    .min_by_key(|(busy, c)| (*busy, c.active_players, c.channel_id))?.1;
                 let ep = director.node_endpoint(ch.authority_node)?.to_owned();
                 Some(MapEntryRoute {
                     map_id,
@@ -1036,6 +1030,45 @@ mod tests {
     use super::*;
     use crate::telemetry::NodeCapacity;
 
+    fn report_load(director: &mut ClusterDirector, node: NodeId, ms: u64, blocked: bool) {
+        let hb = infinite_protocol::cluster::EdgeHeartbeatWire {
+            node_id: node.0,
+            timestamp_ms: ms,
+            lifecycle_code: 0,
+            reserved_cpu_millicores: if blocked { 2000 } else { 0 },
+            measured_cpu_millicores: 0,
+            measured_egress_kbps: 0,
+            measured_ingress_kbps: 0,
+            used_memory_mib: 0,
+            active_match_rooms: 0,
+            active_gateway_conns: 0,
+            reserved_egress_kbps: 0,
+        };
+        assert!(director.ingest_heartbeat(hb));
+    }
+
+    #[test]
+    fn automatic_routing_prefers_healthy_channels_without_splitting_parties() {
+        let mut director = ClusterDirector::new(15_000);
+        for id in 1..=2 {
+            director.register_node(NodeId(id), format!("ws://node{id}"), NodeCapacity::default(), 0);
+        }
+        let mut topo = WorldMapTopologyController::default();
+        let map = MapId(10);
+        topo.register_map(map, "cave", MapScalingMode::default_dynamic_channels(), NodeId(1), 20);
+        topo.manual_open_channel(&mut director, map, Some(NodeId(2)), 1).unwrap();
+        report_load(&mut director, NodeId(1), 2, true);
+        let route = |director: &ClusterDirector, preferred| {
+            topo.route_player_to_map(director, map, preferred).unwrap().authority_node
+        };
+        assert_eq!(route(&director, None), NodeId(2));
+        assert_eq!(route(&director, Some(ChannelId::PRIMARY)), NodeId(1));
+        report_load(&mut director, NodeId(1), 3, false);
+        assert_eq!(route(&director, None), NodeId(1));
+        director.begin_draining_node(NodeId(1), 4);
+        assert_eq!(route(&director, Some(ChannelId::PRIMARY)), NodeId(2));
+    }
+
     #[test]
     fn siege_map_auto_isolates_and_borrows_5m_pipes_from_rpg_nodes_for_400_players() {
         let cap = NodeCapacity::standard_2c_5m();
@@ -1116,6 +1149,11 @@ mod tests {
         assert_eq!(route.authority_node, NodeId(1));
         assert!(matches!(route.ingress_gateway_node, NodeId(3) | NodeId(4)));
         assert!(route.via_vpc_overflow_relay);
+        report_load(&mut director, route.ingress_gateway_node, 2100, true);
+        let alternate = topo.route_player_to_map(&director, siege_map, None).unwrap();
+        assert_ne!(alternate.ingress_gateway_node, route.ingress_gateway_node);
+        assert_eq!(alternate.authority_node, route.authority_node);
+        report_load(&mut director, route.ingress_gateway_node, 2200, false);
 
         // Step 2: When empty (`active_players == 0`) with hot world/monster CPU, Auto policy
         // safely isolates authority onto dedicated Node 2!

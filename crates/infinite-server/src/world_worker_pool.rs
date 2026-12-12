@@ -81,6 +81,8 @@ pub trait ManagedWorldShard: Send + 'static {
             next_pool_tick
         }
     }
+    /// Reduce optional work without changing the authoritative simulation step.
+    fn set_tick_pressure(&mut self, _pressured: bool) {}
     fn step_tick(&mut self, tick: u64, now_ms: u64, work_budget: u32) -> Result<ShardStepStats, String>;
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
@@ -1308,6 +1310,10 @@ impl BattleWorldShard {
 }
 
 impl ManagedWorldShard for BattleWorldShard {
+    fn set_tick_pressure(&mut self, pressured: bool) {
+        self.visibility.set_tick_pressure(pressured);
+    }
+
     fn shard_id(&self) -> u64 {
         self.shard_id
     }
@@ -1803,6 +1809,7 @@ impl PoolTickReport {
 
 pub struct MultiWorldWorkerPool {
     tick: u64,
+    under_pressure: bool,
     shards: BTreeMap<u64, Arc<ShardSlot>>,
     sync: Arc<PoolSync>,
     helpers: Vec<JoinHandle<()>>,
@@ -1888,8 +1895,19 @@ impl MultiWorldWorkerPool {
         Self {
             tick: 0,
             shards: BTreeMap::new(),
+            under_pressure: false,
             sync,
             helpers,
+        }
+    }
+
+    pub(crate) fn set_tick_pressure(&mut self, pressured: bool) {
+        if self.under_pressure == pressured {
+            return;
+        }
+        self.under_pressure = pressured;
+        for slot in self.shards.values() {
+            slot.shard.lock().expect("shard mutex").set_tick_pressure(pressured);
         }
     }
 
@@ -1916,6 +1934,7 @@ impl MultiWorldWorkerPool {
             return Err(format!("duplicate shard_id {id}"));
         }
         shard.notify_mounted(self.tick);
+        shard.set_tick_pressure(self.under_pressure);
         let initial_wake = shard.next_wake_tick(self.tick.saturating_add(1));
         self.shards.insert(
             id,

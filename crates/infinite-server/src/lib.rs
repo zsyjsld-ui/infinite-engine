@@ -15,6 +15,10 @@ pub mod pack_loader;
 pub mod edge_http;
 #[cfg(feature = "webtransport")]
 pub mod webtransport_gateway;
+mod adaptive;
+#[cfg(feature = "webtransport")]
+mod datagram_health;
+pub use adaptive::TickHealth;
 pub mod multi_room_daemon;
 mod application_requests;
 

@@ -1,5 +1,5 @@
 import { NativeClient } from './client.mjs';
-export { HybridWebTransportSocket, connectWebTransportSocket } from './client.mjs';
+export { AdaptiveTransport, HybridWebTransportSocket, connectWebTransportSocket } from './client.mjs';
 // Socket/presentation bridge. Rust owns command validation, state replication,
 // event deduplication, IB01 reliable private delta ordering, variable NA01 framing,
 // 40B NB01 extended cast/charge encoding, and all movement prediction.

@@ -1,0 +1,161 @@
+//! A path belongs to one authenticated session. No extra probe packets are generated.
+use infinite_protocol::{battle, bundle::CombinedAck};
+
+const ACK_GRACE_MS: u64 = 1200;
+const MIN_COOLDOWN_MS: u64 = 8000;
+const MAX_COOLDOWN_MS: u64 = 60_000;
+
+#[derive(Default)]
+pub(crate) struct DatagramHealth {
+    pending_since: Option<u64>,
+    sent: u32,
+    window_start: Option<u64>,
+    attempts: u32,
+    progress: u32,
+    retry_at: Option<u64>,
+    cooldown_ms: u64,
+    owner: Option<(u64, u64)>,
+    motion: Option<(u64, u64)>,
+}
+
+impl DatagramHealth {
+    // Reserve a datagram only for a real MTU-sized motion candidate.
+    // During recovery, allow one candidate through and stream the rest until ACK.
+    pub fn try_send(&mut self, now: u64) -> bool {
+        if let Some(deadline) = self.retry_at {
+            if now < deadline {
+                return false;
+            }
+        }
+        if let Some(start) = self.pending_since {
+            let probing = self.retry_at.is_some();
+            if (probing || self.sent >= 3) && now.saturating_sub(start) >= ACK_GRACE_MS {
+                self.failed(now);
+                return false;
+            }
+            if probing {
+                return false;
+            }
+        }
+        // Intermittent success can mask severe shaping. Require both a
+        // full observation period and enough traffic to avoid classifying idle peers.
+        if now.saturating_sub(*self.window_start.get_or_insert(now)) >= 3000 {
+            if self.attempts >= 24 && self.progress.saturating_mul(5) < self.attempts {
+                self.failed(now);
+                return false;
+            }
+            self.window_start = Some(now);
+            self.attempts = 0;
+            self.progress = 0;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.pending_since.get_or_insert(now);
+        self.sent = self.sent.saturating_add(1);
+        true
+    }
+
+    pub fn failed(&mut self, now: u64) {
+        self.cooldown_ms = (self.cooldown_ms * 2).clamp(MIN_COOLDOWN_MS, MAX_COOLDOWN_MS);
+        self.retry_at = Some(now.saturating_add(self.cooldown_ms));
+        self.window_start = None;
+        self.attempts = 0;
+        self.progress = 0;
+        self.pending_since = None;
+        self.sent = 0;
+    }
+
+    // Called only after the datagram has passed session validation. Stream
+    // progress and unrelated client traffic cannot establish datagram health.
+    pub fn observe(&mut self, plain: &[u8]) {
+        let (owner, motion) = if plain.starts_with(b"IACK") {
+            let Ok(ack) = CombinedAck::decode(plain) else { return };
+            (ack.owner_ack, ack.motion_ia_seq.map(|seq| (ack.stream_id, seq)))
+        } else if plain.len() == 20 && plain.starts_with(b"IA\x01\x00") {
+            (None, Some((
+                u64::from_le_bytes(plain[4..12].try_into().unwrap()),
+                u64::from_le_bytes(plain[12..20].try_into().unwrap()),
+            )))
+        } else if plain.starts_with(b"NB01\x03") {
+            (battle::decode_ack(plain).ok(), None)
+        } else {
+            return;
+        };
+        let owner_progress = Self::advance(&mut self.owner, owner.map(|(epoch, tick, _)| (epoch, tick)));
+        let motion_progress = Self::advance(&mut self.motion, motion);
+        if owner_progress || motion_progress {
+            self.progress = self.progress.saturating_add(1);
+        }
+        if (owner_progress || motion_progress) && self.pending_since.is_some() {
+            self.pending_since = None;
+            self.sent = 0;
+            self.retry_at = None;
+            self.cooldown_ms = 0;
+        }
+    }
+
+    fn advance(last: &mut Option<(u64, u64)>, next: Option<(u64, u64)>) -> bool {
+        let Some(value) = next else { return false };
+        if last.is_some_and(|prior| value.0 == prior.0 && value.1 <= prior.1) {
+            return false;
+        }
+        *last = Some(value);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loss_is_session_local_and_duplicate_ack_does_not_clear_a_stall() {
+        let mut bad = DatagramHealth::default();
+        let mut good = DatagramHealth::default();
+        bad.observe(&battle::acknowledge(1, 1, 0));
+        for i in 0..=12 {
+            assert_eq!(bad.try_send(i * 100), i < 12);
+            assert!(good.try_send(i * 100));
+            bad.observe(b"IACK");
+            bad.observe(&battle::acknowledge(1, 1, 0));
+            if i % 5 == 0 {
+                good.observe(&battle::acknowledge(1, i + 1, 0));
+            }
+        }
+        assert!(bad.try_send(9200));
+        assert!(!bad.try_send(9300));
+        assert!(!bad.try_send(10_400)); // failed probe, double cooldown
+        assert!(!bad.try_send(26_399));
+        assert!(bad.try_send(26_400));
+        bad.observe(&battle::acknowledge(1, 5, 0));
+        assert!(bad.try_send(26_401));
+        assert!(bad.try_send(26_402));
+    }
+
+    #[test]
+    fn sparse_progress_cannot_mask_persistent_loss() {
+        let mut path = DatagramHealth::default();
+        for i in 0..30 {
+            assert!(path.try_send(i * 100));
+            if i % 10 == 9 {
+                path.observe(&battle::acknowledge(1, i, 0));
+            }
+        }
+        assert!(!path.try_send(3000));
+        assert!(!path.try_send(10_999));
+        assert!(path.try_send(11_000));
+    }
+
+    #[test]
+    fn idle_gaps_do_not_trigger_fallback_and_motion_acks_restore_service() {
+        let mut path = DatagramHealth::default();
+        assert!(path.try_send(0));
+        assert!(path.try_send(5000));
+        path.failed(5000);
+        assert!(!path.try_send(12_999));
+        assert!(path.try_send(13_000));
+        let ack = CombinedAck { stream_id: 1, motion_ia_seq: Some(2), ..Default::default() };
+        path.observe(&ack.ia_frame().unwrap());
+        assert!(path.try_send(13_001));
+        assert!(path.try_send(13_002));
+    }
+}

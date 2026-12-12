@@ -18,6 +18,15 @@
 - `BattleWorldShard` 开启移动追赶和最多 16 包的可靠视野窗口。直接使用 `MovementRuntime` 时可通过 `set_catchup_enabled` 配置。自定义接收端使用 `Replica::new_windowed` 接收连续增量与累计确认。
 - 数据报模式在首个视野包发出前启用。初始完整快照走可靠流，随后的增量引用已确认的基线或可靠快照。即使最新位置恰好回到基线，仍需发送一次更新来撤销未确认的位移。确认长期中断时，发送端在 32 份基线的保留窗口耗尽前用可靠快照重新建立基线。
 
+## 共享主机与多节点部署
+
+`MultiRoomEdgeServer`（`UnifiedEdgeHost`）在本机测量定时器迟到量和整轮工作耗时。默认 50 ms 一步，迟到至少半步或工作耗时达到周期的 85% 会累计压力。连续三轮异常即可进入保护。负载下降、累计压力清零且至少 5 秒没有异常后恢复。该指标无法区分虚拟机调度延迟、锁等待和模拟计算过重。
+
+- **单节点** 每次唤醒最多推进两步。只有上一轮和本轮首步都用时不足周期的 40%，距离下一截止时间也足够远时，才尝试多补一步。过久的停顿会丢弃额外的补帧请求，模拟可能暂时慢于墙钟。网络时间戳仍跟随节点单调时钟。保护期间停止补帧，启用双环 LOD 的战斗分片将外围纯坐标更新间隔加倍，默认从 4 步变为 8 步。近处移动、进出视野、瞬移、战斗事件与结算继续按原规则处理。
+- **多节点** 宿主为每个节点注册一致的 `NodeCapacity`，定期将 `host.sample_heartbeat(host.now_ms())` 编码并经受信任的控制链路送到调度器。建议从每秒一次开始。调度器用自己的单调时钟调用 `director.ingest_heartbeat_at(hb, received_ms)` 和 `director.expire_stale_nodes(now_ms)`。节点时钟仅用于对该节点的心跳排序，重启后须重新注册。不同节点共用同一时间基准时可沿用 `ingest_heartbeat`。
+- **放置与路由** 保护期间，46 字节 `NC01` 心跳将 CPU 预留提高到整机容量。调度器取本地租约与上报预留的较大值，暂停新增负载，下一份健康心跳可解除限制。没有足够容量时返回调度失败，宿主可排队重试。已有地图自动选线和中继优先选择健康节点，保留可用且未满的指定队伍线路。唯一权威地图仍由原节点模拟。已建立的连接不会因压力信号被强制迁移。
+- **观测** `host.tick_health()` 提供当前保护状态、累计错过的截止时间数、补回步数、保护次数、最近迟到毫秒数和工作微秒数。心跳中的 CPU 估算来自各分片耗时之和，可能包含等待时间。排查时可以对照主机 CPU 限流、调度等待及出口带宽指标。
+
 ## 可选的 WebTransport 网关
 
 启用 Cargo 功能 `infinite-server/webtransport` 后，设置 `MultiRoomEdgeConfig.webtransport_bind_addr = Some(udp_addr)`，再启动 `MultiRoomEdgeServer`。默认配置不绑定 UDP。可通过 `webtransport_addr()`、`webtransport_endpoint()`、`webtransport_cert_hash_sha256()` 取得地址、端点和指纹。通配监听地址需由宿主转换成客户端可达的 URL。
@@ -28,6 +37,22 @@
 |---|---|
 | WebSocket 或 QUIC 双向流 | 准入、完整视野快照、战斗事件、应用请求和切换通知。双向流给每帧加 4 字节小端长度前缀。启用守护时使用顺序信封 `ISG1`。 |
 | QUIC 数据报 | 移动输入、自身状态、非重置视野增量和对应 ACK。守护信封 `ISD1` 有独立计数器和 64 包重放窗口。过大的下行帧转入可靠流。 |
+
+### 弱网自动回退
+
+参考应用的战斗场景读取 `/session` 的 `ws`、`token` 和可选 `wireBootstrap`。要启用自动回退，宿主还需在同一响应提供 `wt`（HTTPS 端点）及 `wtCertHashSha256`（32 字节证书指纹的标准 Base64）。公网应使用 HTTPS 和 WSS。仅提供 WS、指纹格式无效或浏览器缺少 WebTransport 时直接使用 WebSocket。定向切图仍使用票据指定的 WS 端点。
+
+| 观察到的情况 | 自动处理 |
+|---|---|
+| 单个会话发出至少 3 批移动数据报，首批发出后至少 1.2 秒没有新的移动确认，或 3 秒窗口内至少发送 24 批且确认进展少于 20% | 后续移动批次在封包前转入 QUIC 可靠流。8 秒后尝试一批正常数据，探测失败则加倍等待，最长 60 秒。仅统计数据报上的进展。该比率不能直接换算为线路丢包率。 |
+| 移动输入持续更新但约 1 秒无确认，或尾包重试失败 | 客户端先用可靠流发送移动，8 秒后允许重新尝试数据报。不同通道独立封包，保留输入顺序。 |
+| WT 握手等待 3 秒、打开后等待首个权威状态 5 秒，或就绪后连续 4 秒没有可靠流时钟响应 | 关闭本次会话，加入 150–499 ms 的随机延迟，再向宿主申请新票据并通过 WebSocket 重连。原 WT 端点按来源冷却 60 秒，后续新会话可再试。后台标签页及系统休眠后重置等待窗口。 |
+
+可靠 QUIC 流仍使用 UDP。整条 UDP 路径不可用时需要可达的 TCP 端点和能重新签发票据的宿主，切换期间会短暂停顿。服务端 `host.motion_stream_fallbacks()` 统计因数据报反馈异常而转到流的批次数，参考应用的 `infiniteDiagnostics()` 提供 `transport` 和 `metrics.webSocketFallbacks`。
+
+自定义宿主可参考 `web/app.mjs`，跨重连保留一个 `AdaptiveTransport` 实例。每次取得新凭据后用 `policy.open(session)` 创建连接，在握手前调用 `client.setDatagramMode(Boolean(socket.isWebTransport))`，成功解码后调用 `policy.observe(socket, update, client.ready, isDatagram)`，并每 500 ms 用可靠流发送时钟请求。关闭时停止定时器并执行 `client.disconnect()`，若 `socket.retryViaWebSocket` 为真，重新申请会话再调用 `open`。切勿重放旧票据或已封装的输入。
+
+### 直接使用底层连接
 
 浏览器可从 `crates/infinite-client/web/battle-client.mjs` 导入 `NativeBattleClient` 和 `connectWebTransportSocket`。以下片段假设宿主已加载地图、创建 `client`、配置会话，并取得当前的 `url`、`pin` 和 `ticket`。时间单位为微秒。
 

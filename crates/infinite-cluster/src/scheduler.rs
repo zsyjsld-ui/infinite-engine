@@ -110,6 +110,8 @@ struct NodeEntry {
     capacity: NodeCapacity,
     lifecycle: NodeLifecycle,
     measured_cpu_mcpu: u32,
+    reported_cpu_reservation: u32,
+    last_report_ms: Option<u64>,
     measured_egress_kbps: u32,
     measured_memory_mib: u32,
     last_heartbeat_ms: u64,
@@ -149,7 +151,7 @@ impl NodeEntry {
             capacity: self.capacity,
             measured_cpu_millicores: self.measured_cpu_mcpu,
             measured_egress_kbps: self.measured_egress_kbps,
-            reserved_cpu_millicores: r_cpu,
+            reserved_cpu_millicores: r_cpu.max(self.reported_cpu_reservation),
             reserved_egress_kbps: r_bw,
             reserved_memory_mib: r_mem.max(self.measured_memory_mib),
             migratable_cpu_millicores: mig_cpu,
@@ -200,6 +202,8 @@ impl ClusterDirector {
             existing.capacity = capacity;
             existing.lifecycle = NodeLifecycle::Active;
             existing.last_heartbeat_ms = now_ms;
+            existing.last_report_ms = None;
+            existing.reported_cpu_reservation = 0;
             return;
         }
         self.nodes.insert(
@@ -210,6 +214,8 @@ impl ClusterDirector {
                 capacity,
                 lifecycle: NodeLifecycle::Active,
                 measured_cpu_mcpu: 0,
+                reported_cpu_reservation: 0,
+                last_report_ms: None,
                 measured_egress_kbps: 0,
                 measured_memory_mib: 0,
                 last_heartbeat_ms: now_ms,
@@ -222,6 +228,16 @@ impl ClusterDirector {
         self.nodes.get(&node_id).map(|n| n.ws_endpoint.as_str())
     }
 
+    /// Lightweight routing hint for existing maps. None excludes non-active nodes.
+    pub(crate) fn ingress_pressure(&self, node_id: NodeId) -> Option<bool> {
+        let node = self.nodes.get(&node_id)?;
+        (node.lifecycle == NodeLifecycle::Active).then(|| {
+            node.reported_cpu_reservation.max(node.measured_cpu_mcpu)
+                >= node.capacity.safe_cpu_ceiling_mcpu()
+                || node.measured_egress_kbps >= node.capacity.safe_egress_ceiling_kbps()
+        })
+    }
+
     pub fn node_snapshot(&self, node_id: NodeId) -> Option<NodeSnapshot> {
         self.nodes.get(&node_id).map(NodeEntry::snapshot)
     }
@@ -232,13 +248,24 @@ impl ClusterDirector {
 
     /// Ingest a real-time `NC01` `EdgeHeartbeatWire` from a sub-server.
     pub fn ingest_heartbeat(&mut self, hb: EdgeHeartbeatWire) -> bool {
+        self.ingest_heartbeat_at(hb, hb.timestamp_ms)
+    }
+
+    /// Use the director's clock for expiry when nodes have independent uptime clocks.
+    /// Re-register a restarted node before accepting its new timestamp sequence.
+    pub fn ingest_heartbeat_at(&mut self, hb: EdgeHeartbeatWire, received_ms: u64) -> bool {
         let Some(node) = self.nodes.get_mut(&NodeId(hb.node_id)) else {
             return false;
         };
+        if node.last_report_ms.is_some_and(|last| hb.timestamp_ms <= last) {
+            return false;
+        }
+        node.last_report_ms = Some(hb.timestamp_ms);
+        node.reported_cpu_reservation = hb.reserved_cpu_millicores;
         node.measured_cpu_mcpu = hb.measured_cpu_millicores;
         node.measured_egress_kbps = hb.measured_egress_kbps;
         node.measured_memory_mib = hb.used_memory_mib;
-        node.last_heartbeat_ms = hb.timestamp_ms;
+        node.last_heartbeat_ms = received_ms;
         if node.lifecycle == NodeLifecycle::Draining && node.leases.is_empty() {
             node.lifecycle = NodeLifecycle::ReadyToTerminate;
         }
@@ -325,7 +352,7 @@ impl ClusterDirector {
         let used_bw = snap.effective_egress_kbps();
         let used_mem = snap.reserved_memory_mib;
 
-        if used_cpu.saturating_add(demand.cpu_millicores) > cpu_ceil
+        if used_cpu >= cpu_ceil || demand.cpu_millicores > cpu_ceil - used_cpu
             || used_bw.saturating_add(demand.egress_kbps) > bw_ceil
             || used_mem.saturating_add(demand.memory_mib) > mem_ceil
         {
@@ -426,8 +453,9 @@ impl ClusterDirector {
             }
             active_count += 1;
             let snap = node.snapshot();
-            let cpu_ok = snap.effective_cpu_mcpu().saturating_add(demand.cpu_millicores)
-                <= snap.capacity.safe_cpu_ceiling_mcpu();
+            let cpu_ceil = snap.capacity.safe_cpu_ceiling_mcpu().max(1);
+            let used_cpu = snap.effective_cpu_mcpu();
+            let cpu_ok = used_cpu < cpu_ceil && demand.cpu_millicores <= cpu_ceil - used_cpu;
             let bw_ok = snap.effective_egress_kbps().saturating_add(demand.egress_kbps)
                 <= snap.capacity.safe_egress_ceiling_kbps();
             let mem_ok = snap.reserved_memory_mib.saturating_add(demand.memory_mib)
@@ -487,6 +515,11 @@ impl ClusterDirector {
                     return false;
                 }
                 let snap = n.snapshot();
+                // A full edge reservation protects live sessions even if some
+                // gateway leases could otherwise be moved to free capacity.
+                if n.reported_cpu_reservation >= snap.capacity.safe_cpu_ceiling_mcpu() {
+                    return false;
+                }
                 let non_mig_cpu = snap
                     .reserved_cpu_millicores
                     .saturating_sub(snap.migratable_cpu_millicores);

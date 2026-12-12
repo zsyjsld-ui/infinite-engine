@@ -1,4 +1,4 @@
-import { NativeClient } from './client.mjs';
+import { AdaptiveTransport, NativeClient } from './client.mjs';
 import { SpriteView } from './renderer.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
 import { SoundScheduler } from './audio.mjs';
@@ -19,6 +19,7 @@ const us = () => Math.round(performance.now() * 1000);
 let boot, wasmModule, wasmInstance = null, activeMapId;
 let applyMapDeltaFn = null;
 let client, view, scene, socket, session, heartbeat, ping, reconnectTimer;
+const transport = new AdaptiveTransport();
 let capacityRetries = 0, sessionRetries = 0, connection = 0;
 let showBlocked = false, diagnostics = false, goal = null, lastSample;
 let dragGoal = null, pendingRoute = null, lastTime = performance.now();
@@ -43,6 +44,7 @@ const metrics = {
   maxDisplayLagPx: 0,
   displayFailures: 0,
   runMode: true,
+  webSocketFallbacks: 0,
 };
 
 let battlePanel = null,
@@ -384,7 +386,12 @@ async function connect(handover = null) {
     client.configureSecurity(null);
   }
 
-  socket = new WebSocket(handover?.ws ?? session.ws);
+  // Handover grants bind a specific WS endpoint. Only fresh battle sessions
+  // may opt into the hybrid transport.
+  socket = !handover && scene.mode === 'battle'
+    ? transport.open(session)
+    : new WebSocket(handover?.ws ?? session.ws);
+  client.setDatagramMode(Boolean(socket.isWebTransport));
   socket.binaryType = 'arraybuffer';
   const ws = socket;
   if (performanceCapture) {
@@ -412,7 +419,9 @@ async function connect(handover = null) {
       performanceCapture?.count('receivedBytes', bytes.length);
       performanceCapture?.count('packets');
 
-      const packet = client.receive(bytes, us());
+      const packet = client.receive(bytes, us(), { isDatagram: !!event.isDatagram });
+      if (!packet) return;
+      transport.observe(ws, packet, client.ready, event.isDatagram);
       const updates = packet.updates ?? [packet];
 
       if (battlePanel?.receiveBatch) {
@@ -462,7 +471,8 @@ async function connect(handover = null) {
       metrics.receivedBytes += bytes.length;
 
       if (packet.ack) {
-        ws.send(packet.ack);
+        if (packet.ackUnreliable) ws.sendUnreliable(packet.ack);
+        else ws.send(packet.ack);
         metrics.sentBytes += packet.ack.length;
       }
       if (updates.some(u => u.result === 14)) {
@@ -524,7 +534,12 @@ async function connect(handover = null) {
     goal = null;
     let delay = 1500;
     let message = '连接已断开，正在恢复…';
-    if (event.code === 1013) {
+    if (ws.retryViaWebSocket) {
+      metrics.webSocketFallbacks++;
+      // Spread retries after a shared outage. connect() fetches a new grant.
+      delay = 150 + Math.floor(Math.random() * 350);
+      message = '正在切换到 WebSocket…';
+    } else if (event.code === 1013) {
       capacityRetries = Math.min(capacityRetries + 1, 4);
       delay = Math.min(30000, 5000 * 2 ** (capacityRetries - 1));
       message = `服务端暂未接纳角色，${delay / 1000}秒后重试…`;
@@ -1079,6 +1094,7 @@ $('reconnect').onclick = () => {
 };
 
 globalThis.infiniteDiagnostics = () => ({
+  transport: socket ? (socket.isWebTransport ? 'webtransport' : 'websocket') : null,
   performanceWindow: performanceCapture?.snapshot() ?? null,
   metrics,
   timing: timing(),

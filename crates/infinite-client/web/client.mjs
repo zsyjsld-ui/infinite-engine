@@ -12,6 +12,8 @@ export class HybridWebTransportSocket {
     this.binaryType = 'arraybuffer';
     this.isWebTransport = true;
     this.transportKind = 'webtransport';
+    this.preferStreamUntil = 0;
+    this.retryViaWebSocket = false;
     this.readyState = 0; // CONNECTING
     this.bufferedAmount = 0;
     this.maxDatagramSize = 1120;
@@ -46,7 +48,9 @@ export class HybridWebTransportSocket {
   _emit(type, ev) {
     const arr = this._listeners[type];
     if (!arr) return;
-    for (const fn of arr.slice()) {
+    const handlers = arr.slice();
+    if (typeof this['on' + type] === 'function') handlers.push(this['on' + type]);
+    for (const fn of handlers) {
       try {
         fn(ev);
       } catch {
@@ -146,7 +150,8 @@ export class HybridWebTransportSocket {
         }
       }
     } catch {
-      /* handled by wt.closed */
+      this._finalizeClose(1006, 'wt-stream-aborted');
+      return;
     }
     this._finalizeClose(1000, 'wt-bistream-eof');
   }
@@ -200,7 +205,9 @@ export class HybridWebTransportSocket {
       return false;
     }
     try {
-      void this._dgramWriter.write(payload.slice()).catch(() => {});
+      void this._dgramWriter.write(payload.slice()).catch(() => {
+        this.preferStreamUntil = performance.now() + 8000;
+      });
       return true;
     } catch {
       return false;
@@ -220,6 +227,7 @@ export class HybridWebTransportSocket {
   }
 
   close(code = 1000, reason = '') {
+    this.closedByCaller = true;
     this._finalizeClose(code, reason);
   }
 }
@@ -229,6 +237,74 @@ export function connectWebTransportSocket(wtUrl, certHashBytes = null) {
     return null;
   }
   return new HybridWebTransportSocket(wtUrl, certHashBytes);
+}
+
+/**
+ * Keep one policy across reconnects. Each call to open needs a fresh session.
+ * The host supplies a trusted WS endpoint and may also advertise a pinned WT
+ * endpoint. Never replay a hello or share crypto state between connections.
+ */
+export class AdaptiveTransport {
+  #blocked = new Map();
+  #forceWebSocket = false;
+  #progress = new WeakMap();
+
+  open({ ws, wt, wtCertHashSha256 }) {
+    const now = performance.now();
+    for (const [key, expiry] of this.#blocked) {
+      if (expiry <= now) this.#blocked.delete(key);
+    }
+    let origin;
+    let pin;
+    if (wt && !this.#forceWebSocket && typeof globalThis.WebTransport === 'function') {
+      try {
+        const url = new URL(wt);
+        if (url.protocol === 'https:') origin = url.origin;
+        pin = typeof wtCertHashSha256 === 'string'
+          ? Uint8Array.from(atob(wtCertHashSha256), c => c.charCodeAt(0))
+          : wtCertHashSha256;
+      } catch { /* unusable optional endpoint */ }
+    }
+    this.#forceWebSocket = false;
+    if (!origin || pin?.byteLength !== 32 || this.#blocked.has(origin)) {
+      return new WebSocket(ws);
+    }
+    const socket = connectWebTransportSocket(wt, pin);
+    const state = { ready: false, progress: now, lastCheck: now };
+    this.#progress.set(socket, state);
+    socket.addEventListener('open', () => { state.progress = performance.now(); });
+    const watch = setInterval(() => {
+      const time = performance.now();
+      // Background timer throttling and laptop suspension do not describe the network.
+      if (globalThis.document?.hidden || time - state.lastCheck > 1500) state.progress = time;
+      state.lastCheck = time;
+      const timeout = socket.readyState === 0 ? 3000 : state.ready ? 4000 : 5000;
+      if (time - state.progress >= timeout) {
+        socket._finalizeClose(1006, state.ready ? 'wt-pong-timeout' : 'wt-start-timeout');
+      }
+    }, 250);
+    socket.addEventListener('close', event => {
+      clearInterval(watch);
+      this.#progress.delete(socket);
+      if (socket.closedByCaller || event.code === 1013) return;
+      if (event.code === 1006 || !state.ready) {
+        this.#blocked.set(origin, performance.now() + 60_000);
+        if (this.#blocked.size > 32) this.#blocked.delete(this.#blocked.keys().next().value);
+        this.#forceWebSocket = true;
+        socket.retryViaWebSocket = true;
+      }
+    });
+    return socket;
+  }
+
+  // Call after successful decoding. Send the usual reliable ping every 500 ms.
+  observe(socket, packet, ready, isDatagram = false) {
+    const state = this.#progress.get(socket);
+    if (!state || !ready || !packet) return;
+    const clock = !isDatagram && (packet.result === 5 || packet.updates?.some(u => u.result === 5));
+    if (!state.ready || clock) state.progress = performance.now();
+    state.ready = true;
+  }
 }
 
 export class NativeClient {
@@ -252,9 +328,13 @@ export class NativeClient {
     }
     this.unackedMove = null;
   }
-  _scheduleUnackedMoveHeartbeat(seq, kind, packetCopy, socket) {
+  _scheduleUnackedMoveHeartbeat(seq, kind, packetCopy, socket, pending) {
     this._clearUnackedMove();
-    const state = { seq, kind, packet: packetCopy, socket, retries: 0 };
+    const state = {
+      seq, kind, packet: packetCopy, socket, retries: 0,
+      firstSeq: pending?.firstSeq ?? seq,
+      started: pending?.started ?? performance.now(),
+    };
     this.unackedMove = state;
     const initialDelayMs = kind === 0 || kind === 4 ? 40 : 95;
     const pulse = () => {
@@ -273,11 +353,13 @@ export class NativeClient {
         return;
       }
       state.retries += 1;
-      if (state.retries <= 10 && typeof socket.sendUnreliable === 'function') {
-        socket.sendUnreliable(this.sealDatagram(state.packet));
+      if (state.retries <= 10 && typeof socket.sendUnreliable === 'function' &&
+          performance.now() >= (socket.preferStreamUntil ?? 0) &&
+          socket.sendUnreliable(this.sealDatagram(state.packet))) {
         this._unackedMoveTimer = setTimeout(pulse, 90);
       } else {
         // Once queued on the stream, later datagrams must not overtake this input.
+        socket.preferStreamUntil = performance.now() + 8000;
         this.lastOrderedSeq = seq;
         socket.send(this.sealWire(state.packet));
         this.unackedMove = null;
@@ -413,10 +495,15 @@ export class NativeClient {
   _dispatchInput(socket, seq, kind, packet) {
     const hybrid = socket.isWebTransport && typeof socket.sendUnreliable === 'function';
     if (hybrid) this.setDatagramMode(true);
-    const canRace = hybrid && this.lastAckedServerSeq >= this.lastOrderedSeq;
     const movement = kind >= 0 && kind <= 4;
     const pending = this.unackedMove;
     const hasPending = pending && pending.seq > this.lastAckedServerSeq;
+    const stalled = hasPending && pending.firstSeq > this.lastAckedServerSeq;
+    if (stalled && performance.now() - pending.started >= 1000) {
+      socket.preferStreamUntil = performance.now() + 8000;
+    }
+    const canRace = hybrid && this.lastAckedServerSeq >= this.lastOrderedSeq &&
+      performance.now() >= (socket.preferStreamUntil ?? 0);
     this._clearUnackedMove();
 
     // KeepAlive (3) only extends a lease. It cannot replace a lost direction.
@@ -425,7 +512,7 @@ export class NativeClient {
       socket.send(this.sealWire(pending.packet));
     } else if (canRace) {
       if (movement && socket.sendUnreliable(this.sealDatagram(packet))) {
-        this._scheduleUnackedMoveHeartbeat(seq, kind, packet.slice(), socket);
+        this._scheduleUnackedMoveHeartbeat(seq, kind, packet.slice(), socket, stalled ? pending : null);
         return;
       }
       // Only mirror a cast when all older ordered inputs have been confirmed.
@@ -461,7 +548,7 @@ export class NativeClient {
     this._clearUnackedMove();
     this.ready = false;
     this.wireSealed = false;
-    this.datagramModeEnabled = false;
+    this.setDatagramMode(false);
     if (this.e.configure_wire_security) this.e.configure_wire_security(0, 0);
     this.checked(this.e.disconnect());
   }

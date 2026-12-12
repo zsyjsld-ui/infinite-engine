@@ -89,3 +89,33 @@ test('synchronous handshake errors reach listeners and invalid pins never open a
     assert.equal(attempts, length === 31 ? 0 : 1);
   }
 });
+
+test('continuous superseding movement still detects a silent uplink and probes after cooldown', t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { client, socket, writes } = createPair();
+  for (now = 0; now <= 1000; now += 100) client.send(socket, 1, 32767, 0, now * 1000);
+  assert.equal(writes.length, 11);
+  assert.deepEqual(writes.at(-1), ['stream', 11, 1]);
+  client.lastAckedServerSeq = 11n;
+  client.send(socket, 0, 0, 0, 1100000);
+  assert.deepEqual(writes.at(-1), ['stream', 12, 0]);
+  client.lastAckedServerSeq = 12n;
+  now = 9001;
+  client.send(socket, 1, 32767, 0, now * 1000);
+  assert.deepEqual(writes.at(-1), ['udp', 13, 1]);
+  client.disconnect();
+});
+
+test('a refused tail retry immediately reseals on the stream and resets WASM mode on disconnect', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, socket, writes } = createPair();
+  const modes = [];
+  client.e.set_datagram_mode = mode => { modes.push(mode); return 0; };
+  client.send(socket, 0, 0, 0, 100);
+  socket.sendUnreliable = () => false;
+  t.mock.timers.tick(40);
+  assert.deepEqual(writes, [['udp', 1, 0], ['stream', 1, 0]]);
+  client.disconnect();
+  assert.deepEqual(modes, [1, 0]);
+});

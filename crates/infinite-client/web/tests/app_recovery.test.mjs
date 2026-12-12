@@ -54,7 +54,8 @@ test('session retries recover without a page reload or another render loop', asy
     t.after(()=>{if(previous) Object.defineProperty(globalThis,key,previous); else delete globalThis[key];});
   }
   const modules = {
-    './client.mjs': 'export class NativeClient {disconnect(){} resetMap(){} configureSecurity(){} ready=false; receive(){this.ready=true;return globalThis.nextDecodedPacket()} remotes(){return []} sample(){return globalThis.onSample()}}',
+    './client.mjs': `export { AdaptiveTransport } from '${new URL('../client.mjs', import.meta.url)}';` +
+      'export class NativeClient {setDatagramMode(){} disconnect(){} resetMap(){} configureSecurity(){} ready=false; receive(){this.ready=true;return globalThis.nextDecodedPacket()} remotes(){return []} sample(){return globalThis.onSample()}}',
     './renderer.mjs': 'export class SpriteView {queue=[];animation={angle:0};switchScene(){} worldPoint(x,y){return {x,y}} screenPoint(x,y){return {x,y}} draw(_p,_n,opts){globalThis.onDraw(opts)}}',
     './audio.mjs': 'export class SoundScheduler {unlock(){} play(){} setHidden(){}}',
     './resource-loader.mjs': 'export class StagedResourceLoader {async loadBootBundle(){return {scene:{},wasmBuffer:new Uint8Array([0,97,115,109,1,0,0,0])}}}',
@@ -172,4 +173,79 @@ test('session retries recover without a page reload or another render loop', asy
 
   assert.equal(el("error").textContent,undefined);
   assert.equal(frames.length,1);
+});
+
+test('battle WT failure obtains a fresh grant before the WS hello', async t => {
+  const timers = new Map(), sockets = [], modes = [], hellos = [];
+  const ui = { style: {}, addEventListener() {}, replaceChildren() {}, click() {} };
+  let grants = 0, attempts = 0;
+  const globals = {
+    document: { hidden: false, getElementById: () => ui, addEventListener() {}, body: {} },
+    location: { search: '' },
+    addEventListener() {},
+    requestAnimationFrame() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    setTimeout(cb, delay) { const id = Symbol(); timers.set(id, {cb, delay}); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    WebTransport: class {
+      constructor() { attempts++; throw new Error('UDP unavailable'); }
+    },
+    WebSocket: class {
+      constructor(url) { this.url = url; sockets.push(this); }
+      send(data) { hellos.push([...data]); }
+      close() {}
+    },
+    async fetch() {
+      const id = ++grants;
+      return { ok: true, json: async () => ({
+        ws: 'wss://example.test/' + id, wt: 'https://example.test/wt',
+        wtCertHashSha256: btoa('a'.repeat(32)), token: btoa(String.fromCharCode(id)),
+      }) };
+    },
+    recordMode: enabled => modes.push(enabled),
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, {value, configurable: true, writable: true});
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else delete globalThis[name];
+    });
+  }
+  const modules = {
+    './battle-client.mjs': `export class NativeBattleClient {
+      setDatagramMode(enabled) { globalThis.recordMode(enabled) }
+      configureSecurity() {} disconnect() {} hello(token) { return token }
+    }`,
+    './battle-panel.mjs': 'export class BattlePanel {}',
+    './renderer.mjs': 'export class SpriteView {}',
+    './audio.mjs': 'export class SoundScheduler {}',
+    './resource-loader.mjs': `export class StagedResourceLoader {
+      async loadBootBundle() {
+        return {scene: {mode: 'battle'}, wasmBuffer: new Uint8Array([0,97,115,109,1,0,0,0])};
+      }
+    }`,
+  };
+  const hooks = registerHooks({ resolve(specifier, ctx, next) {
+    if (ctx.parentURL?.endsWith('/app.mjs?fallback') && Object.hasOwn(modules, specifier)) {
+      return {url: 'data:text/javascript,' + encodeURIComponent(modules[specifier]), shortCircuit: true};
+    }
+    return next(specifier, ctx);
+  } });
+  t.after(() => hooks.deregister());
+  await import('../app.mjs?fallback');
+  assert.equal(attempts, 1, ui.textContent);
+  assert.equal(sockets.length, 0);
+  assert.equal(timers.size, 1, ui.textContent);
+  const retry = [...timers.values()][0];
+  assert.ok(retry.delay >= 150 && retry.delay < 500);
+  retry.cb();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(grants, 2);
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url, 'wss://example.test/2');
+  sockets[0].onopen();
+  assert.deepEqual(modes, [true, false]);
+  assert.deepEqual(hellos, [[2]]);
 });

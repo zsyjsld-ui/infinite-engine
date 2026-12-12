@@ -52,6 +52,8 @@ cargo run -p infinite-core --example queued_navigation
 cargo test --locked -p infinite-server --features webtransport --lib
 ~~~
 
+共享主机上，`UnifiedEdgeHost` 会根据调度延迟和每轮耗时限制补帧，持续受压时减少外围移动更新。集群可通过现有心跳避开受压节点。参考战斗客户端在宿主同时提供 WebTransport 和 WebSocket 时，支持从数据报转到可靠流，以及在 QUIC 失联后用新票据改走 TCP。接入条件与监控指标见[共享主机与多节点部署](docs/PROTOCOL.md#共享主机与多节点部署)。
+
 移动时间戳和快照头使用了旧版保留字段。升级时请配套更新服务端、WASM 和 JS。接入示例、兼容性与证书生命周期见[协议说明](docs/PROTOCOL.md)。
 
 ## 启动独立合成参考服务

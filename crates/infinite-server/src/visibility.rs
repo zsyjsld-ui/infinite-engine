@@ -233,6 +233,8 @@ pub struct BattleVisibility{
  notices:Vec<NetworkNotice>,
  faults:Vec<(ConnectionId,NetworkError)>,components:Option<infinite_core::ComponentFrame>,
  worker_coalesce:bool,
+ motion_config:(bool,Option<infinite_core::MotionLodPolicy>),
+ under_pressure:bool,
 }
 impl BattleVisibility{
  /// Legacy fixed network limits. Hosts with admitted combat work should use
@@ -253,6 +255,8 @@ impl BattleVisibility{
    faults:Vec::new(),
    components:None,
    worker_coalesce:false,
+   motion_config:(false,None),
+   under_pressure:false,
   })
  }
  #[inline]
@@ -260,7 +264,24 @@ impl BattleVisibility{
   let s=self.slots.get_mut(id.index as usize)?.as_mut()?;
   (s.id.generation==id.generation).then_some(s)
  }
- pub fn configure_bandwidth_v2(&mut self,compact_v3:bool,lod:Option<infinite_core::MotionLodPolicy>){self.net.configure_motion_bandwidth_v2(compact_v3,lod);}
+ pub fn configure_bandwidth_v2(&mut self, compact_v3:bool, lod:Option<infinite_core::MotionLodPolicy>) {
+  self.motion_config = (compact_v3, lod);
+  self.net.configure_motion_bandwidth_v2(compact_v3, self.effective_lod());
+ }
+ fn effective_lod(&self) -> Option<infinite_core::MotionLodPolicy> {
+  self.motion_config.1.map(|mut policy| {
+   if self.under_pressure {
+    policy.outer_stride_ticks = policy.outer_stride_ticks.max(1).saturating_mul(2);
+   }
+   policy
+  })
+ }
+ pub(crate) fn set_tick_pressure(&mut self, pressured:bool) {
+  if self.under_pressure != pressured {
+   self.under_pressure = pressured;
+   self.net.configure_motion_bandwidth_v2(self.motion_config.0, self.effective_lod());
+  }
+ }
  pub fn configure_motion_window(&mut self,packets:usize){self.net.configure_motion_window(packets);}
  /// On disable, flush accepted frames and let subsequent polls retry full queues.
  pub fn set_worker_coalesce(&mut self, enabled: bool) {
@@ -468,6 +489,23 @@ impl Visibility{
 mod split_tests {
  use super::*;
  use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
+
+ #[test]
+ fn pressure_only_decimates_optional_outer_motion_and_restores_custom_lod() {
+  let mut visibility = BattleVisibility::new(1, 4).unwrap();
+  let custom = infinite_core::MotionLodPolicy { outer_stride_ticks: 6, ..Default::default() };
+  visibility.configure_bandwidth_v2(true, Some(custom));
+  visibility.set_tick_pressure(true);
+  visibility.set_tick_pressure(true);
+  assert_eq!(visibility.effective_lod(), Some(infinite_core::MotionLodPolicy {
+   outer_stride_ticks: 12, ..custom
+  }));
+  visibility.set_tick_pressure(false);
+  assert_eq!(visibility.effective_lod(), Some(custom));
+  visibility.configure_bandwidth_v2(true, None);
+  visibility.set_tick_pressure(true);
+  assert_eq!(visibility.effective_lod(), None);
+ }
 
  #[test]
  fn oversize_multi_frame_staging_splits_into_multiple_bundles_without_dropping_frames() {

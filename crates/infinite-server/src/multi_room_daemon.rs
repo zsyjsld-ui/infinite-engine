@@ -430,6 +430,9 @@ struct EdgeDaemonShared {
     bytes_sent_delta: AtomicU64,
     bytes_rcvd_delta: AtomicU64,
     sim_busy_us_delta: AtomicU64,
+    tick_health: Mutex<crate::TickHealth>,
+    #[cfg(feature = "webtransport")]
+    motion_stream_fallbacks: AtomicU64,
     vpc_bytes_sent: AtomicU64,
     vpc_bytes_rcvd: AtomicU64,
     active_relayed_sessions: AtomicU64,
@@ -743,6 +746,9 @@ impl MultiRoomEdgeServer {
             bytes_sent_delta: AtomicU64::new(0),
             bytes_rcvd_delta: AtomicU64::new(0),
             sim_busy_us_delta: AtomicU64::new(0),
+            tick_health: Mutex::new(crate::TickHealth::default()),
+            #[cfg(feature = "webtransport")]
+            motion_stream_fallbacks: AtomicU64::new(0),
             vpc_bytes_sent: AtomicU64::new(0),
             vpc_bytes_rcvd: AtomicU64::new(0),
             active_relayed_sessions: AtomicU64::new(0),
@@ -828,27 +834,35 @@ impl MultiRoomEdgeServer {
         let tick_ms = config.tick_interval_ms.max(10);
         let tick_shared = Arc::clone(&shared);
         let tick_task = tokio::spawn(async move {
-            let mut step_num = 0u64;
-            let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut pacer = crate::adaptive::TickPacer::new(tick_ms, tick_shared.now_ms());
             let mut stop = tick_shared.stopping.subscribe();
-            while until_shutdown(&mut stop, interval.tick()).await.is_ok() {
+            let epoch = tokio::time::Instant::from_std(tick_shared.start_instant);
+            loop {
+                let deadline = epoch + Duration::from_millis(pacer.next_ms);
+                if until_shutdown(&mut stop, tokio::time::sleep_until(deadline)).await.is_err() {
+                    break;
+                }
+                let started = Instant::now();
+                let wake = pacer.wake(tick_shared.now_ms());
                 tick_shared.retire_migrations();
-                step_num += 1;
-                let now_ms = step_num * tick_ms;
-                let busy_us = {
-                    let Ok(mut pool) = tick_shared.pool.lock() else {
-                        break;
-                    };
-                    match pool.step_all_once(now_ms) {
-                        Ok(rep) => (rep.wall_elapsed_ns + 999) / 1000,
-                        Err(_) => 0,
+                let mut busy_ns = 0u64;
+                {
+                    let Ok(mut pool) = tick_shared.pool.lock() else { break };
+                    pool.set_tick_pressure(pacer.health.under_pressure);
+                    if let Ok(rep) = pool.step_all_once(wake.first_ms) {
+                        busy_ns = rep.sum_shard_cpu_ns;
+                        if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
+                            if let Ok(extra) = pool.step_all_once(ms) {
+                                busy_ns = busy_ns.saturating_add(extra.sum_shard_cpu_ns);
+                            }
+                        }
                     }
-                };
-                if busy_us > 0 {
-                    tick_shared
-                        .sim_busy_us_delta
-                        .fetch_add(busy_us, Ordering::Relaxed);
+                }
+                tick_shared.sim_busy_us_delta.fetch_add(busy_ns.div_ceil(1000), Ordering::Relaxed);
+                pacer.finish(tick_shared.now_ms(), started.elapsed().as_micros() as u64);
+                *tick_shared.tick_health.lock().expect("tick health") = pacer.health;
+                if pacer.next_ms <= tick_shared.now_ms() {
+                    tokio::task::yield_now().await;
                 }
             }
         });
@@ -1598,14 +1612,26 @@ impl MultiRoomEdgeServer {
         self.shared.edge.lock().is_ok_and(|mut edge| edge.acknowledge_local_settlement(lease_id, epoch))
     }
 
-    /// Build a live 46-byte `NC01` `EdgeHeartbeatWire` incorporating real socket traffic + worker pool CPU!
+    /// Number of motion batches moved to a QUIC stream due to missing datagram feedback.
+    #[cfg(feature = "webtransport")]
+    pub fn motion_stream_fallbacks(&self) -> u64 {
+        self.shared.motion_stream_fallbacks.load(Ordering::Relaxed)
+    }
+
+    pub fn tick_health(&self) -> crate::TickHealth {
+        *self.shared.tick_health.lock().expect("tick health")
+    }
+
+    /// Preserve measured usage. Temporarily reserve the full node during sustained stalls.
     pub fn sample_heartbeat(&self, now_ms: u64) -> EdgeHeartbeatWire {
         self.shared.flush_telemetry_deltas(now_ms);
-        self.shared
-            .edge
-            .lock()
-            .expect("edge lock")
-            .build_heartbeat(now_ms)
+        let health = self.tick_health();
+        let mut edge = self.shared.edge.lock().expect("edge lock");
+        let mut hb = edge.build_heartbeat(now_ms);
+        if health.under_pressure {
+            hb.reserved_cpu_millicores = hb.reserved_cpu_millicores.max(edge.capacity().total_cpu_millicores);
+        }
+        hb
     }
 
     /// Gracefully shut down the TCP listener, connection coroutines, and `MultiWorldWorkerPool`.
@@ -2469,6 +2495,7 @@ async fn handle_edge_wt_connection(
     // iterations, including when outbound traffic or datagrams win the race.
     let bi_frames = crate::webtransport_gateway::bistream_frames(bi_rx, 2048);
     tokio::pin!(bi_frames);
+    let mut datagram_health = crate::datagram_health::DatagramHealth::default();
     let mut consecutive_dgram_bad_mac: u8 = 0;
     let mut invalid_dgram_channel_probes: u8 = 0;
 
@@ -2578,7 +2605,11 @@ async fn handle_edge_wt_connection(
                     if max_dgram >= 96 {
                         if let Ok(candidate) = encode_coalesced_or_single(&unreliable_subs) {
                             if candidate.len() + 36 <= max_dgram {
-                                dgram_wire = Some(candidate);
+                                if datagram_health.try_send(shared.now_ms()) {
+                                    dgram_wire = Some(candidate);
+                                } else {
+                                    shared.motion_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -2625,6 +2656,8 @@ async fn handle_edge_wt_connection(
                     let out_len = framed.len() as u64;
                     if quinn_conn.send_datagram(framed).is_ok() {
                         shared.bytes_sent_delta.fetch_add(out_len, Ordering::Relaxed);
+                    } else {
+                        datagram_health.failed(shared.now_ms());
                     }
                 }
             }
@@ -2703,6 +2736,7 @@ async fn handle_edge_wt_connection(
                 match session_guard.open_inbound_datagram(payload, shared.now_ms()) {
                     Ok(InboundFrameOutcome::Forward(plain)) => {
                         consecutive_dgram_bad_mac = 0;
+                        datagram_health.observe(&plain);
                         if plain.starts_with(b"NM04") {
                             if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =
                                 infinite_protocol::wire::decode(&plain)
@@ -3522,6 +3556,40 @@ mod relay_delivery_tests {
 mod migration_pressure_tests {
     use super::*;
     use infinite_cluster::{ClusterPlacementTicket,GameArchetype};
+    #[tokio::test]
+    async fn pressure_heartbeat_redirects_new_work_and_recovers_without_migration() {
+        use infinite_cluster::{ClusterDirector, WorkloadDemand};
+        let config = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), [6; 32]);
+        let cap = config.capacity;
+        let srv = MultiRoomEdgeServer::start(config).await.unwrap();
+        let mut director = ClusterDirector::new(10_000);
+        let a = NodeId(1);
+        let b = NodeId(2);
+        director.register_node(a, "ws://a", cap, 90_000);
+        director.register_node(b, "ws://b", cap, 90_000);
+        let gateway = WorkloadDemand::open_world_gateway_slice(25);
+        assert_eq!(director.schedule_workload(gateway, 90_000).unwrap().target_node, a);
+        srv.shared.tick_health.lock().unwrap().under_pressure = true;
+        let hb = srv.sample_heartbeat(100);
+        assert_eq!(hb.reserved_cpu_millicores, cap.total_cpu_millicores);
+        let wire = EdgeHeartbeatWire::decode(&hb.encode()).unwrap();
+        assert!(director.ingest_heartbeat_at(wire, 90_100));
+        let room = WorkloadDemand::hero_defense_athena(4, 600);
+        let decision = director.schedule_workload_preferring(room, Some(a), None, 90_110).unwrap();
+        assert_eq!(decision.target_node, b);
+        assert_eq!(director.node_snapshot(a).unwrap().active_gateway_slices, 1);
+        assert!(director.ingest_heartbeat_at(EdgeHeartbeatWire { node_id: 2, ..wire }, 90_120));
+        assert!(director.schedule_workload(room, 90_130).is_err());
+        assert!(director.expire_stale_nodes(90_200).is_empty());
+
+        srv.shared.tick_health.lock().unwrap().under_pressure = false;
+        assert!(director.ingest_heartbeat_at(srv.sample_heartbeat(200), 90_210));
+        assert!(!director.ingest_heartbeat_at(wire, 90_220));
+        assert_eq!(director.node_snapshot(a).unwrap().reserved_cpu_millicores, gateway.cpu_millicores);
+        assert_eq!(director.schedule_workload(room, 90_230).unwrap().target_node, a);
+        srv.shutdown().await;
+    }
+
     #[tokio::test]
     async fn sleeping_pack_room_can_replay_its_final_settlement() {
         let mut config = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), [6; 32]);
