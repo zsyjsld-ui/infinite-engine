@@ -160,6 +160,9 @@ async fn players_rebuild_in_a_fresh_directory_without_source_cache() {
     fs::create_dir(&root).unwrap();
     let mut backup=lab.group.archives(root,vec![spec]).unwrap();
     let restored=backup.wait_active(LIMIT).await.unwrap();
+    let stats=restored.client.recovery_stats();
+    assert_eq!((stats.shared_roles,stats.disk_roles,stats.pinned_roles),(1,0,1));
+    assert!(stats.charged_bytes>0 && stats.charged_bytes<=stats.budget_bytes);
     let archive=restored.client.take(3).unwrap();
     assert_eq!(archive.next_epoch().unwrap(),78);
     let mut shard=make(archive);
@@ -168,9 +171,28 @@ async fn players_rebuild_in_a_fresh_directory_without_source_cache() {
     let player=shard.runtime().snapshot_player(token).unwrap();
     assert_eq!((player.position,player.health.current),(pos,93));
     eprintln!("player restored on clean cache: epoch 78, HP 93, position {pos:?}");
+    assert_eq!(restored.client.recovery_stats().charged_bytes,0);
+    // Publish a different state after consuming the bootstrap pin. A later
+    // generation must get the new version from quorum, not the first cache.
+    shard.runtime_mut().apply_trusted_damage(token,6).unwrap();
+    shard.detach_player_with_grace(42,Some(Duration::ZERO)).unwrap();
+    let mut shard=tokio::task::spawn_blocking(move || {
+        shard.flush_offline_archive().unwrap();
+        shard
+    }).await.unwrap();
     backup.shutdown().await;
     assert!(shard.attach_default_player(43,ControlToken{id:43,epoch:79},None,
         tokio::sync::mpsc::channel(2).0).is_err());
+    drop(shard);
+    let mut third=lab.group.archives(lab.dir.clone(),vec![spec]).unwrap();
+    let session=third.wait_active(LIMIT).await.unwrap();
+    let archive=session.client.take(3).unwrap();
+    assert_eq!(archive.next_epoch().unwrap(),79);
+    let mut shard=make(archive);
+    let token=ControlToken { id:42,epoch:79 };
+    shard.attach_default_player(42,token,None,tokio::sync::mpsc::channel(2).0).unwrap();
+    assert_eq!(shard.runtime().snapshot_player(token).unwrap().health.current,87);
+    third.shutdown().await;
     drop(shard);
     lab.stop().await;
 }

@@ -96,9 +96,15 @@ async fn drain_restores_map_and_player_but_never_reuses_the_previous_ticket() {
     let mut second=candidate(&lab.group,config(2,lab.dir.clone()),health.clone());
     let new=second.wait_active(LIMIT).await.unwrap().client;
     assert!(new.epoch()>old.epoch());
+    let recovered=new.archive_recovery();
+    assert_eq!((recovered.shared_roles,recovered.disk_roles,recovered.pinned_roles),(1,0,1));
     let _rejected=socket(&new,ticket.token_bytes,false).await;
+    assert_eq!(new.archive_recovery(),recovered);
     let _restored=socket(&new,new.grant(PLAYER).await.unwrap().token_bytes,true).await;
     assert_eq!(*health.lock().unwrap(),[93,93]);
+    let used=new.archive_recovery();
+    assert_eq!(used.charged_bytes,0);
+    assert!(used.avoided_read_bytes>=2*used.shared_bytes && used.shared_bytes>0);
     second.shutdown().await;
     lab.stop().await;
 }
@@ -118,6 +124,19 @@ async fn minority_revokes_live_socket_and_stops_granting_sessions() {
     assert!(first.active().is_none());
     first.shutdown().await;
     lab.stop().await;
+}
+
+#[test]
+fn shared_budget_respects_all_maps_and_existing_online_reservations() {
+    let mut c=config(1,PathBuf::new());
+    let capacity=c.edge.capacity.safe_memory_ceiling_mib()-c.edge.base_memory_mib;
+    assert!(c.shared_budget()>0);
+    c.maps[0].demand.memory_mib=capacity/2;
+    c.maps.push(c.maps[0].clone());
+    assert_eq!(c.shared_budget(),0);
+    c.maps.clear();
+    c.edge.capacity.total_memory_mib=u32::MAX;
+    assert_eq!(c.shared_budget(),32 << 20);
 }
 
 #[tokio::test]

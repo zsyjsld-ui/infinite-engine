@@ -65,6 +65,10 @@ async fn single_machine_reopens_original_history_and_rejects_lost_member() {
         deploy(&all,&body,false).await.unwrap();
         let (_,world)=leader(std::slice::from_ref(&site)).await;
         first=world.epoch();
+        let json=local(&all[0]).snapshot().unwrap();
+        let stats=world.archive_recovery();
+        assert!(json.contains(&format!(r#""archives":{{"restoreUs":{},"shared":0,"disk":0"#,stats.restore_us)));
+        assert!(json.contains(&format!(r#""pinned":0,"charged":0,"budget":{}"#,stats.budget_bytes)));
         deploy(&all,&body,false).await.unwrap();
         assert_eq!(site.active().unwrap().epoch(),first);
         site.stop_candidate(LIMIT).await.unwrap();

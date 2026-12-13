@@ -106,7 +106,7 @@ impl Entry {
 impl Disk {
     pub fn open(
         path: &Path, history: [u8; 16], map: MapId, channel: ChannelId, hash: [u8; 32], create: bool,
-    ) -> Result<Option<(Self, BTreeMap<u64, Entry>)>, String> {
+    ) -> Result<Option<(Self, BTreeMap<u64, super::Cold>)>, String> {
         if history == [0; 16] { return Err("empty archive history".into()); }
         let mut header = b"IOA1".to_vec();
         header.extend(map.0.to_le_bytes());
@@ -142,7 +142,7 @@ impl Disk {
             if k != key(k.id) { return Err(BAD.into()); }
             let entry = Entry::parse(k.id, bytes)?;
             *refs.entry(entry.file).or_default() += 1;
-            entries.insert(k.id, entry);
+            entries.insert(k.id, super::Cold::Disk(entry));
         }
         let next = refs.keys().next_back().copied().unwrap_or(0).max(index.mark().sequence);
         Ok(Some((Self { dir, index, refs, backup:None, live: BTreeMap::new(), next, retryable: false }, entries)))

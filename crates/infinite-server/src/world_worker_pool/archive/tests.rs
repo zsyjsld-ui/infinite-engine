@@ -323,8 +323,8 @@ fn storage_memory_stays_bounded_across_write_failures_and_repeated_warm_reentry(
     let archive = OfflineArchive::open(tmp.0.join("1"), [1;16], MapId(1), ChannelId::PRIMARY, [11;32]).unwrap();
     assert_eq!(archive.cold.len(), n as usize);
     for id in 1..=n {
-        let entry = archive.cold[&id];
-        assert_eq!(entry.token.epoch, if id == 1 { 9 } else { 1 });
+        let entry = &archive.cold[&id];
+        assert_eq!(entry.token().epoch, if id == 1 { 9 } else { 1 });
         entry.read(&archive.dir).unwrap();
     }
     eprintln!("archive memory: {n} dirty accounts, {} pending bytes, {} refused, {n} verified",
@@ -368,3 +368,5 @@ fn storage_memory_releases_only_on_matching_receipt_and_rolls_back_failed_cold_a
 mod shutdown;
 
 mod checkpoints;
+
+mod replica_restore;

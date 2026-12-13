@@ -107,10 +107,14 @@ async fn crowded_world_recovery_preserves_existing_connections() {
     first.shutdown().await;
     original.shutdown().await;
     lab.down(0).await;
+    let takeover=Instant::now();
     let mut second=service(&lab.group,lab.dir.clone(),2,hp.clone());
     let world=second.wait_active(LIMIT).await.unwrap().client;
     assert!(world.epoch()>old.epoch());
     let started=Instant::now();
+    let restore=world.archive_recovery();
+    assert_eq!((restore.shared_roles,restore.disk_roles,restore.pinned_roles),(USERS,0,USERS));
+    eprintln!("world ready after {:?}, archive {restore:?}",takeover.elapsed());
     let (done,shutdown)=tokio::sync::watch::channel(false);
     let (ready,mut online)=mpsc::channel(USERS as usize);
     let pongs=Arc::new(AtomicU64::new(0));
@@ -149,6 +153,9 @@ async fn crowded_world_recovery_preserves_existing_connections() {
             tokio::select! {
                 item=online.recv()=>{
                     let (_,n)=item.unwrap();
+                    if i==0 || i+1==(USERS*95).div_ceil(100) || i+1==USERS {
+                        eprintln!("owner state {} after {:?} from takeover",i+1,takeover.elapsed());
+                    }
                     retries+=n;
                     if i==0 { first_pongs=pongs.load(Ordering::Relaxed); }
                 }
@@ -156,6 +163,9 @@ async fn crowded_world_recovery_preserves_existing_connections() {
             }
         }
     }).await.unwrap();
+    let final_stats=world.archive_recovery();
+    assert_eq!((final_stats.pinned_roles,final_stats.charged_bytes),(0,0));
+    assert!(final_stats.avoided_read_bytes>=2*restore.shared_bytes);
     let s=world.reconnect_stats();
     let received=pongs.load(Ordering::Relaxed);
     assert!(received>first_pongs+USERS);

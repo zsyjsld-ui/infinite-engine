@@ -45,8 +45,12 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    pub(crate) fn limit(headroom_mib: u32) -> u64 {
+        u64::from(headroom_mib.min(4096)) * 1024 * 1024 / 8
+    }
+
     pub fn new(headroom_mib: u32) -> Self {
-        let budget_bytes = u64::from(headroom_mib.min(4096)) * 1024 * 1024 / 8;
+        let budget_bytes = Self::limit(headroom_mib);
         Self { usage: Mutex::new(ArchiveMemory { budget_bytes, blocked: budget_bytes == 0, ..Default::default() }) }
     }
 

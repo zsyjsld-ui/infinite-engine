@@ -59,8 +59,8 @@ async fn shutdown_timeout_keeps_the_writer_and_retries_the_latest_generation() {
     // No sleep or drop of the old handle is required before reopening.
     let a = reopen(&tmp).unwrap();
     assert_eq!(a.cold.len(), 2);
-    assert_eq!(a.cold[&999].token.epoch, 2);
-    assert_eq!(a.cold[&7].token.epoch, 3);
+    assert_eq!(a.cold[&999].token().epoch, 2);
+    assert_eq!(a.cold[&7].token().epoch, 3);
     assert_eq!(a.next_epoch().unwrap(), 4);
     for e in a.cold.values() { e.read(&a.dir).unwrap(); }
     host.try_shutdown(LIMIT).await.unwrap();
@@ -87,7 +87,7 @@ async fn shutdown_waits_through_real_io_failure_without_a_manual_flush() {
     let a = reopen(&tmp).unwrap();
     assert_eq!(a.cold.len(), 95);
     for id in 1..=95 {
-        assert_eq!(a.cold[&id].token.epoch, id);
+        assert_eq!(a.cold[&id].token().epoch, id);
         a.cold[&id].read(&a.dir).unwrap();
     }
 }
@@ -126,7 +126,7 @@ async fn shutdown_guards_all_replacement_paths_and_unloads_grace_only_at_the_rig
     assert_eq!(ids(), before);
     assert!(host.drain_and_unmount_world_map(FIRST, CH, 2, LIMIT).await.is_err());
     host.drain_and_unmount_world_map(FIRST, CH, 1, LIMIT).await.unwrap();
-    assert_eq!(reopen(&tmp).unwrap().cold[&7].token.epoch, 10);
+    assert_eq!(reopen(&tmp).unwrap().cold[&7].token().epoch, 10);
     let (meta, spec, app) = replacement(FIRST);
     host.mount_application_world_shard(meta, spec, app).unwrap();
     assert!(!host.unmount_open_world_pack_shard(FIRST, CH, 1));
@@ -175,7 +175,7 @@ async fn shutdown_live_websocket_and_restart_restore_the_last_position_and_healt
         tokio::time::timeout(LIMIT, current.shutdown()).await.unwrap();
         drop(ws);
     }
-    assert_eq!(reopen(&tmp).unwrap().cold[&81].token.epoch, expected.unwrap().0);
+    assert_eq!(reopen(&tmp).unwrap().cold[&81].token().epoch, expected.unwrap().0);
 }
 
 #[test]

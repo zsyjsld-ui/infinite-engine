@@ -176,8 +176,26 @@ function values(){
 function serialize(v) {
   return 'deployment_version = 1\n'+keys.map((k,i)=>k+' = '+v[i]+'\n').join('');
 }
+function archiveRecovery(a) {
+  $('archiveRecovery').hidden=!a;
+  if(!a) { $('archiveMetrics').replaceChildren(); $('archiveMode').textContent=''; return }
+  const size=n=>{
+    if(!Number.isFinite(n)) return '—';
+    const unit=n>=1048576?2:n>=1024?1:0;
+    return num(Math.round(n*100/1024**unit)/100)+' '+['B','KiB','MiB'][unit];
+  };
+  $('archiveMode').textContent=a.disk?(a.shared?'共享与磁盘':'磁盘重建'):a.shared?'共享读取':'无历史角色';
+  $('archiveMetrics').innerHTML=[
+    ['归档恢复',num(Math.round(a.restoreUs/100)/10)+' ms'],
+    ['共享 / 磁盘重建',num(a.shared)+' / '+num(a.disk)+' 人'],
+    ['仍在引用',num(a.pinned)+' 人'],
+    ['已用 / 共享额度',size(a.charged)+' / '+size(a.budget)],
+    ['共享数据 · 省写',size(a.sharedBytes)],['累计省读',size(a.avoidedReadBytes)]
+  ].map(row=>detailPair(...row)).join('');
+}
 function details() {
   const n=nodes[current], r=n?.live, valid=!!n;
+  archiveRecovery(r?.recovery?.archives);
   $('about').innerHTML=[['当前状态',role(n)],['地图代次',r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
     ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],['存档状态',phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>detailPair(...row)).join('');
   switches.forEach((box,i)=>{box.disabled=!r || saving || pair.readonly();box.checked=r?.switches[i]??false});

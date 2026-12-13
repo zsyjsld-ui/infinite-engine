@@ -5,6 +5,10 @@ use crate::{OfflineArchive, critical_store::{Operation,Transaction,Update,Record
 use infinite_cluster::{MapId,ChannelId};
 use std::{collections::{BTreeMap,BTreeSet},path::PathBuf};
 
+mod recovery;
+pub use recovery::ArchiveRecoveryStats;
+pub(crate) use recovery::{Pin, Recovery};
+
 #[derive(Clone,Copy)]
 pub struct ArchiveSpec {
     pub slot:u16,
@@ -24,10 +28,13 @@ impl ArchiveSpec {
 
 #[derive(Clone)]
 pub struct Archives {
+    pub(super) recovery: Recovery,
     ready:Arc<Mutex<BTreeMap<u16,OfflineArchive>>>,
     alive:Arc<Fence>,
 }
 impl Archives {
+    pub fn recovery_stats(&self) -> ArchiveRecoveryStats { self.recovery.stats() }
+
     pub fn take(&self,slot:u16)->Option<OfflineArchive> {
         if !self.alive.valid() { return None; }
         self.ready.lock().ok()?.remove(&slot)
@@ -85,7 +92,8 @@ impl Group {
         if self.layout!=Layout::Players { return Err(Error::Configuration); }
         check(&root,&specs,false)?;
         let history=self.history;
-        Ok(self.supervise(move |log| restore(log,history,root.clone(),specs.clone(),false)))
+        // Standalone role groups have no host capacity profile.
+        Ok(self.supervise(move |log| restore(log,history,root.clone(),specs.clone(),false,8 << 20)))
     }
 }
 
@@ -99,8 +107,10 @@ pub(super) fn check(root:&Path,specs:&[ArchiveSpec],world:bool)->Result<(),Error
 }
 
 pub(super) async fn restore(log:CriticalJournal<Mirror>,history:[u8;16],root:PathBuf,
-    specs:Vec<ArchiveSpec>,world:bool)->Result<(CriticalStore,Archives),Error>
+    specs:Vec<ArchiveSpec>,world:bool,budget_bytes:u64)->Result<(CriticalStore,Archives),Error>
 {
+    let started=std::time::Instant::now();
+    let recovery=Recovery::new(budget_bytes);
     let slots:BTreeSet<_>=specs.iter().map(|s|s.slot).collect();
     let term=log.backend().term;
     let alive=log.backend().alive.clone();
@@ -143,10 +153,11 @@ pub(super) async fn restore(log:CriticalJournal<Mirror>,history:[u8;16],root:Pat
                 roles.push((key.id,bytes.clone()));
             }
             let dir=root.join(format!("{term:032x}-{}",spec.slot));
-            let archive=OfflineArchive::from_replica(&dir,history,spec,roles,backup).map_err(Error::Archive)?;
+            let archive=OfflineArchive::from_replica(&dir,history,spec,roles,backup,&recovery).map_err(Error::Archive)?;
             archives.insert(spec.slot,archive);
         }
-        Ok::<_,Error>(Archives { ready:Arc::new(Mutex::new(archives)),alive })
+        recovery.finish(started.elapsed());
+        Ok::<_,Error>(Archives { recovery, ready:Arc::new(Mutex::new(archives)),alive })
     }).await.map_err(|_|Error::Stopped)??;
     Ok((owner,ready))
 }

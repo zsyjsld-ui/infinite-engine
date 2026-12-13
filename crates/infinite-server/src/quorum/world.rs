@@ -36,6 +36,17 @@ impl Config {
         Self { edge,cache_parent,maps,checkpoint_interval:Duration::from_secs(10),public_ws:None }
     }
 
+    // Leave existing online/dirty reservations intact. Use at most one
+    // eighth of the remaining safe capacity, up to one live replica image.
+    fn shared_budget(&self) -> u64 {
+        let mib = self.edge.capacity.safe_memory_ceiling_mib()
+            .saturating_sub(self.edge.base_memory_mib);
+        let maps = self.maps.iter().map(|m| u64::from(m.demand.memory_mib) << 20).sum::<u64>();
+        let online = crate::capacity::storage::memory::Budget::limit(mib);
+        let spare = (u64::from(mib) << 20).saturating_sub(maps).saturating_sub(online);
+        (spare / 8).min(32 << 20)
+    }
+
     pub(crate) fn check(&mut self)->Result<[u8;32],Error> {
         self.maps.sort_by_key(|m|m.archive.slot);
         let specs:Vec<_>=self.maps.iter().map(|m|m.archive).collect();
@@ -90,6 +101,7 @@ pub struct World {
     slots:Arc<Vec<ArchiveSpec>>,
     commands:mpsc::Sender<Command>,
     queue:Arc<reconnect::Gate>,
+    recovery:players::Recovery,
     epoch:u64,
     node:NodeId,
     ws:Arc<str>,
@@ -97,6 +109,8 @@ pub struct World {
 
 impl World {
     pub fn epoch(&self)->u64 { self.epoch }
+    /// Current generation only. Does not retain any role images.
+    pub fn archive_recovery(&self) -> ArchiveRecoveryStats { self.recovery.stats() }
     pub fn reconnect_stats(&self)->ReconnectStats { self.queue.stats() }
     pub fn node(&self)->NodeId { self.node }
     pub fn ws_endpoint(&self)->&str { &self.ws }
@@ -182,7 +196,7 @@ impl Drop for Owner {
 }
 
 impl Failover<World> {
-    pub(crate) fn observe_host(&self) -> impl Fn() -> Result<Option<(Arc<UnifiedEdgeHost>,u64,ReconnectStats)>,()> + Send + Sync + use<> {
+    pub(crate) fn observe_host(&self) -> impl Fn() -> Result<Option<(Arc<UnifiedEdgeHost>,u64,ReconnectStats,ArchiveRecoveryStats)>,()> + Send + Sync + use<> {
         let watch=self.state.clone();
         move || {
             watch.has_changed().map_err(|_|())?;
@@ -190,7 +204,7 @@ impl Failover<World> {
             let Some(session)=guard.as_ref() else { return Ok(None) };
             let world=&session.client;
             if !world.fence.ready() { return Ok(None); }
-            Ok(world.host.upgrade().map(|h|(h,world.epoch(),world.reconnect_stats())))
+            Ok(world.host.upgrade().map(|h|(h,world.epoch(),world.reconnect_stats(),world.archive_recovery())))
         }
     }
 
@@ -231,7 +245,8 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
         if existing.get(9..41)!=Some(manifest.as_slice()) { return Err(Error::Configuration); }
     }
     let slots:Arc<Vec<_>>=Arc::new(config.maps.iter().map(|m|m.archive).collect());
-    let (store,archives)=players::restore(log,history,config.cache_parent,slots.as_ref().clone(),true).await?;
+    let budget=config.shared_budget();
+    let (store,archives)=players::restore(log,history,config.cache_parent,slots.as_ref().clone(),true,budget).await?;
     let db=store.client();
     let node=config.edge.node_id;
     let mut images=Images::open(db.clone(),&rows,manifest)?;
@@ -275,7 +290,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     let (commands,rx)=mpsc::channel(8);
     let ws=config.public_ws.unwrap_or_else(||host.ws_endpoint().to_owned()).into();
     let client=World {host:Arc::downgrade(&host),db:db.clone(),fence:fence.clone(),
-        slots:slots.clone(),queue:queue.clone(),commands,epoch,node,ws};
+        slots:slots.clone(),queue:queue.clone(),recovery:archives.recovery.clone(),commands,epoch,node,ws};
     let service=client.clone();
     host.set_http_handler(Some(async_http_handler(move |request| {
         let (service,auth,other,origins)=(service.clone(),authorize.clone(),fallback.clone(),origins.clone());

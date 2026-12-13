@@ -181,7 +181,7 @@ impl Station {
         let state=self.state.lock().unwrap();
         let Some(service)=state.mounted.as_ref().and_then(|m|m.service.as_ref()) else {return Ok(None)};
         let observe=service.observe_host();
-        Ok(observe()?.map(|(host,epoch,stats)|Active {host,epoch,recovery:Some(stats)}))
+        Ok(observe()?.map(|(host,epoch,stats,archives)|Active {host,epoch,recovery:Some((stats,archives))}))
     }
 
     pub(super) fn status(&self)->String {

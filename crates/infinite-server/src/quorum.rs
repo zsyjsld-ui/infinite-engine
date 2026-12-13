@@ -13,7 +13,7 @@ mod fence;
 pub(crate) use fence::Fence;
 pub mod world;
 pub(crate) mod players;
-pub use players::{Archives, ArchiveSpec};
+pub use players::{ArchiveRecoveryStats, Archives, ArchiveSpec};
 use wire::*;
 
 type Shared = Arc<Mutex<Voter>>;

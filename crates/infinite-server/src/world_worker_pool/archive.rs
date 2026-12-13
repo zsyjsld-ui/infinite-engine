@@ -40,15 +40,15 @@ pub(crate) struct ArchiveRead {
     gauge: Option<Arc<Gauge>>,
     dir: PathBuf,
     shard_id: u64,
-    entry: Entry,
+    entry: Cold,
 }
 
 impl ArchiveRead {
     pub(crate) fn read(self) -> ArchiveImage {
         let _timer = self.gauge.as_ref().and_then(|g| g.reading());
         ArchiveImage {
-            shard_id: self.shard_id, identity: self.entry.identity,
-            token: self.entry.token, digest: Some(self.entry.digest),
+            shard_id: self.shard_id, identity: self.entry.identity(),
+            token: self.entry.token(), digest: Some(self.entry.digest()),
             state: self.entry.read(&self.dir).map(Arc::new),
         }
     }
@@ -56,6 +56,30 @@ impl ArchiveRead {
 
 type Images = BTreeMap<u64, (ControlToken, Arc<OfflinePlayer>)>;
 const BATCH: usize = 32;
+
+#[derive(Clone)]
+enum Cold {
+    Disk(Entry),
+    Replica(Arc<replica::Shared>),
+}
+
+impl Cold {
+    fn identity(&self) -> ShardAccount {
+        match self { Self::Disk(e) => e.identity, Self::Replica(e) => e.identity }
+    }
+
+    fn token(&self) -> ControlToken {
+        match self { Self::Disk(e) => e.token, Self::Replica(e) => e.token }
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        match self { Self::Disk(e) => e.digest, Self::Replica(e) => e.digest }
+    }
+
+    fn read(&self, dir: &Path) -> Result<OfflinePlayer, String> {
+        match self { Self::Disk(e) => e.read(dir), Self::Replica(e) => e.read() }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -138,7 +162,8 @@ pub struct OfflineArchive {
     pub(crate) channel: ChannelId,
     hash: [u8; 32],
     dir: PathBuf,
-    cold: BTreeMap<u64, Entry>,
+    cold: BTreeMap<u64, Cold>,
+    shared_index_bytes: usize,
     pub(crate) authority: Option<Arc<crate::quorum::Fence>>,
     checkpoints: checkpoints::Checkpoints,
     disk: Option<Disk>,
@@ -212,7 +237,7 @@ impl OfflineArchive {
             drain: std::sync::Weak::new(),
             budget: None, reservations: BTreeMap::new(),
             gauge: None, reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_MAP)),
-            map, channel, hash, dir: disk.dir.clone(), cold, metadata_bytes: disk.metadata_bytes(), disk: Some(disk),
+            map, channel, hash, dir: disk.dir.clone(), cold, shared_index_bytes: 0, metadata_bytes: disk.metadata_bytes(), disk: Some(disk),
             queued: BTreeMap::new(), order: VecDeque::new(), flight: None,
             queue_full: 0, last_queue_ms: 0, last_write_ms: 0,
             confirmed: 0, restored: 0, read_errors: 0, error: None, retry_at: None, failures: 0, writer,
@@ -222,15 +247,23 @@ impl OfflineArchive {
     /// Minimum session epoch for a newly opened shard. The unified host
     /// applies this floor automatically before issuing admission tokens.
     pub fn next_epoch(&self) -> Result<u64, String> {
-        self.cold.values().map(|e| e.token.epoch).max().unwrap_or(0)
+        self.cold.values().map(|e| e.token().epoch).max().unwrap_or(0)
             .checked_add(1).ok_or_else(|| "offline epoch exhausted".into())
+    }
+
+    fn remove_cold(&mut self, id: u64) -> bool {
+        let Some(entry) = self.cold.remove(&id) else { return false };
+        if let Cold::Replica(row) = entry {
+            self.shared_index_bytes -= row.retained_bytes();
+        }
+        true
     }
 
     pub(super) fn queue(&mut self, id: u64, identity: ShardAccount, token: ControlToken,
         clock_ms: u64, state: Arc<OfflinePlayer>) {
         self.checkpoints.retire(id);
         self.publish_coverage();
-        self.cold.remove(&id);
+        self.remove_cold(id);
         self.enqueue(id, identity, token, clock_ms, state, false);
         self.publish_backlog();
     }
@@ -293,13 +326,13 @@ impl OfflineArchive {
             }
             return Ok(None);
         };
-        if entry.token.id != id || entry.token.epoch >= token.epoch {
+        if entry.token().id != id || entry.token().epoch >= token.epoch {
             return Err("stale or mismatched archived session".into());
         }
         let result = match source {
             Source::Direct => entry.read(&self.dir).map(Arc::new),
-            Source::Host(Some(image)) if image.shard_id == shard_id && image.token == entry.token
-                && image.identity == entry.identity && image.digest.is_none_or(|d| d == entry.digest) => image.state,
+            Source::Host(Some(image)) if image.shard_id == shard_id && image.token == entry.token()
+                && image.identity == entry.identity() && image.digest.is_none_or(|d| d == entry.digest()) => image.state,
             Source::Host(_) => return Err("archived generation changed during admission".into()),
         };
         if result.is_err() { self.read_errors = self.read_errors.saturating_add(1); }
@@ -327,14 +360,15 @@ impl OfflineArchive {
         self.checkpoints.admit(token, self.map, self.channel);
         self.publish_coverage();
         if let Some(r) = reservation { self.reservations.insert(id, r); }
-        if self.cold.remove(&id).is_some() {
+        if self.remove_cold(id) {
             self.restored = self.restored.saturating_add(1);
         }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
         use std::mem::size_of;
-        size_of::<Self>() + self.checkpoints.retained_bytes() + self.metadata_bytes + self.cold.len() * size_of::<(u64, Entry)>()
+        size_of::<Self>() + self.checkpoints.retained_bytes() + self.metadata_bytes + self.shared_index_bytes
+            + self.cold.len() * size_of::<(u64, Cold)>()
             + self.reservations.len() * size_of::<(u64, Reservation)>()
             + self.queued.len() * size_of::<(u64, Write)>()
             + self.order.capacity() * size_of::<u64>()
@@ -393,7 +427,7 @@ impl OfflineArchive {
                     if images.get(&id).is_some_and(|(token, _)| *token == entry.token) {
                         images.remove(&id);
                         self.reservations.remove(&id);
-                        self.cold.insert(id, entry);
+                        self.cold.insert(id, Cold::Disk(entry));
                     }
                 }
             }
@@ -499,13 +533,13 @@ impl Drop for OfflineArchive {
 
 impl BattleWorldShard {
     // Pin a warm image across an in-flight write receipt. A read request owns
-    // only metadata and may safely leave the shard lock.
+    // a disk range or a charged replica pin and may leave the shard lock.
     pub(crate) fn archive_read(&self, identity: ShardAccount) -> Option<ArchiveLookup> {
         let a = self.archive.as_ref()?;
         let id = self.accounts.ids.get(&identity)?;
         if let Some(entry) = a.cold.get(id) {
             return Some(ArchiveLookup::Cold(ArchiveRead {
-                limit: Arc::clone(&a.reads), gauge: a.gauge.clone(), dir: a.dir.clone(), shard_id: self.shard_id, entry: *entry,
+                limit: Arc::clone(&a.reads), gauge: a.gauge.clone(), dir: a.dir.clone(), shard_id: self.shard_id, entry: entry.clone(),
             }));
         }
         let (token, state) = self.offline.get(id)?;
@@ -521,19 +555,19 @@ impl BattleWorldShard {
         }
         let mut identities = BTreeSet::new();
         for entry in archive.cold.values() {
-            let id = entry.token.id;
-            if !identities.insert(entry.identity)
+            let id = entry.token().id;
+            if !identities.insert(entry.identity())
                 || !self.runtime.can_reserve_player_controller_id(id) {
                 return Err("offline controller or identity conflict".into());
             }
         }
         for entry in archive.cold.values() {
-            let id = entry.token.id;
+            let id = entry.token().id;
             if !self.runtime.reserve_player_controller_id(id) {
                 return Err("offline controller reserved by the application".into());
             }
-            self.accounts.ids.insert(entry.identity, id);
-            self.accounts.reverse.insert(id, entry.identity);
+            self.accounts.ids.insert(entry.identity(), id);
+            self.accounts.reverse.insert(id, entry.identity());
         }
         self.archive = Some(Box::new(archive));
         Ok(())

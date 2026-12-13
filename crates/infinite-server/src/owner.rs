@@ -2,7 +2,7 @@
 use std::{io, sync::{Arc,Mutex}, time::{Duration,Instant}};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinSet};
 use crate::{UnifiedEdgeHost as Host, edge_http::json_quote,
-    quorum::{Failover, Group, world::{World,ReconnectStats}}};
+    quorum::{ArchiveRecoveryStats, Failover, Group, world::{World,ReconnectStats}}};
 
 mod settings;
 mod launch;
@@ -15,7 +15,7 @@ pub use http::{Console,Key};
 struct Active {
     host: Arc<Host>,
     epoch: u64,
-    recovery: Option<ReconnectStats>,
+    recovery: Option<(ReconnectStats, ArchiveRecoveryStats)>,
 }
 
 struct Local {
@@ -59,7 +59,7 @@ impl Prepared {
     pub fn world(self, name: &str, group: &Group, service: &Failover<World>) -> Node {
         let current = service.observe_host();
         self.node(name,Some(group.clone()),move || {
-            Ok(current()?.map(|(host,epoch,stats)|Active { host, epoch, recovery: Some(stats) }))
+            Ok(current()?.map(|(host,epoch,stats,archives)|Active { host, epoch, recovery: Some((stats,archives)) }))
         })
     }
 }
@@ -99,9 +99,13 @@ impl Local {
             let number = |v: Option<u32>| v.map(|x|x.to_string()).unwrap_or_else(||"null".into());
             let pressure = assessment.and_then(|s|s.pressure).map(|s|format!("{s:?}")).unwrap_or_default();
             let warning = host.bandwidth_warning().map(|w|w.to_string()).unwrap_or_default();
-            let recovery = a.recovery.map(|r|format!(
-                r#"{{"open":{},"total":{},"rate":{},"waiting":{},"peak":{},"deferred":{},"pressure":"{:?}"}}"#,
-                r.open_maps,r.total_maps,r.grants_per_second,r.waiting,r.peak_waiting,r.deferred,r.pressure
+            let recovery = a.recovery.map(|(r,s)|format!(concat!(
+                r#"{{"open":{},"total":{},"rate":{},"waiting":{},"peak":{},"deferred":{},"pressure":"{:?}","#,
+                r#""archives":{{"restoreUs":{},"shared":{},"disk":{},"sharedBytes":{},"avoidedReadBytes":{},"#,
+                r#""pinned":{},"charged":{},"budget":{}}}}}"#),
+                r.open_maps,r.total_maps,r.grants_per_second,r.waiting,r.peak_waiting,r.deferred,r.pressure,
+                s.restore_us,s.shared_roles,s.disk_roles,s.shared_bytes,s.avoided_read_bytes,
+                s.pinned_roles,s.charged_bytes,s.budget_bytes
             )).unwrap_or_else(||"null".into());
             format!(concat!(
                 r#"{{"socket":"{}","epoch":"{}","edit":"{}","switches":{:?},"maps":{},"players":{},"recommended":{},"compute":{},"pressure":{},"#,
