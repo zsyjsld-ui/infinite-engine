@@ -27,7 +27,7 @@ fn key(path:&Path)->io::Result<Key> {
 }
 
 fn invalid()->io::Error {
-    io::Error::other("usage: launch [--setup] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N]")
+    io::Error::other("usage: launch [--setup | --portal] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N]")
 }
 
 // The interactive preset uses its own directory, separate from local demos.
@@ -76,6 +76,7 @@ async fn main()->io::Result<()> {
     let mut root=None;
     let mut port=None;
     let mut setup=false;
+    let mut portal=false;
     let mut node=None;
     let mut pair_port=None;
     let mut bind:SocketAddr="127.0.0.1:0".parse().unwrap();
@@ -83,6 +84,7 @@ async fn main()->io::Result<()> {
     let mut duration=None;
     let mut args=std::env::args().skip(1);
     while let Some(flag)=args.next() {
+        if flag=="--portal" {portal=true;continue}
         if flag=="--setup" {setup=true;continue}
         let v=args.next().ok_or_else(invalid)?;
         match flag.as_str() {
@@ -95,6 +97,27 @@ async fn main()->io::Result<()> {
             "--bots"=>count=v.parse().map_err(|_|invalid())?,
             _=>return Err(invalid()),
         }
+    }
+    if portal {
+        if setup || node.is_some() || pair_port.is_some() || count!=0 ||
+            bind!="127.0.0.1:0".parse::<SocketAddr>().unwrap() {return Err(invalid())}
+        let root=root.unwrap_or_else(||PathBuf::from(".infinite-portal"));
+        fs::create_dir_all(&root)?;
+        let stop=root.join("STOP");
+        if stop.try_exists()? {return Err(io::Error::other("previous shutdown marker still present"))}
+        let admin=key(&root.join("portal.key"))?;
+        let panel=Console::portal(port.unwrap_or(8920),admin.clone(),root.clone()).await?;
+        println!("http://127.0.0.1:{}/",panel.port());
+        println!("{}",admin.expose());
+        io::stdout().flush()?;
+        eprintln!("统一管理入口仅监听本机。首次登录请从当前管理主控生成一次性入口码。请妥善保管 {}。",root.display());
+        let started=Instant::now();
+        while !stop.try_exists()? && !duration.is_some_and(|t|started.elapsed().as_secs()>=t) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        drop(panel);
+        if stop.try_exists()? {fs::remove_file(stop)?}
+        return Ok(())
     }
     let root=root.unwrap_or_else(||PathBuf::from(if setup {".infinite-fleet"} else {".infinite-owner"}));
     let port=port.unwrap_or(if setup {8910} else {0});

@@ -37,6 +37,7 @@
       </div>
     </div>
     <div role="alert" id="notice" hidden></div>
+    <div id="routeInfo" class="row" hidden><span class="icon blue" data-icon="network"></span><b id="routeLabel"></b><button type="button" class="link" data-page="setup">查看连接 ›</button></div>
     <p id="controlLost" class="amber" role="alert" hidden>本机管理页无法刷新，以下为上次数据。请检查连接，或用存活节点的地址和对应密钥登录。</p>
     <section id="home" hidden>
       <div id="summary" class="cards"></div>
@@ -55,6 +56,35 @@
       </div>
     </section>
     <section id="setup" hidden>
+      <article id="portalPanel" class="panel" hidden>
+        <div class="head"><h2>统一管理入口</h2><span id="portalStatus"></span></div>
+        <div class="body">
+          <div class="pairTitle"><span class="icon blue" data-icon="network"></span>
+            <div><b id="portalTitle"></b><small id="portalTip"></small></div>
+          </div>
+          <div id="paths" class="row"></div>
+          <div id="portalAdmin" hidden>
+            <div class="row">
+              <button id="issuePortal" class="primary" type="button">生成入口码</button>
+              <button id="cancelPortal" class="btn" type="button" hidden>作废入口码</button>
+              <button id="revokePortal" class="btn" type="button">撤销统一入口</button>
+              <small id="portalTTL"></small>
+            </div>
+            <div class="pairInput" id="ticketBox" hidden>
+              <input id="ticket" type="password" aria-label="一次性入口码" readonly autocomplete="off" spellcheck="false">
+              <button id="copyPortal" type="button" class="btn">复制入口码</button>
+            </div>
+          </div>
+          <form id="joinPortal" autocomplete="off" hidden>
+            <label for="portalInvite">一次性入口码</label>
+            <div class="pairInput">
+              <input id="portalInvite" type="password" required maxlength="220" placeholder="粘贴主控生成的 IEP1 入口码" autocomplete="off" spellcheck="false">
+              <button id="portalConnect" class="primary" type="submit">连接服务器组</button>
+            </div>
+          </form>
+          <p id="portalResult" role="status" hidden></p>
+        </div>
+      </article>
       <article id="pairing" class="panel" hidden>
         <div class="head"><h2>服务器配对</h2><span id="pairRole"></span></div>
         <div class="body">

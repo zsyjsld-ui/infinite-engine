@@ -39,23 +39,22 @@ impl Exchange {
 }
 
 impl Peer {
-    async fn exchange(&self,first:bool,body:&str,site:Option<&Station>,sender:u32)->Result<String,u16> {
+    async fn exchange(&self,mode:u8,body:&str,site:Option<&Station>,sender:u32)->Result<String,u16> {
         let mut socket=TcpStream::connect(self.addr).await.map_err(|_|502u16)?;
         let _=socket.set_nodelay(true);
         let mut hello=[0;24];
         socket.read_exact(&mut hello).await.map_err(|_|502u16)?;
         if &hello[..8]!=MAGIC {return Err(502)}
         let mut client=random()?;
-        let mode=if sender==0 {u8::from(first)} else {
+        if mode==2 {
             client[..4].copy_from_slice(&sender.to_be_bytes());
-            2
-        };
+        }
         socket.write_all(&[&[mode][..],&client].concat()).await.map_err(|_|502u16)?;
         let mut stream=Exchange::new(socket,&self.key,self.addr,hello[8..].try_into().unwrap(),client,mode);
         // The issuer proves possession of the current code before receiving
         // any group material. An unrelated service cannot elicit credentials.
         let challenge=encode(&stream.context);
-        let proof=stream.receive(180).await.map_err(|_|if first {410u16} else {502})?;
+        let proof=stream.receive(180).await.map_err(|_|if matches!(mode,1|3) {410u16} else {502})?;
         let (id,fields)=proof.split_once('/').ok_or(502u16)?;
         if id!=self.id.to_string() {return Err(422)}
         if let Some(site)=site {
@@ -82,18 +81,22 @@ impl Peer {
     }
 
     pub(in crate::owner) async fn call(&self,action:&str,body:&str)->Result<String,u16> {
-        timeout(Duration::from_secs(6),self.exchange(false,&format!("{action}/{body}"),None,0))
+        timeout(Duration::from_secs(6),self.exchange(0,&format!("{action}/{body}"),None,0))
             .await.map_err(|_|504u16)?
     }
 
     pub(super) async fn control(&self,sender:u32,action:&str,body:&str)->Result<String,u16> {
-        timeout(Duration::from_secs(6),self.exchange(false,&format!("{action}/{body}"),None,sender))
+        timeout(Duration::from_secs(6),self.exchange(2,&format!("{action}/{body}"),None,sender))
             .await.map_err(|_|504u16)?
+    }
+
+    pub(super) async fn portal(&self,mode:u8,body:&str,limit:Duration)->Result<String,u16> {
+        timeout(limit,self.exchange(mode,body,None,0)).await.map_err(|_|504u16)?
     }
 
     pub(super) async fn claim(&self,site:&Station,key:&Secret)->Result<(),u16> {
         let data=format!("{}/{}/{}",site.id(),encode(&site.link_key()),encode(key));
-        let result=timeout(Duration::from_secs(8),self.exchange(true,&data,Some(site),0)).await.map_err(|_|504u16)??;
+        let result=timeout(Duration::from_secs(8),self.exchange(1,&data,Some(site),0)).await.map_err(|_|504u16)??;
         if result!="ok" {return Err(502)}
         Ok(())
     }
@@ -107,20 +110,30 @@ impl Pairing {
         let mut request=[0;17];
         timeout(HELLO,socket.read_exact(&mut request)).await.map_err(|_|504u16)?.map_err(|_|502u16)?;
         let sender=u32::from_be_bytes(request[1..5].try_into().unwrap());
-        let key=||if request[0]==2 {self.control_key(sender)} else {self.credential(request[0])};
+        let key=||match request[0] {
+            2=>self.control_key(sender),
+            mode @ (3|4)=>self.grant_key(mode),
+            mode=>self.credential(mode),
+        };
         let credential=key()?;
         let mut stream=Exchange::new(socket,&credential,self.addr,random,request[1..].try_into().unwrap(),request[0]);
         let binding=if request[0]==1 {
             self.site.binding.get().map(|b|encode(&plan::derive(&b.key,b"rejoin",&encode(&stream.context))))
         } else {None};
         stream.send(&format!("{}/{}/{}",self.site.id(),encode(&self.site.manifest),binding.as_deref().unwrap_or("-"))).await?;
-        let body=timeout(HELLO,stream.receive(16432)).await.map_err(|_|504u16)??;
-        let result=if request[0]==1 {
+        // A relayed 16 KiB preview also carries a grant tag and RPC name.
+        let limit=if request[0]==2 {16512} else {16432};
+        let body=timeout(HELLO,stream.receive(limit)).await.map_err(|_|504u16)??;
+        let result=if request[0]==3 {
+            self.redeem(credential,&body).await
+        } else if request[0]==1 {
             self.accept(credential,&body).await
         } else {
             if key()?!=credential {return Err(403)}
             let (action,input)=body.split_once('/').ok_or(400u16)?;
-            if request[0]==2 {
+            if request[0]==4 {
+                self.portal_request(credential,action,input).await
+            } else if request[0]==2 {
                 self.control_request(sender,action,input).await
             } else {
                 match action {

@@ -36,24 +36,31 @@ impl Console {
 
     /// Hold this handle for the lifetime of the console. No public bind option.
     pub async fn start(port: u16, key: Key, nodes: Vec<Node>) -> io::Result<Self> {
-        Self::listen(port,key,nodes,None,None).await
+        Self::listen(port,key,nodes,None,None,None).await
     }
 
     /// Discover opt-in SSH forwards from an operator-controlled directory.
     pub async fn discover(port:u16,key:Key,nodes:Vec<Node>,directory:std::path::PathBuf)->io::Result<Self> {
         std::fs::create_dir_all(&directory)?;
-        Self::listen(port,key,nodes,Some(directory.canonicalize()?),None).await
+        Self::listen(port,key,nodes,Some(directory.canonicalize()?),None,None).await
     }
 
     /// Enable short-lived invitations for a single Launch node. Only the
     /// encrypted peer transport binds to the node's private voter interface.
     pub async fn pairable(port:u16,key:Key,node:Node,directory:std::path::PathBuf,pair_port:u16)->io::Result<Self> {
         std::fs::create_dir_all(&directory)?;
-        Self::listen(port,key,vec![node],Some(directory.canonicalize()?),Some(pair_port)).await
+        Self::listen(port,key,vec![node],Some(directory.canonicalize()?),Some(pair_port),None).await
     }
 
-    async fn listen(port:u16,key:Key,nodes:Vec<Node>,directory:Option<std::path::PathBuf>,pair_port:Option<u16>)->io::Result<Self> {
-        if (nodes.is_empty() && directory.is_none()) || nodes.len()>32 || nodes.iter().any(|n|n.name.trim().is_empty() || n.name.len()>96) {
+    /// A stable, loopback-only front door on the operator's workstation.
+    /// Enroll from the browser with a single-use code from the primary.
+    pub async fn portal(port:u16,key:Key,directory:std::path::PathBuf)->io::Result<Self> {
+        let portal=pair::Portal::open(directory,&key)?;
+        Self::listen(port,key,Vec::new(),None,None,Some(portal)).await
+    }
+
+    async fn listen(port:u16,key:Key,nodes:Vec<Node>,directory:Option<std::path::PathBuf>,pair_port:Option<u16>,portal:Option<Arc<pair::Portal>>)->io::Result<Self> {
+        if (nodes.is_empty() && directory.is_none() && portal.is_none()) || nodes.len()>32 || nodes.iter().any(|n|n.name.trim().is_empty() || n.name.len()>96) {
             return Err(io::Error::other("expected 1 to 32 named nodes"));
         }
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port)).await?;
@@ -109,6 +116,7 @@ impl Console {
             let handler = async_http_handler(move |r| {
                 let mut nodes=registry.lock().unwrap().clone();
                 let pairing=pairing.clone();
+                let portal=portal.clone();
                 if let Some(pair)=&pairing {
                     let links=pair.nodes();
                     if !links.is_empty() {
@@ -121,7 +129,7 @@ impl Console {
                     }
                 }
                 async move {
-                    let reply = route(&r,&nodes,&digest,pairing.as_ref()).await.unwrap_or_else(|code|Response::new(code));
+                    let reply = route(&r,&nodes,&digest,pairing.as_ref(),portal.as_ref()).await.unwrap_or_else(|code|Response::new(code));
                     reply.with_header("Cache-Control","no-store")
                         .with_header("Referrer-Policy","no-referrer")
                         .with_header("X-Content-Type-Options","nosniff")
@@ -147,7 +155,7 @@ impl Console {
     }
 }
 
-async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&Arc<pair::Pairing>>) -> Result<Response,u16> {
+async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&Arc<pair::Pairing>>,portal:Option<&Arc<pair::Portal>>) -> Result<Response,u16> {
     let host = r.header("host").ok_or(403u16)?;
     let name = host.split_once(':').map_or(host, |(n,_)|n);
     if !matches!(name,"127.0.0.1"|"localhost") || r.query.is_some() ||
@@ -171,6 +179,20 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
     }
     if r.bearer_token().is_none_or(|s|Sha256::digest(s.as_bytes())[..]!=*digest) {
         return Err(401);
+    }
+    if let Some(p)=portal {
+        return match (r.method.as_str(),r.path.as_str()) {
+            ("GET","/api/pair/info")=>Ok(Response::json(200,p.info().await)),
+            ("GET","/api/nodes")=>Ok(Response::json(200,p.names())),
+            ("POST","/api/pair/join")=>Ok(Response::text(200,p.join(r.body_utf8().map_err(|_|400u16)?).await?)),
+            (method,path)=>{
+                let (id,op)=path.strip_prefix("/api/").and_then(|v|v.split_once('/')).ok_or(403u16)?;
+                if !matches!((method,op),("GET","state")|("POST","live"|"preview"|"save")) {return Err(403)}
+                let index=id.parse::<usize>().map_err(|_|403u16)?;
+                let data=p.request(index,op,r.body_utf8().map_err(|_|400u16)?).await?;
+                Ok(if op=="state" {Response::json(200,data)} else {Response::text(200,data)})
+            }
+        }
     }
     if r.path=="/api/pair/info" && r.method=="GET" {
         return Ok(Response::json(200,pairing.map_or_else(||"null".to_owned(),|p|p.info())));

@@ -4,6 +4,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool,Ordering};
 mod lease;
+pub(in crate::owner) mod portal;
 use lease::{Lease,Term};
 
 pub(super) struct Control {
@@ -115,7 +116,9 @@ impl Pairing {
             let (_edit,_saved)=(edit,saved);
             let record=if yes {format!("allow/{}",encode(&key))} else {encode(&key)};
             disk::save(&this.site,"pair-access",&record).map_err(|_|500u16)?;
-            this.access.lock().unwrap().permit=yes;
+            let mut access=this.access.lock().unwrap();
+            access.permit=yes;
+            if !yes {access.portal.cancel();}
             Ok("ok".into())
         }).await.map_err(|_|500u16)?
     }
@@ -250,6 +253,8 @@ impl Pairing {
         if action=="ping" {return Ok("yes".into())}
         if !c.armed() {return Err(503)}
         match action {
+            "portal-install"=>self.install_grant(sender,input).await,
+            "portal-relay"=>self.relay_grant(input).await,
             "vote"|"announce"|"witness"=>{
                 let (id,nonce)=input.split_once('/').ok_or(400u16)?;
                 let t=Term {id:id.parse().map_err(|_|400u16)?,nonce:nonce.parse().map_err(|_|400u16)?};

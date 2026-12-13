@@ -38,10 +38,14 @@ function hint(msg) {
 async function api(path, body) {
   const r=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',body,
     headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',credentials:'omit',
-    signal:AbortSignal.timeout(['check','deploy','pair/enable'].includes(path)?35000:path.startsWith('pair/')?12000:7500)});
+    signal:AbortSignal.timeout(['check','deploy','pair/enable','pair/join'].includes(path)?35000:path.startsWith('pair/')?16000:10000)});
   if(!r.ok) {
     if(r.status===401 && !$('console').hidden) location.reload();
     if(path.startsWith('pair/')) {
+      if(path==='pair/join' && r.status===400) throw Error('请复制完整的一次性入口码。');
+      if(path==='pair/join' && r.status===409) throw Error('请使用原服务器组的入口码。管理其他组请使用独立的入口目录。');
+      if(path==='pair/join' && [410,502,503,504].includes(r.status)) throw Error('请检查私网、当前主控和三台授权，重新生成入口码后再试。');
+      if(path==='pair/portal-revoke' && !r.ok) throw Error('撤销未全部确认，请恢复三台连接后在当前主控再次撤销。');
       if(path==='pair/enable' && r.status===423) throw Error('请先在另外两台的开服组网页面允许管理接管。');
       if(path==='pair/enable' && [502,504].includes(r.status)) throw Error('请检查三台配对端口双向互通、版本和授权，恢复后再次启用。');
       const errors={400:'配对码格式错误',409:'节点已绑定或状态有变，请刷新后核对原主控和编号',410:'配对码无效、已过期或已被使用，请重新生成',422:'节点身份或地图清单不匹配',500:'无法保存配对记录，请检查磁盘和目录权限',502:'配对端口不可达，请检查私网地址和防火墙',504:'请求超时，请刷新核对结果'};
@@ -208,7 +212,9 @@ async function update(action,payload,title,lines){
     if(action==='save') {edit=false;draft=null}
     record([names[index]+' · '+title]);
     hint(action==='save'?'已保存，节点下次启动时读取。':'运行开关已更新');
-  } catch(e) {hint(e.message)}
+  } catch(e) {
+    hint(pair.portal()?e.message+'。请刷新核对结果，入口不会自动重复提交。':e.message);
+  }
   finally {saving=false; await refresh().catch(err=>hint(err.message)); details()}
 }
 $('profile').oninput=()=>{edit=true};
@@ -330,7 +336,7 @@ $('login').onsubmit=async e=>{
     await refresh();
     $('replica').value=Math.max(0,nodes.findIndex(n=>n?.world));
     for(const el of [document.querySelector('nav'),$('logout'),$('console')]) el.hidden=false;
-    await navigate(nodes.some(n=>n?.setup) && !nodes.some(n=>n?.live)?'setup':'home');
+    await navigate((pair.portal() && !nodes.length) || (nodes.some(n=>n?.setup) && !nodes.some(n=>n?.live))?'setup':'home');
     setInterval(()=>{if(auto && !document.hidden) sample()},3000);
     document.addEventListener('visibilitychange',()=>{if(auto && !document.hidden) sample()});
   } catch(e) { $('login').hidden=false; $('loginError').textContent=e.message }

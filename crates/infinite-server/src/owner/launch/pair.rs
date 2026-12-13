@@ -3,6 +3,7 @@
 use super::*;
 use base64ct::{Base64UrlUnpadded,Encoding};
 mod control;
+pub(in crate::owner) use control::portal::Portal;
 mod disk;
 mod transport;
 
@@ -30,11 +31,11 @@ struct Code {
     expires:Instant,
 }
 
-#[derive(Default)]
 struct Access {
     code:Option<Code>,
     remote:Option<Secret>,
     permit:bool,
+    portal:control::portal::Gate,
     links:Vec<Peer>,
 }
 
@@ -100,7 +101,8 @@ impl Pairing {
             }
             _=>return Err(invalid()),
         };
-        let access=Mutex::new(Access {remote,permit,links:disk::load_links(&site)?,code:None});
+        let portal=control::portal::Gate::open(&site)?;
+        let access=Mutex::new(Access {remote,permit,portal,links:disk::load_links(&site)?,code:None});
         let pair=Arc::new(Self {site,node,addr,access,edit:Default::default(),control:Default::default()});
         pair.restore_control()?;
         Ok((pair,listener))
@@ -132,11 +134,12 @@ impl Pairing {
         let hub=s.binding.get().map_or(0,|b|b.hub);
         let access=self.access.lock().unwrap();
         let control=self.control_info(&access);
+        let grant=access.portal.info();
         let code=access.code.as_ref().filter(|c|c.expires>Instant::now());
         let seconds=code.map_or(0,|c|c.expires.saturating_duration_since(Instant::now()).as_secs()+1);
         let generation=code.map_or(0,|c|c.generation);
         let links=access.links.iter().map(|p|p.id).collect::<Vec<_>>();
-        format!(r#"{{"control":{control},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
+        format!(r#"{{"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
             s.id(),self.addr,s.fresh(),access.remote.is_some())
     }
 
@@ -180,12 +183,14 @@ impl Pairing {
             let mut access=this.access.lock().unwrap();
             access.remote=Some(link);
             access.permit=false;
+            access.portal.cancel();
             saved.revision=saved.revision.wrapping_add(1);
             Ok("ok".into())
         }).await.map_err(|_|500u16)?
     }
 
     pub(in crate::owner) async fn change(self:&Arc<Self>,action:&str,input:&str)->Result<String,u16> {
+        if action.starts_with("portal-") {return self.grant_change(action,input).await}
         if input.is_empty() {
             match action {
                 "enable"=>return self.enable().await,
@@ -211,6 +216,7 @@ impl Pairing {
                     disk::save(&this.site,"pair-access","off").map_err(|_|500u16)?;
                     let mut access=this.access.lock().unwrap();
                     access.code=None;
+                    access.portal.cancel();
                     access.remote=None;
                     access.permit=false;
                     Ok("ok".into())

@@ -9,22 +9,30 @@ fn cipher(site:&Station)->Aes256Gcm {
 }
 
 pub(super) fn read(site:&Station,name:&str)->io::Result<Option<String>> {
-    let Some(data)=existing(&site.dir.join(name))? else {return Ok(None)};
+    unseal(&site.dir,name,&cipher(site))
+}
+
+pub(super) fn unseal(dir:&Path,name:&str,cipher:&Aes256Gcm)->io::Result<Option<String>> {
+    let Some(data)=existing(&dir.join(name))? else {return Ok(None)};
     let bytes=Base64UrlUnpadded::decode_vec(&data).map_err(|_|invalid())?;
     if bytes.len()<28 {return Err(invalid())}
-    let plain=cipher(site).decrypt((&bytes[..12]).into(),Payload {msg:&bytes[12..],aad:name.as_bytes()})
+    let plain=cipher.decrypt((&bytes[..12]).into(),Payload {msg:&bytes[12..],aad:name.as_bytes()})
         .map_err(|_|invalid())?;
     String::from_utf8(plain).map(Some).map_err(|_|invalid())
 }
 
 pub(super) fn save(site:&Station,name:&str,text:&str)->io::Result<()> {
+    seal(&site.dir,name,&cipher(site),text)
+}
+
+pub(super) fn seal(dir:&Path,name:&str,cipher:&Aes256Gcm,text:&str)->io::Result<()> {
     let mut nonce=[0u8;12];
     getrandom::fill(&mut nonce).map_err(|_|invalid())?;
-    let data=cipher(site).encrypt((&nonce).into(),Payload {msg:text.as_bytes(),aad:name.as_bytes()})
+    let data=cipher.encrypt((&nonce).into(),Payload {msg:text.as_bytes(),aad:name.as_bytes()})
         .map_err(|_|invalid())?;
     let encoded=Base64UrlUnpadded::encode_string(&[&nonce[..],&data].concat());
-    let path=site.dir.join(name);
-    let tmp=site.dir.join(format!("pair-{}.tmp",plan::hex(&nonce)));
+    let path=dir.join(name);
+    let tmp=dir.join(format!("pair-{}.tmp",plan::hex(&nonce)));
     let mut options=fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -36,7 +44,7 @@ pub(super) fn save(site:&Station,name:&str,text:&str)->io::Result<()> {
         drop(file);
         fs::rename(&tmp,path)?;
         #[cfg(unix)]
-        fs::File::open(&site.dir)?.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {let _=fs::remove_file(tmp);}

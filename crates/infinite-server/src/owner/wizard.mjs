@@ -188,8 +188,9 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     nodes=list;names=labels;
     const all=sites();
     const link=document.querySelector('nav [data-page=setup]');
-    link.hidden=!all.length && $('setup').hidden;
+    link.hidden=!pair.portal() && !all.length && $('setup').hidden;
     drawGroups();
+    if(pair.portal()) {$('guide').hidden=true;return}
     const count=all.filter(idle).length;
     $('discovered').textContent='已发现 '+all.length+' 个节点 · 可部署 '+count+' 个';
     if(submitting) return;

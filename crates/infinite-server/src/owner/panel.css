@@ -119,3 +119,12 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 #controlBadge .pill{white-space:normal}
 
 #controlLost{border-radius:8px;padding:12px 16px;margin-bottom:18px}
+
+#portalPanel,#routeInfo{margin-bottom:20px}#portalPanel .body{max-width:950px;margin:auto}
+#portalAdmin,#ticketBox,#joinPortal,#paths:not(:empty){margin-top:16px}
+#portalResult,#routeInfo{border-radius:10px;padding:12px 16px}#portalResult{margin-top:14px}
+#portalPanel[aria-busy] button{pointer-events:none;opacity:.6}
+#routeInfo{background:white;border:1px solid var(--line);gap:10px}
+#console:has(#setup:not([hidden])) #routeInfo{display:none}
+#routeInfo .link{margin-left:auto}#routeInfo b{flex:1;min-width:140px}
+#portalPanel .head{flex-wrap:wrap}#portalPanel .pairTitle>div{min-width:0;overflow-wrap:anywhere}

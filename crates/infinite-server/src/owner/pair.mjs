@@ -58,8 +58,119 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
         '启用后，三台服务器都能用各自的管理密钥查看全组、修改配置及运行开关。',
         '请确认所有成员可信。原配对节点仍负责首次启用，游戏服务保持运行。']);
   }
+  let ticketId='',expiry=0;
+  function clearTicket() {
+    $('ticket').type='password';
+    $('ticket').value='';
+    $('ticketBox').hidden=true;
+    ticketId='';
+  }
+  function countdown() {
+    const seconds=Math.max(0,Math.ceil((expiry-Date.now())/1000));
+    $('portalTTL').textContent=seconds?'单次有效 · 剩余 '+seconds+' 秒':'';
+    $('cancelPortal').hidden=!seconds;
+    if(!seconds) clearTicket();
+  }
+  setInterval(countdown,1000);
+
+  function portalView(info) {
+    const portal=!!info?.portal, c=info?.control;
+    const leader=c?.primary;
+    const issuer=!portal && c?.armed && leader===info.id;
+    $('portalPanel').hidden=!portal && !c?.armed;
+    $('portalAdmin').hidden=!issuer;
+    $('joinPortal').hidden=!portal || (info.configured && info.online.length>0);
+    $('routeInfo').hidden=!portal || !info.configured;
+    if(!portal) {
+      if(!issuer || ticketId!==info.grant.generation) clearTicket();
+      expiry=issuer && info.grant.seconds?Date.now()+info.grant.seconds*1000:0;
+      countdown();
+      if(!c?.armed) return;
+      $('portalStatus').innerHTML=info.grant.active?pill('本机已授权','green'):pill('本机尚未授权','grey');
+      $('portalTitle').textContent=issuer?'在服主电脑上使用一个固定地址管理全组':'在当前管理主控生成入口码';
+      $('portalTip').textContent=issuer?
+        '在独立管理机运行 launch --portal，打开显示的地址并登录。确认入口能通过私网访问三台的配对端口，然后粘贴入口码。':
+        leader?'请前往节点 '+leader+' 的开服组网页面。':'请等待管理主控选举完成。';
+      $('issuePortal').textContent=expiry?'重新生成入口码':'生成入口码';
+      return;
+    }
+    const ready=info.configured, online=info.online??[], route=info.gateway;
+    const path=route?'入口节点 '+route+' · 直连 '+online.length+' / 3':'暂无可用连接';
+    $('controlLost').hidden=true;
+    $('controlBadge').hidden=!ready;
+    if(ready && !route && current?.gateway) portalResult('');
+    $('controlBadge').innerHTML=leader?pill('管理主控 · 节点 '+leader,'green'):pill('暂时只读','amber');
+    $('routeLabel').textContent=route?'统一入口 · 节点 '+route+' · 直连 '+online.length+'/3':'统一入口 · 自动重连中';
+    $('portalStatus').innerHTML=!ready?pill('首次连接','blue'):pill(leader?'自动切换已开启':'等待恢复',leader?'green':'amber');
+    $('portalTitle').textContent=ready?path:'用一枚入口码连接三台服务器';
+    $('portalTip').textContent=!ready?
+      '在已启用自动接管的管理主控上，打开「开服组网」并生成入口码。确认本机到三台服务器的配对端口（默认 TCP 8911）私网互通。':
+      !route?'正在自动重连。请检查私网和授权。如已更换入口授权，可在下方粘贴原组的新码。':
+      !leader?'正在等待管理多数确认，仍可查看在线节点。确认后将自动恢复修改。':
+      '请收藏当前地址。管理主控变更后无需重新登录。无法直连的节点会尝试经组内其他节点访问。';
+    $('paths').innerHTML=(info.members??[]).map(id=>pill('节点 '+id+(online.includes(id)?' · 直连':' · 直连不可用'),online.includes(id)?'green':'amber')).join('');
+    if(current?.configured && current.gateway!==route) record(['统一入口 · '+path]);
+    if(leader && current?.control.primary!==leader) record(['管理主控已就绪 · 节点 '+leader]);
+  }
+
+  function portalResult(text,error=false) {
+    $('portalResult').textContent=text;
+    $('portalResult').hidden=!text;
+    $('portalResult').className=error?'amber':'green';
+  }
+  async function link(action,body,title,lines) {
+    if(changing || busy()) return;
+    changing=true;
+    $('portalPanel').setAttribute('aria-busy','true');
+    try {
+      if(!await confirmChange(title,lines)) return;
+      const reply=await api('pair/'+action,body);
+      clearTicket();
+      if(action==='portal-issue') {
+        const [id,code]=reply.split('\n');
+        ticketId=id;
+        $('ticket').value=code;
+        $('ticketBox').hidden=false;
+        expiry=Date.now()+300000;
+      }
+      const text=({join:'已绑定服务器组，后续启动将自动连接。','portal-issue':'请将入口码交给可信的管理机，使用后清理剪贴板。',
+        'portal-cancel':'入口码已作废。','portal-revoke':'三台已确认撤销统一入口。'})[action];
+      portalResult(text);
+      record([text]);
+      await refresh();
+    } catch(e) {
+      portalResult(e.message,true);
+      await refresh().catch(()=>{});
+    } finally {
+      changing=false;
+      $('portalPanel').removeAttribute('aria-busy');
+    }
+  }
+  $('issuePortal').onclick=()=>link('portal-issue','','生成一次性入口码？',[
+    '有效期五分钟。持码人可绑定一个管理入口，查看全组、修改部署配置和运行开关。',
+    '成功兑换会替换本组原有的入口授权。请只在可信管理机使用。']);
+  $('cancelPortal').onclick=()=>link('portal-cancel',current.grant.generation,'作废当前入口码？',['已连接的入口继续使用。']);
+  $('revokePortal').onclick=()=>link('portal-revoke','','撤销本组统一入口？',['停止入口的后续管理请求并作废待用码。各节点的本机管理页和游戏服务仍可使用。']);
+  $('copyPortal').onclick=async()=>{
+    const field=$('ticket');
+    if(!field.value) return;
+    try {await navigator.clipboard.writeText(field.value);portalResult('入口码已复制，使用后请清理剪贴板。')}
+    catch {field.type='text';field.select();portalResult('请手动复制选中的入口码，注意遮挡屏幕。')}
+  };
+  $('ticket').onblur=()=>{$('ticket').type='password'};
+  $('joinPortal').onsubmit=e=>{
+    e.preventDefault();
+    const code=$('portalInvite').value.trim();
+    $('portalInvite').value='';
+    const match=/^IEP1-(\d+)@([a-fA-F0-9.:\[\]]+)\/[A-Za-z0-9_-]{43}\/[A-Za-z0-9_-]{43}$/.exec(code);
+    if(!match) return portalResult('请粘贴完整的 IEP1 入口码。',true);
+    link('join',code,'连接节点 '+match[1]+' 所在的服务器组？',[
+      '请核对管理主控的私网地址 '+match[2],'连接后将加密保存入口授权，并替换该组原有入口。']);
+  };
   function render(info,nodes) {
-    $('pairing').hidden=!info;
+    portalView(info);
+    $('pairing').hidden=!info || !!info.portal;
+    if(info?.portal) {current=info;return}
     $('pairHelp').hidden=!!info || !nodes.some(n=>n?.setup);
     if(!info) return;
     const {id,hub,addr,fresh,authorized,links,seconds}=info;
@@ -153,13 +264,16 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     if(+id===current.id || (!current.control.installed && current.links.includes(+id))) return result('编号已存在。重新授权前请先移除旧管理连接。',true);
     change('add',code,(current.control.installed?'恢复节点 ':'添加节点 ')+id+'？',['请与新服务器页面核对私网地址 '+addr,'首次配对将绑定此主控。请只使用可信服务器生成的配对码。']);
   };
-  return {render,busy:()=>changing,member:()=>current?.hub && current.hub!==current.id &&
+  return {render,portal:()=>!!current?.portal,busy:()=>changing,member:()=>current?.hub && current.hub!==current.id &&
       !(current.control.installed && current.control.permitted),
     disconnected:()=>{
       if(!current?.control.installed) return;
       $('controlLost').hidden=false;
       $('controlBadge').innerHTML=$('controlRole').innerHTML=pill('主控状态未知','amber');
       $('controlAction').hidden=true;
+      $('portalAdmin').hidden=true;
+      clearTicket();
+      if(current.portal) $('routeLabel').textContent='统一入口 · 等待本机连接恢复';
     },
     readonly:()=>current?.control.installed && (!current.control.primary || !$('controlLost').hidden),
     group:()=>current?.links?.length>0};

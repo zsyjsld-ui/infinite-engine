@@ -1,8 +1,8 @@
 use super::*;
 use crate::owner::launch::tests::Lab;
 
-struct Agent {
-    pair:Arc<Pairing>,
+pub(super) struct Agent {
+    pub(super) pair:Arc<Pairing>,
     task:tokio::task::JoinHandle<()>,
 }
 impl Agent {
@@ -111,7 +111,7 @@ fn invitations_reject_public_or_ambiguous_addresses() {
     assert!(endpoint("2@[fd00::2]:8911").is_ok());
 }
 
-async fn deployed(lab:&Lab)->[Agent;3] {
+pub(super) async fn deployed(lab:&Lab)->[Agent;3] {
     let a=Agent::new(lab,3).await;
     let b=Agent::new(lab,1).await;
     let c=Agent::new(lab,2).await;
@@ -128,7 +128,7 @@ async fn deployed(lab:&Lab)->[Agent;3] {
     [a,b,c]
 }
 
-async fn await_primary(members:&[&Agent],ids:&[u32])->u32 {
+pub(super) async fn await_primary(members:&[&Agent],ids:&[u32])->u32 {
     tokio::time::timeout(Duration::from_secs(16),async {
         loop {
             for id in ids {
@@ -197,4 +197,57 @@ async fn managed_group_requires_consent_routes_changes_and_fences_old_links() {
     assert!(b.pair.nodes().is_empty());
     b.pair.change("permit","").await.unwrap();
     assert_eq!(b.pair.nodes().len(),2);
+}
+
+pub(super) async fn portal_code(site:&Agent)->String {
+    site.pair.change("portal-issue","").await.unwrap().split_once('\n').unwrap().1.into()
+}
+
+#[tokio::test]
+async fn portal_code_rotation_storage_revocation_and_fixed_targets() {
+    let lab=Lab::new();
+    let [a,b,c]=deployed(&lab).await;
+    assert!(a.pair.change("portal-issue","").await.is_err());
+    for site in [&b,&c] {site.pair.change("permit","").await.unwrap();}
+    a.pair.change("enable","").await.unwrap();
+    await_primary(&[&a,&b,&c],&[3]).await;
+    assert!(b.pair.change("portal-issue","").await.is_err());
+    let dir=a.pair.site.dir.join("operator");
+    let key=Key::generate().unwrap();
+    let portal=Portal::open(dir.clone(),&key).unwrap();
+    assert_eq!(portal.names(),"[]");
+    let cancelled=a.pair.change("portal-issue","").await.unwrap();
+    let (generation,old)=cancelled.split_once('\n').unwrap();
+    a.pair.change("portal-cancel",generation).await.unwrap();
+    assert!(portal.join(old).await.is_err());
+    let replaced=portal_code(&a).await;
+    let code=portal_code(&a).await;
+    assert!(portal.join(&replaced).await.is_err());
+    assert!(portal.join(&code.replace("IEP1-3@","IEP1-2@")).await.is_err());
+    assert!(portal.join(&code).await.is_ok());
+    assert!(portal.join(&code).await.is_err());
+    assert!(!portal.info().await.contains(&code));
+    assert!(Portal::open(dir.clone(),&Key::generate().unwrap()).is_err());
+    let reopened=Portal::open(dir,&key).unwrap();
+    for (index,agent) in [&b,&c,&a].into_iter().enumerate() {
+        let snapshot=reopened.request(index,"state","").await.unwrap();
+        assert!(snapshot.contains(&format!(r#""id":{},"world""#,agent.pair.site.id())));
+        let secret=agent.pair.grant_key(4).unwrap();
+        assert!(!snapshot.contains(&encode(&secret)));
+        assert!(!fs::read_to_string(agent.pair.site.dir.join("pair-portal")).unwrap().contains(&encode(&secret)));
+        for action in ["portal-issue","portal-install","deploy","vote","apply","portal-relay"] {
+            assert_eq!(agent.pair.portal_request(secret,action,"").await,Err(403));
+        }
+    }
+    let cmd=format!("{}\n{}",b.pair.local().saved.lock().await.revision,crate::DeploymentProfile::new(1,2000,None,7200).unwrap());
+    assert!(reopened.request(0,"save",&cmd).await.is_ok());
+    assert_eq!(reopened.request(0,"save",&cmd).await,Err(409));
+    let old_key=a.pair.grant_key(4).unwrap();
+    portal.join(&portal_code(&a).await).await.unwrap();
+    assert!(a.pair.portal_request(old_key,"status","").await.is_err());
+    assert!(reopened.request(0,"state","").await.is_err());
+    assert!(portal.request(0,"state","").await.is_ok());
+    a.pair.change("portal-revoke","").await.unwrap();
+    assert!(portal.request(0,"state","").await.is_err());
+    for site in [&a,&b,&c] {assert!(site.pair.grant_key(4).is_err())}
 }

@@ -2,6 +2,7 @@
 /.local/
 /.infinite-owner/
 /.infinite-fleet/
+.infinite-portal/
 *.peer
 /infinite-deploy-*.toml
 /.tools/
