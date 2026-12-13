@@ -152,7 +152,7 @@ fn delayed_read_cannot_replace_a_new_session_that_consumed_the_image() {
 }
 
 #[tokio::test]
-async fn draining_a_removed_map_does_not_hold_the_host_pool_or_topology() {
+async fn archive_unload_retains_a_stalled_map_and_does_not_hold_the_host_pool_or_topology() {
     use crate::{UnifiedEdgeConfig, UnifiedEdgeHost};
     use infinite_cluster::NodeId;
     let tmp = Temp::new();
@@ -172,21 +172,28 @@ async fn draining_a_removed_map_does_not_hold_the_host_pool_or_topology() {
     host.with_world_map_shard_mut(MapId(1), ch, |s| {
         assert_eq!(s.offline_archive_stats().unwrap().resident, 1);
     }).unwrap();
-    let retiring = host.clone();
-    let removal = thread::spawn(move || retiring.unmount_open_world_pack_shard(MapId(1), ch, 1));
-    let start = Instant::now();
-    while host.world_map_shard_id(MapId(1), ch).is_some() {
-        assert!(start.elapsed() < LIMIT / 2);
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    let original = host.world_map_shard_id(MapId(1), ch).unwrap();
+    assert!(!host.unmount_open_world_pack_shard(MapId(1), ch, 1));
+    let timed = host.drain_and_unmount_world_map(MapId(1), ch, 1, Duration::from_millis(25)).await;
+    assert!(timed.unwrap_err().contains("unconfirmed"));
+    assert_eq!(host.world_map_shard_id(MapId(1), ch), Some(original));
+    assert!(host.issue_direct_map_entry_session(999, 1, MapId(1), ch, 60000).is_ok());
+    let mut removal = Box::pin(host.drain_and_unmount_world_map(MapId(1), ch, 1, LIMIT));
+    assert!(futures_util::poll!(&mut removal).is_pending());
+    assert!(host.issue_direct_map_entry_session(999, 2, MapId(1), ch, 60000).is_err());
+    drop(removal);
+    assert!(host.issue_direct_map_entry_session(999, 3, MapId(1), ch, 60000).is_ok());
+    let mut removal = Box::pin(host.drain_and_unmount_world_map(MapId(1), ch, 1, LIMIT));
+    assert!(futures_util::poll!(&mut removal).is_pending());
     host.with_world_map_shard_mut(MapId(2), ch, |s| {
         s.set_reconnect_grace(Duration::from_secs(1));
         retire(s, 55, 1);
     }).unwrap();
     host.flush_world_map_archive(MapId(2), ch, 1, LIMIT / 2).await.unwrap();
-    assert!(!removal.is_finished());
+    assert_eq!(host.world_map_shard_id(MapId(1), ch), Some(original));
     release.send(()).unwrap();
-    assert!(removal.join().unwrap());
+    removal.await.unwrap();
+    assert_eq!(host.world_map_shard_id(MapId(1), ch), None);
     Arc::try_unwrap(host).ok().unwrap().shutdown().await;
     let reopened = OfflineArchive::open(tmp.0.join("1"), [1;16], MapId(1), ch, [11;32]).unwrap();
     assert_eq!(reopened.next_epoch().unwrap(), 2);
@@ -357,3 +364,5 @@ fn storage_memory_releases_only_on_matching_receipt_and_rolls_back_failed_cold_a
     drop(shard);
     assert_eq!(storage.health().memory.charged_bytes(), 0);
 }
+
+mod shutdown;

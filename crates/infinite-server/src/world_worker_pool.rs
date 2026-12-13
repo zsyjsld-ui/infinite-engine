@@ -2260,7 +2260,20 @@ impl MultiWorldWorkerPool {
         Some(old)
     }
 
+    // Inspect quarantined slots without invoking simulation or application
+    // hooks. Quarantine must not silently turn a dirty archive into a clean one.
+    pub(crate) fn ensure_removable(&self, id: u64) -> Result<(), String> {
+        let slot = self.shards.get(&id).ok_or("missing shard")?;
+        let mut guard = slot.shard.lock().map_err(|_| "shard mutex poisoned")?;
+        if let Some(s) = guard.as_any_mut().downcast_mut::<BattleWorldShard>() {
+            s.ensure_archive_clean()?;
+        }
+        Ok(())
+    }
+
+    /// A dirty archived shard stays mounted until every image is confirmed.
     pub fn remove_shard(&mut self, shard_id: u64) -> Option<Box<dyn ManagedWorldShard>> {
+        self.ensure_removable(shard_id).ok()?;
         let slot = self.shards.remove(&shard_id)?;
         self.failures.remove(&shard_id);
         if let Some(accounts) = self.shard_accounts.remove(&shard_id) {
@@ -2453,8 +2466,44 @@ impl MultiWorldWorkerPool {
         }, error)
     }
 
+    /// Call after stopping input and ticks. Returns the first outstanding
+    /// archive, or None when every archive is confirmed. Keep the pool on error.
+    pub fn poll_archive_shutdown(&mut self) -> Result<Option<String>, String> {
+        let mut pending = None;
+        let mut error = None;
+        for (&id, slot) in &self.shards {
+            let mut guard = slot.shard.lock().map_err(|_| "shard mutex poisoned")?;
+            let Some(s) = guard.as_any_mut().downcast_mut::<BattleWorldShard>() else { continue };
+            if s.archive.is_none() { continue; }
+            let state = if self.failures.contains_key(&id) {
+                s.ensure_archive_clean().map(|_| None)
+            } else {
+                s.drain_archive_step(true)
+            };
+            match state {
+                Ok(Some(status)) => { pending.get_or_insert(status); }
+                Err(e) => { error.get_or_insert_with(|| format!("shard {id}: {e}")); }
+                Ok(None) => {}
+            }
+        }
+        error.map_or(Ok(pending), Err)
+    }
+
     pub fn shutdown(mut self) {
         self.stop_workers();
+        let mut notice = None;
+        loop {
+            let (delay, status) = match self.poll_archive_shutdown() {
+                Ok(None) => return,
+                Ok(Some(status)) => (10, status),
+                Err(e) => (1000, e),
+            };
+            if notice.is_none_or(|at: Instant| at.elapsed().as_secs() >= 30) {
+                eprintln!("工作池正在等待归档确认。{status}");
+                notice = Some(Instant::now());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
     }
 
     /// Stop the background helpers. Subsequent ticks run on the coordinator.

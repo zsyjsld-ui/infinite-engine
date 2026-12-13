@@ -297,7 +297,7 @@ let host = UnifiedEdgeHost::start_with_group_limit(
 
 - 每台宿主共用一份出口额度、压缩控制和容量报告。任一正常推进的组都可触发采样。累计失约、补回和压力事件计数跨组求和，迟到与耗时取采样周期内的最大值。各组只贡献最近一次完成的玩家数，计算量只累计新完成的工作。
 - 已建立的连接通过有界队列交换数据。进图、断线和内网转入会异步等候各组，以便跨图交接时在同一次操作中接入新图并退役旧图实体。等待慢组时优先释放已取得的组，反复竞争时按固定顺序取得各组。进图、跨图和管理操作仍可能等待慢组。
-- 请用 `shutdown().await` 等待全部协调线程与传输任务退出。停顿检测不会强制中断应用回调。可运行 `cargo test -p infinite-server --test shard_isolation a_blocked_target` 检验跨组往返、步号连续性和关停。
+- 请用 `shutdown().await` 等待全部协调线程与传输任务退出并确认归档。需要超时后保留宿主重试时用 `try_shutdown(limit).await`。计划重启和地图替换前参见[停机与迁移](PERSISTENCE.md#停机与迁移)。停顿检测不会强制中断应用回调。可运行 `cargo test -p infinite-server --test shard_isolation a_blocked_target` 检验跨组往返、步号连续性和关停。
 
 ## 常驻地图与离线角色内存
 

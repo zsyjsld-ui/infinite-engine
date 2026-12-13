@@ -116,11 +116,39 @@ fn mount(
 
 ### 停机与迁移
 
-计划停机或移动分片时，先停止接入、让玩家退场，等 `player_count()` 和 `pending_retirement_count()` 均为零。
+#### 整服停机和重启
 
-- 统一宿主可调用 `host.flush_world_map_archive(map, channel, epoch, Duration::from_secs(10)).await?`。等待期间释放宿主锁，期限由调用方指定。超时后原分片仍持有待写任务。地图代次变化、分片替换、仍有玩家或写入失败时返回错误。先处理原因并核对结果再卸载。
-- 直接管理分片可用 `poll_offline_archive()?` 非阻塞推进，返回 `true` 表示已排空。独占分片的管理线程可调用阻塞式 `flush_offline_archive()?` 等待并重试。避免在统一宿主的 `with_world_map_shard_mut` 回调内调用阻塞式接口，否则会占用共享池锁。
-- 以上操作仅等待已退场镜像。在线角色、宽限期角色及应用数据仍需单独保存。突发退出后只能恢复到最后确认的归档点。
+使用 `host.shutdown().await` 时，统一宿主停止接入和模拟，等待传输任务退出，把已挂载归档地图上的在线角色及重连宽限期角色分批退场，再等待所有调度组确认写入。成功返回后可以重新打开原归档。恢复时沿用原目录、历史 ID、地图、分线及地图哈希，用 `OfflineArchive::open` 打开。统一宿主从已保存的最大会话代次之后开始签发新会话。
+
+需要限制单次维护等待时间时，用 `host.try_shutdown(limit)`。它借用可变宿主。超时、取消或出错后，宿主继续处于停机流程中，原实例保留未确认镜像和归档所有权。此时不要启动替代实例，也不要把错误直接向外传播到会丢弃宿主的作用域。排查后可在同一个宿主上继续等待。
+
+~~~rust
+use std::time::Duration;
+
+async fn stop(host: &mut infinite_server::UnifiedEdgeHost) -> Result<(), String> {
+    host.try_shutdown(Duration::from_secs(30)).await
+}
+~~~
+
+- 临时目录或数据文件写入故障会按原退避策略重试。超时信息包含正在等待的阶段，归档阶段会给出尚未完成的地图、分线和记录数。可通过 `with_world_map_shard_mut` 读取具体分片的 `offline_archive_stats()`。正常停机期间已停止常规容量采样。
+- 若索引提交结果不明确、写线程失联或故障分片仍有未保存角色，保留进程并核对日志和故障原因。引擎不会将重复提交当作恢复措施。此时无时限的 `shutdown()` 可能一直等待。需要接管异常时请优先用 `try_shutdown`。
+- 不要用外部超时取消会消耗宿主所有权的 `shutdown()`。超时属于协作式等待，不能强行打断同步业务回调。管理程序应等到成功结果后再重启进程。
+- 保护范围是离线归档中的角色状态。业务存储、在线事务、非归档地图仍需要各自的停机流程。直接丢弃宿主、强杀进程、断电或磁盘永久损坏仍可能造成未确认修改丢失。
+
+#### 单张地图卸载和替换
+
+| 操作 | 行为 |
+| --- | --- |
+| `host.unmount_open_world_pack_shard(map, channel, epoch)` | 立即检查。有在线、宽限期、未确认镜像、写入错误或代次不匹配时返回 `false`，保留原归档分片 |
+| `host.drain_and_unmount_world_map(map, channel, epoch, limit).await` | 有在线玩家时拒绝。否则暂停该分片接入，提前结束宽限期，等待写入确认并按原代次卸载。超时、取消或失败会解除临时接入限制 |
+| `host.flush_world_map_archive(map, channel, epoch, limit).await` | 调用方先停止接入并等所有角色退场。只等待已退场的镜像，成功后分片仍挂载 |
+| 替换为应用地图、地图包或整批常驻地图 | 替换前检查旧归档分片。批量挂载先核对所有代次和归档状态，避免前半批先被替换 |
+
+上述等待期间释放宿主锁，其他地图仍可运行。重试前核对地图代次。直接管理工作池时，先停输入与模拟，再调用 `pool.poll_archive_shutdown()`。返回 `Ok(None)` 表示归档已确认，`Ok(Some(status))` 表示还需继续轮询，错误时保留工作池。工作池的 `shutdown()` 会持续等待，`remove_shard` 对仍有未确认状态的归档分片返回 `None`。
+
+独立分片的 `poll_offline_archive()?` 仅推进已退场写入。独占分片的管理线程可用阻塞式 `flush_offline_archive()?` 等待并重试临时故障。避免在统一宿主的 `with_world_map_shard_mut` 回调内调用阻塞式接口，否则会占用共享池锁。
+
+运行 `cargo test -p infinite-server --lib shutdown_ -- --nocapture` 可验证在线连接关服重启、宽限期退场、超时保留写入锁、故障修复后重试、拒绝不安全的替换及索引结果不明确时禁止重复提交。测试故意触发临时目录和模拟索引错误。
 
 运行 `cargo test -p infinite-server --lib archive::tests:: -- --nocapture`，可在本机暂停一个写线程，对比单线程与双线程下其他地图的提交进度，并验证队列饱和、卸载等待、旧会话迟到、跨图并发读盘和中继分段收包。该测试使用可控暂停，实际云盘的延迟和吞吐需要在部署环境测量。
 

@@ -2,6 +2,7 @@
 //! verified before doing I/O and checked again by the normal admission path.
 use super::*;
 use crate::world_worker_pool::ArchiveRead;
+mod shutdown;
 
 impl EdgeDaemonShared {
     pub(super) async fn prefetch_hello(&self, hello: &[u8]) -> Result<Option<ArchiveImage>, EdgeAdmissionError> {
@@ -40,7 +41,7 @@ impl EdgeDaemonShared {
         let request = self.pool.lock().map_err(|_| UnknownLease)?.with_shard_mut(id, |s| {
             let Some(shard) = s.as_any_mut().downcast_mut::<BattleWorldShard>() else { return Ok(None) };
             // Do not spend a read permit or decode a cold player we cannot retain.
-            shard.check_archive_memory(identity).map_err(|_| UnknownLease)?;
+            shard.check_archive_admission(identity).map_err(|_| UnknownLease)?;
             Ok(shard.archive_read(identity))
         }).ok_or(UnknownLease)?;
         request

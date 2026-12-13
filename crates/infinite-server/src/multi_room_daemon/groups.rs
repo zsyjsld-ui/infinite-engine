@@ -132,6 +132,23 @@ impl Locked<'_> {
         self.pools[i].activate_recovered(id);
     }
 
+    pub(super) fn ensure_removable(&self, id: u64) -> Result<(), String> {
+        self.pools[self.location(id).ok_or("missing map shard")?].ensure_removable(id)
+    }
+
+    pub(super) fn poll_archive_shutdown(&mut self) -> Result<Option<String>, String> {
+        let mut pending = None;
+        let mut error = None;
+        for p in &mut self.pools {
+            match p.poll_archive_shutdown() {
+                Ok(Some(s)) => { pending.get_or_insert(s); }
+                Err(e) => { error.get_or_insert(e); }
+                Ok(None) => {}
+            }
+        }
+        error.map_or(Ok(pending), Err)
+    }
+
     pub(super) fn remove_shard(&mut self, id: u64) -> Option<Box<dyn ManagedWorldShard>> {
         let i = self.location(id)?;
         let removed = self.pools[i].remove_shard(id)?;

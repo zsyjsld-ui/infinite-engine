@@ -141,6 +141,9 @@ pub struct OfflineArchive {
     retry_at: Option<Instant>,
     failures: u32,
     writer: Writers,
+    // Only the awaiting unload future owns the strong reference. Dropping
+    // or cancelling it immediately restores admission without taking a lock.
+    drain: std::sync::Weak<()>,
     gauge: Option<Arc<Gauge>>,
     budget: Option<Arc<Budget>>,
     reservations: BTreeMap<u64, Reservation>,
@@ -164,6 +167,7 @@ impl OfflineArchive {
         let writer = Writers::shared()?;
         let (disk, cold) = Disk::open(path, history, map, channel, hash, create)?;
         Ok(Self {
+            drain: std::sync::Weak::new(),
             budget: None, reservations: BTreeMap::new(),
             gauge: None, reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_MAP)),
             map, channel, hash, dir: disk.dir.clone(), cold, metadata_bytes: disk.metadata_bytes(), disk: Some(disk),
@@ -245,6 +249,7 @@ impl OfflineArchive {
     // The reservation is local until the entire player admission succeeds.
     // A retained or dirty player already owns one, even during an old write.
     pub(super) fn reserve(&self, id: u64) -> Result<Option<Reservation>, String> {
+        if self.drain.strong_count() > 0 { return Err("archive draining".into()); }
         if self.reservations.contains_key(&id) { return Ok(None); }
         self.budget.as_ref().map(|b| b.reserve()).transpose()
     }
@@ -381,6 +386,10 @@ impl OfflineArchive {
     }
 
     fn flush(&mut self, images: &mut Images) -> Result<(), String> {
+        // An uncertain index publication must not be replayed by a barrier or Drop.
+        if let Some(error) = &self.error {
+            if self.retry_at.is_none() { return Err(error.clone()); }
+        }
         if self.disk.is_none() && self.flight.is_none() {
             return Err("offline writer unavailable".into());
         }
@@ -454,8 +463,9 @@ impl BattleWorldShard {
         }
     }
 
-    pub(crate) fn check_archive_memory(&self, identity: ShardAccount) -> Result<(), String> {
+    pub(crate) fn check_archive_admission(&self, identity: ShardAccount) -> Result<(), String> {
         if let Some(a) = &self.archive {
+            if a.drain.strong_count() > 0 { return Err("archive draining".into()); }
             if let Some(b) = &a.budget {
                 if !self.accounts.ids.get(&identity).is_some_and(|id| a.reservations.contains_key(id)) {
                     return b.check();
@@ -472,6 +482,56 @@ impl BattleWorldShard {
         let Some(handle) = self.accounts.ids.get(&identity) else { return true };
         !self.retained_players.contains_key(handle) && !self.offline.contains_key(handle)
             && !a.cold.contains_key(handle)
+    }
+
+    pub(crate) fn begin_archive_unload(&mut self) -> Result<Arc<()>, String> {
+        let a = self.archive.as_mut().ok_or("offline archive not enabled")?;
+        if !self.players.is_empty() { return Err("archive still has connected players".into()); }
+        if a.drain.strong_count() > 0 { return Err("archive already draining".into()); }
+        let lease = Arc::new(());
+        a.drain = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
+    // Check ownership as well as the queue. A grace player has no queued
+    // write yet, and a lost writer may leave images with no in-flight jobs.
+    pub(crate) fn ensure_archive_clean(&self) -> Result<(), String> {
+        let Some(a) = &self.archive else { return Ok(()) };
+        if let Some(error) = &a.error { return Err(error.clone()); }
+        if !self.players.is_empty() || !self.retained_players.is_empty()
+            || !self.offline.is_empty() || !a.reservations.is_empty()
+            || a.flight.is_some() || !a.queued.is_empty() || a.disk.is_none()
+        {
+            return Err("archive has players or unconfirmed writes".into());
+        }
+        Ok(())
+    }
+
+    /// Finish offline retirement in small batches after stopping new entries.
+    /// During map unload never disconnect live players. During host shutdown
+    /// all network tasks have exited, but direct attachments can still exist.
+    pub(crate) fn drain_archive_step(&mut self, stopping: bool) -> Result<Option<String>, String> {
+        if self.archive.is_none() { return Ok(None); }
+        if !stopping && !self.players.is_empty() {
+            return Err("archive still has connected players".into());
+        }
+        for _ in 0..BATCH {
+            let Some(id) = self.retained_players.keys().next().copied() else { break };
+            if self.players.contains_key(&id) { self.detach_player(id)?; }
+            self.retire_account(id)?;
+        }
+        let a = self.archive.as_mut().expect("archive");
+        a.poll(&mut self.offline);
+        if let Some(error) = &a.error {
+            if a.retry_at.is_none() { return Err(error.clone()); }
+        }
+        if !self.retained_players.is_empty() || a.needs_poll() || a.retry_at.is_some() {
+            return Ok(Some(format!("map {} channel {}: {} retained, {} unconfirmed{}",
+                a.map.0, a.channel.0, self.retained_players.len(), a.backlog().0,
+                a.error.as_ref().map_or_else(String::new, |e| format!(", {e}")))));
+        }
+        self.ensure_archive_clean()?;
+        Ok(None)
     }
 
     pub fn offline_archive_stats(&self) -> Option<OfflineArchiveStats> {

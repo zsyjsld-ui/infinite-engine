@@ -594,6 +594,7 @@ impl EdgeDaemonShared {
         datagram_mode: bool,
         image: Option<ArchiveImage>,
     ) -> Result<ShardJoinInfo, String> {
+        if *self.stopping.borrow() { return Err("edge shutting down".into()); }
         if identity.home_realm().is_some() != guest.is_some() { return Err("guest profile required for guest attachment".into()); }
         let epoch = self.allocate_session_order()?;
 
@@ -610,7 +611,7 @@ impl EdgeDaemonShared {
                     .as_any_mut()
                     .downcast_mut::<BattleWorldShard>()
                     .ok_or_else(|| "shard is not BattleWorldShard".to_string())?;
-                bs.check_archive_memory(identity)?;
+                bs.check_archive_admission(identity)?;
                 new_account = check_growth && bs.needs_new_archive_slot(identity);
                 if new_account && !storage.allow_new(self.now_ms()) {
                     return Err("archive pressure: retry new account admission later".into());
@@ -1029,6 +1030,7 @@ impl MultiRoomEdgeServer {
         let effective_ttl = unique_exp.saturating_sub(base_now_unix);
 
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
+        if *self.shared.stopping.borrow() { return Err("edge shutting down".into()); }
         let map_epoch = {
             let id = self.world_map_shard_id(map_id, channel_id).ok_or("unmounted world map shard")?;
             {
@@ -1036,17 +1038,16 @@ impl MultiRoomEdgeServer {
                 if pool.failed(id) { return Err("world map shard quarantined".into()); }
                 let identity = ShardAccount::Local(account_id);
                 let storage = &self.shared.assessment.storage;
-                if self.shared.has_archives.load(Ordering::Acquire)
-                    && storage.health().phase == crate::StoragePhase::Paused
-                {
+                if self.shared.has_archives.load(Ordering::Acquire) {
                     let fresh = pool.with_shard_mut(id, |s| {
                         let Some(bs) = s.as_any_mut().downcast_mut::<BattleWorldShard>() else {
                             return Ok::<_, String>(false);
                         };
-                        bs.check_archive_memory(identity)?;
+                        bs.check_archive_admission(identity)?;
                         Ok(bs.needs_new_archive_slot(identity))
                     }).ok_or("unmounted world map shard")??;
-                    if fresh && !pool.has_attachment(identity) && !storage.allow_new(now_ms) {
+                    if fresh && storage.health().phase == crate::StoragePhase::Paused
+                        && !pool.has_attachment(identity) && !storage.allow_new(now_ms) {
                         return Err("archive pressure: new map sessions temporarily paused".into());
                     }
                 }
@@ -1264,7 +1265,8 @@ impl MultiRoomEdgeServer {
         shard_meta: HostedWorldMapShard,
         pack_id: &str,
     ) -> Result<PackInstanceHandle, String> {
-        // Declare before the locks: the previous archive can block in Drop.
+        if *self.shared.stopping.borrow() { return Err("edge shutting down".into()); }
+        // Destroy a retired shard outside the host locks.
         let _retired;
         let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         installs.check_mount((shard_meta.map_id, shard_meta.channel_id))?;
@@ -1276,6 +1278,7 @@ impl MultiRoomEdgeServer {
         let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
         let mut backing = self.shared.world_map_backing_shards.lock().map_err(|_| "map backing lock")?;
         let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+        if let Some(&old) = backing.get(&key) { pool.ensure_removable(old)?; }
         pool.insert_shard(shard, 262_144)?;
         if !edge.mount_world_map_shard(shard_meta) {
             pool.remove_shard(shard_id);
@@ -1318,7 +1321,8 @@ impl MultiRoomEdgeServer {
         application: Box<dyn crate::battle_application::BattleApplication>,
         archive: Option<crate::OfflineArchive>,
     ) -> Result<u64, String> {
-        // Declare before the locks: the previous archive can block in Drop.
+        if *self.shared.stopping.borrow() { return Err("edge shutting down".into()); }
+        // Destroy a retired shard outside the host locks.
         let _retired;
         let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         installs.check_mount((shard_meta.map_id, shard_meta.channel_id))?;
@@ -1342,6 +1346,7 @@ impl MultiRoomEdgeServer {
         let mut edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
         let mut backing = self.shared.world_map_backing_shards.lock().map_err(|_| "map backing lock")?;
         let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+        if let Some(&old) = backing.get(&key) { pool.ensure_removable(old)?; }
         pool.insert_shard(Box::new(shard), 262_144)?;
         if !edge.mount_world_map_shard(shard_meta) {
             pool.remove_shard(shard_id);
@@ -1394,6 +1399,7 @@ impl MultiRoomEdgeServer {
             ),
         >,
     {
+        if *self.shared.stopping.borrow() { return Err("edge shutting down".into()); }
         let mut retired = Vec::new();
         let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
@@ -1425,6 +1431,14 @@ impl MultiRoomEdgeServer {
             .map_err(|_| "map backing lock")?;
         let mut pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
 
+        // Validate the entire batch before publishing even the first new epoch.
+        for (meta, _, _) in &prepared {
+            let key = (meta.map_id, meta.channel_id);
+            if !edge.accepts_map_epoch(key.0, key.1, meta.map_epoch) {
+                return Err(format!("edge rejected world map shard ({}, {})", key.0.0, key.1.0));
+            }
+            if let Some(&old) = backing.get(&key) { pool.ensure_removable(old)?; }
+        }
         let mut mounted_ids = Vec::with_capacity(prepared.len());
         let mut mounted_metas: Vec<((MapId, ChannelId), u64, u64)> =
             Vec::with_capacity(prepared.len());
@@ -1582,17 +1596,19 @@ impl MultiRoomEdgeServer {
 
     /// Retire only the specified map generation, even if an earlier handover retries late.
     pub fn unmount_open_world_pack_shard(&self, map: MapId, channel: ChannelId, epoch: u64) -> bool {
-        // Draining a removed map must not keep the host topology locked.
+        // Check and detach under the same locks as attachment and replacement.
         let _retired;
         let mut installs = self.shared.map_installation.lock().expect("map installation lock");
         let _change = self.shared.topology.lock().expect("topology lock");
         let mut edge = self.shared.edge.lock().expect("edge lock");
         let mut backing = self.shared.world_map_backing_shards.lock().expect("map backing lock");
         let Some(&id) = backing.get(&(map, channel)) else { return false };
+        let mut pool = self.shared.pool.lock().expect("pool lock");
+        if pool.ensure_removable(id).is_err() { return false; }
         if edge.unmount_world_map_shard(map, channel, epoch).is_none() { return false; }
         installs.forget((map, channel));
         backing.remove(&(map, channel));
-        _retired = self.shared.pool.lock().expect("pool lock").remove_shard(id);
+        _retired = pool.remove_shard(id);
         true
     }
 
@@ -2092,34 +2108,6 @@ impl MultiRoomEdgeServer {
             hb.reserved_cpu_millicores = hb.reserved_cpu_millicores.max(edge.capacity().total_cpu_millicores);
         }
         hb
-    }
-
-    /// Gracefully shut down the TCP listener, connection coroutines, and `MultiWorldWorkerPool`.
-    pub async fn shutdown(mut self) {
-        self.shared.stopping.send_replace(true);
-        for t in &self.tick_tasks { t.thread().unpark(); }
-        #[cfg(feature = "webtransport")]
-        if let Some(ep) = self.wt_quinn_endpoint.take() {
-            ep.close(0u32.into(), b"shutdown");
-        }
-        if let Some(t) = self.accept_task.take() {
-            let _ = t.await;
-        }
-        #[cfg(feature = "webtransport")]
-        if let Some(t) = self.wt_accept_task.take() {
-            let _ = t.await;
-        }
-        if let Some(t) = self.vpc_accept_task.take() {
-            let _ = t.await;
-        }
-        let tasks = std::mem::take(&mut self.tick_tasks);
-        let _ = tokio::task::spawn_blocking(move || {
-            for t in tasks { let _ = t.join(); }
-        }).await;
-        self.shared.stopping.closed().await;
-        if let Ok(mut pool) = self.shared.pool.lock() {
-            pool.stop_workers();
-        }
     }
 }
 
