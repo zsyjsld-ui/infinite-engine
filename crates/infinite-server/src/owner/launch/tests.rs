@@ -5,14 +5,14 @@ use infinite_core::{GridPosition,CollisionMap};
 use infinite_protocol::asset::MapAsset;
 use std::num::NonZeroU32;
 
-struct Lab(PathBuf);
+pub(super) struct Lab(PathBuf);
 impl Lab {
-    fn new()->Self {
+    pub(super) fn new()->Self {
         let path=std::env::temp_dir().join(format!("infinite-launch-{:016x}",getrandom::u64().unwrap()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
-    async fn enroll(&self,id:u32,secret:u8)->io::Result<(Launch,Node)> {
+    pub(super) async fn enroll(&self,id:u32,secret:u8)->io::Result<(Launch,Node)> {
         let edge=UnifiedEdgeConfig::loopback_2c_5m(NodeId(id),[secret;32]);
         let map=Map {
             archive:ArchiveSpec {slot:1,map:MapId(1),channel:ChannelId::PRIMARY,hash:[1;32]},

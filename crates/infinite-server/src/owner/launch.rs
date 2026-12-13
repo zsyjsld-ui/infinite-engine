@@ -8,6 +8,7 @@ use std::{fs, io::Write, net::SocketAddr, path::{Path,PathBuf}};
 use tokio::net::TcpListener;
 mod plan;
 mod ready;
+pub(super) mod pair;
 use plan::Plan;
 
 type Start = dyn Fn(&Group,Config)->Result<Failover<World>,u16> + Send + Sync;
@@ -26,6 +27,9 @@ struct State {
 pub(super) struct Station {
     dir: PathBuf,
     config: Config,
+    manifest:[u8;32],
+    nonce:u128,
+    binding:std::sync::OnceLock<pair::Binding>,
     tag: String,
     offer: String,
     address: SocketAddr,
@@ -58,18 +62,22 @@ fn existing(path:&Path)->io::Result<Option<String>> {
 #[derive(Clone)]
 pub struct Launch(Arc<Station>);
 
+fn private(addr:SocketAddr)->bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(v)=>v.is_loopback() || v.is_private(),
+        std::net::IpAddr::V6(v)=>v.is_loopback() || v.is_unique_local(),
+    }
+}
+
 impl Launch {
     /// Use a dedicated persistent cache_parent per node. The supplied cluster
-    /// secret must be private, random and common to the intended sites.
+    /// secret must be private and random. Manually registered peers share it.
+    /// Invitation-based peers keep independent local secrets.
     pub async fn enroll(name:&str, mut config:Config, bind:SocketAddr,
         load:impl Fn(&MapImage)->Result<(WorldShardSpec,Box<dyn BattleApplication>),String>+Send+Sync+'static,
         auth:impl Fn(&EdgeHttpRequest)->Option<Admission>+Send+Sync+'static,
     ) -> io::Result<(Self,Node)> {
-        let private=match bind.ip() {
-            std::net::IpAddr::V4(v)=>v.is_loopback() || v.is_private(),
-            std::net::IpAddr::V6(v)=>v.is_loopback() || v.is_unique_local(),
-        };
-        if !private {
+        if !private(bind) {
             return Err(io::Error::other("choose an explicit private interface"));
         }
         let root=config.cache_parent.clone();
@@ -102,13 +110,14 @@ impl Launch {
         let (load,auth)=(Arc::new(load),Arc::new(auth));
         let ready=ready::Ready::listen(socket,&offer);
         let site=Arc::new(Station {
-            dir,config,tag,offer,address,
+            dir,config,tag,offer,address,manifest:digest,nonce,binding:Default::default(),
             start:Box::new(move |group,config| {
                 let (a,b)=(load.clone(),auth.clone());
                 group.worlds(config,move |m|a(m),move |r|b(r)).map_err(|_|422)
             }),
             state:Mutex::new(State {socket:Some(ready),mounted:None}),
         });
+        pair::restore(&site)?;
         let enabled=existing(&site.dir.join("enabled"))?;
         if let Some(text)=existing(&site.dir.join("plan"))? {
             let plan=Plan::check(&site,&text).map_err(|_|io::Error::other("invalid world membership"))?;
@@ -154,6 +163,16 @@ impl Launch {
 }
 
 impl Station {
+    fn authority(&self)->&[u8;32] {
+        self.binding.get().map_or(&self.config.edge.cluster_secret,|b|&b.key)
+    }
+    fn signed_offer(&self)->&str {
+        self.binding.get().map_or(&self.offer,|b|&b.offer)
+    }
+    fn manifest_tag(&self)->&str {
+        self.binding.get().map_or(&self.tag,|b|&b.tag)
+    }
+
     pub(super) fn group(&self)->Option<Group> {
         self.state.lock().unwrap().mounted.as_ref().map(|m|m.group.clone())
     }
@@ -172,7 +191,7 @@ impl Station {
             None=>(if state.socket.is_some() {"ready"} else {"blocked"},"",&[][..]),
         };
         format!(r#"{{"phase":"{phase}","group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
-            &self.tag[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
+            &self.manifest_tag()[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
     }
 
     async fn mount(&self,plan:Plan,reopen:bool)->Result<(),u16> {
@@ -226,7 +245,7 @@ impl Station {
     async fn operation(self:Arc<Self>, mut saved:tokio::sync::OwnedMutexGuard<settings::Saved>, action:&str, body:&str)->Result<String,u16> {
         let (version,input)=body.split_once('/').ok_or(400u16)?;
         if version!=saved.revision.to_string() {return Err(409)}
-        if action=="offer" {return Ok(self.offer.clone())}
+        if action=="offer" {return Ok(self.signed_offer().to_owned())}
         let plan=Plan::check(&self,input)?;
         let (mounted,running)={
             let state=self.state.lock().unwrap();
@@ -277,6 +296,7 @@ impl Local {
 async fn request(node:&Node,action:&str,body:&str)->Result<String,u16> {
     match &node.source {
         Source::Local(local)=>local.setup(action,body).await,
+        Source::Paired(peer)=>peer.call(action,body).await,
         Source::Tunnel {port,key}=>tokio::time::timeout(Duration::from_secs(6),
             http::forward(*port,key,action,body)).await.map_err(|_|504u16)?,
     }

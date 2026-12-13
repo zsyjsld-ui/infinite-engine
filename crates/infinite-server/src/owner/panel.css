@@ -103,3 +103,13 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 .site{display:grid;grid-template-columns:auto 1fr auto;gap:3px 10px;padding:12px}.site .pill{grid-column:3;grid-row:1}.resources{grid-column:2/4}
 #discovered{font-size:12px}.station{margin-right:0}.diagram .head{flex-wrap:wrap}.hub{font-size:12px}
 }
+
+#pairing,#pairHelp{margin-bottom:20px}#pairing>.body{max-width:950px;margin:auto}
+.pairTitle,.pairInput{display:flex;gap:12px;align-items:center}.pairTitle small{display:block;margin-top:2px}
+.pairLayout{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:16px}
+.pairLayout>form,.pairLayout>div{min-width:0;margin-top:17px;padding:16px;border:1px solid var(--line);border-radius:10px;background:#f9fbfd}
+.pairInput input{min-width:0}.pairInput button{flex:none}#pairCreate{margin:7px 0}#pairPending{margin-bottom:5px}
+#pairLinks:not(:empty){margin-top:16px}#pairResult{border-radius:8px;padding:10px 14px;margin-top:14px}
+#pairing[aria-busy] button{opacity:.6;pointer-events:none}#pairHelp{padding:14px 20px}
+#pairHelp summary{color:var(--green);cursor:pointer;font-weight:550}#pairHelp p{margin-top:10px;overflow-wrap:anywhere}
+@media(max-width:520px){.pairInput{flex-wrap:wrap;gap:0}.pairInput button{width:100%;margin-bottom:8px}.pairTitle{overflow-wrap:anywhere}.pairTitle .icon{display:none}.pairLayout{gap:0}#pairRole .pill{font-size:11px}}

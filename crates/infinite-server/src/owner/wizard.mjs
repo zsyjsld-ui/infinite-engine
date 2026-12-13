@@ -1,6 +1,6 @@
 // Only operator-registered sites are eligible. Submit stable configuration
 // revisions, never browser-supplied node addresses, keys or filesystem paths.
-export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,record}) {
+export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,record,pair}) {
   let nodes=[], names=[], picked=[], size=1, step=0, signature='', submitting=false;
   let frozen='', prepared='', done=false;
   const idle = i => nodes[i]?.setup?.phase==='ready';
@@ -20,16 +20,17 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     const primary=list.find(active);
     const ok=primary!==undefined;
     const staged=list.some(i=>nodes[i].setup.phase==='staged');
-    const title=preview?(single?'单机部署':'三节点组网'):ok?'服务已接管':staged?'等待完成部署':'等待主节点就绪';
-    const root=preview?'部署预览':ok?'游戏入口 · '+esc(active(primary).socket):'暂无活动入口';
+    const title=pair.member() && !ok && !staged?'本机为候选节点':preview?(single?'单机部署':'三节点组网'):ok?'服务已接管':staged?'等待完成部署':'等待主节点就绪';
+    const root=preview?'部署预览':ok?'游戏入口 · '+esc(active(primary).socket):pair.member()?'当前未在本机接管':'暂无活动入口';
     const local=list.every(i=>/^(127\.|\[::1\])/.test(nodes[i].setup.address));
     let tip=single?'三份副本保存在同一节点，无法防护整机故障。':
       local?'这些副本使用回环地址，适合本机演练。整机容灾需要三个独立故障域。':'需要三个独立故障域和互通的副本端口。请确认节点不共用同一主机或磁盘。';
     const expected=nodes[list[0]].setup.members.length;
-    if(!preview && expected>list.length) tip='当前只能观测 '+list.length+' / '+expected+' 个节点，请检查管理隧道。';
+    if(pair.member()) tip='请到主控管理台查看全部成员和当前游戏入口。';
+    else if(!preview && expected>list.length) tip='当前只能观测 '+list.length+' / '+expected+' 个节点，请检查配对连接或管理隧道。';
     return `<article class="panel diagram"><div class="head"><h2>${title}</h2>${preview?pill('待确认','blue'):pill('组 '+nodes[list[0]].setup.group,ok?'green':'amber')}</div>
       <div class="body"><div class="hub">${icon('network')}${root}</div>
-      <div class="branches ${single?'solo':''}">${list.map((i,k)=>{
+      <div class="branches ${list.length===1?'solo':''}">${list.map((i,k)=>{
         const s=nodes[i].setup;
         const position=preview?k:s.members.indexOf(nodes[i].id);
         return `<div class="branch"><div class="machine"><div class="stat"><strong>${label(i)}</strong>${status(i)}</div>
@@ -129,7 +130,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
   }
   $('configure').onsubmit=async e=>{
     e.preventDefault();
-    if(submitting || $('proceed').disabled) return;
+    if(submitting || pair.busy() || $('proceed').disabled) return;
     if(step===0) {
       picked.sort((a,b)=>nodes[a].id-nodes[b].id);
       step=1;draw();return;
@@ -195,10 +196,11 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     const changed=identity()!==signature;
     if(changed || done) {
       signature=identity();
+      if(pair.group()) size=3;
       step=0;choose();draw();
       done=false;
     } else if(updated && step===0) select();
-    $('guide').hidden=all.length>0 && !count && !all.some(i=>nodes[i].setup.phase==='staged');
+    $('guide').hidden=!!pair.member() || all.length>0 && !count && !all.some(i=>nodes[i].setup.phase==='staged');
   }
   return {render,busy:()=>submitting};
 }

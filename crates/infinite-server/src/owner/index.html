@@ -53,6 +53,36 @@
       </div>
     </section>
     <section id="setup" hidden>
+      <article id="pairing" class="panel" hidden>
+        <div class="head"><h2>服务器配对</h2><span id="pairRole"></span></div>
+        <div class="body">
+          <div class="pairTitle"><span class="icon blue" data-icon="server"></span>
+            <div><b id="pairSelf"></b><small id="pairHint"></small></div>
+          </div>
+          <div class="pairLayout">
+            <form id="addPeer" autocomplete="off">
+              <label for="invite">在主控添加服务器</label>
+              <div class="pairInput"><input id="invite" type="password" placeholder="粘贴新服务器的 IE1 配对码" required autocomplete="off" spellcheck="false" maxlength="160"><button class="primary" type="submit">添加服务器</button></div>
+              <small>每组可添加两台服务器。请先核对编号和私网地址。</small>
+            </form>
+            <div id="sendCode">
+              <b>让主控管理此服务器</b>
+              <div id="pairCreate" class="row"><button class="btn" id="issue" type="button">生成配对码</button><small>单次有效 · 5 分钟</small></div>
+              <div id="pairPending" hidden>
+                <div class="pairInput"><input id="issued" type="password" aria-label="本机配对码" readonly autocomplete="off"><button class="btn" id="copyCode" type="button">复制</button></div>
+                <div class="row"><small id="ttl"></small><button class="link" id="cancelCode" type="button">作废</button></div>
+              </div>
+              <small>仅通过可信通道交给主控。持码人可管理此节点并发起部署。</small>
+            </div>
+          </div>
+          <div id="pairLinks" class="row"></div>
+          <p id="pairResult" role="status" hidden></p>
+        </div>
+      </article>
+      <details id="pairHelp" class="panel" hidden>
+        <summary>如何使用一次性配对码添加其他机器？</summary>
+        <p>当前为本机演练。多机部署时，在每台服务器运行 <code>launch --setup</code>，输入不同的编号和各自的私网 IP，确保组内 TCP 9100、8911 互通。登录新服务器生成配对码，回到主控粘贴添加。</p>
+      </details>
       <div id="topology"></div>
       <article id="guide" class="panel">
         <div class="head"><h2>开服向导</h2><span id="discovered" class="muted"></span></div>

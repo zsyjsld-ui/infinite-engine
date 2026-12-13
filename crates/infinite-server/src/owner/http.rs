@@ -36,24 +36,39 @@ impl Console {
 
     /// Hold this handle for the lifetime of the console. No public bind option.
     pub async fn start(port: u16, key: Key, nodes: Vec<Node>) -> io::Result<Self> {
-        Self::listen(port,key,nodes,None).await
+        Self::listen(port,key,nodes,None,None).await
     }
 
     /// Discover opt-in SSH forwards from an operator-controlled directory.
     pub async fn discover(port:u16,key:Key,nodes:Vec<Node>,directory:std::path::PathBuf)->io::Result<Self> {
         std::fs::create_dir_all(&directory)?;
-        Self::listen(port,key,nodes,Some(directory.canonicalize()?)).await
+        Self::listen(port,key,nodes,Some(directory.canonicalize()?),None).await
     }
 
-    async fn listen(port:u16,key:Key,nodes:Vec<Node>,directory:Option<std::path::PathBuf>)->io::Result<Self> {
+    /// Enable short-lived invitations for a single Launch node. Only the
+    /// encrypted peer transport binds to the node's private voter interface.
+    pub async fn pairable(port:u16,key:Key,node:Node,directory:std::path::PathBuf,pair_port:u16)->io::Result<Self> {
+        std::fs::create_dir_all(&directory)?;
+        Self::listen(port,key,vec![node],Some(directory.canonicalize()?),Some(pair_port)).await
+    }
+
+    async fn listen(port:u16,key:Key,nodes:Vec<Node>,directory:Option<std::path::PathBuf>,pair_port:Option<u16>)->io::Result<Self> {
         if (nodes.is_empty() && directory.is_none()) || nodes.len()>32 || nodes.iter().any(|n|n.name.trim().is_empty() || n.name.len()>96) {
             return Err(io::Error::other("expected 1 to 32 named nodes"));
         }
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port)).await?;
         let port = listener.local_addr()?.port();
         let nodes:Vec<_> = nodes.into_iter().map(Arc::new).collect();
+        let transport=match pair_port {
+            Some(p)=>Some(pair::Pairing::open(nodes[0].clone(),p).await?),
+            None=>None,
+        };
         let task = tokio::spawn(async move {
             let mut samples = JoinSet::new();
+            let pairing=transport.map(|(pair,listener)| {
+                samples.spawn(pair.clone().run(listener));
+                pair
+            });
             for (i,node) in nodes.iter().enumerate() {
                 if matches!(&node.source,Source::Local(l) if l.world) {
                     let all = nodes[i].clone();
@@ -92,9 +107,21 @@ impl Console {
             }
             let digest = Sha256::digest(key.0.as_bytes());
             let handler = async_http_handler(move |r| {
-                let nodes = registry.lock().unwrap().clone();
+                let mut nodes=registry.lock().unwrap().clone();
+                let pairing=pairing.clone();
+                if let Some(pair)=&pairing {
+                    let links=pair.nodes();
+                    if !links.is_empty() {
+                        let mut merged=vec![nodes[0].clone()];
+                        merged.extend(links.into_iter().map(Arc::new));
+                        for n in nodes.iter().skip(1) {
+                            if merged.len()<32 && !merged.iter().any(|x|x.name==n.name) {merged.push(n.clone())}
+                        }
+                        nodes=Arc::new(merged);
+                    }
+                }
                 async move {
-                    let reply = route(&r,&nodes,&digest).await.unwrap_or_else(|code|Response::new(code));
+                    let reply = route(&r,&nodes,&digest,pairing.as_ref()).await.unwrap_or_else(|code|Response::new(code));
                     reply.with_header("Cache-Control","no-store")
                         .with_header("Referrer-Policy","no-referrer")
                         .with_header("X-Content-Type-Options","nosniff")
@@ -120,7 +147,7 @@ impl Console {
     }
 }
 
-async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8]) -> Result<Response,u16> {
+async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&Arc<pair::Pairing>>) -> Result<Response,u16> {
     let host = r.header("host").ok_or(403u16)?;
     let name = host.split_once(':').map_or(host, |(n,_)|n);
     if !matches!(name,"127.0.0.1"|"localhost") || r.query.is_some() ||
@@ -132,6 +159,7 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8]) -> Result<Respon
         match r.path.as_str() {
             "/" => return Ok(Response::html(200,include_str!("index.html"))),
             "/panel.css" => return Ok(Response::bytes(200,"text/css; charset=utf-8",include_bytes!("panel.css").as_slice())),
+            "/pair.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("pair.mjs").as_slice())),
             "/wizard.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("wizard.mjs").as_slice())),
             "/panel.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("panel.mjs").as_slice())),
             _ => {}
@@ -143,6 +171,15 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8]) -> Result<Respon
     }
     if r.bearer_token().is_none_or(|s|Sha256::digest(s.as_bytes())[..]!=*digest) {
         return Err(401);
+    }
+    if r.path=="/api/pair/info" && r.method=="GET" {
+        return Ok(Response::json(200,pairing.map_or_else(||"null".to_owned(),|p|p.info())));
+    }
+    if let Some(action)=r.path.strip_prefix("/api/pair/") {
+        if r.method!="POST" {return Err(405)}
+        let input=r.body_utf8().map_err(|_|400u16)?;
+        let reply=pairing.ok_or(403u16)?.change(action,input).await?;
+        return Ok(Response::text(200,reply));
     }
     if r.path=="/api/nodes" && r.method=="GET" {
         let list = nodes.iter().map(|n|json_quote(&n.name)).collect::<Vec<_>>().join(",");
@@ -169,6 +206,7 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8]) -> Result<Respon
     let body = r.body_utf8().map_err(|_|400u16)?;
     let result = match &node.source {
         Source::Local(local) => local.handle(action,body).await?,
+        Source::Paired(peer) if !direct =>peer.call(action,body).await?,
         Source::Tunnel { port,key } if !direct =>
             timeout(Duration::from_secs(3),forward(*port,key,action,body)).await.map_err(|_|504u16)??,
         _ => return Err(403),

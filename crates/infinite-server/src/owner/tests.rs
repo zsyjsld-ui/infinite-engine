@@ -40,6 +40,8 @@ async fn local_only_authenticated_and_bounded() {
     assert!(reply.contains("Content-Security-Policy:") && !reply.contains(key.expose()));
     for (path,auth,origin,code) in [
         ("/api/nodes","","localhost",401),
+        ("/api/pair/info","","localhost",401),
+        ("/api/pair/issue",key.expose(),"localhost",405),
         ("/api/0/state","bad","localhost",401),
         ("/api/0/state",key.expose(),"example.test",403),
         ("/api/0/state",key.expose(),"localhost\r\nOrigin: https://example.test",403),
@@ -49,6 +51,10 @@ async fn local_only_authenticated_and_bounded() {
         ("/api/5/state",key.expose(),"localhost",404),
     ] {
         assert!(get(path,auth,origin).await.starts_with(&format!("HTTP/1.1 {code}")));
+    }
+    for (auth,host,code) in [("","localhost",401),(key.expose(),"localhost\r\nSec-Fetch-Site: cross-site",403),(key.expose(),"localhost",403)] {
+        let reply=request(&console,"POST","/api/pair/issue",auth,host,"").await;
+        assert!(reply.starts_with(&format!("HTTP/1.1 {code}")));
     }
     let reply=get("/api/nodes",key.expose(),"localhost").await;
     assert!(reply.contains(r#"["zone \"A\""]"#));

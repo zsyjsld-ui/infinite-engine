@@ -8,6 +8,7 @@ use sha2::{Digest,Sha256};
 use std::{collections::VecDeque,net::SocketAddr,path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
 use tokio::{net::TcpListener,sync::{watch,Semaphore},task::{JoinHandle,JoinSet},time::{timeout,sleep}};
 mod wire;
+pub(crate) use wire::{read as read_frame, write as write_frame};
 mod fence;
 pub(crate) use fence::Fence;
 pub mod world;

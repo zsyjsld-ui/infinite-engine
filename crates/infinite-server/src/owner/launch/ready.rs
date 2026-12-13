@@ -6,13 +6,15 @@ use sha2::{Digest,Sha256};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::TcpStream,sync::oneshot,time::timeout};
 
 pub(super) struct Ready {
+    signature:Arc<Mutex<[u8;32]>>,
     stop:oneshot::Sender<()>,
     task:tokio::task::JoinHandle<TcpListener>,
 }
 
 impl Ready {
     pub fn listen(socket:TcpListener, offer:&str)->Self {
-        let fingerprint=Sha256::digest(offer.as_bytes());
+        let signature=Arc::new(Mutex::new(Sha256::digest(offer.as_bytes()).into()));
+        let digest=signature.clone();
         let (stop,mut signal)=oneshot::channel();
         let task=tokio::spawn(async move {
             loop {
@@ -20,13 +22,18 @@ impl Ready {
                     _=&mut signal=>return socket,
                     conn=socket.accept()=>{
                         if let Ok((mut stream,_))=conn {
+                            let fingerprint:[u8;32]=*digest.lock().unwrap();
                             let _=timeout(Duration::from_millis(250),stream.write_all(&fingerprint)).await;
                         } else {tokio::time::sleep(Duration::from_millis(100)).await}
                     }
                 }
             }
         });
-        Self {stop,task}
+        Self {stop,task,signature}
+    }
+
+    pub fn update(&self,offer:&str) {
+        *self.signature.lock().unwrap()=Sha256::digest(offer.as_bytes()).into();
     }
 
     pub async fn take(self)->Result<TcpListener,u16> {

@@ -21,6 +21,7 @@ function cargo(subcommand, ...args) {
 
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/panel.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/wizard.mjs');
+run(process.execPath, '--check', 'crates/infinite-server/src/owner/pair.mjs');
 cargo('check', '--workspace', '--all-targets');
 cargo('test', '-p', 'infinite-server', '--lib');
 cargo('test', '-p', 'infinite-server', '--example', 'deploy_check');

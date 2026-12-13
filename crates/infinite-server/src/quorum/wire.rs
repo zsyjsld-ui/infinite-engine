@@ -47,7 +47,7 @@ fn nonce() -> Result<[u8;12],Error> {
     Ok(bytes)
 }
 
-async fn write(socket:&mut TcpStream,key:&[u8;32],aad:&[u8],mut bytes:Vec<u8>) -> Result<[u8;12],Error> {
+pub(crate) async fn write(socket:&mut TcpStream,key:&[u8;32],aad:&[u8],mut bytes:Vec<u8>) -> Result<[u8;12],Error> {
     let n=nonce()?;
     Aes256Gcm::new(key.into()).encrypt_in_place(Nonce::from_slice(&n),aad,&mut bytes)
         .map_err(|_|Error::Transport)?;
@@ -57,7 +57,7 @@ async fn write(socket:&mut TcpStream,key:&[u8;32],aad:&[u8],mut bytes:Vec<u8>) -
     Ok(n)
 }
 
-async fn read(socket:&mut TcpStream,key:&[u8;32],aad:&[u8],max:usize,header_limit:Duration) -> Result<([u8;12],Vec<u8>),Error> {
+pub(crate) async fn read(socket:&mut TcpStream,key:&[u8;32],aad:&[u8],max:usize,header_limit:Duration) -> Result<([u8;12],Vec<u8>),Error> {
     let mut n=[0;12];
     let header=async {
         socket.read_exact(&mut n).await?;

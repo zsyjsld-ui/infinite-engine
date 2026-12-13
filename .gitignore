@@ -1,6 +1,7 @@
 /target/
 /.local/
 /.infinite-owner/
+/.infinite-fleet/
 *.peer
 /infinite-deploy-*.toml
 /.tools/

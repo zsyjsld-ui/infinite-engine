@@ -6,6 +6,7 @@ use crate::{UnifiedEdgeHost as Host, edge_http::json_quote,
 
 mod settings;
 mod launch;
+use launch::pair;
 pub use launch::Launch;
 mod http;
 pub use settings::Prepared;
@@ -31,6 +32,7 @@ struct Local {
 enum Source {
     Local(Local),
     Tunnel { port: u16, key: Key },
+    Paired(pair::Peer),
 }
 
 pub struct Node {

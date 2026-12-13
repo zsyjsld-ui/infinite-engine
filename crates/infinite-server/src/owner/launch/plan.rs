@@ -13,7 +13,7 @@ fn mac(secret: &[u8;32], domain: &[u8], input: &str) -> Hmac<Sha256> {
     m
 }
 
-fn derive(secret: &[u8;32], domain: &[u8], input: &str) -> [u8;32] {
+pub(super) fn derive(secret: &[u8;32], domain: &[u8], input: &str) -> [u8;32] {
     mac(secret,domain,input).finalize().into_bytes().into()
 }
 
@@ -55,12 +55,12 @@ impl Plan {
         let mut ids=Vec::new();
         let mut addresses=Vec::new();
         let mut nonces=Vec::new();
-        let secret=&site.config.edge.cluster_secret;
+        let secret=site.authority();
         for member in &members {
             let (data,sig)=member.rsplit_once(',').ok_or(400u16)?;
             mac(secret,b"address",data).verify_slice(&unhex(sig)?).map_err(|_|422u16)?;
             let cols=data.split(',').collect::<Vec<_>>();
-            if cols.len()!=4 || cols[3]!=site.tag {return Err(422)}
+            if cols.len()!=4 || cols[3]!=site.manifest_tag() {return Err(422)}
             let id=cols[0].parse::<u32>().map_err(|_|400u16)?;
             let addr=cols[1].parse::<SocketAddr>().map_err(|_|400u16)?;
             if ids.last().is_some_and(|last|*last>=id) || addresses.contains(&addr) ||
@@ -69,13 +69,13 @@ impl Plan {
             addresses.push(addr);
             nonces.push(cols[2]);
         }
-        let index=members.iter().position(|m|*m==site.offer).ok_or(422u16)?;
+        let index=members.iter().position(|m|*m==site.signed_offer()).ok_or(422u16)?;
         let label=hex(&derive(secret,b"label",input)[..6]);
         Ok(Self {text:input.into(),ids,addresses,index,label})
     }
 
     pub fn group(&self, site:&Station, extra:&[TcpListener])->Result<Group,u16> {
-        let secret=&site.config.edge.cluster_secret;
+        let secret=site.authority();
         let mut history=[0;16];
         history.copy_from_slice(&derive(secret,b"history",&self.text)[..16]);
         let mut addresses=self.addresses.clone();

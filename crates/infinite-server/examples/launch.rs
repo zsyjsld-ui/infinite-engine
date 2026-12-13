@@ -27,23 +27,68 @@ fn key(path:&Path)->io::Result<Key> {
 }
 
 fn invalid()->io::Error {
-    io::Error::other("usage: launch [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT] [--bots 0..24] [--seconds N]")
+    io::Error::other("usage: launch [--setup] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N]")
+}
+
+// The interactive preset uses its own directory, separate from local demos.
+fn preset(root:&Path)->io::Result<(u32,SocketAddr)> {
+    let path=root.join("node.conf");
+    let parse=|text:&str| {
+        let (id,ip)=text.trim().split_once(' ').ok_or_else(invalid)?;
+        let id=id.parse::<u32>().map_err(|_|invalid())?;
+        let ip=ip.parse::<std::net::IpAddr>().map_err(|_|invalid())?;
+        if id==0 || !match ip {
+            std::net::IpAddr::V4(v)=>v.is_private() || v.is_loopback(),
+            std::net::IpAddr::V6(v)=>v.is_unique_local() || v.is_loopback(),
+        } {return Err(invalid())}
+        Ok((id,SocketAddr::new(ip,9100)))
+    };
+    if path.try_exists()? {return parse(&fs::read_to_string(path)?)}
+    if fs::read_dir(root)?.next().is_some() {
+        return Err(io::Error::other("use a dedicated directory or restore node.conf"))
+    }
+    loop {
+        let mut id=String::new();
+        let mut ip=String::new();
+        eprintln!("本机节点编号（每台不同，例如 1、2、3）");
+        if io::stdin().read_line(&mut id)?==0 {return Err(invalid())}
+        eprintln!("本机私网 IP（例如 10.0.0.11，组内使用 TCP 9100、8911）");
+        if io::stdin().read_line(&mut ip)?==0 {return Err(invalid())}
+        let text=format!("{} {}",id.trim(),ip.trim());
+        let Ok((id,addr))=parse(&text) else {
+            eprintln!("编号须为正整数，地址须为本机私网 IP 或回环地址。请重试。");
+            continue
+        };
+        if std::net::TcpListener::bind(addr).is_err() ||
+            std::net::TcpListener::bind(SocketAddr::new(addr.ip(),8911)).is_err() {
+            eprintln!("本机无法监听该地址或所需端口已占用，请重试。");
+            continue
+        }
+        let mut file=fs::File::create_new(&path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        return Ok((id,addr))
+    }
 }
 
 #[tokio::main(flavor="current_thread")]
 async fn main()->io::Result<()> {
-    let mut root=PathBuf::from(".infinite-owner");
-    let mut port=0u16;
+    let mut root=None;
+    let mut port=None;
+    let mut setup=false;
     let mut node=None;
+    let mut pair_port=None;
     let mut bind:SocketAddr="127.0.0.1:0".parse().unwrap();
     let mut count=0u64;
     let mut duration=None;
     let mut args=std::env::args().skip(1);
     while let Some(flag)=args.next() {
+        if flag=="--setup" {setup=true;continue}
         let v=args.next().ok_or_else(invalid)?;
         match flag.as_str() {
-            "--data"=>root=PathBuf::from(v),
-            "--port"=>port=v.parse().map_err(|_|invalid())?,
+            "--data"=>root=Some(PathBuf::from(v)),
+            "--port"=>port=Some(v.parse::<u16>().map_err(|_|invalid())?),
+            "--pair-port"=>pair_port=Some(v.parse::<u16>().map_err(|_|invalid())?),
             "--node"=>node=Some(v.parse::<u32>().map_err(|_|invalid())?),
             "--voter"=>bind=v.parse().map_err(|_|invalid())?,
             "--seconds"=>duration=Some(v.parse::<u64>().map_err(|_|invalid())?),
@@ -51,7 +96,9 @@ async fn main()->io::Result<()> {
             _=>return Err(invalid()),
         }
     }
-    if node==Some(0) || (node.is_none() && (bind.port()!=0 || !bind.ip().is_loopback())) || count>24 {
+    let root=root.unwrap_or_else(||PathBuf::from(if setup {".infinite-fleet"} else {".infinite-owner"}));
+    let port=port.unwrap_or(if setup {8910} else {0});
+    if node==Some(0) || (node.is_none() && (pair_port.is_some() || bind.port()!=0 || !bind.ip().is_loopback())) || count>24 {
         return Err(invalid())
     }
     fs::create_dir_all(&root)?;
@@ -61,6 +108,13 @@ async fn main()->io::Result<()> {
     let drained=root.join("DRAINED");
     if stop.try_exists()? || drain.try_exists()? || drained.try_exists()? {
         return Err(io::Error::other("previous shutdown marker still present"))
+    }
+    if setup {
+        if node.is_some() || pair_port.is_some() {return Err(invalid())}
+        let (id,addr)=preset(&root)?;
+        bind=addr;
+        node=Some(id);
+        pair_port=Some(8911);
     }
     let secret=key(&root.join("group.key"))?;
     let admin=key(&root.join("admin.key"))?;
@@ -92,7 +146,11 @@ async fn main()->io::Result<()> {
         nodes.push(entry);
         handles.push(handle);
     }
-    let panel=Console::discover(port,admin.clone(),nodes,root.join("peers")).await?;
+    let panel=if node.is_some() {
+        Console::pairable(port,admin.clone(),nodes.remove(0),root.join("peers"),pair_port.unwrap_or(0)).await?
+    } else {
+        Console::discover(port,admin.clone(),nodes,root.join("peers")).await?
+    };
     println!("http://127.0.0.1:{}/",panel.port());
     println!("{}",admin.expose());
     io::stdout().flush()?;
