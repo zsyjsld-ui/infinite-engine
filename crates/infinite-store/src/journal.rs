@@ -429,6 +429,29 @@ impl Journal {
   if let Err(e)=prune_job.run(){self.fail_stop();return Err(e);}
   Ok(())
  }
+ /// Replace a replica's complete state at a fresh physical sequence.
+ /// Publish one fsynced checkpoint before pruning any earlier prefix.
+ pub(crate) fn install_replica(&mut self, records: Records) -> Result<(),JournalError> {
+    self.drain_background_checkpoint()?;
+    if self.stopped() { return Err(JournalError::Stopped); }
+    if Arc::strong_count(&self.lock) != 1 { return Err(JournalError::CheckpointBusy); }
+    let rows: Vec<_> = records.iter().map(|(&key,value)| Change { key,value:Some(value.clone()) }).collect();
+    let live = next_size(&Records::new(),0,&rows,self.options)?;
+    let seq = self.mark.sequence.checked_add(1).ok_or(StoreError::SequenceExhausted)?;
+    // Include the previous physical mark and every new row in this chain.
+    let bytes = encode_checkpoint(self.mark,&rows,self.options.limits)?;
+    let digest = bytes[bytes.len()-32..].try_into().unwrap();
+    drop(bytes);
+    let mark = JournalMark { sequence:seq, digest, ..self.mark };
+    let prepared = CheckpointJob { directory:self.directory.clone(),lock:self.lock.clone(),
+        mark,records:rows,limits:self.options.limits }.prepare()?;
+    self.mark = mark;
+    if let Err(e) = self.finish_checkpoint(prepared) { self.fail_stop(); return Err(e); }
+    self.records = records;
+    self.live_bytes = live;
+    Ok(())
+ }
+
  pub fn checkpoint(&mut self)->Result<(),JournalError>{
   if let Some(job)=self.begin_checkpoint()?{let prepared=job.prepare()?;self.finish_checkpoint(prepared)?;}Ok(())
  }

@@ -161,7 +161,7 @@ impl Receipt {
     }
 }
 
-fn validate(records: &Records, head: u64, domain: &[u8]) -> Result<(), Error> {
+pub(crate) fn validate(records: &Records, head: u64, domain: &[u8]) -> Result<(), Error> {
     if records.get(&HEADER).and_then(|b| b.strip_prefix(FORMAT)) != Some(domain) { return Err(Error::InvalidRecords); }
     let (mut last_update, mut last_receipt) = (0, 0);
     for (&key, data) in records {
@@ -182,7 +182,19 @@ fn validate(records: &Records, head: u64, domain: &[u8]) -> Result<(), Error> {
 
 /// Serialized owner. Calls may block on local disk. The server adapter runs
 /// them outside simulation and network threads.
-pub struct CriticalJournal(Journal);
+pub struct CriticalJournal<B = Journal>(B);
+
+/// Serialized durable backing for critical state. A replicated backend must
+/// confirm a current read quorum at each barrier and latch on ambiguous writes.
+pub trait Backend: Send + 'static {
+    fn records(&self) -> &Records;
+    fn mark(&self) -> crate::JournalMark;
+    fn stopped(&self) -> bool;
+    fn barrier(&mut self) -> Result<(),Error> { Ok(()) }
+    fn heartbeat(&self) -> Option<Duration> { None }
+    fn publish(&mut self, changes: &[Change]) -> Result<Durability,Error>;
+    fn close(self) -> Result<(),Error>;
+}
 
 impl CriticalJournal {
     pub fn create(dir: impl AsRef<Path>, history: [u8;16]) -> Result<Self, Error> {
@@ -193,7 +205,7 @@ impl CriticalJournal {
     /// (empty domain) client cannot accidentally overwrite its reserved rows.
     pub fn create_scoped(dir: impl AsRef<Path>, history: [u8;16], domain: &[u8]) -> Result<Self, Error> {
         if domain.len() > 64 { return Err(Error::InvalidRequest); }
-        let seed = Records::from([(HEADER, Arc::from([FORMAT,domain].concat()))]);
+        let seed = initial_records(domain);
         Ok(Self(Journal::create_with_records(dir, history, seed, JournalOptions::default())?))
     }
 
@@ -207,6 +219,22 @@ impl CriticalJournal {
         validate(log.records(), log.mark().sequence, domain)?;
         Ok(Self(log))
     }
+
+}
+
+pub(crate) fn initial_records(domain: &[u8]) -> Records {
+    Records::from([(HEADER, Arc::from([FORMAT,domain].concat()))])
+}
+
+impl<B: Backend> CriticalJournal<B> {
+    pub fn from_backend(backend: B, domain: &[u8]) -> Result<Self,Error> {
+        validate(backend.records(), backend.mark().sequence, domain)?;
+        Ok(Self(backend))
+    }
+
+    pub fn backend(&self) -> &B { &self.0 }
+    pub fn heartbeat(&self) -> Option<Duration> { self.0.heartbeat() }
+    pub fn barrier(&mut self) -> Result<(),Error> { self.0.barrier() }
 
     /// Reconcile application stream bindings before admitting new work.
     pub fn streams_from(&self, first: u64) -> impl Iterator<Item = u64> + '_ {
@@ -303,32 +331,43 @@ impl CriticalJournal {
     }
 
     fn publish(&mut self, changes: &mut [Change]) -> Result<Durability, Error> {
-        self.0.poll_background_checkpoint()?;
-        if AutoCheckpointPolicy::default_24x7().should_trigger(
-            self.0.retained_log_files(), self.0.retained_log_bytes(),
-        ) {
-            self.0.start_background_checkpoint()?;
-        }
         changes.sort_unstable_by_key(|c| c.key);
-        let mark = self.0.mark();
-        let receipt = match self.0.commit(mark, changes) {
+        self.0.publish(changes)
+    }
+
+    pub fn close(self) -> Result<(), Error> {
+        self.ready()?;
+        self.0.close()
+    }
+}
+
+impl Backend for Journal {
+    fn records(&self) -> &Records { self.records() }
+    fn mark(&self) -> crate::JournalMark { self.mark() }
+    fn stopped(&self) -> bool { self.stopped() }
+    fn close(self) -> Result<(),Error> { Ok(self.close()?) }
+
+    fn publish(&mut self, changes: &[Change]) -> Result<Durability, Error> {
+        self.poll_background_checkpoint()?;
+        if AutoCheckpointPolicy::default_24x7().should_trigger(
+            self.retained_log_files(), self.retained_log_bytes(),
+        ) {
+            self.start_background_checkpoint()?;
+        }
+        let mark = self.mark();
+        let receipt = match self.commit(mark, changes) {
             // HighWater is checked before publication. Wait for compaction
             // and retry once without changing the expected journal mark.
             Err(JournalError::HighWater) => {
-                self.0.drain_background_checkpoint()?;
-                self.0.checkpoint()?;
-                self.0.commit(mark, changes)?
+                self.drain_background_checkpoint()?;
+                self.checkpoint()?;
+                self.commit(mark, changes)?
             }
             result => result?,
         };
         Ok(receipt.durability)
     }
 
-    pub fn close(self) -> Result<(), Error> {
-        self.ready()?;
-        self.0.close()?;
-        Ok(())
-    }
 }
 
 enum Plan {

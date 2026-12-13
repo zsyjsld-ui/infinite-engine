@@ -51,6 +51,10 @@ impl<T> Pending<T> {
         }
     }
 
+    pub(crate) fn blocking_wait(self) -> Result<T,Error> {
+        self.0.blocking_recv().map_err(|_|Error::WorkerLost)?.map_err(Error::from)
+    }
+
     pub async fn wait(self) -> Result<T, Error> {
         self.0.await.map_err(|_| Error::WorkerLost)?.map_err(Error::from)
     }
@@ -140,7 +144,7 @@ impl CriticalStore {
         tokio::time::timeout(limit, work).await.map_err(|_| Error::Timeout)?
     }
 
-    pub(crate) fn start(log: CriticalJournal) -> Result<Self, Error> {
+    pub(crate) fn start<B: infinite_store::critical::Backend>(log: CriticalJournal<B>) -> Result<Self, Error> {
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
         let (done, finished) = oneshot::channel();
         std::thread::Builder::new().name("critical-store".into()).spawn(move || {
@@ -169,13 +173,26 @@ impl Drop for CriticalStore {
     fn drop(&mut self) { self.stop_admission(); }
 }
 
-fn run(mut log: CriticalJournal, queue: Receiver<Command>) -> Result<(), TransactionError> {
+fn run<B: infinite_store::critical::Backend>(mut log: CriticalJournal<B>, queue: Receiver<Command>) -> Result<(), TransactionError> {
     let mut writes = Vec::with_capacity(MAX_GROUP);
     let mut replies = Vec::with_capacity(MAX_GROUP);
-    while let Ok(first) = queue.recv() {
+    let mut commands = Vec::with_capacity(MAX_GROUP);
+    loop {
+        let first = match log.heartbeat() {
+            None => match queue.recv() { Ok(cmd) => cmd, Err(_) => break },
+            Some(interval) => match queue.recv_timeout(interval) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => { log.barrier()?; continue; }
+            }
+        };
         // Never introduce a batching timer. Drain only already-available
         // work, preserving FIFO at every read and every overlapping key.
-        for command in std::iter::once(first).chain(queue.try_iter()).take(MAX_GROUP) {
+        commands.extend(std::iter::once(first).chain(queue.try_iter()).take(MAX_GROUP));
+        // Capture the batch before the quorum read barrier. A request
+        // arriving after a change of owner must cross its own barrier.
+        log.barrier()?;
+        for command in commands.drain(..) {
             match command {
                 Command::Write(tx, reply) => {
                     writes.push(tx);
@@ -196,7 +213,7 @@ fn run(mut log: CriticalJournal, queue: Receiver<Command>) -> Result<(), Transac
     log.close()
 }
 
-fn flush(log: &mut CriticalJournal, writes: &mut Vec<Transaction>, replies: &mut Vec<Reply<Confirmation>>) {
+fn flush<B: infinite_store::critical::Backend>(log: &mut CriticalJournal<B>, writes: &mut Vec<Transaction>, replies: &mut Vec<Reply<Confirmation>>) {
     if writes.is_empty() { return; }
     let results = log.commit_batch(writes);
     writes.clear();

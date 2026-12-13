@@ -2,6 +2,7 @@
 //! and keeps the resident image until the matching commit completes.
 mod checkpoints;
 mod disk;
+mod replica;
 mod writer;
 use writer::Writers;
 use crate::capacity::storage::{Gauge, READS_PER_MAP, memory::{Budget, Pending, Reservation}};
@@ -138,6 +139,7 @@ pub struct OfflineArchive {
     hash: [u8; 32],
     dir: PathBuf,
     cold: BTreeMap<u64, Entry>,
+    pub(crate) authority: Option<Arc<std::sync::atomic::AtomicBool>>,
     checkpoints: checkpoints::Checkpoints,
     disk: Option<Disk>,
     metadata_bytes: usize,
@@ -205,6 +207,7 @@ impl OfflineArchive {
             return Ok(None);
         };
         Ok(Some(Self {
+            authority:None,
             checkpoints: checkpoints::Checkpoints::default(),
             drain: std::sync::Weak::new(),
             budget: None, reservations: BTreeMap::new(),
@@ -305,7 +308,15 @@ impl OfflineArchive {
 
     // The reservation is local until the entire player admission succeeds.
     // A retained or dirty player already owns one, even during an old write.
+    pub(super) fn check_authority(&self) -> Result<(),String> {
+        if self.authority.as_ref().is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("archive authority lost".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve(&self, id: u64) -> Result<Option<Reservation>, String> {
+        self.check_authority()?;
         if self.drain.strong_count() > 0 { return Err("archive draining".into()); }
         if self.reservations.contains_key(&id) { return Ok(None); }
         self.budget.as_ref().map(|b| b.reserve()).transpose()
@@ -538,6 +549,7 @@ impl BattleWorldShard {
 
     pub(crate) fn check_archive_admission(&self, identity: ShardAccount) -> Result<(), String> {
         if let Some(a) = &self.archive {
+            a.check_authority()?;
             if a.drain.strong_count() > 0 { return Err("archive draining".into()); }
             if let Some(b) = &a.budget {
                 if !self.accounts.ids.get(&identity).is_some_and(|id| a.reservations.contains_key(id)) {

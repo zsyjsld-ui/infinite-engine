@@ -5,6 +5,7 @@ mod codec;
 pub mod critical;
 mod group_commit;
 mod journal;
+pub mod replica;
 mod service;
 pub use codec::{Change, DecodedFrame, FrameKind, JournalMark, Limits, RecordKey,
     StoreError, TRANSACTION_ENVELOPE_BYTES, decode_frame, encode_checkpoint,

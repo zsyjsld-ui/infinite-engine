@@ -12,6 +12,7 @@ pub mod cluster_edge;
 pub mod sovereign_store;
 pub mod critical_store;
 pub mod transfer;
+pub mod quorum;
 pub mod settlement_outbox;
 pub mod world_worker_pool;
 pub mod pack_loader;

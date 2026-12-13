@@ -1588,6 +1588,7 @@ impl ManagedWorldShard for BattleWorldShard {
         let t0 = Instant::now();
         self.delayed_motion_players = 0;
         if let Some(archive) = &mut self.archive {
+            archive.check_authority()?;
             archive.poll(&mut self.offline);
             self.checkpoint_due(t0);
         }

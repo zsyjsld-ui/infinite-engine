@@ -15,7 +15,7 @@ mod network;
 mod wire;
 
 pub type History = [u8; 16];
-const DOMAIN: &[u8] = b"transfer-v1";
+pub(crate) const DOMAIN: &[u8] = b"transfer-v1";
 const OUT: u64 = 1 << 62;
 const IN: u64 = 2 << 62;
 const ACK: u64 = 3 << 62;
@@ -25,6 +25,7 @@ pub const MAX_BODY: usize = 4096 - 16;
 
 /// The same nonzero link ID must be configured on both peers. Multiple
 /// independent links may use the same endpoint. Do not reuse a link key.
+#[derive(Clone)]
 pub struct Link {
     pub id: u64,
     pub remote: History,
@@ -139,7 +140,11 @@ impl TransferStore {
         Self::start(log,local,links)
     }
 
-    fn start(log: CriticalJournal, local: History, links: Links) -> Result<Self,Error> {
+    pub(crate) fn start_replica<B: infinite_store::critical::Backend>(log: CriticalJournal<B>, local: History, links: Vec<Link>) -> Result<Self,Error> {
+        Self::start(log,local,channels(local,links)?)
+    }
+
+    fn start<B: infinite_store::critical::Backend>(log: CriticalJournal<B>, local: History, links: Links) -> Result<Self,Error> {
         // Never silently abandon a pending link on a config change. Preserve
         // both directions' source identities even if an IP or key changes.
         for stream in log.streams_from(OUT) {

@@ -32,6 +32,7 @@ pub(super) struct Disk {
     // journal always starts with an empty set, fencing all pre-crash sessions.
     live: BTreeMap<u64, (u64, [u8; 32])>,
     next: u64,
+    pub(super) backup: Option<crate::quorum::players::Backup>,
     pub retryable: bool,
 }
 
@@ -144,7 +145,15 @@ impl Disk {
             entries.insert(k.id, entry);
         }
         let next = refs.keys().next_back().copied().unwrap_or(0).max(index.mark().sequence);
-        Ok(Some((Self { dir, index, refs, live: BTreeMap::new(), next, retryable: false }, entries)))
+        Ok(Some((Self { dir, index, refs, backup:None, live: BTreeMap::new(), next, retryable: false }, entries)))
+    }
+
+    pub(super) fn mark_replica_cache(&mut self) -> Result<(),String> {
+        let mut header=self.index.records()[&HEADER].to_vec();
+        header[..4].copy_from_slice(b"IQC1");
+        self.index.commit(self.index.mark(),&[Change { key:HEADER,value:Some(header.into()) }])
+            .map_err(journal)?;
+        Ok(())
     }
 
     pub fn metadata_bytes(&self) -> usize {
@@ -208,7 +217,10 @@ impl Disk {
             }));
             bytes.extend(body);
         }
-        if committed.is_empty() { return Ok(committed); }
+        if committed.is_empty() {
+            if let Some(backup) = &self.backup { backup.check()?; }
+            return Ok(committed);
+        }
         if base.sequence != 0 && base.sequence % CHECKPOINT_EVERY == 0 {
             self.index.checkpoint().map_err(journal)?;
         }
@@ -238,6 +250,19 @@ impl Disk {
         // A failed publication can leave a visible commit. Keep that file,
         // stop retrying and require recovery of the journal before proceeding.
         self.retryable = false;
+        if let Some(backup) = &mut self.backup {
+            // Replicate the actual images before acknowledging the cache.
+            // No local retry after an ambiguous quorum or index publication.
+            let mut rows = Vec::with_capacity(committed.len());
+            for (id,entry) in &committed {
+                let job = jobs.iter().find(|j| j.id==*id).expect("archive job");
+                let mut data = entry.metadata()[..21].to_vec();
+                data.extend(job.clock_ms.to_le_bytes());
+                data.extend(job.state.encode_snapshot());
+                rows.push((*id,data));
+            }
+            backup.save(rows)?;
+        }
         if let Err(error) = self.index.commit(base, &changes) {
             if !matches!(error, infinite_store::JournalError::Published { .. }) {
                 let _ = fs::remove_file(&path);
