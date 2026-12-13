@@ -598,12 +598,22 @@ impl EdgeDaemonShared {
         let epoch = self.allocate_session_order()?;
 
         let mut pool = self.pool.lock().map_err(|_| "pool mutex poisoned".to_string())?;
+        // The pool lock serializes WS, WT and authority-side VPC attachments.
+        // Preserve same-host handoffs even after the source entity retires.
+        let storage = &self.assessment.storage;
+        let check_growth = self.has_archives.load(Ordering::Acquire)
+            && storage.health().protecting() && !pool.has_attachment(identity);
+        let mut new_account = false;
         let joined = pool
             .with_shard_mut(shard_id, |s| {
                 let bs = s
                     .as_any_mut()
                     .downcast_mut::<BattleWorldShard>()
                     .ok_or_else(|| "shard is not BattleWorldShard".to_string())?;
+                new_account = check_growth && bs.needs_new_archive_slot(identity);
+                if new_account && !storage.allow_new(self.now_ms()) {
+                    return Err("archive pressure: retry new account admission later".into());
+                }
                 let internal_account_id = bs.account_handle(identity);
                 let token = ControlToken { id: internal_account_id, epoch };
                 bs.attach_prepared_player(token, guest, pkt_tx, image)?;
@@ -649,6 +659,7 @@ impl EdgeDaemonShared {
         // tab refresh / cross-map direct resume within `reconnect_grace`), atomically retire
         // their entity at `0s` on `prev_id` under the SAME `pool` lock so dual-live characters
         // across two maps are impossible and `prev_id` immediately returns to dormant sleep!
+        if new_account { storage.accepted(self.now_ms()); }
         let prev_shard = pool.record_attachment(identity, shard_id);
         if let Some(prev_id) = prev_shard.filter(|&p| p != shard_id) {
             let _ = pool.with_shard_mut(prev_id, |s| {
@@ -1017,8 +1028,20 @@ impl MultiRoomEdgeServer {
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let map_epoch = {
             let id = self.world_map_shard_id(map_id, channel_id).ok_or("unmounted world map shard")?;
-            if self.shared.pool.lock().map_err(|_| "pool lock")?.failed(id) {
-                return Err("world map shard quarantined".into());
+            {
+                let pool = self.shared.pool.lock().map_err(|_| "pool lock")?;
+                if pool.failed(id) { return Err("world map shard quarantined".into()); }
+                let identity = ShardAccount::Local(account_id);
+                let storage = &self.shared.assessment.storage;
+                if self.shared.has_archives.load(Ordering::Acquire)
+                    && storage.health().phase == crate::StoragePhase::Paused
+                    && !pool.has_attachment(identity)
+                    && pool.with_shard_mut(id, |s| s.as_any_mut().downcast_mut::<BattleWorldShard>()
+                        .is_some_and(|bs| bs.needs_new_archive_slot(identity))) == Some(true)
+                    && !storage.allow_new(now_ms)
+                {
+                    return Err("archive pressure: new map sessions temporarily paused".into());
+                }
             }
             let edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
             edge.world_map_epoch(map_id, channel_id)
@@ -1298,6 +1321,7 @@ impl MultiRoomEdgeServer {
         if let Some(archive) = archive {
             let next = archive.next_epoch()?;
             shard.enable_offline_archive(archive)?;
+            shard.monitor_archive(&self.shared.assessment.storage);
             self.shared.next_session_epoch.fetch_max(next, Ordering::Relaxed);
             self.shared.has_archives.store(true, Ordering::Release);
         }
@@ -2015,6 +2039,11 @@ impl MultiRoomEdgeServer {
         self.shared.egress_health.lock().expect("egress health").effective
     }
 
+    /// Updated every sampling window even during capacity report warmup.
+    pub fn storage_health(&self) -> crate::StorageHealth {
+        self.shared.assessment.storage.health()
+    }
+
     /// Five recent measurement windows. No heartbeat polling is required.
     pub fn capacity_assessment(&self) -> Option<crate::CapacityAssessment> {
         self.shared.assessment.latest(self.now_ms())
@@ -2042,6 +2071,9 @@ impl MultiRoomEdgeServer {
         let health = self.tick_health();
         let mut edge = self.shared.edge.lock().expect("edge lock");
         let mut hb = edge.build_heartbeat(now_ms);
+        let cap = edge.capacity();
+        let storage = self.storage_health().reservation(cap.safe_cpu_ceiling_mcpu(), cap.total_cpu_millicores);
+        hb.reserved_cpu_millicores = hb.reserved_cpu_millicores.max(storage);
         if self.egress_health().saturated {
             hb.reserved_egress_kbps = hb.reserved_egress_kbps.max(edge.capacity().total_egress_kbps);
         }

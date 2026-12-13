@@ -22,7 +22,7 @@ mod deployment;
 pub use deployment::DeploymentProfile;
 pub use capacity::{
     CapacityAssessment, CapacityDiagnostics, CapacityPressure, CapacityReport, QuicSummary,
-    ShardPeaks, ShardSample,
+    ShardPeaks, ShardSample, StorageHealth, StoragePhase,
 };
 mod egress;
 pub use egress::{BandwidthNotice, BandwidthState, EgressHealth};

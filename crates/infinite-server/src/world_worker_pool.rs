@@ -2221,6 +2221,10 @@ impl MultiWorldWorkerPool {
             .sum()
     }
 
+    pub(crate) fn has_attachment(&self, account: ShardAccount) -> bool {
+        self.last_shard.contains_key(&account)
+    }
+
     /// Called under the same pool lock as attachment and cutover. Keep an
     /// inverse index so retiring one room never scans unrelated players.
     pub(crate) fn record_attachment(

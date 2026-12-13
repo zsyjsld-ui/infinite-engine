@@ -14,6 +14,26 @@ impl Temp {
         Self(dir)
     }
 
+    fn mount_pair(&self, host: &crate::UnifiedEdgeHost, writers: &Writers) {
+        use crate::cluster_edge::HostedWorldMapShard;
+        use infinite_cluster::WorkloadDemand;
+        let ch = ChannelId::PRIMARY;
+        for map in [1, 2] {
+            let n = |n| NonZeroU32::new(n).unwrap();
+            let spec = WorldShardSpec::new(MapAsset {
+                map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
+                hash: [11; 32],
+            });
+            let mut archive = OfflineArchive::create(self.0.join(map.to_string()), [map as u8;16],
+                MapId(map), ch, [11;32]).unwrap();
+            archive.writer = writers.clone();
+            host.mount_archived_world_shard(HostedWorldMapShard {
+                map_id: MapId(map), channel_id: ch, map_epoch: 1,
+                demand: WorkloadDemand::dedicated_open_world_map(30, 20, 80),
+            }, spec, Box::new(NoApplication), archive).unwrap();
+        }
+    }
+
     fn shard(&self, map: u32, writers: &Writers) -> BattleWorldShard {
         let n = |n| NonZeroU32::new(n).unwrap();
         let spec = WorldShardSpec::new(MapAsset {
@@ -49,7 +69,7 @@ fn stalled(threads: usize) -> (Writers, Receiver<()>, mpsc::Sender<()>) {
     let writers = Writers::start(threads, 1, move |batch| {
         if batch.jobs[0].id == 999 {
             notify.send(()).unwrap();
-            let _ = wait.lock().unwrap().recv_timeout(LIMIT);
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
         }
         batch.save();
     }).unwrap();
@@ -133,27 +153,14 @@ fn delayed_read_cannot_replace_a_new_session_that_consumed_the_image() {
 
 #[tokio::test]
 async fn draining_a_removed_map_does_not_hold_the_host_pool_or_topology() {
-    use crate::{UnifiedEdgeConfig, UnifiedEdgeHost, cluster_edge::HostedWorldMapShard};
-    use infinite_cluster::{NodeId, WorkloadDemand};
+    use crate::{UnifiedEdgeConfig, UnifiedEdgeHost};
+    use infinite_cluster::NodeId;
     let tmp = Temp::new();
     let (writers, entered, release) = stalled(2);
     let cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [37; 32]);
     let host = Arc::new(UnifiedEdgeHost::start(cfg).await.unwrap());
     let ch = ChannelId::PRIMARY;
-    for map in [1, 2] {
-        let n = |n| NonZeroU32::new(n).unwrap();
-        let spec = WorldShardSpec::new(MapAsset {
-            map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
-            hash: [11; 32],
-        });
-        let mut archive = OfflineArchive::create(tmp.0.join(map.to_string()), [map as u8;16],
-            MapId(map), ch, [11;32]).unwrap();
-        archive.writer = writers.clone();
-        host.mount_archived_world_shard(HostedWorldMapShard {
-            map_id: MapId(map), channel_id: ch, map_epoch: 1,
-            demand: WorkloadDemand::dedicated_open_world_map(30, 20, 80),
-        }, spec, Box::new(NoApplication), archive).unwrap();
-    }
+    tmp.mount_pair(&host, &writers);
     host.with_world_map_shard_mut(MapId(1), ch, |s| {
         s.set_reconnect_grace(Duration::from_secs(1));
         retire(s, 999, 1);
@@ -183,4 +190,82 @@ async fn draining_a_removed_map_does_not_hold_the_host_pool_or_topology() {
     Arc::try_unwrap(host).ok().unwrap().shutdown().await;
     let reopened = OfflineArchive::open(tmp.0.join("1"), [1;16], MapId(1), ch, [11;32]).unwrap();
     assert_eq!(reopened.next_epoch().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn storage_stalled_writers_limit_new_placement_and_recover_without_external_polling() {
+    use crate::{CapacityPressure, StoragePhase, UnifiedEdgeConfig, UnifiedEdgeHost};
+    use infinite_cluster::{ClusterDirector, NodeId, WorkloadDemand};
+    use infinite_protocol::cluster::EdgeHeartbeatWire;
+
+    let tmp = Temp::new();
+    let mut cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [15;32]);
+    let cap = cfg.capacity;
+    cfg.worker_threads = std::num::NonZeroUsize::new(2).unwrap();
+    let host = UnifiedEdgeHost::start(cfg).await.unwrap();
+    let (writers, entered, release) = stalled(2);
+    tmp.mount_pair(&host, &writers);
+    let ch = ChannelId::PRIMARY;
+    for map in [MapId(1), MapId(2)] {
+        host.with_world_map_shard_mut(map, ch, |s| {
+            s.set_reconnect_grace(Duration::from_secs(1));
+            retire(s, 999, 1);
+            assert!(!s.poll_offline_archive().unwrap());
+        }).unwrap();
+        entered.recv_timeout(LIMIT).unwrap();
+    }
+    // The production coordinators, not the test or heartbeat reader, drive
+    // all transitions. Give the five-window capacity report time to warm up.
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if host.storage_health().phase == StoragePhase::Paused
+                && host.capacity_report().is_some_and(|r| r.diagnostics.storage.phase == StoragePhase::Paused) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    let report = host.capacity_report().unwrap();
+    assert_eq!(report.estimate.pressure, Some(CapacityPressure::Storage));
+    assert_eq!(report.estimate.additional_players(), Some(0));
+    assert_eq!(report.diagnostics.storage.pending, 2);
+    assert!(report.diagnostics.storage.oldest_pending_ms >= 1000);
+    assert!(host.issue_direct_map_entry_session(123, 5, MapId(1), ch, 60_000).is_err());
+    assert!(host.issue_direct_map_entry_session(999, 6, MapId(1), ch, 60_000).is_ok());
+
+    let mut director = ClusterDirector::new(60_000);
+    director.register_node(NodeId(1), "ws://a", cap, 90_000);
+    director.register_node(NodeId(2), "ws://b", cap, 90_000);
+    let hb = host.sample_heartbeat(5000);
+    assert_eq!(hb.reserved_cpu_millicores, cap.total_cpu_millicores);
+    let wire = EdgeHeartbeatWire::decode(&hb.encode()).unwrap();
+    assert!(director.ingest_heartbeat_at(wire, 90_100));
+    let demand = WorkloadDemand::hero_defense_athena(4, 600);
+    let target = director.schedule_workload_preferring(demand, Some(NodeId(1)), None, 90_200).unwrap().target_node;
+    assert_eq!(target, NodeId(2));
+    eprintln!("storage protection: {report}, new work assigned to node {}", target.0);
+
+    drop(release);
+    for map in [MapId(1), MapId(2)] {
+        host.flush_world_map_archive(map, ch, 1, LIMIT).await.unwrap();
+    }
+    let mut rates = vec![];
+    tokio::time::timeout(Duration::from_secs(18), async {
+        loop {
+            let h = host.storage_health();
+            if rates.last() != Some(&h.new_accounts_per_50ms) { rates.push(h.new_accounts_per_50ms); }
+            if h.phase == StoragePhase::Healthy { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(rates, [Some(0), Some(2), Some(4), Some(8), None]);
+    assert_eq!(host.storage_health().pending, 0);
+    assert!(host.issue_direct_map_entry_session(123, 7, MapId(1), ch, 60_000).is_ok());
+    let recovered = host.sample_heartbeat(20_000);
+    assert!(recovered.reserved_cpu_millicores < cap.total_cpu_millicores);
+    assert!(director.ingest_heartbeat_at(recovered, 110_000));
+    let target = director.schedule_workload_preferring(demand, Some(NodeId(1)), None, 110_100).unwrap().target_node;
+    assert_eq!(target, NodeId(1));
+    eprintln!("storage recovery: limits {rates:?}, new work assigned to node {}", target.0);
+    host.shutdown().await;
 }

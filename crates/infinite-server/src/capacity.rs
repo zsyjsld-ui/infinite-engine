@@ -2,6 +2,8 @@
 //! One observation per primary turn, one fixed-size summary per second.
 mod load;
 mod paths;
+pub(crate) mod storage;
+pub use storage::{StorageHealth, StoragePhase};
 pub use load::{CapacityDiagnostics, ShardPeaks, ShardSample};
 #[cfg(test)]
 mod tests;
@@ -34,6 +36,7 @@ pub enum CapacityPressure {
     SharedEgress,
     Network,
     Connections,
+    Storage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +73,7 @@ impl std::fmt::Display for CapacityAssessment {
             Some(CapacityPressure::Egress) => "本机出口余量不足，请检查带宽额度或分流",
             Some(CapacityPressure::SharedEgress) => "共享出口余量不足，优先使用独立出口",
             Some(CapacityPressure::Network) => "多人网络质量下降，请检查丢包、时延和线路",
+            Some(CapacityPressure::Storage) => "离线归档压力保护中，检查待写队列和磁盘响应",
             Some(CapacityPressure::Connections) => "接近连接数上限，请检查连接配置或分流",
             None if self.motion_thinned => "移动更新正在降频，暂缓新增玩家",
             None => "当前未发现持续压力",
@@ -102,6 +106,7 @@ impl std::fmt::Display for CapacityReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.estimate)?;
         let d = self.diagnostics;
+        if d.storage.protecting() { write!(f, "，{}", d.storage)?; }
         if d.stalled_windows > 0 || d.missed_deadlines > 0 {
             write!(f, "，近五窗停顿 {} 窗，错过 {} 步，补回 {} 步，主步最长间隔 {} ms",
                 d.stalled_windows, d.missed_deadlines, d.recovered_steps, d.max_turn_gap_ms)?;
@@ -124,6 +129,7 @@ impl std::fmt::Display for CapacityReport {
 
 #[derive(Default)]
 pub(crate) struct Telemetry {
+    pub storage: storage::Storage,
     paths: Mutex<Paths>,
     latest: Mutex<Option<CapacityReport>>,
     muted: AtomicBool,
@@ -160,9 +166,25 @@ impl Telemetry {
         self.muted.store(!enabled, Ordering::Relaxed);
     }
 
+    fn sample_storage(&self, node: NodeId, stale: bool) -> StorageHealth {
+        let previous = self.storage.health();
+        let health = self.storage.sample(std::time::Instant::now(), stale);
+        if health.phase != previous.phase && !self.muted.load(Ordering::Relaxed) {
+            tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr().lock(), "[infinite] 节点 {} {health}", node.0);
+            });
+        }
+        health
+    }
+
     fn publish(&self, node: NodeId, report: CapacityReport) {
         let old = self.latest.lock().expect("capacity").replace(report);
-        let state = |r: CapacityReport| (r.estimate.pressure, r.diagnostics.recurring_stalls());
+        // Storage transitions already log immediately, including warmup.
+        let state = |r: CapacityReport| (
+            r.estimate.pressure.filter(|p| *p != CapacityPressure::Storage),
+            r.diagnostics.recurring_stalls(),
+        );
         if old.map(state).unwrap_or_default() == state(report) || self.muted.load(Ordering::Relaxed) {
             return;
         }
@@ -333,6 +355,7 @@ impl Monitor {
         let bytes = t.bytes.wrapping_sub(std::mem::replace(&mut self.bytes, t.bytes));
         let a = std::mem::take(&mut self.totals);
         let paths = std::mem::take(&mut *telemetry.paths.lock().expect("path counters"));
+        let storage = telemetry.sample_storage(self.node, elapsed > STALE_MS);
         if elapsed > STALE_MS {
             self.count = 0;
             self.pressure = None;
@@ -342,6 +365,7 @@ impl Monitor {
         let worker = ratio(a.worker_us, elapsed * u64::from(self.cpu_mcpu.max(1)));
         let players = (a.players / a.turns).min(u64::from(u32::MAX)) as u32;
         let mut diagnostics = a.diagnostics;
+        diagnostics.storage = storage;
         diagnostics.dense_combat_windows = u8::from(diagnostics.shards.dense(players));
         let window = Window {
             players,
@@ -370,6 +394,9 @@ impl Monitor {
         }
         let mut diagnostics = CapacityDiagnostics::default();
         for w in &self.history { diagnostics.merge(w.diagnostics); }
+        // Storage already applies its own hysteresis. Do not re-average
+        // live backlog or count a completion in several windows.
+        diagnostics.storage = window.diagnostics.storage;
         // Median load rejects one-off downloads, pauses and retransmission spikes.
         let median = |f: fn(Window) -> u32| {
             let mut values = self.history.map(f);
@@ -429,11 +456,14 @@ impl Monitor {
         for w in &self.history {
             paths.merge(w.paths);
         }
+        let storage = diagnostics.storage.protecting();
         let estimate = CapacityAssessment {
             observed_ms: now,
             players: window.players,
-            recommended_players,
-            pressure: self.pressure,
+            recommended_players: if storage {
+                Some(recommended_players.unwrap_or(window.players).min(window.players))
+            } else { recommended_players },
+            pressure: if storage { Some(CapacityPressure::Storage) } else { self.pressure },
             compute_bps: compute,
             motion_thinned: thinned,
             late_turns_bps: late,

@@ -145,6 +145,10 @@ impl Locked<'_> {
         self.pools[self.location(id)?].with_shard_mut(id, f)
     }
 
+    pub(super) fn has_attachment(&self, account: ShardAccount) -> bool {
+        self.pools.iter().any(|p| p.has_attachment(account))
+    }
+
     pub(super) fn record_attachment(&mut self, account: ShardAccount, id: u64) -> Option<u64> {
         let target = self.location(id).expect("attached shard");
         let mut previous = None;

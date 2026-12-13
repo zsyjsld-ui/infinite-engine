@@ -142,3 +142,66 @@ async fn interrupted_trunk_poll_preserves_partial_header_and_body() {
     }
     assert_eq!(count.load(Ordering::Relaxed), (bytes.len()*2) as u64);
 }
+
+#[tokio::test]
+async fn storage_pauses_fresh_ws_and_vpc_entries_but_preserves_reconnect_and_handoff() {
+    use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
+    use crate::StoragePhase;
+
+    async fn join(host: &UnifiedEdgeHost, ticket: Vec<u8>, accepted: bool) -> WebSocketStream<TcpStream> {
+        let stream = TcpStream::connect(host.local_addr()).await.unwrap();
+        let (mut socket, _) = client_async(host.ws_endpoint(), stream).await.unwrap();
+        socket.send(Message::Binary(ticket.into())).await.unwrap();
+        let first = timeout(LIMIT, socket.next()).await.unwrap().unwrap().unwrap();
+        assert!(matches!((first, accepted), (Message::Binary(_), true) | (Message::Close(_), false)));
+        socket
+    }
+
+    let temp = Temp::new();
+    let mut config = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [31;32]);
+    config.vpc_bind_addr = Some(([127,0,0,1],0).into());
+    let host = UnifiedEdgeHost::start(config).await.unwrap();
+    host.set_capacity_logging(false);
+    temp.mount(&host, MapId(1)).await;
+    temp.mount(&host, MapId(2)).await;
+    let ticket = |id, map, nonce| host.issue_direct_map_entry_session(id, nonce, MapId(map), CH, 60000)
+        .map(|g| g.token_bytes);
+    let outstanding = ticket(4001, 1, 1).unwrap();
+    let active = join(&host, ticket(4002, 1, 2).unwrap(), true).await;
+
+    // Clock the evidence directly. Real ticket verification, application
+    // attachment, transport admission and the shared map pool remain live.
+    let storage = &host.shared.assessment.storage;
+    let a = storage.register();
+    let b = storage.register();
+    a.update(10, Some(Instant::now()), true);
+    b.update(10, Some(Instant::now()), true);
+    for _ in 0..4 { storage.sample(Instant::now(), false); }
+    assert_eq!(host.storage_health().phase, StoragePhase::Paused);
+    assert!(ticket(4003, 1, 3).is_err());
+    let _rejected = join(&host, outstanding.clone(), false).await;
+    host.with_world_map_shard_mut(MapId(1), CH, |s| {
+        assert_eq!(s.player_count(), 1);
+        assert!(s.runtime().movement().view(4002).is_ok());
+        assert!(s.runtime().movement().view(4001).is_err());
+    }).unwrap();
+    let resumed = join(&host, ticket(4002, 1, 4).unwrap(), true).await;
+    let moved = join(&host, ticket(4002, 2, 5).unwrap(), true).await;
+    let cold = join(&host, ticket(4, 1, 6).unwrap(), true).await;
+    let relay = UnifiedEdgeHost::start(UnifiedEdgeConfig::loopback_2c_5m(NodeId(2), [31;32])).await.unwrap();
+    relay.register_vpc_peer(NodeId(1), host.vpc_addr().unwrap());
+    let trunk = get_or_connect_vpc_trunk(&relay.shared, NodeId(1)).await.unwrap();
+    assert_eq!(opening(&trunk, MapId(1), 4004).await, Err("vpc tunnel rejected"));
+    let returning = opening(&trunk, MapId(2), 5).await.unwrap();
+    assert_eq!(host.storage_health().denied, 3);
+    assert_eq!(host.admission_stats().accepted, 4);
+    drop((a, b));
+    for _ in 0..9 { storage.sample(Instant::now(), false); }
+    assert_eq!(host.storage_health().phase, StoragePhase::Healthy);
+    // Refusal before successful attachment did not consume the direct ticket.
+    let retried = join(&host, outstanding, true).await;
+    trunk.close_player_tunnel(returning, 5).await;
+    drop((active, resumed, moved, cold, retried));
+    relay.shutdown().await;
+    host.shutdown().await;
+}

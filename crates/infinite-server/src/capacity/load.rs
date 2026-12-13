@@ -62,6 +62,8 @@ impl ShardPeaks {
 /// Per-turn deltas are accumulated over the same five windows as capacity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CapacityDiagnostics {
+    /// The latest storage window, including the host's current admission phase.
+    pub storage: super::StorageHealth,
     pub missed_deadlines: u64,
     pub recovered_steps: u64,
     pub max_turn_gap_ms: u64,

@@ -3,6 +3,7 @@
 mod disk;
 mod writer;
 use writer::Writers;
+use crate::capacity::storage::{Gauge, READS_PER_MAP};
 use super::{BattleWorldShard, ShardAccount};
 use disk::Disk;
 use infinite_cluster::{ChannelId, MapId};
@@ -34,6 +35,7 @@ pub(crate) enum ArchiveLookup {
 
 pub(crate) struct ArchiveRead {
     pub(crate) limit: Arc<tokio::sync::Semaphore>,
+    gauge: Option<Arc<Gauge>>,
     dir: PathBuf,
     shard_id: u64,
     entry: Entry,
@@ -41,6 +43,7 @@ pub(crate) struct ArchiveRead {
 
 impl ArchiveRead {
     pub(crate) fn read(self) -> ArchiveImage {
+        let _timer = self.gauge.as_ref().and_then(|g| g.reading());
         ArchiveImage {
             shard_id: self.shard_id, identity: self.entry.identity,
             token: self.entry.token, digest: Some(self.entry.digest),
@@ -137,6 +140,7 @@ pub struct OfflineArchive {
     retry_at: Option<Instant>,
     failures: u32,
     writer: Writers,
+    gauge: Option<Arc<Gauge>>,
     reads: Arc<tokio::sync::Semaphore>,
 }
 
@@ -157,7 +161,7 @@ impl OfflineArchive {
         let writer = Writers::shared()?;
         let (disk, cold) = Disk::open(path, history, map, channel, hash, create)?;
         Ok(Self {
-            reads: Arc::new(tokio::sync::Semaphore::new(2)),
+            gauge: None, reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_MAP)),
             map, channel, hash, dir: disk.dir.clone(), cold, metadata_bytes: disk.metadata_bytes(), disk: Some(disk),
             queued: BTreeMap::new(), order: VecDeque::new(), flight: None,
             queue_full: 0, last_queue_ms: 0, last_write_ms: 0,
@@ -181,6 +185,21 @@ impl OfflineArchive {
             Instant::now()
         });
         self.queued.insert(id, Write { id, identity, token, clock_ms, queued_at, state });
+        self.publish_backlog();
+    }
+
+    fn backlog(&self) -> (usize, Option<Instant>) {
+        let n = self.queued.len() + self.flight.as_ref().map_or(0, |f| f.count);
+        let oldest = self.flight.as_ref().map(|f| f.oldest)
+            .or_else(|| self.order.front().map(|id| self.queued[id].queued_at));
+        (n, oldest)
+    }
+
+    fn publish_backlog(&self) {
+        if let Some(gauge) = &self.gauge {
+            let (n, oldest) = self.backlog();
+            gauge.update(n, oldest, self.error.is_some());
+        }
     }
 
     pub(super) fn load(&mut self, shard_id: u64, token: ControlToken, source: Source,
@@ -245,6 +264,9 @@ impl OfflineArchive {
     fn complete(&mut self, receipt: Receipt, images: &mut Images) {
         self.last_queue_ms = millis(receipt.wait);
         self.last_write_ms = millis(receipt.elapsed);
+        if let Some(gauge) = &self.gauge {
+            gauge.completed(self.last_queue_ms, self.last_write_ms);
+        }
         self.metadata_bytes = receipt.disk.metadata_bytes();
         let retryable = receipt.disk.retryable;
         self.disk = Some(receipt.disk);
@@ -328,7 +350,10 @@ impl OfflineArchive {
             self.retry_at = None;
             self.error = None;
         }
-        self.advance(images, false);
+        if self.needs_poll() {
+            self.advance(images, false);
+            self.publish_backlog();
+        }
     }
 
     fn flush(&mut self, images: &mut Images) -> Result<(), String> {
@@ -337,7 +362,10 @@ impl OfflineArchive {
         }
         self.error = None;
         self.retry_at = None;
-        while self.needs_poll() { self.advance(images, true); }
+        while self.needs_poll() {
+            self.advance(images, true);
+            self.publish_backlog();
+        }
         self.error.clone().map_or(Ok(()), Err)
     }
 }
@@ -360,7 +388,7 @@ impl BattleWorldShard {
         let id = self.accounts.ids.get(&identity)?;
         if let Some(entry) = a.cold.get(id) {
             return Some(ArchiveLookup::Cold(ArchiveRead {
-                limit: Arc::clone(&a.reads), dir: a.dir.clone(), shard_id: self.shard_id, entry: *entry,
+                limit: Arc::clone(&a.reads), gauge: a.gauge.clone(), dir: a.dir.clone(), shard_id: self.shard_id, entry: *entry,
             }));
         }
         let (token, state) = self.offline.get(id)?;
@@ -394,14 +422,28 @@ impl BattleWorldShard {
         Ok(())
     }
 
+    pub(crate) fn monitor_archive(&mut self, storage: &crate::capacity::storage::Storage) {
+        if let Some(a) = &mut self.archive {
+            a.gauge = Some(storage.register());
+            a.publish_backlog();
+        }
+    }
+
+    // Look up without allocating a handle. A failed admission may have
+    // reserved an ID but never produced a player or reconnect image.
+    pub(crate) fn needs_new_archive_slot(&self, identity: ShardAccount) -> bool {
+        let Some(a) = &self.archive else { return false };
+        let Some(handle) = self.accounts.ids.get(&identity) else { return true };
+        !self.retained_players.contains_key(handle) && !self.offline.contains_key(handle)
+            && !a.cold.contains_key(handle)
+    }
+
     pub fn offline_archive_stats(&self) -> Option<OfflineArchiveStats> {
         let a = self.archive.as_ref()?;
+        let (pending, oldest) = a.backlog();
         Some(OfflineArchiveStats {
             resident: self.offline.len(), archived: a.cold.len(),
-            pending: a.queued.len() + a.flight.as_ref().map_or(0, |f| f.count),
-            oldest_pending_ms: a.flight.as_ref().map(|f| f.oldest)
-                .or_else(|| a.order.front().map(|id| a.queued[id].queued_at))
-                .map_or(0, |t| millis(t.elapsed())),
+            pending, oldest_pending_ms: oldest.map_or(0, |t| millis(t.elapsed())),
             writer_threads: a.writer.threads, queue_full: a.queue_full,
             last_queue_ms: a.last_queue_ms, last_write_ms: a.last_write_ms,
             confirmed: a.confirmed, restored: a.restored, read_errors: a.read_errors, last_error: a.error.clone(),
