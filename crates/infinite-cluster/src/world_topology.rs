@@ -17,7 +17,9 @@
 //!      spawns parallel `2线 / 3线...` channels on complementary sub-servers when crowd contention
 //!      exceeds `soft_players_per_channel`, and retires empty extra channels after cooldown.
 
-use std::collections::BTreeMap;
+mod growth;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::scheduler::{ClusterDirector, LeaseId, ScheduleRejectReason};
@@ -227,6 +229,7 @@ pub(crate) struct ManagedMapRecord {
     pub(crate) colocated_home_node: NodeId,
     pub(crate) next_channel_num: u16,
     pub(crate) channels: BTreeMap<ChannelId, MapChannelInstance>,
+    pub(crate) growth: BTreeMap<ChannelId, growth::Growth>,
 }
 
 /// Read-only result of the same threshold check used by reconcile_auto.
@@ -317,6 +320,7 @@ impl WorldMapTopologyController {
                 scaling_mode,
                 control_policy: MapControlPolicy::Auto,
                 colocated_home_node,
+                growth: BTreeMap::new(),
                 next_channel_num: 2,
                 channels,
             },
@@ -444,6 +448,7 @@ impl WorldMapTopologyController {
             .channels
             .get_mut(&channel_id)
             .ok_or(TopologyControlError::UnknownChannel)?;
+        map.growth.remove(&channel_id);
         ch.draining = true;
         if ch.active_players == 0 {
             let removed = map.channels.remove(&channel_id).unwrap();
@@ -487,6 +492,10 @@ impl WorldMapTopologyController {
             let Some(ch) = map.channels.get_mut(&obs.channel_id) else {
                 continue;
             };
+            if !ch.draining && matches!(map.scaling_mode, MapScalingMode::DynamicChannelSplit { .. }) {
+                map.growth.entry(obs.channel_id).or_default()
+                    .observe(ch.map_epoch, obs.active_players, now_ms);
+            }
             ch.active_players = obs.active_players;
             ch.active_monsters = obs.active_monsters;
             ch.measured_cpu_mcpu = obs.measured_cpu_mcpu;
@@ -535,6 +544,11 @@ impl WorldMapTopologyController {
             any = true;
             if channel.active_players < soft {
                 let limit = director.channel_soft_limit(channel.authority_node, soft, now_ms);
+                // Pressure and projected arrivals may each trigger a split.
+                // Never subtract the same load twice from the soft threshold.
+                let limit = map.growth.get(&channel.channel_id).map_or(limit, |trend| {
+                    limit.min(trend.open_at(channel.map_epoch, soft, now_ms))
+                });
                 if channel.active_players < limit {
                     return Some(ChannelPlan::Hold {
                         channel: channel.channel_id, players: channel.active_players, open_at: limit,
@@ -547,7 +561,8 @@ impl WorldMapTopologyController {
         let monsters = map.channels.get(&ChannelId::PRIMARY)?.active_monsters;
         let demand = WorkloadDemand::dedicated_open_world_map(soft / 2, monsters, soft / 2);
         let preferred = if early {
-            let Some(target) = director.spare_channel_target(demand, now_ms) else {
+            let hosts: BTreeSet<_> = map.channels.values().map(|c| c.authority_node).collect();
+            let Some(target) = director.spare_channel_target(demand, now_ms, &hosts) else {
                 return Some(ChannelPlan::NoSpare { demand });
             };
             Some(target)
@@ -741,9 +756,9 @@ impl WorldMapTopologyController {
                         .collect();
 
                     for cid in retire_ids {
-                        if let Some(removed) =
-                            self.maps.get_mut(&map_id).unwrap().channels.remove(&cid)
-                        {
+                        let map = self.maps.get_mut(&map_id).unwrap();
+                        map.growth.remove(&cid);
+                        if let Some(removed) = map.channels.remove(&cid) {
                             if let Some(lid) = removed.dedicated_lease {
                                 let _ = director.release_lease(lid);
                             }
@@ -1248,6 +1263,37 @@ mod tests {
         assert_eq!(topo.reconcile_auto(&mut director, &[obs], 1013).len(), 1);
         report_load(&mut director, NodeId(1), 1014, false);
         assert_eq!(director.channel_soft_limit(NodeId(1), 80, 1014), 80);
+    }
+
+    #[test]
+    fn sustained_arrivals_split_to_another_host_before_pressure_without_moving_parties() {
+        let mut d = ClusterDirector::new(15_000);
+        for id in 1..=2 {
+            d.register_node(NodeId(id), format!("ws://node{id}"), NodeCapacity::default(), 0);
+        }
+        let mut t = WorldMapTopologyController::default();
+        let map = MapId(9);
+        let primary = ChannelId::PRIMARY;
+        t.register_map(map, "town", MapScalingMode::default_dynamic_channels(), NodeId(1), 20);
+        let obs = |active_players| MapChannelObservation {
+            map_id: map, channel_id: primary, active_players, active_monsters: 20, measured_cpu_mcpu: 200,
+        };
+        assert!(t.reconcile_auto(&mut d, &[obs(20)], 0).is_empty());
+        assert!(t.reconcile_auto(&mut d, &[obs(40)], 500).is_empty());
+        assert!(t.reconcile_auto(&mut d, &[obs(59)], 1_000).is_empty());
+        assert!(matches!(t.plan_channel_open(&d, map, 1_000),
+            Some(ChannelPlan::Hold { open_at: 60, .. })));
+        assert!(matches!(t.plan_channel_open(&d, map, 3_001),
+            Some(ChannelPlan::Hold { open_at: 80, .. })));
+        let opened = t.reconcile_auto(&mut d, &[obs(60)], 1_050);
+        assert!(matches!(opened.as_slice(), [TopologyTransition::ChannelSpawned {
+            authority_node: NodeId(2), channel_id: ChannelId(2), ..
+        }]));
+        assert!(t.reconcile_auto(&mut d, &[obs(78)], 1_500).is_empty());
+        assert_eq!(t.route_player_to_map(&d, map, None).unwrap().channel_id, ChannelId(2));
+        assert_eq!(t.route_player_to_map(&d, map, Some(primary)).unwrap().channel_id, primary);
+        assert!(t.reconcile_auto(&mut d, &[obs(150)], 2_000).is_empty());
+        assert_eq!(t.route_player_to_map(&d, map, Some(primary)).unwrap().channel_id, ChannelId(2));
     }
 
     #[test]

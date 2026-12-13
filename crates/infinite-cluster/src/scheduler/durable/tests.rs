@@ -67,6 +67,46 @@ pub(super) fn install_primary(c: &mut DurableCluster) -> (Authority, Inventory) 
 }
 
 #[test]
+fn arrival_advice_is_transient_and_only_routes_to_confirmed_owners() {
+    let dir = path("arrival-advice");
+    let mut c = create(&dir);
+    let (primary, live) = install_primary(&mut c);
+    registered(&mut c, B, 0);
+    let report = |c: &mut DurableCluster, active_players, now| {
+        c.observe_map(primary, MapChannelObservation {
+            map_id: KEY.map, channel_id: KEY.channel, active_players,
+            active_monsters: 4, measured_cpu_mcpu: 100,
+        }, now).unwrap();
+    };
+    for (players, now) in [(20, 1), (40, 251), (60, 501)] {
+        report(&mut c, players, now);
+    }
+    let early = ChannelAdvice::Open { node: B, early: true };
+    assert_eq!(c.channel_advice(KEY.map, 501).unwrap(), early);
+    drop(c);
+    let mut c = open(&dir);
+    admit(&mut c, &live, &[], 502).unwrap();
+    registered(&mut c, B, 502);
+    report(&mut c, 60, 503);
+    assert_eq!(c.channel_advice(KEY.map, 503).unwrap(), ChannelAdvice::Hold {
+        channel: KEY.channel, players: 60, open_at: 80,
+    });
+    report(&mut c, 65, 753);
+    report(&mut c, 70, 1003);
+    assert_eq!(c.channel_advice(KEY.map, 1003).unwrap(), early);
+    let extra = c.open_channel_if_needed(KEY.map, 1003).unwrap().unwrap();
+    assert_eq!(extra.node, B);
+    assert_eq!(c.channel_advice(KEY.map, 1003).unwrap(), ChannelAdvice::AwaitAuthority);
+    assert_eq!(c.route(KEY.map, None, 1003).unwrap().authority_node, A);
+    let mut second = Inventory::empty(B);
+    second.maps.insert(extra.key, extra.epoch);
+    admit(&mut c, &second, &[], 1004).unwrap();
+    assert_eq!(c.route(KEY.map, None, 1004).unwrap().authority_node, B);
+    assert_eq!(c.route(KEY.map, Some(KEY.channel), 1004).unwrap().authority_node, A);
+    assert_eq!(c.authority(KEY), Some(primary));
+}
+
+#[test]
 fn pressure_channel_waits_for_inventory_and_never_moves_the_primary() {
     let dir = path("channel-pressure");
     let mut c = create(&dir);

@@ -74,6 +74,8 @@ use crate::{
 };
 
 pub mod recovery;
+pub(crate) mod admission;
+pub use admission::AdmissionStats;
 mod bandwidth;
 mod groups;
 mod scheduling;
@@ -436,6 +438,7 @@ struct EdgeDaemonShared {
     bytes_sent_total: AtomicU64,
     last_heartbeat_bytes: AtomicU64,
     egress_health: Mutex<crate::EgressHealth>,
+    admission: admission::Gate,
     packing: packing::Meter,
     bandwidth: bandwidth::Bandwidth,
     assessment: crate::capacity::Telemetry,
@@ -799,6 +802,7 @@ impl MultiRoomEdgeServer {
             bytes_sent_total: AtomicU64::new(0),
             last_heartbeat_bytes: AtomicU64::new(0),
             egress_health: Mutex::new(egress.health),
+            admission: admission::Gate::default(),
             packing: packing::Meter::default(),
             bandwidth: bandwidth::Bandwidth::default(),
             assessment: crate::capacity::Telemetry::default(),
@@ -1956,6 +1960,11 @@ impl MultiRoomEdgeServer {
         self.shared.packing.v2_sessions()
     }
 
+    /// Current public admission budget and observed queue pressure across WS and WT.
+    pub fn admission_stats(&self) -> AdmissionStats {
+        self.shared.admission.stats(&self.shared)
+    }
+
     pub fn egress_health(&self) -> crate::EgressHealth {
         *self.shared.egress_health.lock().expect("egress health")
     }
@@ -2158,12 +2167,11 @@ async fn handle_edge_ws_connection(
         .fetch_add(hello_bytes.len() as u64, Ordering::Relaxed);
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(128);
-    let now_ms = shared.now_ms();
 
     let ingress_order = shared.next_session_epoch.fetch_add(1, Ordering::Relaxed);
     let (control_tx,mut control_rx)=tokio::sync::watch::channel(None);
     let mut gateway = GatewayConnection {shared: &shared, slot: None, seat: None, control:Some(control_tx)};
-    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone(), false).await {
+    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), false).await {
         Ok(s) => s,
         Err(_err) => {
             drop(gateway);
@@ -2207,7 +2215,7 @@ async fn handle_edge_ws_connection(
                 join.map_hash,
                 join.owner_pos,
                 join.welcome,
-                now_ms,
+                shared.now_ms(),
             ) {
                 Ok(w) => w,
                 Err(_) => {
@@ -2589,7 +2597,6 @@ async fn handle_edge_wt_connection(
         .fetch_add(hello_bytes.len() as u64, Ordering::Relaxed);
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(128);
-    let now_ms = shared.now_ms();
     let ingress_order = shared.next_session_epoch.fetch_add(1, Ordering::Relaxed);
     let (control_tx, mut control_rx) = tokio::sync::watch::channel(None);
     let mut gateway = GatewayConnection {
@@ -2598,7 +2605,7 @@ async fn handle_edge_wt_connection(
         seat: None,
         control: Some(control_tx),
     };
-    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, now_ms, pkt_tx.clone(), true).await
+    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), true).await
     {
         Ok(s) => s,
         Err(_) => {
@@ -2636,7 +2643,7 @@ async fn handle_edge_wt_connection(
                 join.map_hash,
                 join.owner_pos,
                 join.welcome,
-                now_ms,
+                shared.now_ms(),
             ) {
                 Ok(w) => w,
                 Err(_) => {
@@ -3067,12 +3074,22 @@ async fn admit_handshake(
     gateway: &mut GatewayConnection<'_>,
     shared: &EdgeDaemonShared,
     hello: &[u8],
+    pkt_tx: mpsc::Sender<Vec<u8>>,
+    datagram_mode: bool,
+) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
+    shared.admission.run(shared, |now_ms| {
+        admit_ready(gateway, shared, hello, now_ms, pkt_tx, datagram_mode)
+    }).await
+}
+
+fn admit_ready(
+    gateway: &mut GatewayConnection<'_>,
+    shared: &EdgeDaemonShared,
+    hello: &[u8],
     now_ms: u64,
     pkt_tx: mpsc::Sender<Vec<u8>>,
     datagram_mode: bool,
 ) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
-    let _turn = shared.simulation_turn.lock().await;
-    let _topology=shared.topology.lock().map_err(|_|EdgeAdmissionError::UnknownLease)?;
     // Branch 1: Cross-Operator Federation Passport (`NF01`)!
     if hello.starts_with(&FEDERATION_MAGIC) {
         let passport =
@@ -3938,6 +3955,51 @@ mod migration_pressure_tests {
     }
 
     #[tokio::test]
+    async fn admission_rechecks_ticket_after_wait_and_cancels_on_shutdown() {
+        let secret = [9; 32];
+        let config = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), secret);
+        let srv = MultiRoomEdgeServer::start(config).await.unwrap();
+        let shared = &srv.shared;
+        {
+            let mut gateway = GatewayConnection { shared, slot: None, seat: None, control: None };
+            let turn = shared.simulation_turn.lock().await;
+            let started = shared.now_ms();
+            let ticket = ClusterPlacementTicket::issue(
+                &secret, 9, NodeId(1), 1, GameArchetype::HeroDefense, 1, started, 20,
+            );
+            ticket.verify(&secret, NodeId(1), started).unwrap();
+            let hello = ticket.to_wire().encode();
+            let (tx, _rx) = mpsc::channel(1);
+            let pending = admit_handshake(&mut gateway, shared, &hello, tx, false);
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("admission bypassed a held turn"),
+                _ = tokio::time::sleep(Duration::from_millis(35)) => {}
+            }
+            drop(turn);
+            assert!(matches!(pending.await, Err(EdgeAdmissionError::Ticket(
+                infinite_cluster::TicketVerifyError::Expired
+            ))));
+        }
+        {
+            let _turn = shared.simulation_turn.lock().await;
+            let pending = shared.admission.run(shared, |_| Ok(()));
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("admission bypassed a held turn"),
+                _ = tokio::task::yield_now() => {}
+            }
+            shared.stopping.send_replace(true);
+            assert!(timeout(Duration::from_secs(1), pending).await.unwrap().is_err());
+        }
+        assert_eq!(srv.admission_stats().accepted, 0);
+        assert_eq!(srv.admission_stats().timed_out, 0);
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn failed_room_attachment_releases_only_a_new_participant() {
         let secret = [9; 32];
         let srv = MultiRoomEdgeServer::start(MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), secret)).await.unwrap();
@@ -3969,6 +4031,7 @@ mod migration_pressure_tests {
         route(shard_id);
         assert!(matches!(join(7).await.1, Message::Close(_)));
         assert!(matches!(join(8).await.1, Message::Binary(_)));
+        assert_eq!(srv.admission_stats().accepted, 2);
         srv.shutdown().await;
     }
 

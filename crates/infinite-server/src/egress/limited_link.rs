@@ -1,7 +1,7 @@
 //! A single deterministic FIFO for one or more independent hosts. Each packet, including
 //! retries, takes real link capacity in virtual time. No wall-clock sleeps.
 use super::EgressController;
-use crate::multi_room_daemon::packing;
+use crate::multi_room_daemon::{admission, packing};
 use crate::{
     battle_application::{BattleApplication, OwnerProjection, PrivateDeltaEnvelope},
     world_worker_pool::{BattleWorldShard, ManagedWorldShard, WorldShardSpec},
@@ -137,10 +137,54 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
     simulate_link::<PLAYERS, HOSTS>(link, stress, mixed, false, &[]);
 }
 
+#[cfg(feature = "webtransport")]
+#[test]
+fn rolling_admission_reduces_resident_delay_during_reentry() {
+    let run = |paced| run_link::<128, 2>(2000, true, true, true, &[145, 165, 185, 205, 212, 225], paced);
+    let burst = run(false);
+    let paced = run(true);
+    assert!(paced.rejoin_age < burst.rejoin_age);
+    assert!(paced.rejoin_peak < burst.rejoin_peak);
+    assert!(paced.age <= burst.age && paced.peak <= burst.peak);
+    assert!(paced.next_age <= burst.next_age && paced.next_peak <= burst.next_peak);
+}
+
+#[derive(Default)]
+struct ResultStats {
+    payload: u64,
+    age: u64,
+    peak: u64,
+    #[cfg(feature = "webtransport")]
+    rejoin_age: u64,
+    #[cfg(feature = "webtransport")]
+    rejoin_peak: u64,
+    #[cfg(feature = "webtransport")]
+    next_age: u64,
+    #[cfg(feature = "webtransport")]
+    next_peak: u64,
+}
+
 // Compare total payload, P99 age of authoritative state and peak queue time.
 fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
     link: u64, stress: bool, mixed: bool, auto: bool, casts: &[u64],
 ) -> (u64, u64, u64) {
+    let stats = run_link::<PLAYERS, HOSTS>(link, stress, mixed, auto, casts, false);
+    (stats.payload, stats.age, stats.peak)
+}
+
+fn run_link<const PLAYERS: usize, const HOSTS: usize>(
+    link: u64, stress: bool, mixed: bool, auto: bool, casts: &[u64], paced: bool,
+) -> ResultStats {
+    let mut windows: [admission::Window; HOSTS] = std::array::from_fn(|_| Default::default());
+    let mut protect_until = [0; HOSTS];
+    // Compare the first second from the scheduled request including CPU pauses,
+    // and keep the existing whole-run latency and reliable-delivery checks.
+    let reentry = REJOIN * 50_000..REJOIN * 50_000 + 1_000_000;
+    let mut rejoin_ages = Vec::new();
+    let mut rejoin_peak = 0;
+    let mut next_ages = Vec::new();
+    let mut next_peak = 0;
+    let next = reentry.end..reentry.end + 1_000_000;
     let counters: [packing::Meter; HOSTS] = std::array::from_fn(|_| Default::default());
     let mut controllers: [packing::Controller; HOSTS] = std::array::from_fn(|_| Default::default());
     let mut pacer = crate::adaptive::TickPacer::new(50, 50);
@@ -264,8 +308,16 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
         if tick <= LAST {
             times[tick as usize] = now;
         }
-        if stress && tick == REJOIN {
-            for i in resident..PLAYERS {
+        if stress && tick >= REJOIN {
+            for i in peers.len()..PLAYERS {
+                if paced {
+                    let h = i % HOSTS;
+                    let limit = admission::batch_size(meters[h].effective_health(), pacer.health.under_pressure);
+                    if windows[h].wait_ms(now / 1000, limit) != 0 { break; }
+                    if let Some(until) = windows[h].record(now / 1000, limit) {
+                        protect_until[h] = until;
+                    }
+                }
                 let (peer, welcome) = attach(&mut shards[i % HOSTS], i, 2);
                 peers.push(peer);
                 departure =
@@ -307,6 +359,11 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
                     returning_ages.push(at - times[a.tick as usize]);
                 } else if i < resident && (51..=LAST).contains(&a.tick) && prev != Some(a.tick) {
                     ages.push(at - times[a.tick as usize]);
+                    if reentry.contains(&times[a.tick as usize]) {
+                        rejoin_ages.push(at - times[a.tick as usize]);
+                    } else if next.contains(&times[a.tick as usize]) {
+                        next_ages.push(at - times[a.tick as usize]);
+                    }
                     if let Some(last) = last_owner[i].replace(at) {
                         worst_gap = worst_gap.max(at - last);
                         gaps.push(at - last);
@@ -375,6 +432,7 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
             }
         }
         for (h, (shard, meter)) in shards.iter_mut().zip(&mut meters).enumerate() {
+            meter.set_join_burst(protect_until[h] > now / 1000);
             if let Some(state) = meter.sample(now / 1000, bytes[h]) {
                 if state == super::BandwidthState::Healthy {
                     recoveries[h] += 1;
@@ -475,6 +533,11 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
             }
         }
         peak = peak.max(departure.saturating_sub(now));
+        if reentry.contains(&now) {
+            rejoin_peak = rejoin_peak.max(departure.saturating_sub(now));
+        } else if next.contains(&now) {
+            next_peak = next_peak.max(departure.saturating_sub(now));
+        }
         pacer.finish(now / 1000, 5000);
     }
     if auto {
@@ -553,10 +616,12 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
             _ => (260_000, 230_000),
         };
         assert!(p99 < age_limit && peak < queue_limit);
-        assert!(gap < 520_000 && worst_gap < 700_000 && max_join < 600_000);
+        assert!(gap < 520_000 && worst_gap < 700_000);
         if auto {
-            assert!(gap < 450_000 && worst_gap < 525_000 && max_join < 490_000);
+            assert!(gap < 450_000 && worst_gap < 525_000);
         }
+        let deadline = if paced { 550_000 } else if auto { 490_000 } else { 600_000 };
+        assert!(max_join < deadline);
         eprintln!("warnings {warnings:?}, recoveries {recoveries:?}");
         assert_eq!(warnings, [usize::from(link == 2000); HOSTS]);
         assert_eq!(recoveries, warnings);
@@ -583,5 +648,23 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
             );
         }
     }
-    (bytes.iter().sum(), owner_age, peak)
+    let percentile = |ages: &mut Vec<u64>| {
+        ages.sort_unstable();
+        ages[(ages.len() * 99).div_ceil(100) - 1]
+    };
+    let rejoin_age = percentile(&mut rejoin_ages);
+    let next_age = percentile(&mut next_ages);
+    eprintln!("paced={paced} following second P99 {next_age} us, peak {next_peak} us");
+    eprintln!("paced={paced} resident reentry P99 {rejoin_age} us, reentry peak {rejoin_peak} us");
+    ResultStats {
+        payload: bytes.iter().sum(), age: owner_age, peak,
+        #[cfg(feature = "webtransport")]
+        rejoin_age,
+        #[cfg(feature = "webtransport")]
+        rejoin_peak,
+        #[cfg(feature = "webtransport")]
+        next_age,
+        #[cfg(feature = "webtransport")]
+        next_peak,
+    }
 }

@@ -382,7 +382,9 @@ impl ClusterDirector {
 
     /// Early expansion may only use spare capacity. Do not displace a
     /// gateway or add another process to the node that raised the alarm.
-    pub(crate) fn spare_channel_target(&self, demand: WorkloadDemand, now_ms: u64) -> Option<NodeId> {
+    pub(crate) fn spare_channel_target(
+        &self, demand: WorkloadDemand, now_ms: u64, hosts: &std::collections::BTreeSet<NodeId>,
+    ) -> Option<NodeId> {
         self.nodes.values()
             .filter(|n| self.active_at(n, now_ms) && self.channel_pressure(n.node_id, now_ms) == ChannelPressure::Normal)
             .filter_map(|n| {
@@ -390,10 +392,11 @@ impl ClusterDirector {
                     return None;
                 }
                 let score = Self::score_candidate(&n.snapshot(), &demand)?;
-                Some((score.total_score, std::cmp::Reverse(n.node_id)))
+                // A fast-growing channel may still be on a cool host. Prefer spreading out.
+                Some((!hosts.contains(&n.node_id), score.total_score, std::cmp::Reverse(n.node_id)))
             })
             .max()
-            .map(|(_, id)| id.0)
+            .map(|(_, _, id)| id.0)
     }
 
     pub fn node_snapshot(&self, node_id: NodeId) -> Option<NodeSnapshot> {

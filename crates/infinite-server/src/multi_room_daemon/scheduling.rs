@@ -78,6 +78,7 @@ impl Node {
             self.next_sample = now - now % self.period + self.period;
             self.egress.set_share(host.bandwidth.current_share(), now);
             let bytes = host.bytes_sent_total.load(Ordering::Relaxed);
+            self.egress.set_join_burst(host.admission.protecting(now));
             let event = self.egress.sample(now, bytes);
             let health = self.egress.effective_health();
             self.packing.observe(&host.packing, now, bytes, health, self.lanes.iter().any(|l| l.defer));

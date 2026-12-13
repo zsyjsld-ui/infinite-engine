@@ -419,6 +419,7 @@ pub(super) fn decode(records: &Records) -> Result<Layout> {
                         colocated_home_node: home,
                         next_channel_num,
                         channels: BTreeMap::new(),
+                        growth: BTreeMap::new(),
                     },
                 );
             }

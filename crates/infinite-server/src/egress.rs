@@ -32,6 +32,7 @@ pub(crate) struct EgressController {
     ceiling: u32,
     share: Option<EgressShare>,
     queue: QueueEstimate,
+    join_burst: bool,
     alerts: notice::Alerts,
 }
 
@@ -52,6 +53,7 @@ impl EgressController {
             ceiling: target_kbps,
             share: None,
             queue: QueueEstimate::default(),
+            join_burst: false,
             alerts: notice::Alerts::default(),
         }
     }
@@ -62,13 +64,19 @@ impl EgressController {
         self.delay.record(active, delayed);
     }
 
+    // Proactive thinning is not evidence of a full link. Keep the rate
+    // controller, capacity reservations and warning inputs measurement-based.
+    pub fn set_join_burst(&mut self, active: bool) {
+        self.join_burst = active;
+    }
+
     pub fn effective_health(&self) -> EgressHealth {
         let mut h = self.health;
         if self.delay.busy && h.target_kbps > 0 {
             h.saturated = true;
             h.coordinate_stride = SHARED_DELAY_STRIDE;
         }
-        if self.queue.active() {
+        if self.queue.active() || (self.join_burst && h.target_kbps > 0) {
             h.coordinate_stride = BURST_STRIDE;
         }
         h
@@ -300,6 +308,20 @@ mod tests {
         let h = window(80, 0, 10);
         assert!(!h.saturated);
         assert_eq!(h.coordinate_stride, 1);
+    }
+
+    #[test]
+    fn join_bursts_preserve_disabled_feedback_and_do_not_claim_saturation() {
+        for target in [0, 880] {
+            let mut c = EgressController::new(target);
+            c.set_join_burst(true);
+            assert_eq!(c.sample(WINDOW_MS, 0), None);
+            let h = c.effective_health();
+            assert_eq!(h.coordinate_stride, if target == 0 { 1 } else { BURST_STRIDE });
+            assert!(!h.saturated);
+            c.set_join_burst(false);
+            assert_eq!(c.effective_health(), c.health);
+        }
     }
 
     #[test]
