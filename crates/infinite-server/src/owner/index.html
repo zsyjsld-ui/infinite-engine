@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Infinite · 服主管理台</title>
+<link rel="stylesheet" href="/panel.css">
+<script type="module" src="/panel.mjs"></script>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <div class="brand"><svg width="36" height="30" viewBox="0 0 38 28" fill="none"><path d="M19 14C13 6 12 5 9 5a9 9 0 0 0 0 18c7 0 13-18 20-18a9 9 0 0 1 0 18c-4 0-6-4-10-9Z" stroke="#57e3c0" stroke-width="4" transform="translate(2 1) scale(.89)"/></svg>Infinite <span>服主管理台</span></div>
+    <nav hidden><button data-page="home" data-icon="grid">运行总览</button><button data-page="settings" data-icon="sliders">节点设置</button><button data-page="alerts" data-icon="bell">告警中心<span id="count" hidden></span></button></nav>
+    <button id="logout" data-icon="lock" hidden>锁定</button>
+  </div>
+</header>
+<main class="wrap">
+  <form id="login" class="panel">
+    <div class="icon" data-icon="lock"></div>
+    <h1>连接管理台</h1>
+    <p>输入启动管理台时生成的访问密钥。</p>
+    <label for="key">管理密钥</label>
+    <input type="password" id="key" required autocomplete="off" spellcheck="false" placeholder="64 位十六进制密钥" maxlength="64">
+    <button class="primary" type="submit">进入管理台</button>
+    <p id="loginError" role="alert"></p>
+  </form>
+  <div id="console" hidden>
+    <div class="toolbar">
+      <h1 id="title">运行总览</h1>
+      <div class="actions">
+        <span class="muted" id="last"></span>
+        <button id="auto" class="btn" aria-pressed="true">自动刷新</button>
+        <button id="refresh" class="btn" aria-label="立即刷新" title="立即刷新" data-icon="refresh"></button>
+      </div>
+    </div>
+    <div role="alert" id="notice" hidden></div>
+    <section id="home" hidden>
+      <div id="summary" class="cards"></div>
+      <article class="panel fleet">
+        <div class="head"><h2>服务器组 <span id="size"></span></h2><span id="health"></span></div>
+        <div id="list"></div>
+      </article>
+      <div class="split">
+        <article class="panel">
+          <div class="head"><h2>运行趋势</h2>
+            <select id="metric" aria-label="趋势指标"><option value="out">出口流量</option><option value="players">活跃玩家</option><option value="waiting">重连排队</option><option value="pending">待写存档</option></select>
+          </div>
+          <div id="chart" aria-live="off"></div>
+        </article>
+        <article class="panel"><div class="head"><h2>存档副本</h2><select id="replica" aria-label="副本观察节点"></select></div><div id="replicas"></div></article>
+      </div>
+    </section>
+    <section id="settings" hidden>
+      <article class="panel">
+        <div class="head"><h2>管理节点</h2><select id="node" aria-label="管理节点"></select></div>
+        <div id="about"></div>
+      </article>
+      <div class="split config">
+        <article class="panel">
+          <div class="head"><h2>部署配置</h2><span class="pill amber">下次启动生效</span></div>
+          <form id="profile" class="body">
+            <div class="formgrid">
+              <label>工作线程数<input id="workers" type="number" required min="1" max="64"><small>1 至 64 个线程</small></label>
+              <label>CPU 预算（核）<input id="cpu" type="number" required min="0.001" max="1000" step="0.001"><small>共享机可填小数</small></label>
+              <label>出口带宽（Mbps）<input id="net" type="number" required min="0.001" max="1000000" step="0.001"><small>填写本机实际可用额度</small></label>
+              <label>CPU 安全水位（%）<input id="margin" type="number" min="0.01" step="0.01" required><small id="limit"></small></label>
+            </div>
+            <div class="row"><input type="file" accept=".toml" hidden id="file"><button type="button" class="link" id="import" data-icon="upload">导入体检配置</button><button type="button" class="link" id="export" data-icon="download">导出 TOML</button></div>
+            <p class="hint" id="pending"></p>
+            <div class="row end"><button type="button" class="btn" id="restore">填入运行值</button><button type="submit" class="primary">检查并保存</button></div>
+          </form>
+        </article>
+        <article class="panel">
+          <div class="head"><h2>运行开关</h2><span class="pill green">立即生效</span></div>
+          <div class="body" id="switches">
+            <label>带宽告警日志<input type="checkbox" role="switch"><small>记录出口不足、网络异常和恢复。</small></label>
+            <label>容量告警日志<input type="checkbox" role="switch"><small>记录计算、存档和接入压力变化。</small></label>
+            <label>自适应封包<input type="checkbox" role="switch"><small>根据带宽余量和 CPU 压力调整封包。</small></label>
+            <p class="hint">仅对当前运行实例生效。关闭日志不会关闭自动保护。</p>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section id="alerts" hidden>
+      <article class="panel"><div class="head"><h2>当前告警</h2></div><div id="incidents"></div></article>
+      <article class="panel"><div class="head"><h2>状态变更</h2><span class="muted">本次访问 · 最近 100 条</span></div><div id="timeline"></div></article>
+    </section>
+  </div>
+</main>
+<dialog id="confirm"><form method="dialog">
+  <h2 id="question"></h2><div id="changes"></div>
+  <div class="row end"><button class="btn" value="no">取消</button><button class="primary" value="yes">确认</button></div>
+</form></dialog>
+<div role="status" id="toast" hidden></div>
+</body></html>

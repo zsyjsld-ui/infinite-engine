@@ -168,6 +168,8 @@ impl Telemetry {
         self.latest.lock().expect("capacity").filter(|r| now.saturating_sub(r.estimate.observed_ms) <= STALE_MS)
     }
 
+    pub(crate) fn logging(&self) -> bool { !self.muted.load(Ordering::Relaxed) }
+
     pub fn set_logging(&self, enabled: bool) {
         self.muted.store(!enabled, Ordering::Relaxed);
     }

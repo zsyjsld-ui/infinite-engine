@@ -50,6 +50,76 @@
 
 自行托管工作池时，`step_isolated` 启用相同隔离机制，`failures()` 提供错误记录。原有 `step_all_once` 保留返回首个错误的调用约定。
 
+## 服主管理台
+
+管理页面嵌入 `infinite-server`。启动管理台无需安装 Node.js，也不会占用玩家入口。每个页面最多配置 32 个观察节点。游戏服务默认不开管理端口。
+
+### 本机试用
+
+~~~sh
+cargo run --locked -p infinite-server --example owner
+~~~
+
+打开终端输出的 `http://127.0.0.1:端口/`，复制下一行的密钥到登录框。[示例](../crates/infinite-server/examples/owner.rs)运行三份临时存档副本、两个候选宿主和 24 个本机 WebSocket 玩家。默认一小时后排空并清理临时数据，命令末尾加 `-- 300` 可改为五分钟。演练配置只在此次进程内保留。示例会把临时管理密钥输出到终端，请勿转发或公开录屏。
+
+- **运行总览** 每 3 秒刷新，能暂停和手动刷新。趋势图记录本次访问近 60 秒的可见采样。活跃玩家来自模拟分片，计算占用以宿主安全预算和协调线程耗时为依据。出口流量为实际下行载荷，额度已扣除安全余量。合计仅统计当前可读的活动宿主，采样不足时显示短横线。
+- **存档副本** 每 5 秒左右通过 `Group::inspect` 单独采样，列出每份副本最近响应的日志序号。短暂差异可能来自并发写入，响应数量和日志序号本身不能授予写权限。超过 12 秒没有新样本时清空旧值。未接管的监督器可能处于候选或选举状态。
+- **节点设置** 区分运行值和下次启动值。带宽日志、容量日志和自适应封包只修改当前实例，日志开关不影响保护逻辑。提交会核对配置版本或实例代次及原有开关。切换代次后需要重新确认。
+- **告警中心** 汇总当前观测到的带宽、存档、计算、重连和连接故障。最多保存本次页面访问中最近 100 条变化。锁定或重载页面会清空记录和登录状态。页面关闭后不发送通知。
+
+### 接入宿主
+
+由应用准备独立的私有配置目录和 32 字节随机管理密钥。以下片段在应用的异步启动函数内使用。示例中的 `management_key_hex` 来自部署环境的密钥管理，和游戏密钥分开。
+
+普通宿主使用已有的 `UnifiedEdgeConfig`。在所有启动配置完成后、宿主启动前调用 `Prepared::load`。
+
+~~~rust
+use infinite_server::{UnifiedEdgeHost, owner::{Console, Key, Prepared}};
+use std::sync::Arc;
+
+let owner = Prepared::load(&config_dir, &mut edge)?;
+let host = Arc::new(UnifiedEdgeHost::start(edge).await?);
+let node = owner.edge("入口 01", &host);
+let console = Console::start(8910, Key::parse(&management_key_hex)?, vec![node]).await?;
+~~~
+
+[三副本托管地图](PERSISTENCE.md#整机故障后的地图与入口接管)使用 `Prepared::load_world`，传入已经填好地图清单的 `quorum::world::Config`。它会结合当前清单和安全水位校验配置，避免保存后无法容纳整组地图。
+
+~~~rust
+use infinite_server::owner::{Console, Key, Prepared};
+
+let owner = Prepared::load_world(&config_dir, &mut config)?;
+let service = group.worlds(config, load_map, authenticate)?;
+let node = owner.world("世界服 01", &group, &service);
+let console = Console::start(8910, Key::parse(&management_key_hex)?, vec![node]).await?;
+~~~
+
+保留宿主、监督器及 `console` 句柄。释放 `console` 会停止管理监听。普通宿主以弱引用关联，托管地图自动跟踪监督器的运行代次。候选未接管时仍可检查副本并保存启动配置。
+
+### 设置与多机访问
+
+每个节点使用独立的 `infinite-deploy-node-编号.toml`，目录内每个编号只允许一个配置写入者。文件沿用 [DeploymentProfile](../crates/infinite-server/src/deployment.rs) 格式。首次读取没有文件时保留应用配置。错误文件会使加载失败，需先修复文件或从备份恢复。仅将该目录用于服主管理台，避免并发编辑文件。
+
+1. 在目标机器执行下方的部署体检。进入节点设置，导入体检 TOML 或手动填写工作线程、CPU 预算、出口和安全水位。未指定出口时沿用已保存额度。安全水位不得超过应用原来的上限。
+2. 核对变更清单并保存。保存前会检查版本和磁盘原文，写入同目录临时文件并同步后替换。只保存数字字段，原注释不会保留。可先导出当前表单留作备份。发生冲突时先重新载入再核对。需要撤回未启用的修改时，点“填入运行值”再保存。
+3. 保存不会触发重启。应用下次调用 `Prepared::load` 或 `Prepared::load_world` 才应用新配置。按已有停机流程排空玩家并确认存档。每台候选机应按自身容量检查。
+
+管理监听只绑定 IPv4 回环地址。访问其他机器时可使用运维网络已有的 SSH 本地转发。例如将本机 18910 转发到远端 8910 后，通过 `http://127.0.0.1:18910/` 访问。不要将管理端口放到公网、玩家反向代理或不可信的共享主机上。
+
+如需把多台机器汇总到同一页，可在管理机上为每台远程宿主准备独立的本机转发端口，再创建汇总管理台。远端密钥由管理机持有，浏览器只使用汇总管理台自己的独立密钥。
+
+~~~rust
+use infinite_server::owner::{Console, Key, Node};
+
+let nodes = vec![
+    Node::tunnel("东区 01", 18910, Key::parse(&east_key)?),
+    Node::tunnel("西区 01", 18911, Key::parse(&west_key)?),
+];
+let console = Console::start(8910, Key::parse(&operator_key)?, nodes).await?;
+~~~
+
+隧道仅访问对方管理台列表中的第一个本地节点，禁止多次转发。端口和密钥只能由应用预先指定。确保转发端口由可信进程独占。管理密钥持有人可以修改列表内所有节点的设置，暂不提供多用户分权或持久化操作审计。锁定只清除当前页面会话，撤销密钥需更换管理端密钥并重新启动管理监听。
+
 ## 一键部署体检
 
 在准备部署的机器上，从仓库根目录运行以下命令。只需本机测量时不用提供任何参数。

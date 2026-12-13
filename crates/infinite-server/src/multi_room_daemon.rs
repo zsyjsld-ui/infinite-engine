@@ -2088,6 +2088,10 @@ impl MultiRoomEdgeServer {
         self.shared.admission.stats(&self.shared)
     }
 
+    pub(crate) fn owner_switches(&self) -> [bool; 3] {
+        [self.shared.bandwidth.logging(), self.shared.assessment.logging(), self.packing_stats().automatic]
+    }
+
     pub(crate) fn recovery_load(&self) -> (crate::EgressHealth,bool) {
         // Don't feed the temporary thinning of motion back into admission.
         (self.shared.egress_health.lock().expect("egress health").measured,

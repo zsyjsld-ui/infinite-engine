@@ -182,6 +182,18 @@ impl Drop for Owner {
 }
 
 impl Failover<World> {
+    pub(crate) fn observe_host(&self) -> impl Fn() -> Result<Option<(Arc<UnifiedEdgeHost>,u64,ReconnectStats)>,()> + Send + Sync + use<> {
+        let watch=self.state.clone();
+        move || {
+            watch.has_changed().map_err(|_|())?;
+            let guard=watch.borrow();
+            let Some(session)=guard.as_ref() else { return Ok(None) };
+            let world=&session.client;
+            if !world.fence.ready() { return Ok(None); }
+            Ok(world.host.upgrade().map(|h|(h,world.epoch(),world.reconnect_stats())))
+        }
+    }
+
     /// Use this for planned stops. Retain the supervisor and retry on timeout.
     /// Dropping the supervisor or calling shutdown directly simulates a crash.
     pub async fn drain_world(&mut self,limit:Duration)->Result<(),Error> {

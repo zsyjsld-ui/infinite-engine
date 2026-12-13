@@ -32,6 +32,10 @@ impl DeploymentProfile {
         })
     }
 
+    pub(crate) fn values(&self) -> (usize, u32, Option<u32>, u16) {
+        (self.workers.get(), self.cpu_millicores, self.egress_kbps, self.cpu_watermark_bps)
+    }
+
     /// Apply before startup. Keep stricter CPU margins and preserve the
     /// application's uplink if the operator did not specify one in the check.
     pub fn apply(&self, config: &mut UnifiedEdgeConfig) {

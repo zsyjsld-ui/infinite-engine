@@ -1,0 +1,156 @@
+//! Opt-in loopback console. No handler is installed on the player listener.
+use std::{io, sync::{Arc,Mutex}, time::{Duration,Instant}};
+use tokio::{sync::Mutex as AsyncMutex, task::JoinSet};
+use crate::{UnifiedEdgeHost as Host, edge_http::json_quote,
+    quorum::{Failover, Group, world::{World,ReconnectStats}}};
+
+mod settings;
+mod http;
+pub use settings::Prepared;
+pub use http::{Console,Key};
+
+struct Active {
+    host: Arc<Host>,
+    epoch: u64,
+    recovery: Option<ReconnectStats>,
+}
+
+struct Local {
+    id: u32,
+    saved: Arc<AsyncMutex<settings::Saved>>,
+    live: Box<dyn Fn() -> Result<Option<Active>,()> + Send + Sync>,
+    world: bool,
+    group: Option<Group>,
+    replicas: Mutex<Option<(Instant,[Option<u64>;3])>>,
+    edits: Mutex<u64>,
+}
+
+enum Source {
+    Local(Local),
+    Tunnel { port: u16, key: Key },
+}
+
+pub struct Node {
+    name: String,
+    source: Source,
+}
+
+impl Prepared {
+    fn node(self, name: &str, group: Option<Group>, live: impl Fn() -> Result<Option<Active>,()> + Send + Sync + 'static) -> Node {
+        Node { name: name.into(), source: Source::Local(Local {
+            id: self.id, world: group.is_some(), group, live: Box::new(live),
+            replicas: Mutex::new(None), edits: Mutex::new(self.saved.revision),
+            saved: Arc::new(AsyncMutex::new(self.saved)),
+        }) }
+    }
+
+    pub fn edge(self, name: &str, host: &Arc<Host>) -> Node {
+        let weak = Arc::downgrade(host);
+        self.node(name,None,move || Ok(weak.upgrade().map(|host|Active { host, epoch: 0, recovery: None })))
+    }
+
+    /// Follow the supervisor across elections without holding the host open.
+    pub fn world(self, name: &str, group: &Group, service: &Failover<World>) -> Node {
+        let current = service.observe_host();
+        self.node(name,Some(group.clone()),move || {
+            Ok(current()?.map(|(host,epoch,stats)|Active { host, epoch, recovery: Some(stats) }))
+        })
+    }
+}
+
+impl Node {
+    /// Forward only to the first local node of another console via a fixed
+    /// loopback port (e.g. an SSH forward). The browser never gets its key.
+    pub fn tunnel(name: &str, port: u16, key: Key) -> Self {
+        Self { name: name.into(), source: Source::Tunnel { port, key } }
+    }
+}
+
+impl Local {
+    fn active(&self) -> Result<Option<Active>,()> {
+        let active = (self.live)()?;
+        if active.as_ref().is_some_and(|a|a.host.node_id().0 != self.id || a.host.world_stopping()) {return Err(())}
+        Ok(active)
+    }
+
+    fn snapshot(&self) -> Result<String,u16> {
+        let settings = self.saved.try_lock().map_err(|_|503u16)?.json();
+        let replicas = self.replicas.lock().unwrap().as_ref()
+            .filter(|(at,_)|at.elapsed()<Duration::from_secs(12))
+            .map(|(_,items)|format!("[{}]",items.iter().map(|n|match n {
+                None => "null".into(), Some(v) => format!("\"{v}\""),
+            }).collect::<Vec<String>>().join(","))).unwrap_or_else(||"null".into());
+        let status = self.active();
+        let stopped = status.is_err() || (!self.world && matches!(status,Ok(None)));
+        let details = if let Ok(Some(a)) = status {
+            let version = self.edits.lock().unwrap();
+            let host = &a.host;
+            let assessment = host.capacity_assessment();
+            let net = host.egress_health();
+            let storage = host.storage_health();
+            let tick = host.tick_health();
+            let admission = host.admission_stats();
+            let number = |v: Option<u32>| v.map(|x|x.to_string()).unwrap_or_else(||"null".into());
+            let pressure = assessment.and_then(|s|s.pressure).map(|s|format!("{s:?}")).unwrap_or_default();
+            let warning = host.bandwidth_warning().map(|w|w.to_string()).unwrap_or_default();
+            let recovery = a.recovery.map(|r|format!(
+                r#"{{"open":{},"total":{},"rate":{},"waiting":{},"peak":{},"deferred":{},"pressure":"{:?}"}}"#,
+                r.open_maps,r.total_maps,r.grants_per_second,r.waiting,r.peak_waiting,r.deferred,r.pressure
+            )).unwrap_or_else(||"null".into());
+            format!(concat!(
+                r#"{{"epoch":"{}","edit":"{}","switches":{:?},"maps":{},"players":{},"recommended":{},"compute":{},"pressure":{},"#,
+                r#""out":{},"target":{},"saturated":{},"warning":{},"missed":{},"busy":{},"tickUs":{},"#,
+                r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
+                r#""accepted":{},"timeouts":{},"recovery":{}}}"#),
+                a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
+                number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
+                number(assessment.map(|s|s.compute_bps)),json_quote(&pressure),
+                net.payload_kbps,net.target_kbps,net.saturated,json_quote(&warning),
+                tick.missed_deadlines,tick.under_pressure,tick.last_work_us,
+                storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
+                storage.checkpoint_overdue(),storage.memory.blocked,admission.accepted,admission.timed_out,recovery)
+        } else { "null".into() };
+        Ok(format!(r#"{{"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"live":{}}}"#,
+            self.id,self.world,replicas,settings,details))
+    }
+
+    fn switches(&self, body: &str) -> Result<String,u16> {
+        let mut version = self.edits.lock().unwrap();
+        let a = self.active().ok().flatten().ok_or(409u16)?;
+        let mut parts = body.split('/');
+        if parts.next() != Some(version.to_string().as_str()) || parts.next() != Some(a.epoch.to_string().as_str()) {
+            return Err(409);
+        }
+        let bits = |v: Option<&str>| match v.map(str::as_bytes) {
+            Some([a,b,c]) if [*a,*b,*c].iter().all(|b|matches!(b,b'0'|b'1')) =>
+                Ok([*a==b'1', *b==b'1', *c==b'1']),
+            _ => Err(400u16),
+        };
+        let before = bits(parts.next())?;
+        let after = bits(parts.next())?;
+        if parts.next().is_some() { return Err(400); }
+        if a.host.owner_switches()!=before { return Err(409); }
+        a.host.set_bandwidth_logging(after[0]);
+        a.host.set_capacity_logging(after[1]);
+        a.host.set_adaptive_packing(after[2]);
+        *version = version.wrapping_add(1);
+        Ok("ok".into())
+    }
+
+    async fn handle(&self, action: &str, body: &str) -> Result<String,u16> {
+        match action {
+            "state" => self.snapshot(),
+            "live" => self.switches(body),
+            "preview" | "save" => {
+                let mut saved = self.saved.clone().try_lock_owned().map_err(|_|409u16)?;
+                let persist = action=="save";
+                let text = body.to_owned();
+                tokio::task::spawn_blocking(move ||saved.update(&text,persist)).await.map_err(|_|500u16)?
+            }
+            _ => Err(404),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

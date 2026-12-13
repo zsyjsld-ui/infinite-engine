@@ -1,0 +1,293 @@
+const $ = id => document.getElementById(id);
+const icons = {
+ grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+ sliders:'M3 7h5m4 0h9M3 17h10m4 0h4 M8 4h4v6H8z M13 14h4v6h-4z',
+ bell:'M4 17h16l-2-4V9a6 6 0 0 0-12 0v4z M10 20q2 2 4 0',
+ lock:'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3',
+ refresh:'M20 11a8 8 0 1 0-2 7 M20 5v6h-6',
+ users:'M3 20v-2a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v2 M13 7a3.5 3.5 0 1 0-7 0 3.5 3.5 0 0 0 7 0 M16 4q6 3 0 6 M18 14q4 1 3 6',
+ traffic:'M7 20V4l-4 4 M7 4l4 4 M17 4v16l4-4 M17 20l-4-4',
+ disk:'M3 8l3-4h12l3 4v11H3z M3 12h18 M7 16h1m4 0h5',
+ queue:'M3 6h12m-12 6h7m-7 6h5 M21 16a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M16 13v3l2 1',
+ server:'M3 4h18v6H3z M3 14h18v6H3z M7 7h1m-1 10h1',
+ upload:'M4 16v4h16v-4 M12 16V4l5 5 M12 4L7 9',
+ download:'M4 16v4h16v-4 M12 4v11l5-5 M12 15l-5-5'
+};
+const icon = name => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
+for (const el of document.querySelectorAll('[data-icon]')) el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon));
+const esc = v => String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const num = n => Number.isFinite(n) ? n.toLocaleString('zh-CN') : '—';
+const mb = n => Number.isFinite(n) ? num(n/1000) : '—';
+const time = () => new Date().toLocaleTimeString('zh-CN',{hour12:false});
+const pill = (text,color='green') => `<span class="pill ${color}">${esc(text)}</span>`;
+const pair = (label,text) => `<div><small>${esc(label)}</small><b>${esc(text)}</b></div>`;
+let key='', names=[], nodes=[], page='home', current=0, draft=null, edit=false;
+let refreshing=false, auto=true, history=[], incidents=[], timeline=[], toastTimer, saving=false;
+const messages = {400:'配置格式有误，请检查数值及 TOML 字段',401:'密钥无效或已更换',403:'管理入口不允许此请求',
+  409:'配置或节点代次已变更，请重新载入再编辑',422:'请检查安全水位、地图最低 CPU 和出口带宽要求',
+  500:'配置文件读写失败，请检查目录权限',502:'远端管理入口不可达，请检查隧道和密钥',504:'节点响应超时'};
+function hint(msg) {
+  clearTimeout(toastTimer);
+  $('toast').textContent=msg;
+  $('toast').hidden=false;
+  toastTimer=setTimeout(()=>{$('toast').hidden=true},4800);
+}
+async function api(path, body) {
+  const r=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',body,
+    headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',credentials:'omit',
+    signal:AbortSignal.timeout(6000)});
+  if(!r.ok) {
+    if(r.status===401 && !$('console').hidden) location.reload();
+    throw Error(messages[r.status] || '管理服务暂不可用');
+  }
+  return body===undefined ? r.json() : r.text();
+}
+const reasons={Cpu:'模拟计算压力偏高',Scheduling:'模拟步进不稳定',Egress:'出口带宽不足',Bandwidth:'重连受带宽压力限制',
+  SharedEgress:'共享出口额度不足',Network:'网络确认延迟',Connections:'连接数接近上限',Storage:'存档压力偏高',Full:'游戏连接已满'};
+const phases={Healthy:'正常',Limited:'限流',Paused:'暂停新增',Recovering:'恢复中'};
+function role(n) {return !n?'不可达':n.live?(n.world?'主用':'运行中'):n.stopped?'已停止':'未接管'}
+function alarms(n,i) {
+  if(!n) return ['管理入口不可达，请检查服务和隧道'];
+  const r=n.live, a=[];
+  if(n.replicas?.includes(null)) a.push(n.replicas.filter(x=>x!==null).length<2?'少于两份副本响应，请立即检查':'一份副本未响应，请检查线路和磁盘');
+  if(!r) return n.stopped?[...a,'宿主已停止']:a;
+  if(r.warning) a.push(r.warning);
+  else if(r.saturated) a.push('出口拥堵，检查带宽和连接确认延迟');
+  if(r.failed) a.push('存档写入失败，请立即检查磁盘');
+  if(r.overdue) a.push('在线检查点超时');
+  if(r.blocked) a.push('存档内存额度已满');
+  if(r.storage!=='Healthy') a.push('存档保护 · '+phases[r.storage]);
+  if(r.busy) a.push(reasons.Cpu);
+  for(const code of [r.pressure,r.recovery?.pressure]) if(reasons[code]) a.push(reasons[code]);
+  return [...new Set(a)];
+}
+function record(events) {
+  const at=time();
+  timeline.unshift(...events.map(text=>({at,text})));
+  timeline.length=Math.min(timeline.length,100);
+}
+function track(next) {
+  const now=next.flatMap((n,i)=>alarms(n,i).map(s=>names[i]+' · '+s));
+  if(!next.some(n=>n?.live)) now.unshift('尚未观测到活动宿主，请检查候选节点和副本状态');
+  if(nodes.length) record(next.flatMap((n,i)=>role(n)!==role(nodes[i]) ? [names[i]+' · '+role(nodes[i])+' → '+role(n)] : []));
+  record([...now.filter(s=>!incidents.includes(s)).map(s=>'出现 · '+s),
+          ...incidents.filter(s=>!now.includes(s)).map(s=>'解除 · '+s)]);
+  incidents=now;
+  nodes=next;
+  const active=nodes.flatMap(n=>n?.live?[n.live]:[]);
+  const sum=get=>active.length && active.every(n=>Number.isFinite(get(n))) ? active.reduce((s,n)=>s+get(n),0) : null;
+  history.push({at:Date.now(),players:sum(n=>n.players),out:sum(n=>n.out),target:sum(n=>n.target),
+    pending:sum(n=>n.pending),waiting:sum(n=>n.recovery?.waiting??0),maps:sum(n=>n.maps),open:active.length});
+  history=history.filter(s=>s.at>Date.now()-60000).slice(-100);
+}
+function card(label,value,unit,foot,symbol,color) {
+  return `<article class="panel"><div class="stat">${label}<span class="icon ${color}">${icon(symbol)}</span></div><div class="big">${value}<small>${unit}</small></div><small>${esc(foot)}</small></article>`;
+}
+const bar = pct => `<progress class="${pct>=85?'hot':''}" value="${Math.min(100,Math.max(0,+pct))}" max="100"></progress>`;
+function row(n,i) {
+  const r=n?.live, count=alarms(n,i).length, a=r?.recovery;
+  const stats=r?[
+    num(r.players),r.compute===null?'采样中':num(r.compute/100)+'%'+bar(r.compute/100),
+    mb(r.out)+' / '+mb(r.target)+bar(100*r.out/Math.max(1,r.target)),num(a?.waiting),
+  ]:['—','—','—','—'];
+  return `<tr><td><div class="name"><span class="server">${icon('server')}</span><div><strong>${esc(names[i])}</strong><small>${n?'节点 '+num(n.id)+(r?' · '+num(r.maps)+' 张地图':''):'连接失败'}</small></div></div></td>
+  <td>${pill(role(n),!n?'red':count?'amber':r?'green':'grey')}</td>
+  ${stats.map((s,k)=>`<td data-label="${['活跃玩家','计算占用','出口 / 额度 (Mbps)','重连排队'][k]}">${s}</td>`).join('')}
+  <td><button class="link" data-open="${i}" ${n?'':'disabled'}>详情与设置 ›</button></td></tr>`;
+}
+function chart() {
+  const metric=$('metric').value, net=metric==='out', t=history.at(-1)?.at??0;
+  const points=history.map(s=>[s.at,s[metric]===null?null:s[metric]/(net?1000:1)]);
+  const max=Math.max(net?0.01:2,...points.map(p=>p[1]??0));
+  const h=net?Math.ceil(max*100*1.15)/100:Math.ceil(max/2)*2;
+  const x=at=>50+((at-t)/60000+1)*540, y=v=>164-v/h*137;
+  const series=[];
+  let last=0;
+  for(const [at,v] of points) {
+    if(v===null) {last=0;continue}
+    if(at-last>6500) series.push([]);
+    series.at(-1).push([x(at),y(v)]);
+    last=at;
+  }
+  $('chart').innerHTML=`<div class="muted">近 60 秒 · ${net?'Mbps':'人数 / 数量'} · 从本次访问开始采样</div>
+    <svg viewBox="0 0 610 197" role="img" aria-label="近一分钟趋势">
+    <defs><linearGradient id="fill" x2="0" y2="1"><stop stop-color="#19b294" stop-opacity=".3"/><stop offset="1" stop-color="#19b294" stop-opacity=".02"/></linearGradient></defs>
+    ${[0,h/2,h].map(v=>`<text x="0" y="${y(v)+4}">${num(v)}</text><path d="M50 ${y(v)}H590" stroke="#e6ebf1" stroke-dasharray="4 4"/>`).join('')}
+    ${[60,45,30,15,0].map(v=>`<text x="${x(t-v*1000)}" y="188" text-anchor="middle">${v?'-'+v+'s':'当前'}</text>`).join('')}
+    ${series.map(s=>`<path d="M${s[0][0]} 164 L${s.join(' ')} L${s.at(-1)[0]} 164Z" fill="url(#fill)"/><polyline points="${s.join(' ')}" stroke="#099579" stroke-linejoin="round" stroke-width="2.6" fill="none"/><circle cx="${s.at(-1)[0]}" cy="${s.at(-1)[1]}" r="4" fill="#099579"/>`).join('')}
+    ${series.length?'':'<text x="320" y="85" text-anchor="middle">暂无有效采样</text>'}</svg>`;
+}
+function replicas() {
+  const n=nodes[+$('replica').value];
+  $('replicas').innerHTML=n?.replicas ? n.replicas.map((seq,j)=>`<div class="details"><div><b>副本 0${j+1}</b><small>${seq===null?'检查线路、密钥和磁盘':'日志序号 '+esc(seq)}</small></div>${seq===null?pill('未响应','red'):pill('已响应')}</div>`).join('') : `<div class="body muted">${!n?'节点不可达':n.world?'等待副本采样…':'此节点未配置副本监测'}</div>`;
+}
+function render() {
+  const s=history.at(-1);
+  if(!s) return;
+  $('count').hidden=!incidents.length;
+  $('count').textContent=incidents.length;
+  const noHost=!s.open;
+  $('notice').hidden=!(noHost||incidents.length);
+  $('notice').innerHTML=incidents.length?esc(incidents[0])+' <button data-page="alerts">查看全部告警</button>':'';
+  const missing=nodes.some(n=>!n);
+  $('health').innerHTML=pill(missing?'数据不完整':noHost?'等待接管':incidents.length?'需要关注':'运行正常',missing||noHost||incidents.length?'amber':'green');
+  $('summary').innerHTML=card('活跃玩家',num(s.players),'人',s.players===null?'等待有效采样':num(s.maps)+' 张已挂载地图','users','blue')+
+    card('出口流量',mb(s.out),'Mbps','当前总额度 '+mb(s.target)+' Mbps','traffic','green')+
+    card('待写存档',num(s.pending),'份','最久等待 '+num(s.open?Math.max(...nodes.map(n=>n?.live?.oldest??0)):null)+' ms','disk','purple')+
+    card('重连排队',num(s.waiting),'人',s.open+' 个活动节点 · '+nodes.length+' 个已配置','queue','amber');
+  $('size').textContent=nodes.length;
+  $('list').innerHTML=`<table class="nodes"><thead><tr>${['节点名称','角色','活跃玩家','计算占用','出口 / 额度 (Mbps)','重连排队','操作'].map(t=>'<th>'+t+'</th>').join('')}</tr></thead><tbody>${nodes.map(row).join('')}</tbody></table>`;
+  chart(); replicas();
+  $('incidents').innerHTML=incidents.map(e=>`<div class="entry">${pill('告警','amber')}${esc(e)}</div>`).join('')||'<div class="entry muted">未发现活动告警</div>';
+  $('timeline').innerHTML=timeline.map(e=>`<div class="entry"><small>${e.at}</small>${esc(e.text)}</div>`).join('')||'<div class="entry muted">访问期间暂无变更</div>';
+  if(page==='settings') details();
+}
+const fields=['workers','cpu','net','margin'], labels=['工作线程','CPU 核数','出口 Mbps','CPU 安全水位 %'];
+const units=[1,1000,1000,100], keys=['worker_threads','total_cpu_millicores','total_egress_kbps','safe_cpu_watermark_bps'];
+const switches=[...$('switches').querySelectorAll('input')];
+function fill(values) {
+  fields.forEach((id,i)=>$(id).value=values[i]/units[i]);
+}
+function values(){
+  return fields.map((id,i)=>Math.round($(id).valueAsNumber*units[i]));
+}
+function serialize(v) {
+  return 'deployment_version = 1\n'+keys.map((k,i)=>k+' = '+v[i]+'\n').join('');
+}
+function details() {
+  const n=nodes[current], r=n?.live, valid=!!n;
+  $('about').innerHTML=[['当前状态',role(n)],['地图代次',r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
+    ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],['存档状态',phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>pair(...row)).join('');
+  switches.forEach((box,i)=>{box.disabled=!r || saving;box.checked=r?.switches[i]??false});
+  for(const el of $('profile').elements) el.disabled=!valid || saving;
+  if(!edit && n) {draft=n; fill(n.next)}
+  if(!n) { if(!edit) fields.forEach(id=>$(id).value=''); $('pending').textContent='节点当前不可达，暂不可编辑。';return }
+  $('net').min=n.netFloor/1000;
+  $('net').nextElementSibling.textContent='当前最低 '+n.netFloor/1000+' Mbps';
+  $('margin').max=n.ceiling/100;
+  $('limit').textContent='宿主允许的上限为 '+n.ceiling/100+'%';
+  const changed=n.running.some((x,i)=>n.next[i]!==x);
+  $('pending').textContent=(edit && draft?.version!==n.version?'其他窗口已修改配置，请重新载入。':changed?'有已保存配置等待重启。':'已保存配置与运行值一致。')+
+    ' 当前使用 '+n.running[0]+' 线程，'+n.running[1]/1000+' 核，'+n.running[2]/1000+' Mbps，CPU 安全水位 '+n.running[3]/100+'%。';
+}
+function confirmChange(title,lines) {
+  $('question').textContent=title;
+  $('changes').replaceChildren(...lines.map(t=>{const p=document.createElement('p');p.textContent=t;return p}));
+  const dialog=$('confirm');
+  dialog.returnValue='no';
+  return new Promise(resolve=>{
+    dialog.onclose=()=>resolve(dialog.returnValue==='yes');
+    dialog.showModal();
+  });
+}
+async function update(action,payload,title,lines){
+  const index=current;
+  if(saving || !await confirmChange(title,lines)) return;
+  saving=true;
+  details();
+  try {
+    await api(index+'/'+action,payload);
+    if(action==='save') {edit=false;draft=null}
+    record([names[index]+' · '+title]);
+    hint(action==='save'?'已保存，节点下次启动时读取。':'运行开关已更新');
+  } catch(e) {hint(e.message)}
+  finally {saving=false; await refresh(); details()}
+}
+$('profile').oninput=()=>{edit=true};
+$('profile').onsubmit=async e=>{
+  e.preventDefault();
+  if(!draft || !nodes[current]) return;
+  const v=values(), lines=v.flatMap((x,i)=>x!==draft.next[i]?[labels[i]+'　'+draft.next[i]/units[i]+' → '+x/units[i]]:[]);
+  if(!lines.length) {edit=false;details();return hint('配置没有变化')}
+  if(v[1]*v[3]<10000*Math.max(1,draft.cpuFloor)) return hint('安全 CPU 预算不足，至少需要 '+Math.max(1,draft.cpuFloor)/1000+' 核');
+  await update('save',draft.version+'\n'+serialize(v),'保存 '+names[current]+' 的部署配置？',[...lines,'当前服务保持运行，重启后生效。']);
+};
+$('restore').onclick=()=>{draft=nodes[current];fill(draft.running);edit=true;details()};
+$('export').onclick=()=>{
+  if(!$('profile').reportValidity()) return;
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([serialize(values())],{type:'text/plain'}));
+  link.download='infinite-deploy-node-'+nodes[current].id+'.toml';
+  link.click(); setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+$('import').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  const f=e.target.files[0], index=current, rev=draft?.version;
+  e.target.value='';
+  if(!f) return;
+  if(f.size>16384) return hint('配置文件不能超过 16 KiB');
+  try {
+    const s=await api(index+'/preview',rev+'\n'+await f.text());
+    if(index!==current || page!=='settings' || rev!==draft?.version) return;
+    const data=Object.fromEntries(s.trim().split('\n').map(l=>l.split(' = ')));
+    fill(keys.map(k=>+data[k])); edit=true; hint('已填入体检结果，请核对后保存');
+  } catch(err){hint(err.message)}
+};
+switches.forEach((el,i)=>el.onchange=async ()=>{
+  const live=nodes[current]?.live;
+  if(!live || saving) return;
+  const before=live.switches.map(Number), after=[...before];
+  after[i]=+el.checked;
+  el.checked=!!before[i];
+  const action=(after[i]?'开启':'关闭')+el.parentNode.firstChild.textContent;
+  await update('live',[live.edit,live.epoch,before.join(''),after.join('')].join('/'),action+'？',[names[current]+' · 节点 '+nodes[current].id,'仅对当前实例生效，自动负载保护保持开启。']);
+});
+async function navigate(target,id=current) {
+  if(saving) return;
+  if(edit && (target!==page || current!==id) && !await confirmChange('放弃未保存的部署配置？',['继续将丢弃表单中的修改。'])) {
+    $('node').value=current;return;
+  }
+  if(target!==page || current!==id) edit=false;
+  page=target; current=id; $('node').value=id;
+  for(const b of document.querySelectorAll('nav button')) {
+    const yes=b.dataset.page===page;
+    $(b.dataset.page).hidden=!yes;
+    b.classList.toggle('active',yes);
+    if(yes) $('title').textContent=({home:'运行总览',settings:'节点设置',alerts:'告警中心'})[page];
+  }
+  render();
+  window.scrollTo(0,0);
+}
+async function refresh(){
+  if(refreshing) return;
+  refreshing=true; $('refresh').disabled=true;
+  try {
+    const next=await Promise.all(names.map((_,i)=>api(i+'/state').catch(()=>null)));
+    track(next);
+    $('last').textContent='更新于 '+time();
+    render();
+  } finally {refreshing=false;$('refresh').disabled=false}
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button');
+  if(b?.dataset.page) navigate(b.dataset.page);
+  if(b?.dataset.open!==undefined) navigate('settings',+b.dataset.open);
+});
+$('metric').onchange=chart;
+$('replica').onchange=replicas;
+$('node').onchange=()=>navigate('settings',+$('node').value);
+$('refresh').onclick=refresh;
+$('auto').onclick=()=>{
+  auto=!auto;
+  $('auto').setAttribute('aria-pressed',String(auto));
+  $('auto').textContent=auto?'自动刷新':'已暂停';
+  if(auto) refresh();
+};
+$('logout').onclick=()=>location.reload();
+$('login').onsubmit=async e=>{
+  e.preventDefault();
+  key=$('key').value.trim().toLowerCase();
+  $('loginError').textContent='正在连接…';
+  try {
+    names=await api('nodes');
+    for(const id of ['node','replica']) $(id).replaceChildren(...names.map((s,i)=>new Option(s,i)));
+    $('key').value='';
+    $('login').hidden=true;
+    await refresh();
+    $('replica').value=Math.max(0,nodes.findIndex(n=>n?.world));
+    for(const el of [document.querySelector('nav'),$('logout'),$('console')]) el.hidden=false;
+    await navigate('home');
+    setInterval(()=>{if(auto && !document.hidden) refresh()},3000);
+    document.addEventListener('visibilitychange',()=>{if(auto && !document.hidden) refresh()});
+  } catch(e) { $('login').hidden=false; $('loginError').textContent=e.message }
+};

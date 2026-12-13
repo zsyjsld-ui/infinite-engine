@@ -83,11 +83,14 @@ async fn drain_restores_map_and_player_but_never_reuses_the_previous_ticket() {
     let mut lab=Lab::new(Layout::World).await;
     let health=Arc::new(Mutex::new(Vec::new()));
     let mut first=candidate(&lab.group,config(1,lab.dir.clone()),health.clone());
+    let monitor=first.observe_host();
     let old=first.wait_active(LIMIT).await.unwrap().client;
+    assert_eq!(monitor().unwrap().unwrap().1,old.epoch());
     let ticket=old.grant(PLAYER).await.unwrap();
     let _live=socket(&old,ticket.token_bytes.clone(),true).await;
     assert_eq!(*health.lock().unwrap(),[93]);
     first.drain_world(LIMIT).await.unwrap();
+    assert!(monitor().is_err());
     assert!(old.grant(PLAYER).await.is_err());
     lab.down(0).await;
     let mut second=candidate(&lab.group,config(2,lab.dir.clone()),health.clone());

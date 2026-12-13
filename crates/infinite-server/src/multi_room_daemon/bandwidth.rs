@@ -30,6 +30,8 @@ impl Default for Bandwidth {
 }
 
 impl Bandwidth {
+    pub(super) fn logging(&self) -> bool { self.logging.load(Ordering::Relaxed) }
+
     pub fn current_share(&self) -> Option<EgressShare> {
         self.assignment.lock().expect("bandwidth share").share
     }
