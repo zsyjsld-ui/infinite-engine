@@ -107,3 +107,34 @@ fn storage_measures_outstanding_cold_reads_without_a_write_backlog() {
     s.sample(now, false);
     assert_eq!(s.sample(now, false).peak_read_ms, 0);
 }
+
+#[test]
+fn storage_memory_serializes_reservations_and_keeps_room_for_retirement() {
+    use memory::{Budget, FRAME_BYTES};
+    assert!(Arc::new(Budget::new(0)).reserve().is_err());
+    let no_headroom = crate::capacity::Telemetry::for_host(0).storage;
+    assert_eq!(no_headroom.health(), StorageHealth::default());
+    assert_eq!(Budget::new(u32::MAX).snapshot().budget_bytes, 512 << 20);
+    let budget = Arc::new(Budget::new(4));
+    let start = Arc::new(std::sync::Barrier::new(16));
+    let jobs: Vec<_> = (0..16).map(|_| {
+        let b = budget.clone();
+        let s = start.clone();
+        std::thread::spawn(move || {
+            s.wait();
+            b.reserve().ok()
+        })
+    }).collect();
+    let mut held: Vec<_> = jobs.into_iter().filter_map(|t| t.join().unwrap()).collect();
+    assert_eq!((held.len(), budget.snapshot().denied), (8, 8));
+    // A full host must still be able to retain already admitted players.
+    let mut write = budget.pending(FRAME_BYTES * 2);
+    let full = budget.snapshot();
+    assert!(full.blocked && full.charged_bytes() > full.budget_bytes);
+    held.truncate(5);
+    assert!(budget.snapshot().blocked); // 7/8 with pending work
+    write.resize(FRAME_BYTES);
+    assert!(!budget.snapshot().blocked); // 6/8
+    drop((held, write));
+    assert_eq!(budget.snapshot().charged_bytes(), 0);
+}

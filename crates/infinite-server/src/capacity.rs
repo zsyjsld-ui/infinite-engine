@@ -3,7 +3,7 @@
 mod load;
 mod paths;
 pub(crate) mod storage;
-pub use storage::{StorageHealth, StoragePhase};
+pub use storage::{ArchiveMemory, StorageHealth, StoragePhase};
 pub use load::{CapacityDiagnostics, ShardPeaks, ShardSample};
 #[cfg(test)]
 mod tests;
@@ -137,6 +137,12 @@ pub(crate) struct Telemetry {
 }
 
 impl Telemetry {
+    pub fn for_host(headroom_mib: u32) -> Self {
+        let mut t = Self::default();
+        t.storage.memory = std::sync::Arc::new(storage::memory::Budget::new(headroom_mib));
+        t
+    }
+
     pub fn set_stalled_groups(&self, mask: u8) {
         self.stalled.store(mask, Ordering::Relaxed);
     }
@@ -167,9 +173,10 @@ impl Telemetry {
     }
 
     fn sample_storage(&self, node: NodeId, stale: bool) -> StorageHealth {
-        let previous = self.storage.health();
+        let previous = self.storage.sampled();
         let health = self.storage.sample(std::time::Instant::now(), stale);
-        if health.phase != previous.phase && !self.muted.load(Ordering::Relaxed) {
+        if (health.phase != previous.phase || health.memory.blocked != previous.memory.blocked)
+            && !self.muted.load(Ordering::Relaxed) {
             tokio::task::spawn_blocking(move || {
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr().lock(), "[infinite] 节点 {} {health}", node.0);

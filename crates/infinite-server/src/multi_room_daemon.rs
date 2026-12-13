@@ -610,6 +610,7 @@ impl EdgeDaemonShared {
                     .as_any_mut()
                     .downcast_mut::<BattleWorldShard>()
                     .ok_or_else(|| "shard is not BattleWorldShard".to_string())?;
+                bs.check_archive_memory(identity)?;
                 new_account = check_growth && bs.needs_new_archive_slot(identity);
                 if new_account && !storage.allow_new(self.now_ms()) {
                     return Err("archive pressure: retry new account admission later".into());
@@ -829,7 +830,9 @@ impl MultiRoomEdgeServer {
             admission: admission::Gate::default(),
             packing: packing::Meter::default(),
             bandwidth: bandwidth::Bandwidth::default(),
-            assessment: crate::capacity::Telemetry::default(),
+            assessment: crate::capacity::Telemetry::for_host(
+                config.capacity.safe_memory_ceiling_mib().saturating_sub(config.base_memory_mib),
+            ),
             bytes_rcvd_delta: AtomicU64::new(0),
             sim_busy_us_delta: AtomicU64::new(0),
             tick_health: Mutex::new(crate::TickHealth::default()),
@@ -1035,12 +1038,17 @@ impl MultiRoomEdgeServer {
                 let storage = &self.shared.assessment.storage;
                 if self.shared.has_archives.load(Ordering::Acquire)
                     && storage.health().phase == crate::StoragePhase::Paused
-                    && !pool.has_attachment(identity)
-                    && pool.with_shard_mut(id, |s| s.as_any_mut().downcast_mut::<BattleWorldShard>()
-                        .is_some_and(|bs| bs.needs_new_archive_slot(identity))) == Some(true)
-                    && !storage.allow_new(now_ms)
                 {
-                    return Err("archive pressure: new map sessions temporarily paused".into());
+                    let fresh = pool.with_shard_mut(id, |s| {
+                        let Some(bs) = s.as_any_mut().downcast_mut::<BattleWorldShard>() else {
+                            return Ok::<_, String>(false);
+                        };
+                        bs.check_archive_memory(identity)?;
+                        Ok(bs.needs_new_archive_slot(identity))
+                    }).ok_or("unmounted world map shard")??;
+                    if fresh && !pool.has_attachment(identity) && !storage.allow_new(now_ms) {
+                        return Err("archive pressure: new map sessions temporarily paused".into());
+                    }
                 }
             }
             let edge = self.shared.edge.lock().map_err(|_| "edge lock")?;
@@ -1319,6 +1327,9 @@ impl MultiRoomEdgeServer {
         let label = format!("app-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0);
         let mut shard = BattleWorldShard::from_spec(shard_id, label, spec, application)?;
         if let Some(archive) = archive {
+            if self.shared.assessment.storage.memory.snapshot().budget_bytes == 0 {
+                return Err("offline archive requires memory above the host baseline".into());
+            }
             let next = archive.next_epoch()?;
             shard.enable_offline_archive(archive)?;
             shard.monitor_archive(&self.shared.assessment.storage);

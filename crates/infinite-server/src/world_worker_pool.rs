@@ -1004,6 +1004,10 @@ impl BattleWorldShard {
         if self.archive.is_some() && account_id != token.id {
             return Err("archived shards require the stable account handle as controller".into());
         }
+        let reservation = match &self.archive {
+            Some(archive) => archive.reserve(account_id)?,
+            None => None,
+        };
         // An expired returning player needs its own image even if placed
         // last in the queue. For a new arrival, free one due controller slot.
         let now = Instant::now();
@@ -1139,7 +1143,7 @@ impl BattleWorldShard {
             }
         };
         self.offline.remove(&account_id);
-        if let Some(a) = &mut self.archive { a.admitted(account_id); }
+        if let Some(a) = &mut self.archive { a.admitted(account_id, reservation); }
         if account_id != token.id {
             self.account_by_controller.insert(token.id, account_id);
         }

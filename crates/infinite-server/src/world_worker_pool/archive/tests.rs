@@ -269,3 +269,91 @@ async fn storage_stalled_writers_limit_new_placement_and_recover_without_externa
     eprintln!("storage recovery: limits {rates:?}, new work assigned to node {}", target.0);
     host.shutdown().await;
 }
+
+#[test]
+fn storage_memory_stays_bounded_across_write_failures_and_repeated_warm_reentry() {
+    let tmp = Temp::new();
+    let storage = crate::capacity::Telemetry::for_host(8).storage;
+    let mut shard = tmp.shard(1, &Writers::shared().unwrap());
+    shard.monitor_archive(&storage);
+    let players = tmp.0.join("1").join("players");
+    let away = tmp.0.join("1").join("parked");
+    fs::rename(&players, &away).unwrap();
+
+    let mut n = 0;
+    while !storage.health().memory.blocked {
+        n += 1;
+        assert!(n <= 16);
+        retire(&mut shard, n, 1);
+    }
+    let full = storage.health().memory;
+    assert_eq!((full.budget_bytes, full.reserved_accounts), (1 << 20, n));
+    assert!(full.pending_bytes > 0 && n > 1);
+    assert_eq!(storage.sample(Instant::now(), false).phase, crate::StoragePhase::Paused);
+    for attempt in 2..=9 {
+        assert!(shard.flush_offline_archive().is_err());
+        for id in 1000..1128 {
+            let denied = shard.attach_default_player(id, ControlToken { id, epoch: attempt }, None,
+                tokio::sync::mpsc::channel(1).0).unwrap_err();
+            assert!(denied.contains("memory budget"));
+        }
+        // Replacing a queued generation does not grow the queue or its byte charge.
+        retire(&mut shard, 1, attempt);
+        let m = storage.health().memory;
+        assert_eq!((m.reserved_accounts, m.pending_bytes), (n, full.pending_bytes));
+        assert_eq!(shard.accounts.ids.len(), n as usize);
+        let stats = shard.offline_archive_stats().unwrap();
+        assert_eq!((stats.pending, stats.resident, stats.confirmed), (n as usize, n as usize, 0));
+    }
+    assert_eq!(storage.health().memory.denied, 1024);
+    fs::rename(&away, &players).unwrap();
+    shard.flush_offline_archive().unwrap();
+    let m = storage.health().memory;
+    assert_eq!((m.charged_bytes(), m.blocked), (0, false));
+    for _ in 0..9 { storage.sample(Instant::now(), false); }
+    assert_eq!(storage.health().phase, crate::StoragePhase::Healthy);
+    drop(shard);
+    let archive = OfflineArchive::open(tmp.0.join("1"), [1;16], MapId(1), ChannelId::PRIMARY, [11;32]).unwrap();
+    assert_eq!(archive.cold.len(), n as usize);
+    for id in 1..=n {
+        let entry = archive.cold[&id];
+        assert_eq!(entry.token.epoch, if id == 1 { 9 } else { 1 });
+        entry.read(&archive.dir).unwrap();
+    }
+    eprintln!("archive memory: {n} dirty accounts, {} pending bytes, {} refused, {n} verified",
+        full.pending_bytes, m.denied);
+}
+
+#[test]
+fn storage_memory_releases_only_on_matching_receipt_and_rolls_back_failed_cold_admission() {
+    let tmp = Temp::new();
+    let storage = crate::capacity::Telemetry::for_host(1).storage;
+    let (writers, entered, release) = stalled(1);
+    let mut shard = tmp.shard(1, &writers);
+    shard.monitor_archive(&storage);
+    retire(&mut shard, 999, 1);
+    assert!(!shard.poll_offline_archive().unwrap());
+    entered.recv_timeout(LIMIT).unwrap();
+    let m = storage.health().memory;
+    assert!(m.blocked && m.pending_bytes != 0);
+    let attach = |s: &mut BattleWorldShard, epoch| {
+        s.attach_default_player(999, ControlToken { id: 999, epoch }, None, tokio::sync::mpsc::channel(1).0)
+    };
+    attach(&mut shard, 2).unwrap();
+    drop(release);
+    shard.flush_offline_archive().unwrap();
+    // Receipt was for epoch 1. The active generation and its grace own the slot.
+    assert_eq!(storage.health().memory.pending_bytes, 0);
+    shard.detach_player(999).unwrap();
+    assert_eq!(storage.health().memory.reserved_accounts, 1);
+    attach(&mut shard, 3).unwrap();
+    shard.detach_player_with_grace(999, Some(Duration::ZERO)).unwrap();
+    shard.flush_offline_archive().unwrap();
+    assert_eq!(storage.health().memory.charged_bytes(), 0);
+    assert!(attach(&mut shard, 3).is_err());
+    assert_eq!(storage.health().memory.charged_bytes(), 0);
+    attach(&mut shard, 4).unwrap();
+    assert_eq!(storage.health().memory.reserved_accounts, 1);
+    drop(shard);
+    assert_eq!(storage.health().memory.charged_bytes(), 0);
+}

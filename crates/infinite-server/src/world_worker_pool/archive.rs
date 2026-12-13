@@ -3,7 +3,7 @@
 mod disk;
 mod writer;
 use writer::Writers;
-use crate::capacity::storage::{Gauge, READS_PER_MAP};
+use crate::capacity::storage::{Gauge, READS_PER_MAP, memory::{Budget, Pending, Reservation}};
 use super::{BattleWorldShard, ShardAccount};
 use disk::Disk;
 use infinite_cluster::{ChannelId, MapId};
@@ -73,6 +73,7 @@ struct Write {
     clock_ms: u64,
     queued_at: Instant,
     state: Arc<OfflinePlayer>,
+    pending: Option<Pending>,
 }
 
 struct Batch {
@@ -141,6 +142,8 @@ pub struct OfflineArchive {
     failures: u32,
     writer: Writers,
     gauge: Option<Arc<Gauge>>,
+    budget: Option<Arc<Budget>>,
+    reservations: BTreeMap<u64, Reservation>,
     reads: Arc<tokio::sync::Semaphore>,
 }
 
@@ -161,6 +164,7 @@ impl OfflineArchive {
         let writer = Writers::shared()?;
         let (disk, cold) = Disk::open(path, history, map, channel, hash, create)?;
         Ok(Self {
+            budget: None, reservations: BTreeMap::new(),
             gauge: None, reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_MAP)),
             map, channel, hash, dir: disk.dir.clone(), cold, metadata_bytes: disk.metadata_bytes(), disk: Some(disk),
             queued: BTreeMap::new(), order: VecDeque::new(), flight: None,
@@ -180,11 +184,21 @@ impl OfflineArchive {
         clock_ms: u64, state: Arc<OfflinePlayer>) {
         self.cold.remove(&id);
         // A hot account replaces its payload without overtaking older work.
-        let queued_at = self.queued.get(&id).map(|job| job.queued_at).unwrap_or_else(|| {
+        let bytes = || state.retained_bytes() + std::mem::size_of::<Write>()
+            + std::mem::size_of::<(u64, ControlToken, Arc<OfflinePlayer>)>();
+        if let Some(job) = self.queued.get_mut(&id) {
+            if let Some(pending) = &mut job.pending { pending.resize(bytes()); }
+            job.token = token;
+            job.identity = identity;
+            job.clock_ms = clock_ms;
+            job.state = state;
+        } else {
+            let pending = self.budget.as_ref().map(|b| b.pending(bytes()));
             self.order.push_back(id);
-            Instant::now()
-        });
-        self.queued.insert(id, Write { id, identity, token, clock_ms, queued_at, state });
+            self.queued.insert(id, Write {
+                id, identity, token, clock_ms, queued_at: Instant::now(), state, pending,
+            });
+        }
         self.publish_backlog();
     }
 
@@ -228,7 +242,15 @@ impl OfflineArchive {
         result.map(Some)
     }
 
-    pub(super) fn admitted(&mut self, id: u64) {
+    // The reservation is local until the entire player admission succeeds.
+    // A retained or dirty player already owns one, even during an old write.
+    pub(super) fn reserve(&self, id: u64) -> Result<Option<Reservation>, String> {
+        if self.reservations.contains_key(&id) { return Ok(None); }
+        self.budget.as_ref().map(|b| b.reserve()).transpose()
+    }
+
+    pub(super) fn admitted(&mut self, id: u64, reservation: Option<Reservation>) {
+        if let Some(r) = reservation { self.reservations.insert(id, r); }
         if self.cold.remove(&id).is_some() {
             self.restored = self.restored.saturating_add(1);
         }
@@ -237,6 +259,7 @@ impl OfflineArchive {
     pub(super) fn retained_bytes(&self) -> usize {
         use std::mem::size_of;
         size_of::<Self>() + self.metadata_bytes + self.cold.len() * size_of::<(u64, Entry)>()
+            + self.reservations.len() * size_of::<(u64, Reservation)>()
             + self.queued.len() * size_of::<(u64, Write)>()
             + self.order.capacity() * size_of::<u64>()
             + self.flight.as_ref().map_or(0, |flight| flight.count * size_of::<Write>())
@@ -280,6 +303,7 @@ impl OfflineArchive {
                     self.confirmed = self.confirmed.saturating_add(1);
                     if images.get(&id).is_some_and(|(token, _)| *token == entry.token) {
                         images.remove(&id);
+                        self.reservations.remove(&id);
                         self.cold.insert(id, entry);
                     }
                 }
@@ -424,9 +448,21 @@ impl BattleWorldShard {
 
     pub(crate) fn monitor_archive(&mut self, storage: &crate::capacity::storage::Storage) {
         if let Some(a) = &mut self.archive {
+            a.budget = Some(storage.memory.clone());
             a.gauge = Some(storage.register());
             a.publish_backlog();
         }
+    }
+
+    pub(crate) fn check_archive_memory(&self, identity: ShardAccount) -> Result<(), String> {
+        if let Some(a) = &self.archive {
+            if let Some(b) = &a.budget {
+                if !self.accounts.ids.get(&identity).is_some_and(|id| a.reservations.contains_key(id)) {
+                    return b.check();
+                }
+            }
+        }
+        Ok(())
     }
 
     // Look up without allocating a handle. A failed admission may have

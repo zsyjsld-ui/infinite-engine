@@ -38,9 +38,12 @@ impl EdgeDaemonShared {
         let id = self.world_map_backing_shards.lock().map_err(|_| UnknownLease)?
             .get(&(map, channel)).copied().ok_or(UnknownLease)?;
         let request = self.pool.lock().map_err(|_| UnknownLease)?.with_shard_mut(id, |s| {
-            s.as_any_mut().downcast_mut::<BattleWorldShard>()?.archive_read(identity)
+            let Some(shard) = s.as_any_mut().downcast_mut::<BattleWorldShard>() else { return Ok(None) };
+            // Do not spend a read permit or decode a cold player we cannot retain.
+            shard.check_archive_memory(identity).map_err(|_| UnknownLease)?;
+            Ok(shard.archive_read(identity))
         }).ok_or(UnknownLease)?;
-        Ok(request)
+        request
     }
 
     pub(super) async fn read_archive(&self, read: ArchiveRead) -> Result<ArchiveImage, EdgeAdmissionError> {

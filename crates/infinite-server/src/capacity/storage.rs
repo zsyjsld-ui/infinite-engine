@@ -1,5 +1,7 @@
 //! Host-local archive pressure. A sampler reads only small gauges, never a
 //! shard, its player list, a journal, or the filesystem.
+pub(crate) mod memory;
+pub use memory::ArchiveMemory;
 use crate::multi_room_daemon::admission::Window;
 use std::{
     sync::{Arc, Mutex, Weak},
@@ -22,6 +24,7 @@ pub enum StoragePhase {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StorageHealth {
     pub phase: StoragePhase,
+    pub memory: ArchiveMemory,
     pub archives: usize,
     pub slow_archives: usize,
     pub failed_archives: usize,
@@ -60,12 +63,19 @@ impl std::fmt::Display for StorageHealth {
         let action = match self.phase {
             StoragePhase::Healthy => "归档正常",
             StoragePhase::Limited => "归档持续变慢，限制新账号接入",
+            StoragePhase::Paused if self.memory.blocked => "归档内存保护中",
+            StoragePhase::Paused if self.slow_archives == 0 => "归档恢复观察中，暂缓新账号接入",
             StoragePhase::Paused => "归档持续受阻，暂停新账号接入",
             StoragePhase::Recovering => "归档压力回落，逐步恢复接入",
         };
         write!(f, "{action}，慢分片 {}/{}，写入失败 {}，待写 {}，最早等待 {} ms，排队峰值 {} ms，写入峰值 {} ms，读取峰值 {} ms",
             self.slow_archives, self.archives, self.failed_archives, self.pending,
             self.oldest_pending_ms, self.peak_queue_ms, self.peak_write_ms, self.peak_read_ms)?;
+        if self.memory.blocked {
+            write!(f, "，归档内存预算不足，已计入 {} / {} KiB，预留 {} 人，待写约 {} KiB，暂缓需要额外空间的接入",
+                self.memory.charged_bytes().div_ceil(1024), self.memory.budget_bytes / 1024,
+                self.memory.reserved_accounts, self.memory.pending_bytes.div_ceil(1024))?;
+        }
         if let Some(limit) = self.new_accounts_per_50ms {
             write!(f, "，归档地图每 50 ms 最多新增 {limit} 人")?;
         }
@@ -167,6 +177,11 @@ impl Controller {
             self.bad = 0;
             self.clear = 0;
             (Healthy, None)
+        } else if s.memory.blocked {
+            // Do not wait for slow I/O evidence when the host has no room.
+            self.clear = 0;
+            self.bad = 4;
+            (Paused, Some(0))
         } else if pressure {
             self.clear = 0;
             self.bad = self.bad.saturating_add(1);
@@ -203,6 +218,7 @@ impl Controller {
 
 #[derive(Default)]
 pub(crate) struct Storage {
+    pub memory: Arc<memory::Budget>,
     gauges: Mutex<Vec<Weak<Gauge>>>,
     state: Mutex<Controller>,
 }
@@ -214,8 +230,22 @@ impl Storage {
         g
     }
 
-    pub fn health(&self) -> StorageHealth {
+    pub(super) fn sampled(&self) -> StorageHealth {
         self.state.lock().expect("storage health").latest
+    }
+
+    pub fn health(&self) -> StorageHealth {
+        let mut h = self.sampled();
+        h.memory = self.memory.snapshot();
+        // A zero-budget host cannot mount archives. It must not advertise
+        // storage pressure on otherwise healthy, unarchived rooms.
+        if h.memory.budget_bytes == 0 {
+            h.memory = ArchiveMemory::default();
+        } else if h.memory.blocked {
+            h.phase = StoragePhase::Paused;
+            h.new_accounts_per_50ms = Some(0);
+        }
+        h
     }
 
     /// One update per host sampling window, independent of the number of
@@ -227,6 +257,7 @@ impl Storage {
             gauge.collect(now, &mut s);
             true
         });
+        if s.archives > 0 { s.memory = self.memory.snapshot(); }
         let mut c = self.state.lock().expect("storage health");
         if stale {
             // A missing window cannot count as either trouble or recovery.

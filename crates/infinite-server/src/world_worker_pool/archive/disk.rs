@@ -2,6 +2,7 @@
 //! publishes only ranges and identities. Previous ranges stay readable until
 //! the replacement index commit succeeds and their final reference goes away.
 use super::{BATCH, Entry, Write};
+use crate::capacity::storage::memory::FRAME_BYTES as MAX_BODY;
 use infinite_cluster::{ChannelId, MapId};
 use infinite_runtime::{ControlToken, OfflinePlayer};
 use infinite_store::{
@@ -18,7 +19,6 @@ use std::{
 };
 
 const HEADER: RecordKey = RecordKey { table: 0, id: 0 };
-const MAX_BODY: usize = 65_536;
 const ROW_SIZE: usize = 77;
 const CHECKPOINT_EVERY: u64 = 512;
 const BAD: &str = "invalid offline archive record";
