@@ -84,7 +84,7 @@ pub(crate) async fn read(socket:&mut TcpStream,key:&[u8;32],aad:&[u8],max:usize,
     Ok((n,bytes))
 }
 
-pub(super) async fn call(group:&Group,index:usize,q:&Request) -> Result<Response,Error> {
+pub(super) async fn begin(group:&Group,index:usize,q:&Request) -> Result<(TcpStream,Vec<u8>),Error> {
     let member=&group.members[index];
     let mut socket=TcpStream::connect(member.address).await?;
     socket.set_nodelay(true)?;
@@ -101,12 +101,23 @@ pub(super) async fn call(group:&Group,index:usize,q:&Request) -> Result<Response
     bytes.extend_from_slice(&q.body);
     let n=write(&mut socket,&member.key,&aad,bytes).await?;
     aad.extend(n);
-    let max = 73 + match q.kind {
+    Ok((socket,aad))
+}
+
+pub(super) async fn call(group:&Group,index:usize,q:&Request) -> Result<Response,Error> {
+    let (mut socket,aad)=begin(group,index,q).await?;
+    let max = match q.kind {
         FETCH | FETCH_BLOCKS => IMAGE_LIMIT,
         INVENTORY => snapshot::MAX_MANIFEST,
         _ => 0,
     };
-    let (_,mut bytes)=read(&mut socket,&member.key,&aad,max,RECOVERY).await?;
+    response(group,index,&mut socket,&aad,max,RECOVERY).await
+}
+
+pub(super) async fn response(group:&Group,index:usize,socket:&mut TcpStream,aad:&[u8],
+    max:usize,wait:Duration) -> Result<Response,Error>
+{
+    let (_,mut bytes)=read(socket,&group.members[index].key,aad,73+max,wait).await?;
     if bytes.len()<73 { return Err(Error::Transport); }
     let state=State { promise:u128::from_le_bytes(bytes[1..17].try_into().unwrap()),
         accepted:u128::from_le_bytes(bytes[17..33].try_into().unwrap()),
@@ -117,7 +128,7 @@ pub(super) async fn call(group:&Group,index:usize,q:&Request) -> Result<Response
 }
 
 pub(super) async fn handle(mut socket:TcpStream,id:Identity,key:[u8;32],voter:Shared,
-    snapshots:Arc<Semaphore>) -> Result<(),Error> {
+    snapshots:Arc<stream::Station>) -> Result<(),Error> {
     socket.set_nodelay(true)?;
     let challenge=nonce()?;
     socket.write_all(&challenge).await?;
@@ -131,30 +142,38 @@ pub(super) async fn handle(mut socket:TcpStream,id:Identity,key:[u8;32],voter:Sh
     let term=u128::from_le_bytes(bytes[1..17].try_into().unwrap());
     let head=mark(id.history,&bytes[17..57]);
     bytes.drain(..57);
+    if matches!(kind,stream::PULL|stream::PUSH) {
+        let q=Request::new(kind,term,head).data(bytes);
+        return stream::serve(socket,key,aad,voter,snapshots,q).await;
+    }
     // Bound peak assembly memory when multiple candidates contact the same
     // voter. Heartbeats and promises never wait for this permit. Keep it
     // through blocking work even if the caller disconnects or times out.
     let permit=if matches!(kind,FETCH|FETCH_BLOCKS|INVENTORY|INSTALL_BLOCKS)
         || (kind==INSTALL && !bytes.is_empty()) {
-        Some(snapshots.acquire_owned().await.map_err(|_|Error::Stopped)?)
+        Some(snapshots.permit.clone().acquire_owned().await.map_err(|_|Error::Stopped)?)
     } else { None };
     let out=tokio::task::spawn_blocking(move || {
         let _permit=permit;
-        let (code,state,mut body) = respond(&voter,kind,term,head,&bytes)?;
-        let mut out=Vec::with_capacity(89+body.len());
-        out.push(code | if cfg!(unix) { 0x80 } else { 0 });
-        out.extend(state.promise.to_le_bytes());
-        out.extend(state.accepted.to_le_bytes());
-        out.extend(state.mark.sequence.to_le_bytes());
-        out.extend(state.mark.digest);
-        out.append(&mut body);
-        Ok::<_,Error>(out)
+        let (code,state,body) = respond(&voter,kind,term,head,&bytes)?;
+        Ok::<_,Error>(reply(code,state,&body))
     }).await.map_err(|_|Error::Stopped)??;
     write(&mut socket,&key,&aad,out).await?;
     Ok(())
 }
 
-fn respond(voter: &Shared, kind: u8, term: u128, head: JournalMark, bytes: &[u8])
+pub(super) fn reply(code:u8,state:State,body:&[u8])->Vec<u8> {
+    let mut out=Vec::with_capacity(89+body.len());
+    out.push(code | if cfg!(unix) { 0x80 } else { 0 });
+    out.extend(state.promise.to_le_bytes());
+    out.extend(state.accepted.to_le_bytes());
+    out.extend(state.mark.sequence.to_le_bytes());
+    out.extend(state.mark.digest);
+    out.extend_from_slice(body);
+    out
+}
+
+pub(super) fn respond(voter: &Shared, kind: u8, term: u128, head: JournalMark, bytes: &[u8])
     -> Result<(u8, State, Vec<u8>), Error>
 {
     if matches!(kind, FETCH_BLOCKS | INVENTORY | INSTALL_BLOCKS) {

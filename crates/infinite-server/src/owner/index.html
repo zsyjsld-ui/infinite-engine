@@ -145,7 +145,7 @@
       <article class="panel" id="snapshotTransfers" hidden>
         <div class="head"><h2>快照传输</h2><span class="pill blue">本次运行累计</span></div>
         <div id="snapshotMetrics"></div>
-        <div class="archiveNote">统计本节点发起的接管与副本补齐。传输量包含分块清单和本机回环，不含日志追赶、重试和协议开销。</div>
+        <div class="archiveNote">传输量含分块清单与本机回环，不含日志追赶、换盘、重试和协议开销。流式完成次数包含换盘读取。发送限速随本机出口余量自动调整。</div>
       </article>
       <div class="split config">
         <article class="panel">

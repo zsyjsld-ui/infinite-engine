@@ -187,7 +187,10 @@ function snapshotTransfers(t) {
     ['本机直接恢复',num(t.local)+' 次'],['按需接收',num(t.received)+' 次'],
     ['按需发送',num(t.sent)+' 次'],['整份传输',num(t.full)+' 次'],
     ['传输量 / 全量基准',size(t.payload)+' / '+size(t.image)],
-    [t.payload>t.image?'额外传输':'减少传输',size(Math.abs(t.image-t.payload))]
+    [t.payload>t.image?'额外传输':'减少传输',size(Math.abs(t.image-t.payload))],
+    ['流式完成 / 断点续传',num(t.streams)+' / '+num(t.resumed)+' 次'],
+    ['续传保留数据',size(t.prefix)],
+    ['最近发送限速',t.kbps==null?'暂无发送':t.kbps===0?'拥塞暂停':mb(t.kbps)+' Mbps']
   ].map(row=>detailPair(...row)).join(''):'';
 }
 function archiveRecovery(a) {

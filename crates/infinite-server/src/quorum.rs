@@ -9,6 +9,7 @@ use std::{collections::VecDeque,net::SocketAddr,path::Path,sync::{Arc,Mutex,atom
 use tokio::{net::TcpListener,sync::{watch,Semaphore},task::{JoinHandle,JoinSet},time::{timeout,sleep}};
 mod wire;
 mod snapshot;
+mod stream;
 pub use snapshot::SnapshotTransfers;
 pub(crate) use wire::{read as read_frame, write as write_frame};
 mod fence;
@@ -57,6 +58,7 @@ struct Tail {
     // Weak references only. A candidate cannot keep a stopped voter alive.
     local: [Mutex<std::sync::Weak<Mutex<Voter>>>; 3],
     transfers: Mutex<SnapshotTransfers>,
+    flow: Arc<stream::Flow>,
     slots:[Arc<Semaphore>;3],
     behind:[Mutex<Option<State>>;3],
 }
@@ -83,6 +85,7 @@ impl Group {
         let tail=Arc::new(Tail {
             local:std::array::from_fn(|_|Mutex::new(std::sync::Weak::new())),
             transfers:Mutex::default(),
+            flow:Arc::default(),
             slots:std::array::from_fn(|_|Arc::new(Semaphore::new(2))),
             behind:std::array::from_fn(|_|Mutex::new(None)),
         });
@@ -135,7 +138,7 @@ impl Group {
             let s=x.state;
             if s!=y.state || s.promise!=s.accepted || s.accepted==0 { return Err(Error::NoMajority); }
             let request=Request::new(FETCH,s.promise,s.mark);
-            let (left,right)=tokio::try_join!(call(self,a,&request),call(self,b,&request))?;
+            let (left,right)=tokio::try_join!(stream::pull(self,a,&request,s),stream::pull(self,b,&request,s))?;
             if left.code!=YES || right.code!=YES || left.state!=s || right.state!=s
                 || left.body!=right.body { return Err(Error::NoMajority); }
             Ok((s,left.body))
@@ -169,17 +172,17 @@ impl Group {
     fn serve_replica(&self,listener:TcpListener,id:Identity,key:[u8;32],voter:Voter) -> Result<Replica,Error> {
         let shared=Arc::new(Mutex::new(voter));
         *self.tail.local[id.member as usize].lock().unwrap()=Arc::downgrade(&shared);
-        Replica::serve(listener,id,key,shared)
+        Replica::serve(listener,id,key,shared,self.tail.flow.clone())
     }
 }
 
 /// Each replica owns its own local journal. No player-facing listener.
 pub struct Replica { task:JoinHandle<()> }
 impl Replica {
-    fn serve(listener:TcpListener,id:Identity,key:[u8;32],shared:Shared) -> Result<Self,Error> {
+    fn serve(listener:TcpListener,id:Identity,key:[u8;32],shared:Shared,flow:Arc<stream::Flow>) -> Result<Self,Error> {
         let task=tokio::spawn(async move {
             let mut jobs=JoinSet::new();
-            let snapshots=Arc::new(Semaphore::new(1));
+            let snapshots=Arc::new(stream::Station::new(flow));
             loop {
                 tokio::select! {
                     _=jobs.join_next(), if !jobs.is_empty()=>{}
@@ -367,7 +370,7 @@ impl Mirror {
                     let data=replica::image(head,&rows)?;
                     Ok::<_,Error>(snapshot::install(term,head,data,&rows))
                 }).await {
-                    let _=timeout(RECOVERY,snapshot::send(&group,index,&request)).await;
+                    let _=timeout(RECOVERY,snapshot::repair(&group,index,&request)).await;
                 }
             }
             flag.store(false,Ordering::Release);

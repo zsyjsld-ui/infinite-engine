@@ -18,13 +18,21 @@ pub struct SnapshotTransfers {
     pub image_bytes: u64,
     /// Application bodies, including manifests, excluding framing and retries.
     pub payload_bytes: u64,
+    /// Completed bulk streams initiated here, including replacement reads.
+    pub streams: u64,
+    pub resumed: u64,
+    pub resumed_bytes: u64,
+    /// Most recent local bulk send budget, in decimal kilobits per second.
+    pub send_kbps: Option<u32>,
 }
 
 enum Mode { Fetch, Install, Full }
 
 impl Group {
     pub fn snapshot_transfers(&self) -> SnapshotTransfers {
-        *self.tail.transfers.lock().unwrap()
+        let mut stats = *self.tail.transfers.lock().unwrap();
+        stats.send_kbps = self.tail.flow.last_kbps();
+        stats
     }
 
     fn record(&self, mode: Mode, full: usize, sent: usize) {
@@ -95,34 +103,31 @@ pub(super) async fn recover(group: &Group, source: usize, best: State, votes: &R
         if let Some(hashes) = hashes {
             overhead = hashes.len();
             let q = Request::new(FETCH_BLOCKS, best.promise, best.mark).data(hashes);
-            // An old voter closes an unknown command. The original FETCH is
-            // read-only and can safely be retried against the same chosen head.
-            if let Ok(reply) = call(group, source, &q).await {
-                if reply.state != best { return Err(Error::NoMajority); }
-                let len = reply.body.len();
-                match reply.code {
-                    PATCH => {
-                        let data = tokio::task::spawn_blocking(move || base.apply(&reply.body))
-                            .await.map_err(|_| Error::Stopped)?;
-                        if let Some(bytes) = data {
-                            let size = bytes.len();
-                            if let Ok(result) = verified(bytes, best, domain, forward).await {
-                                group.record(Mode::Fetch, size, overhead + len);
-                                return Ok(result);
-                            }
+            let reply = stream::pull(group, source, &q, best).await?;
+            if reply.state != best { return Err(Error::NoMajority); }
+            let len = reply.body.len();
+            match reply.code {
+                PATCH => {
+                    let data = tokio::task::spawn_blocking(move || base.apply(&reply.body))
+                        .await.map_err(|_| Error::Stopped)?;
+                    if let Some(bytes) = data {
+                        let size = bytes.len();
+                        if let Ok(result) = verified(bytes, best, domain, forward).await {
+                            group.record(Mode::Fetch, size, overhead + len);
+                            return Ok(result);
                         }
                     }
-                    YES => {
-                        let result = verified(reply.body, best, domain, forward).await?;
-                        group.record(Mode::Full, len, overhead + len);
-                        return Ok(result);
-                    }
-                    _ => return Err(Error::NoMajority),
                 }
+                YES => {
+                    let result = verified(reply.body, best, domain, forward).await?;
+                    group.record(Mode::Full, len, overhead + len);
+                    return Ok(result);
+                }
+                _ => return Err(Error::NoMajority),
             }
         }
     }
-    let reply = call(group, source, &Request::new(FETCH, best.promise, best.mark)).await?;
+    let reply = stream::pull(group, source, &Request::new(FETCH, best.promise, best.mark), best).await?;
     if reply.code != YES || reply.state != best { return Err(Error::NoMajority); }
     let len = reply.body.len();
     let result = verified(reply.body, best, domain, forward).await?;
@@ -133,6 +138,14 @@ pub(super) async fn recover(group: &Group, source: usize, best: State, votes: &R
 /// Same path for a newly elected proposer and for a gap outside the replay log.
 pub(super) async fn send(group: &Group, index: usize, q: &Request) -> Result<Response, Error> {
     if q.kind != INSTALL || q.body.is_empty() { return call(group, index, q).await; }
+    transfer(group, index, q, false).await
+}
+
+pub(super) async fn repair(group: &Group, index: usize, q: &Request) -> Result<Response, Error> {
+    transfer(group, index, q, true).await
+}
+
+async fn transfer(group: &Group, index: usize, q: &Request, background: bool) -> Result<Response, Error> {
     let mut overhead = 0;
     if let Some(ranges) = q.ranges.clone() {
         let probe = Request::new(INVENTORY, q.term, q.mark);
@@ -144,22 +157,22 @@ pub(super) async fn send(group: &Group, index: usize, q: &Request) -> Result<Res
             }
             overhead = peer.body.len();
             let body = q.body.clone();
-            let patch = tokio::task::spawn_blocking(move || blocks::encode(&body, &ranges, &peer.body))
-                .await.map_err(|_| Error::Stopped)?;
-            if let Some(patch) = patch {
-                let mut data = peer.state.mark.sequence.to_le_bytes().to_vec();
-                data.extend(peer.state.mark.digest);
-                data.extend(patch);
+            let patch = tokio::task::spawn_blocking(move || {
+                let mut prefix = peer.state.mark.sequence.to_le_bytes().to_vec();
+                prefix.extend(peer.state.mark.digest);
+                blocks::with_prefix(&body, &ranges, &peer.body, prefix)
+            }).await.map_err(|_| Error::Stopped)?;
+            if let Some(data) = patch {
                 let len = data.len();
                 let request = Request::new(INSTALL_BLOCKS, q.term, q.mark).data(data);
                 // Never retry an ambiguous write, a disk error or a lost term.
-                let reply = call(group, index, &request).await?;
+                let reply = stream::push(group, index, &request, background).await?;
                 if reply.code == YES { group.record(Mode::Install, q.body.len(), overhead + len); }
                 if reply.code != NEED_FULL || reply.state.promise > q.term { return Ok(reply); }
             }
         }
     }
-    let reply = call(group, index, q).await?;
+    let reply = stream::push(group, index, q, background).await?;
     if reply.code == YES { group.record(Mode::Full, q.body.len(), q.body.len() + overhead); }
     Ok(reply)
 }
@@ -200,7 +213,9 @@ pub(super) fn respond(voter: &Shared, kind: u8, term: u128, head: JournalMark, b
     let (code, response, image) = match kind {
         FETCH_BLOCKS => {
             let data = replica::image(head, &rows)?;
-            match blocks::encode(&data, &replica::image_blocks(&rows), body) {
+            let patch = if body.is_empty() || data.len() < MIN_IMAGE { None }
+                else { blocks::encode(&data, &replica::image_blocks(&rows), body) };
+            match patch {
                 Some(patch) => (PATCH, patch, None),
                 None => (YES, data, None),
             }
@@ -223,7 +238,7 @@ pub(super) fn respond(voter: &Shared, kind: u8, term: u128, head: JournalMark, b
     let Some(image) = image else { return Ok((code, old, response)); };
     // Voter::install validates the canonical checkpoint, domain, mark and
     // revision invariants before its atomic publication. No partially applied rows.
-    let result = match v.install(term, head, &image) {
+    let result = match v.install_owned(term, head, image) {
         Ok(()) => YES,
         Err(replica::Error::Invalid) => NEED_FULL,
         Err(replica::Error::Stale) => BEHIND,

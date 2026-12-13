@@ -124,8 +124,10 @@ impl Local {
         let transfers=self.group.clone().or_else(||self.station.as_ref().and_then(|s|s.group()))
             .map(|group| {
                 let t=group.snapshot_transfers();
-                format!(r#"{{"local":{},"received":{},"sent":{},"full":{},"image":{},"payload":{}}}"#,
-                    t.local,t.delta_fetches,t.delta_installs,t.full,t.image_bytes,t.payload_bytes)
+                let kbps=t.send_kbps.map(|v|v.to_string()).unwrap_or_else(||"null".into());
+                format!(r#"{{"local":{},"received":{},"sent":{},"full":{},"image":{},"payload":{},"streams":{},"resumed":{},"prefix":{},"kbps":{kbps}}}"#,
+                    t.local,t.delta_fetches,t.delta_installs,t.full,t.image_bytes,t.payload_bytes,
+                    t.streams,t.resumed,t.resumed_bytes)
             }).unwrap_or_else(||"null".into());
         Ok(format!(r#"{{"setup":{setup},"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"transfers":{transfers},"live":{}}}"#,
             self.id,self.world,replicas,settings,details))

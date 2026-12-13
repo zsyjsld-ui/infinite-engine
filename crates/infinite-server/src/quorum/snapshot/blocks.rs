@@ -66,6 +66,10 @@ impl Base {
 /// Fall back if the manifest and patch together would save less than 8 KiB.
 /// The sender only keeps a compact plan until it knows the encoded size.
 pub(super) fn encode(bytes: &[u8], ranges: &[Range<usize>], hashes: &[u8]) -> Option<Vec<u8>> {
+    with_prefix(bytes, ranges, hashes, Vec::new())
+}
+
+pub(super) fn with_prefix(bytes: &[u8], ranges: &[Range<usize>], hashes: &[u8], mut patch: Vec<u8>) -> Option<Vec<u8>> {
     if hashes.is_empty() || hashes.len() > MAX_MANIFEST || hashes.len() % 32 != 0
         || ranges.len() > MAX_BLOCKS || !(MIN_IMAGE..=replica::IMAGE_LIMIT).contains(&bytes.len()) {
         return None;
@@ -83,7 +87,7 @@ pub(super) fn encode(bytes: &[u8], ranges: &[Range<usize>], hashes: &[u8]) -> Op
         if size + hashes.len() + 40 + 8192 > bytes.len() { return None; }
         plan.push(id);
     }
-    let mut patch = Vec::with_capacity(size);
+    patch.reserve_exact(size);
     patch.extend(b"ISB1");
     patch.extend((bytes.len() as u32).to_le_bytes());
     patch.extend(Sha256::digest(bytes));

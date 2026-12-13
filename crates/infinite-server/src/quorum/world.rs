@@ -229,6 +229,7 @@ impl Group {
     )->Result<Failover<World>,Error> {
         if self.layout!=Layout::World { return Err(Error::Configuration); }
         let manifest=config.check()?;
+        self.tail.flow.configure(config.edge.capacity.safe_egress_ceiling_kbps());
         let (load,auth,history)=(Arc::new(load),Arc::new(authorize),self.history);
         Ok(self.supervise(move |log|start(log,config.clone(),manifest,history,load.clone(),auth.clone())))
     }
@@ -238,6 +239,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     load:Load,authorize:Authorize)->Result<(Owner,World),Error>
 {
     let queue=reconnect::Gate::new(&config);
+    let flow=log.backend().group.tail.flow.clone();
     let (fence,term)=(log.backend().alive.clone(),log.backend().term);
     let rows=log.backend().rows.clone();
     // Reject drift before the archive loader can create a new slot.
@@ -321,7 +323,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     if !fence.valid() { return Err(Error::Stopped); }
     fence.publish();
     let (target,proof)=(host.clone(),fence.clone());
-    let pump=tokio::spawn(async move { queue.run(&target,&proof).await; });
+    let pump=tokio::spawn(async move { queue.run(&target,&proof,&flow).await; });
     let guard=Running(fence.clone());
     let task=tokio::spawn(async move {
         let _stop=guard;

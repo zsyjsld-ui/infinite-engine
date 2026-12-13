@@ -231,7 +231,7 @@ impl Gate {
         }
     }
 
-    pub(super) async fn run(&self,host:&UnifiedEdgeHost,fence:&Fence) {
+    pub(super) async fn run(&self,host:&UnifiedEdgeHost,fence:&Fence,flow:&super::stream::Flow) {
         let origin=Instant::now();
         let mut sample=0;
         loop {
@@ -240,6 +240,7 @@ impl Gate {
             if now>=sample {
                 let (egress,full)=host.recovery_load();
                 let (tick,storage)=(host.tick_health(),host.storage_health());
+                flow.observe(egress, tick.under_pressure || storage.protecting() || full);
                 self.state.lock().unwrap().sample(now,egress,tick,storage,full,self.peak.swap(0,Ordering::Relaxed));
                 sample=now+SAMPLE_MS;
             }

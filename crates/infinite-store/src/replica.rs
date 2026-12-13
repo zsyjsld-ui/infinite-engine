@@ -193,6 +193,16 @@ impl Voter {
     /// A newly elected proposer installs the highest accepted prefix it
     /// observed. An existing proposer may only repair forward in its term.
     pub fn install(&mut self,term:u128,mark:JournalMark,bytes:&[u8]) -> Result<(),Error> {
+        self.publish_image(term,mark,bytes)
+    }
+
+    /// Consume a staged transfer. Release its encoded data before the disk
+    /// journal allocates a replacement checkpoint with local metadata.
+    pub fn install_owned(&mut self,term:u128,mark:JournalMark,bytes:Vec<u8>) -> Result<(),Error> {
+        self.publish_image(term,mark,bytes)
+    }
+
+    fn publish_image(&mut self,term:u128,mark:JournalMark,bytes:impl AsRef<[u8]>) -> Result<(),Error> {
         let old = self.state()?;
         if term == 0 || term < old.promise || mark.history != self.id.history { return Err(Error::Fenced); }
         if old.accepted == term && mark != old.mark && mark.sequence <= old.mark.sequence {
@@ -202,8 +212,9 @@ impl Voter {
         if old.mark == mark {
             if old != next { self.persist(next,Vec::new())?; }
         } else {
-            if bytes.is_empty() { return Err(Error::Stale); }
-            let mut rows = verify(bytes,mark,self.id.domain)?;
+            if bytes.as_ref().is_empty() { return Err(Error::Stale); }
+            let mut rows = verify(bytes.as_ref(),mark,self.id.domain)?;
+            drop(bytes);
             rows.insert(META,metadata(self.id,next));
             self.disk.install_replica(rows)?;
             self.state = next;

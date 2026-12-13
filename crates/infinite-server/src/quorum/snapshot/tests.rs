@@ -19,7 +19,13 @@ impl Image {
 
 // Insert a variable-length row near the beginning, and change one large
 // record. Fixed offsets alone would lose all the unchanged suffix blocks.
+mod streaming;
+
 fn images(lab: &Lab) -> (Image, Image) {
+    changed_images(lab, 0)
+}
+
+fn changed_images(lab: &Lab, extra: u64) -> (Image, Image) {
     let mut log = CriticalJournal::create(lab.dir.join("source"), lab.group.history).unwrap();
     let put = |seq: u64, id, old, size| Transaction::new(
         Operation { stream: 1, sequence: seq },
@@ -29,6 +35,9 @@ fn images(lab: &Lab) -> (Image, Image) {
     let old = Image::capture(&log);
     log.commit(&put(17, 1, 0, 377)).unwrap();
     log.commit(&put(18, 9, 8, 57 * 1024)).unwrap();
+    for i in 0..extra {
+        log.commit(&put(19+i, 10+i, 9+i, 57 * 1024)).unwrap();
+    }
     (old, Image::capture(&log))
 }
 
@@ -149,7 +158,7 @@ async fn unsupported_probe_and_empty_peer_fall_back_to_full_images() {
     assert_eq!(reply.code, YES);
     assert_eq!(reply.body, new.bytes);
 
-    // Simulate a legacy replica closing the new probe, then accepting a
+    // Simulate a legacy replica closing both read-only probes, then accepting a
     // normal authenticated INSTALL. Never send it a partial image.
     lab.down(2).await;
     let g = &lab.group;
@@ -159,9 +168,9 @@ async fn unsupported_probe_and_empty_peer_fall_back_to_full_images() {
     let local = Arc::new(Mutex::new(Voter::open(lab.dir.join("2"), identity).unwrap()));
     let target = local.clone();
     let legacy = tokio::spawn(async move {
-        drop(listener.accept().await.unwrap());
+        for _ in 0..2 { drop(listener.accept().await.unwrap()); }
         let (socket, _) = listener.accept().await.unwrap();
-        wire::handle(socket, identity, key, target, Arc::new(Semaphore::new(1))).await.unwrap();
+        wire::handle(socket, identity, key, target, Arc::new(stream::Station::new(Arc::default()))).await.unwrap();
     });
     assert_eq!(timeout(RPC, send(g, 2, &q)).await.unwrap().unwrap().code, YES);
     legacy.await.unwrap();
