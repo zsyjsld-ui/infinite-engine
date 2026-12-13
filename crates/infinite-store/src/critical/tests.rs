@@ -196,7 +196,7 @@ fn critical_child_exits_on_each_side_of_publication() {
         // exercises restart through the production lease and a lost reply.
         let recovered = crate::recover(&tmp.0,JournalOptions::default()).unwrap();
         assert_eq!(recovered.mark.sequence, revision);
-        validate(&recovered.records,revision).unwrap();
+        validate(&recovered.records,revision,&[]).unwrap();
         let receipt = Receipt::decode(1,&recovered.records[&stream_key(1)]).unwrap();
         assert_eq!(receipt.operation.sequence, revision);
         for (id,value) in [(1,first),(2,100-first)] {

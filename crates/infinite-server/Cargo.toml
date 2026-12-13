@@ -12,7 +12,7 @@ publish = false
 webtransport = [
     "dep:bytes", "dep:quinn", "dep:quinn-proto",
     "dep:rustls", "dep:rustls-rustcrypto", "dep:h3", "dep:h3-quinn",
-    "dep:h3-webtransport", "dep:aes-gcm", "dep:hmac", "dep:hkdf",
+    "dep:h3-webtransport", "dep:hmac", "dep:hkdf",
     "dep:p256", "dep:rand_core_06",
 ]
 
@@ -31,7 +31,8 @@ rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", default-features = false, features = ["datagram"], optional = true }
 h3-webtransport = { version = "0.1", optional = true }
-aes-gcm = { version = "0.10", optional = true }
+aes-gcm = "0.10"
+getrandom = "=0.3.4"
 hmac = { version = "0.12", optional = true }
 hkdf = { version = "0.12", optional = true }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
@@ -42,5 +43,4 @@ infinite-cluster = { path = "../infinite-cluster", features = ["persistence"] }
 infinite-store = { path = "../infinite-store" }
 
 [dev-dependencies]
-getrandom = "=0.3.4"
 infinite-client = { path = "../infinite-client" }

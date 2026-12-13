@@ -11,7 +11,7 @@
 | `infinite-protocol` | `IMAP` 地图校验、移动与战斗线缆（`NM02`/`NM04`/`NB01`/`NA01`/`IB01`/`ITB2`/`IACK`/`IM01`）、ACK 差分与集群票据（`NC01`/`NF01`/`IVPC`） |
 | `infinite-guard` | 会话流与数据报信封（`ISG1` / `ISD1`）、实体标识映射、模拟见证、诱饵与异常信号 |
 | `infinite-cluster` | 声明式 `.toml` 玩法包/RPG 地图清单解析与预检、二维 `(CPU, 带宽)` 互补调度、大世界地图拓扑控制与跨服公证单 |
-| `infinite-server` | 有界多核世界工作池（`MultiWorldWorkerPool`）、单端口 HTTP + WebSocket 多路复用边缘宿主（`UnifiedEdgeHost`）、可选的 WebTransport 网关、空图休眠、`PackRegistry`、[关键状态即时提交与防重](docs/PERSISTENCE.md#关键状态的即时提交)及持久主权账本 |
+| `infinite-server` | 有界多核世界工作池（`MultiWorldWorkerPool`）、单端口 HTTP + WebSocket 多路复用边缘宿主（`UnifiedEdgeHost`）、可选的 WebTransport 网关、空图休眠、`PackRegistry`、[关键状态即时提交与防重](docs/PERSISTENCE.md#关键状态的即时提交)、[跨服可靠投递](docs/PERSISTENCE.md#跨服务器关键操作)及持久主权账本 |
 | `infinite-store` | 二进制 WAL 事务日志、`GroupCommitCoordinator` 合并组提交、高水位自动后台检查点（`AutoCheckpointPolicy`）、租约锁与崩溃恢复 |
 | `infinite-client` | 共享 Rust 客户端预测/对账核心、WASM 导出（`wasm32-unknown-unknown`）与 `web/` 零拷贝 WebGL2 渲染、调色板 LUT、触摸/键鼠交互及 `WorldInteraction` 扩展接口 |
 

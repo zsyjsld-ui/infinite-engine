@@ -115,26 +115,32 @@ impl CriticalStore {
     pub async fn open_after_restart(path: impl AsRef<Path>, history: [u8;16], limit: Duration)
         -> Result<Self, Error>
     {
-        let path = path.as_ref().to_owned();
+        Self::start(Self::recover(path.as_ref(), history, limit, &[]).await?)
+    }
+
+    pub(crate) async fn recover(path: &Path, history: [u8;16], limit: Duration, domain: &'static [u8])
+        -> Result<CriticalJournal, Error>
+    {
+        let path = path.to_owned();
         let work = async {
             let mut backoff = Duration::from_millis(100);
             loop {
                 let dir = path.clone();
-                let result = tokio::task::spawn_blocking(move || CriticalJournal::open(dir, history))
+                let result = tokio::task::spawn_blocking(move || CriticalJournal::open_scoped(dir, history, domain))
                     .await.map_err(|_| Error::WorkerLost)?;
                 match result {
                     Err(TransactionError::Storage(e)) if matches!(&*e, JournalError::Locked) => {
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(Duration::from_secs(2));
                     }
-                    other => return Self::start(other?),
+                    other => return other.map_err(Error::from),
                 }
             }
         };
         tokio::time::timeout(limit, work).await.map_err(|_| Error::Timeout)?
     }
 
-    fn start(log: CriticalJournal) -> Result<Self, Error> {
+    pub(crate) fn start(log: CriticalJournal) -> Result<Self, Error> {
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
         let (done, finished) = oneshot::channel();
         std::thread::Builder::new().name("critical-store".into()).spawn(move || {

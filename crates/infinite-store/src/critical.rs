@@ -161,8 +161,8 @@ impl Receipt {
     }
 }
 
-fn validate(records: &Records, head: u64) -> Result<(), Error> {
-    if records.get(&HEADER).map(AsRef::as_ref) != Some(FORMAT) { return Err(Error::InvalidRecords); }
+fn validate(records: &Records, head: u64, domain: &[u8]) -> Result<(), Error> {
+    if records.get(&HEADER).and_then(|b| b.strip_prefix(FORMAT)) != Some(domain) { return Err(Error::InvalidRecords); }
     let (mut last_update, mut last_receipt) = (0, 0);
     for (&key, data) in records {
         if key == HEADER { continue; }
@@ -186,15 +186,31 @@ pub struct CriticalJournal(Journal);
 
 impl CriticalJournal {
     pub fn create(dir: impl AsRef<Path>, history: [u8;16]) -> Result<Self, Error> {
-        let seed = Records::from([(HEADER, Arc::from(FORMAT))]);
+        Self::create_scoped(dir, history, &[])
+    }
+
+    /// Bind a dedicated application layout to a new history. An ordinary
+    /// (empty domain) client cannot accidentally overwrite its reserved rows.
+    pub fn create_scoped(dir: impl AsRef<Path>, history: [u8;16], domain: &[u8]) -> Result<Self, Error> {
+        if domain.len() > 64 { return Err(Error::InvalidRequest); }
+        let seed = Records::from([(HEADER, Arc::from([FORMAT,domain].concat()))]);
         Ok(Self(Journal::create_with_records(dir, history, seed, JournalOptions::default())?))
     }
 
     pub fn open(dir: impl AsRef<Path>, history: [u8;16]) -> Result<Self, Error> {
+        Self::open_scoped(dir, history, &[])
+    }
+
+    pub fn open_scoped(dir: impl AsRef<Path>, history: [u8;16], domain: &[u8]) -> Result<Self, Error> {
         let log = Journal::open_with_lease_recovery(dir, JournalOptions::default(), Duration::from_secs(30))?;
         if log.mark().history != history { return Err(Error::WrongHistory); }
-        validate(log.records(), log.mark().sequence)?;
+        validate(log.records(), log.mark().sequence, domain)?;
         Ok(Self(log))
+    }
+
+    /// Reconcile application stream bindings before admitting new work.
+    pub fn streams_from(&self, first: u64) -> impl Iterator<Item = u64> + '_ {
+        self.0.records().range(stream_key(first.max(1))..=stream_key(u64::MAX)).map(|(key, _)| key.id)
     }
 
     fn ready(&self) -> Result<(), Error> {
