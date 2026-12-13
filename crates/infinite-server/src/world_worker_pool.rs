@@ -1143,7 +1143,7 @@ impl BattleWorldShard {
             }
         };
         self.offline.remove(&account_id);
-        if let Some(a) = &mut self.archive { a.admitted(account_id, reservation); }
+        if let Some(a) = &mut self.archive { a.admitted(token, reservation); }
         if account_id != token.id {
             self.account_by_controller.insert(token.id, account_id);
         }
@@ -1443,6 +1443,7 @@ impl ManagedWorldShard for BattleWorldShard {
 
     fn set_tick_pressure(&mut self, pressured: bool) {
         self.visibility.set_tick_pressure(pressured);
+        if let Some(a) = &mut self.archive { a.set_checkpoint_pressure(pressured); }
     }
 
     fn shard_id(&self) -> u64 {
@@ -1588,6 +1589,7 @@ impl ManagedWorldShard for BattleWorldShard {
         self.delayed_motion_players = 0;
         if let Some(archive) = &mut self.archive {
             archive.poll(&mut self.offline);
+            self.checkpoint_due(t0);
         }
         let skipped_pool_ticks = tick
             .saturating_sub(self.last_stepped_pool_tick)

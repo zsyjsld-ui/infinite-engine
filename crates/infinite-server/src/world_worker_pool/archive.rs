@@ -1,5 +1,6 @@
 //! Offline archives share a bounded worker pool. Each map owns its journal
 //! and keeps the resident image until the matching commit completes.
+mod checkpoints;
 mod disk;
 mod writer;
 use writer::Writers;
@@ -57,6 +58,8 @@ const BATCH: usize = 32;
 
 #[derive(Clone, Copy)]
 struct Entry {
+    // Receipt-only tag. Both kinds use the same on-disk recovery format.
+    checkpoint: bool,
     identity: ShardAccount,
     token: ControlToken,
     digest: [u8; 32],
@@ -67,6 +70,7 @@ struct Entry {
 }
 
 struct Write {
+    checkpoint: bool,
     id: u64,
     identity: ShardAccount,
     token: ControlToken,
@@ -112,7 +116,15 @@ pub struct OfflineArchiveStats {
     pub queue_full: u64,
     pub last_queue_ms: u64,
     pub last_write_ms: u64,
+    /// Final retirements only. Live checkpoints never evict an image.
     pub confirmed: u64,
+    pub checkpoints_written: u64,
+    pub checkpoints_unchanged: u64,
+    pub checkpoint_capture_errors: u64,
+    /// Live/grace players awaiting first coverage of this session.
+    pub awaiting_checkpoint: usize,
+    /// Oldest coverage age, or time since admission if not yet covered.
+    pub oldest_checkpoint_ms: u64,
     pub restored: u64,
     pub read_errors: u64,
     pub last_error: Option<String>,
@@ -126,6 +138,7 @@ pub struct OfflineArchive {
     hash: [u8; 32],
     dir: PathBuf,
     cold: BTreeMap<u64, Entry>,
+    checkpoints: checkpoints::Checkpoints,
     disk: Option<Disk>,
     metadata_bytes: usize,
     queued: BTreeMap<u64, Write>,
@@ -154,19 +167,45 @@ impl OfflineArchive {
     /// Create a new archive. Supply a unique, stable, nonzero history ID.
     pub fn create(path: impl AsRef<Path>, history: [u8; 16], map: MapId, channel: ChannelId,
         map_hash: [u8; 32]) -> Result<Self, String> {
-        Self::prepare(path.as_ref(), history, map, channel, map_hash, true)
+        Self::prepare(path.as_ref(), history, map, channel, map_hash, true)?
+            .ok_or_else(|| "offline index: Locked".into())
     }
 
     pub fn open(path: impl AsRef<Path>, history: [u8; 16], map: MapId, channel: ChannelId,
         map_hash: [u8; 32]) -> Result<Self, String> {
-        Self::prepare(path.as_ref(), history, map, channel, map_hash, false)
+        Self::prepare(path.as_ref(), history, map, channel, map_hash, false)?
+            .ok_or_else(|| "offline index: Locked".into())
+    }
+
+    /// Reopen an existing archive after a process restart. Wait only for
+    /// writer exclusion, including the existing stale-lease safety interval.
+    /// Never initialize missing data or retry an invalid journal as a lock.
+    pub async fn open_after_restart(path: impl AsRef<Path>, history: [u8; 16], map: MapId,
+        channel: ChannelId, map_hash: [u8; 32], limit: Duration) -> Result<Self, String> {
+        let path = path.as_ref().to_path_buf();
+        let work = async {
+            let mut delay = Duration::from_millis(100);
+            loop {
+                let dir = path.clone();
+                let result = tokio::task::spawn_blocking(move ||
+                    Self::prepare(&dir, history, map, channel, map_hash, false)
+                ).await.map_err(|e| format!("archive recovery task: {e}"))??;
+                if let Some(archive) = result { return Ok(archive); }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        };
+        tokio::time::timeout(limit, work).await.map_err(|_| "archive recovery timed out")?
     }
 
     fn prepare(path: &Path, history: [u8; 16], map: MapId, channel: ChannelId,
-        hash: [u8; 32], create: bool) -> Result<Self, String> {
+        hash: [u8; 32], create: bool) -> Result<Option<Self>, String> {
         let writer = Writers::shared()?;
-        let (disk, cold) = Disk::open(path, history, map, channel, hash, create)?;
-        Ok(Self {
+        let Some((disk, cold)) = Disk::open(path, history, map, channel, hash, create)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            checkpoints: checkpoints::Checkpoints::default(),
             drain: std::sync::Weak::new(),
             budget: None, reservations: BTreeMap::new(),
             gauge: None, reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_MAP)),
@@ -174,7 +213,7 @@ impl OfflineArchive {
             queued: BTreeMap::new(), order: VecDeque::new(), flight: None,
             queue_full: 0, last_queue_ms: 0, last_write_ms: 0,
             confirmed: 0, restored: 0, read_errors: 0, error: None, retry_at: None, failures: 0, writer,
-        })
+        }))
     }
 
     /// Minimum session epoch for a newly opened shard. The unified host
@@ -186,12 +225,21 @@ impl OfflineArchive {
 
     pub(super) fn queue(&mut self, id: u64, identity: ShardAccount, token: ControlToken,
         clock_ms: u64, state: Arc<OfflinePlayer>) {
+        self.checkpoints.retire(id);
+        self.publish_coverage();
         self.cold.remove(&id);
+        self.enqueue(id, identity, token, clock_ms, state, false);
+        self.publish_backlog();
+    }
+
+    fn enqueue(&mut self, id: u64, identity: ShardAccount, token: ControlToken,
+        clock_ms: u64, state: Arc<OfflinePlayer>, checkpoint: bool) {
         // A hot account replaces its payload without overtaking older work.
         let bytes = || state.retained_bytes() + std::mem::size_of::<Write>()
             + std::mem::size_of::<(u64, ControlToken, Arc<OfflinePlayer>)>();
         if let Some(job) = self.queued.get_mut(&id) {
             if let Some(pending) = &mut job.pending { pending.resize(bytes()); }
+            job.checkpoint = checkpoint;
             job.token = token;
             job.identity = identity;
             job.clock_ms = clock_ms;
@@ -200,10 +248,13 @@ impl OfflineArchive {
             let pending = self.budget.as_ref().map(|b| b.pending(bytes()));
             self.order.push_back(id);
             self.queued.insert(id, Write {
-                id, identity, token, clock_ms, queued_at: Instant::now(), state, pending,
+                checkpoint, id, identity, token, clock_ms, queued_at: Instant::now(), state, pending,
             });
         }
-        self.publish_backlog();
+    }
+
+    pub(super) fn set_checkpoint_pressure(&mut self, pressured: bool) {
+        self.checkpoints.pressured = pressured;
     }
 
     fn backlog(&self) -> (usize, Option<Instant>) {
@@ -211,6 +262,12 @@ impl OfflineArchive {
         let oldest = self.flight.as_ref().map(|f| f.oldest)
             .or_else(|| self.order.front().map(|id| self.queued[id].queued_at));
         (n, oldest)
+    }
+
+    fn publish_coverage(&self) {
+        if let Some(gauge) = &self.gauge {
+            gauge.coverage(self.checkpoints.unprotected, self.checkpoints.oldest());
+        }
     }
 
     fn publish_backlog(&self) {
@@ -254,7 +311,10 @@ impl OfflineArchive {
         self.budget.as_ref().map(|b| b.reserve()).transpose()
     }
 
-    pub(super) fn admitted(&mut self, id: u64, reservation: Option<Reservation>) {
+    pub(super) fn admitted(&mut self, token: ControlToken, reservation: Option<Reservation>) {
+        let id = token.id;
+        self.checkpoints.admit(token, self.map, self.channel);
+        self.publish_coverage();
         if let Some(r) = reservation { self.reservations.insert(id, r); }
         if self.cold.remove(&id).is_some() {
             self.restored = self.restored.saturating_add(1);
@@ -263,7 +323,7 @@ impl OfflineArchive {
 
     pub(super) fn retained_bytes(&self) -> usize {
         use std::mem::size_of;
-        size_of::<Self>() + self.metadata_bytes + self.cold.len() * size_of::<(u64, Entry)>()
+        size_of::<Self>() + self.checkpoints.retained_bytes() + self.metadata_bytes + self.cold.len() * size_of::<(u64, Entry)>()
             + self.reservations.len() * size_of::<(u64, Reservation)>()
             + self.queued.len() * size_of::<(u64, Write)>()
             + self.order.capacity() * size_of::<u64>()
@@ -272,7 +332,8 @@ impl OfflineArchive {
 
     pub(super) fn poll_delay_ms(&self) -> Option<u64> {
         if self.needs_poll() { return Some(0); }
-        self.retry_at.map(|when| when.saturating_duration_since(Instant::now()).as_millis() as u64)
+        let wake = if self.error.is_some() { self.retry_at } else { self.checkpoints.next() };
+        wake.map(|when| millis(when.saturating_duration_since(Instant::now())))
     }
 
     fn needs_poll(&self) -> bool {
@@ -301,10 +362,22 @@ impl OfflineArchive {
         match receipt.result {
             Ok(entries) => {
                 self.failures = 0;
+                self.checkpoints.unchanged = self.checkpoints.unchanged
+                    .saturating_add((receipt.jobs.len() - entries.len()) as u64);
+                for job in &receipt.jobs {
+                    if job.checkpoint { self.checkpoints.verified(job); }
+                }
+                self.publish_coverage();
                 if self.order.is_empty() && self.order.capacity() > 4 * BATCH {
                     self.order = VecDeque::new();
                 }
                 for (id, entry) in entries {
+                    // Retirement can be queued under the very same token
+                    // while a live image is in flight. Never consume it here.
+                    if entry.checkpoint {
+                        self.checkpoints.written = self.checkpoints.written.saturating_add(1);
+                        continue;
+                    }
                     self.confirmed = self.confirmed.saturating_add(1);
                     if images.get(&id).is_some_and(|(token, _)| *token == entry.token) {
                         images.remove(&id);
@@ -542,6 +615,9 @@ impl BattleWorldShard {
             pending, oldest_pending_ms: oldest.map_or(0, |t| millis(t.elapsed())),
             writer_threads: a.writer.threads, queue_full: a.queue_full,
             last_queue_ms: a.last_queue_ms, last_write_ms: a.last_write_ms,
+            checkpoints_written: a.checkpoints.written, checkpoints_unchanged: a.checkpoints.unchanged,
+            checkpoint_capture_errors: a.checkpoints.capture_errors, awaiting_checkpoint: a.checkpoints.unprotected,
+            oldest_checkpoint_ms: a.checkpoints.oldest().map_or(0, |t| millis(t.elapsed())),
             confirmed: a.confirmed, restored: a.restored, read_errors: a.read_errors, last_error: a.error.clone(),
         })
     }

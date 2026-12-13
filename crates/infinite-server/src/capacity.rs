@@ -175,7 +175,8 @@ impl Telemetry {
     fn sample_storage(&self, node: NodeId, stale: bool) -> StorageHealth {
         let previous = self.storage.sampled();
         let health = self.storage.sample(std::time::Instant::now(), stale);
-        if (health.phase != previous.phase || health.memory.blocked != previous.memory.blocked)
+        if (health.phase != previous.phase || health.memory.blocked != previous.memory.blocked
+            || health.checkpoint_overdue() != previous.checkpoint_overdue())
             && !self.muted.load(Ordering::Relaxed) {
             tokio::task::spawn_blocking(move || {
                 use std::io::Write;

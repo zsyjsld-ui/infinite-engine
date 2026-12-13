@@ -9,6 +9,8 @@ use std::{
 };
 
 pub(crate) const READS_PER_MAP: usize = 2;
+pub(crate) const CHECKPOINT_INTERVAL_MS: u64 = 15_000;
+const CHECKPOINT_OVERDUE_MS: u64 = CHECKPOINT_INTERVAL_MS * 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StoragePhase {
@@ -30,6 +32,8 @@ pub struct StorageHealth {
     pub failed_archives: usize,
     pub pending: usize,
     pub oldest_pending_ms: u64,
+    pub awaiting_checkpoint: usize,
+    pub oldest_checkpoint_ms: u64,
     pub peak_queue_ms: u64,
     pub peak_write_ms: u64,
     /// Includes ongoing OS reads, excludes time waiting for a read permit.
@@ -41,6 +45,9 @@ pub struct StorageHealth {
 }
 
 impl StorageHealth {
+    /// A live or grace player has gone two normal intervals without coverage.
+    pub fn checkpoint_overdue(&self) -> bool { self.oldest_checkpoint_ms >= CHECKPOINT_OVERDUE_MS }
+
     pub fn protecting(&self) -> bool { self.phase != StoragePhase::Healthy }
 
     /// Preserve the CPU measurement. Use the existing reservation field as
@@ -61,6 +68,7 @@ impl StorageHealth {
 impl std::fmt::Display for StorageHealth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let action = match self.phase {
+            StoragePhase::Healthy if self.checkpoint_overdue() => "在线存档超过预期等待时间",
             StoragePhase::Healthy => "归档正常",
             StoragePhase::Limited => "归档持续变慢，限制新账号接入",
             StoragePhase::Paused if self.memory.blocked => "归档内存保护中",
@@ -71,6 +79,10 @@ impl std::fmt::Display for StorageHealth {
         write!(f, "{action}，慢分片 {}/{}，写入失败 {}，待写 {}，最早等待 {} ms，排队峰值 {} ms，写入峰值 {} ms，读取峰值 {} ms",
             self.slow_archives, self.archives, self.failed_archives, self.pending,
             self.oldest_pending_ms, self.peak_queue_ms, self.peak_write_ms, self.peak_read_ms)?;
+        if self.oldest_checkpoint_ms > 0 || self.awaiting_checkpoint > 0 {
+            write!(f, "，{} 人等待首次存档，在线存档最长间隔 {} ms",
+                self.awaiting_checkpoint, self.oldest_checkpoint_ms)?;
+        }
         if self.memory.blocked {
             write!(f, "，归档内存预算不足，已计入 {} / {} KiB，预留 {} 人，待写约 {} KiB，暂缓需要额外空间的接入",
                 self.memory.charged_bytes().div_ceil(1024), self.memory.budget_bytes / 1024,
@@ -87,6 +99,8 @@ impl std::fmt::Display for StorageHealth {
 struct Reading {
     pending: usize,
     oldest: Option<Instant>,
+    awaiting_checkpoint: usize,
+    oldest_checkpoint: Option<Instant>,
     failed: bool,
     wait_ms: u64,
     write_ms: u64,
@@ -128,6 +142,12 @@ impl Gauge {
         r.failed = failed;
     }
 
+    pub fn coverage(&self, awaiting: usize, oldest: Option<Instant>) {
+        let mut r = self.0.lock().expect("archive gauge");
+        r.awaiting_checkpoint = awaiting;
+        r.oldest_checkpoint = oldest;
+    }
+
     pub fn completed(&self, wait_ms: u64, write_ms: u64) {
         let mut r = self.0.lock().expect("archive gauge");
         r.wait_ms = r.wait_ms.max(wait_ms);
@@ -147,10 +167,13 @@ impl Gauge {
         sample.archives += 1;
         sample.pending = sample.pending.saturating_add(r.pending);
         sample.oldest_pending_ms = sample.oldest_pending_ms.max(age);
+        sample.awaiting_checkpoint = sample.awaiting_checkpoint.saturating_add(r.awaiting_checkpoint);
+        let since = r.oldest_checkpoint.map_or(0, |t| now.saturating_duration_since(t).as_millis() as u64);
+        sample.oldest_checkpoint_ms = sample.oldest_checkpoint_ms.max(since);
         sample.peak_queue_ms = sample.peak_queue_ms.max(queue);
         sample.peak_write_ms = sample.peak_write_ms.max(write);
         sample.failed_archives += usize::from(r.failed);
-        if r.failed || age >= 1000 || queue >= 1000 || write >= 500 || read >= 500 {
+        if r.failed || age >= 1000 || queue >= 1000 || write >= 500 || read >= 500 || since >= CHECKPOINT_OVERDUE_MS {
             sample.slow_archives += 1;
         }
     }

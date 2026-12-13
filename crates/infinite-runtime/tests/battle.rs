@@ -126,3 +126,30 @@ fn offline_player_retire_restore_directional_status_and_projectile_windup_compon
  for _ in 0..10{b.step().unwrap();b.clear_feedback();}
  assert!(b.movement().world().health(ids[1]).unwrap().current<100);
 }
+
+#[test]
+fn live_checkpoint_preserves_actions_and_tracks_only_relevant_cooldown_time() {
+    let attack = TargetedAttack {
+        timing_ms: CadenceTiming { cooldown: 1000, recovery: Some((1, 300)) },
+        ..profile()
+    };
+    let (mut game, ids) = setup(&[P { x: 512, y: 512 }, P { x: 640, y: 512 }],
+        &[attack, attack], policy(), false);
+    game.submit(t(1), 1, I::Attack(ids[1])).unwrap();
+    // Reading a pending command neither consumes it nor starts its cooldown.
+    let before_step = game.snapshot_player(t(1)).unwrap();
+    assert_eq!(before_step.recovery_clock_ms(100), 0);
+    assert!(game.snapshot_player(T { id: 1, epoch: 2 }).is_err());
+    game.step().unwrap();
+    assert_eq!(game.impacts().len(), 1);
+    let live = game.snapshot_player(t(1)).unwrap();
+    assert_eq!(live.recovery_clock_ms(100), 100);
+    assert_eq!(live.recovery_clock_ms(200), 200);
+    assert_eq!(live.recovery_clock_ms(10_000), live.recovery_clock_ms(20_000));
+    let bytes = live.encode_snapshot();
+    let restored = |origin| infinite_runtime::OfflinePlayer::decode_snapshot(&bytes, origin).unwrap().encode_snapshot();
+    assert_ne!(restored(100), restored(200));
+    assert_eq!(restored(10_000), restored(20_000));
+    game.revoke(t(1)).unwrap();
+    assert_eq!(bytes, game.retire_player(t(1)).unwrap().encode_snapshot());
+}

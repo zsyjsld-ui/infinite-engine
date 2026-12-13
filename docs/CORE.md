@@ -311,7 +311,7 @@ let host = UnifiedEdgeHost::start_with_group_limit(
 
 运行 `cargo test -p infinite-server --test shard_isolation retirement:: -- --nocapture` 可验证 384 人在回收期间重进、32 人连续 128 轮进出后的状态恢复和缓存释放。运行 `cargo test -p infinite-server --lib sustained_arrivals_do_not` 可验证 2,000 个连续满额接入窗口中的恢复行为。
 
-重连宽限期内只暂停目标资格，实体永久退场时才清除旧代次的感知索引。离线镜像保存角色状态和旧会话代次，重新进入时恢复。默认保存在内存中。需要释放历史账号的离线镜像时，可以启用[离线角色归档](PERSISTENCE.md#常驻分片的离线角色归档)，由后台批量写入并在收到匹配的提交回执后释放。
+重连宽限期内只暂停目标资格，实体永久退场时才清除旧代次的感知索引。离线镜像保存角色状态和旧会话代次，重新进入时恢复。默认保存在内存中。需要释放历史账号的离线镜像时，可以启用[离线角色归档](PERSISTENCE.md#常驻分片的离线角色归档)，由后台批量写入并在收到匹配的退场回执后释放。归档分片还会自动为在线和宽限期角色创建[在线检查点](PERSISTENCE.md#在线检查点与异常重启)，异常重启时可以恢复到最近一次成功提交。
 
 启用归档后，`offline_player_count()` 和 `offline_player_bytes()` 仅统计仍在内存中等待恢复的镜像。通过 `offline_archive_stats()` 查询已卸载数量、待写数量、恢复情况和错误。`retained_memory_bytes_estimate()` 计入归档索引、记录范围和排队元数据。保留的账号与控制器索引仍随历史人数增加，后台临时缓冲、在途旧代次独占的载荷和树节点开销未完全计入。
 

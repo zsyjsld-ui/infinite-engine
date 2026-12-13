@@ -5,6 +5,7 @@ use super::{BATCH, Entry, Write};
 use crate::capacity::storage::memory::FRAME_BYTES as MAX_BODY;
 use infinite_cluster::{ChannelId, MapId};
 use infinite_runtime::{ControlToken, OfflinePlayer};
+use sha2::{Digest, Sha256};
 use infinite_store::{
     Change, FrameKind, Journal, JournalOptions, Limits, RecordKey, Records, decode_frame,
     encode_transaction,
@@ -27,6 +28,9 @@ pub(super) struct Disk {
     index: Journal,
     pub dir: PathBuf,
     refs: BTreeMap<u64, usize>,
+    // Only this exclusive writer can advance the same live epoch. Opening a
+    // journal always starts with an empty set, fencing all pre-crash sessions.
+    live: BTreeMap<u64, (u64, [u8; 32])>,
     next: u64,
     pub retryable: bool,
 }
@@ -62,6 +66,7 @@ impl Entry {
             _ => return Err(BAD.into()),
         };
         let entry = Self {
+            checkpoint: false,
             token: ControlToken { id, epoch: word(0) },
             identity: super::ShardAccount::from_parts(word(8), home),
             origin_ms: word(21),
@@ -100,7 +105,7 @@ impl Entry {
 impl Disk {
     pub fn open(
         path: &Path, history: [u8; 16], map: MapId, channel: ChannelId, hash: [u8; 32], create: bool,
-    ) -> Result<(Self, BTreeMap<u64, Entry>), String> {
+    ) -> Result<Option<(Self, BTreeMap<u64, Entry>)>, String> {
         if history == [0; 16] { return Err("empty archive history".into()); }
         let mut header = b"IOA1".to_vec();
         header.extend(map.0.to_le_bytes());
@@ -120,7 +125,11 @@ impl Disk {
             File::open(root.parent().ok_or(BAD)?).and_then(|dir| dir.sync_all()).map_err(io)?;
             index
         } else {
-            Journal::open_with_lease_recovery(manifest, options, Duration::from_secs(30)).map_err(journal)?
+            match Journal::open_with_lease_recovery(manifest, options, Duration::from_secs(30)) {
+                Ok(index) => index,
+                Err(infinite_store::JournalError::Locked) => return Ok(None),
+                Err(e) => return Err(journal(e)),
+            }
         };
         if !fs::symlink_metadata(&dir).map_err(io)?.is_dir() || index.mark().history != history
             || index.records().get(&HEADER).map(AsRef::as_ref) != Some(header.as_slice())
@@ -135,13 +144,14 @@ impl Disk {
             entries.insert(k.id, entry);
         }
         let next = refs.keys().next_back().copied().unwrap_or(0).max(index.mark().sequence);
-        Ok((Self { dir, index, refs, next, retryable: false }, entries))
+        Ok(Some((Self { dir, index, refs, live: BTreeMap::new(), next, retryable: false }, entries)))
     }
 
     pub fn metadata_bytes(&self) -> usize {
         use std::mem::size_of;
         self.index.records().len() * (size_of::<(RecordKey, Arc<[u8]>)>() + ROW_SIZE)
             + self.refs.len() * size_of::<(u64, usize)>()
+            + self.live.len() * size_of::<(u64, (u64, [u8; 32]))>()
     }
 
     fn new_file(&mut self) -> Result<(PathBuf, File), String> {
@@ -161,29 +171,46 @@ impl Disk {
         self.retryable = false;
         if self.index.stopped() { return Err("offline index stopped, reopen required".into()); }
         let base = self.index.mark();
-        if base.sequence != 0 && base.sequence % CHECKPOINT_EVERY == 0 {
-            self.index.checkpoint().map_err(journal)?;
-        }
+        let mut fingerprints = Vec::with_capacity(jobs.len());
         let mut committed = Vec::with_capacity(jobs.len());
         let mut obsolete = Vec::new();
         let mut bytes = Vec::new();
         for job in jobs {
             let k = key(job.id);
-            if let Some(raw) = self.index.records().get(&k) {
-                let prev = Entry::parse(job.id, raw)?;
-                if prev.token.epoch >= job.token.epoch || prev.identity != job.identity {
+            let previous = self.index.records().get(&k).map(|raw| Entry::parse(job.id, raw)).transpose()?;
+            let live = self.live.get(&job.id).filter(|(epoch, _)| *epoch == job.token.epoch);
+            if let Some(prev) = previous {
+                if prev.identity != job.identity || prev.token.epoch > job.token.epoch
+                    || (prev.token.epoch == job.token.epoch && live.is_none())
+                {
                     return Err("stale offline archive write".into());
                 }
-                obsolete.push(prev.file);
             }
-            let data = Change { key: k, value: Some(job.state.encode_snapshot().into()) };
+            let payload = job.state.encode_snapshot();
+            let fingerprint = if job.checkpoint {
+                // Changing only the remaining cooldown still changes the state
+                // recovered on a new clock. Do not persist idle clock drift.
+                let origin = job.state.recovery_clock_ms(job.clock_ms);
+                let hash: [u8; 32] = Sha256::new().chain_update(origin.to_le_bytes())
+                    .chain_update(&payload).finalize().into();
+                if live.is_some_and(|(_, digest)| *digest == hash) { continue; }
+                Some(hash)
+            } else { None };
+            fingerprints.push(fingerprint);
+            if let Some(prev) = previous { obsolete.push(prev.file); }
+            let data = Change { key: k, value: Some(payload.into()) };
             let (body, mark) = encode_transaction(base, &[data], Limits::default()).map_err(|_| BAD)?;
             if body.len() > MAX_BODY { return Err(BAD.into()); }
             committed.push((job.id, Entry {
+                checkpoint: job.checkpoint,
                 token: job.token, identity: job.identity, origin_ms: job.clock_ms, digest: mark.digest,
                 file: 0, offset: bytes.len() as u32, len: body.len() as u32,
             }));
             bytes.extend(body);
+        }
+        if committed.is_empty() { return Ok(committed); }
+        if base.sequence != 0 && base.sequence % CHECKPOINT_EVERY == 0 {
+            self.index.checkpoint().map_err(journal)?;
         }
         self.retryable = true;
         let (path, mut file) = self.new_file()?;
@@ -217,7 +244,14 @@ impl Disk {
             }
             return Err(journal(error));
         }
-        self.refs.insert(self.next, jobs.len());
+        for ((id, entry), hash) in committed.iter().zip(fingerprints) {
+            if let Some(hash) = hash {
+                self.live.insert(*id, (entry.token.epoch, hash));
+            } else {
+                self.live.remove(id);
+            }
+        }
+        self.refs.insert(self.next, committed.len());
         for number in obsolete {
             if let Some(count) = self.refs.get_mut(&number) {
                 *count -= 1;

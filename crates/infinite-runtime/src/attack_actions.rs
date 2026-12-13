@@ -188,6 +188,11 @@ impl AttackActions{
         }
         Ok(())
     }
+    pub(crate) fn snapshot_cadence(&self, token:ControlToken)->Result<ActionCadence,AttackActionError>{
+        let actor=self.actors.get(&token.id).ok_or(AttackActionError::UnknownActor)?;
+        if actor.token!=token{return Err(AttackActionError::Identity);}
+        Ok(actor.cadence.clone())
+    }
     pub(crate) fn player_cadence(&mut self, token:ControlToken)->Result<&mut ActionCadence,AttackActionError>{
         let actor=self.actors.get_mut(&token.id).ok_or(AttackActionError::UnknownActor)?;
         if actor.token!=token{return Err(AttackActionError::Identity);}

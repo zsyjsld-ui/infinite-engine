@@ -366,3 +366,5 @@ fn storage_memory_releases_only_on_matching_receipt_and_rolls_back_failed_cold_a
 }
 
 mod shutdown;
+
+mod checkpoints;

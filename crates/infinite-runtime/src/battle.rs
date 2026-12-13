@@ -133,6 +133,14 @@ pub struct OfflinePlayer {
     debuff_duration_bps: u16,
 }
 impl OfflinePlayer {
+    /// The old clock affects restart only up to the last cadence deadline.
+    /// After that, an unchanged image can safely reuse its committed origin.
+    pub fn recovery_clock_ms(&self, clock_ms: u64) -> u64 {
+        let latest = self.cadence.cooldowns().iter().chain(self.cadence.recoveries())
+            .fold(self.cadence.last_accepted().0, |last, row| last.max(row.ready.0));
+        clock_ms.min(latest)
+    }
+
     /// Includes the inline value and variable-sized skill/cooldown payloads.
     pub fn retained_bytes(&self) -> usize {
         use std::mem::{size_of, size_of_val};
@@ -975,10 +983,26 @@ impl BattleRuntime{
         self.timeline_room(1)?;cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,Tick(self.movement.tick().0*50))?;self.movement.revoke(token)?;
         clear_target(&mut self.fighters,&mut self.followers,token.id,BattlePhase::Cancelled);let f=self.fighters.get_mut(&token.id).ok_or(BattleError::Unknown)?;f.retired_sequence=f.last.map_or(0,|(_,r)|r.sequence);Ok(())
     }
+    /// Capture reconnect state without revoking control, invalidating visibility
+    /// or touching the component change set. Transient actions stay in the simulation.
+    pub fn snapshot_player(&self, token: ControlToken) -> Result<OfflinePlayer, BattleError> {
+        let (mut image, _) = self.player_image(token)?;
+        image.skills = self.books.get(&token.id).cloned().unwrap_or_default();
+        Ok(image)
+    }
+
     /// Called after this exact controller was revoked; remove the live simulation state.
     pub fn retire_player(&mut self,token:ControlToken)->Result<OfflinePlayer,BattleError>{
-        let entity=self.bound_entity(token)?;
-        let position=self.movement.view(token.id)?.position;
+        let (mut image, entity) = self.player_image(token)?;
+        image.skills = self.remove_attached_actor(token, entity)?;
+        Ok(image)
+    }
+
+    fn player_image(&self, token: ControlToken) -> Result<(OfflinePlayer, EntityId), BattleError> {
+        let view = self.movement.view(token.id)?;
+        if view.epoch != token.epoch { return Err(BattleError::Identity); }
+        let entity = view.entity;
+        let position = view.position;
         let health=self.movement.world.health(entity).map_err(ImpactError::from)?;
         let resource=self.movement.world.resource(entity).ok();
         let attributes=self.movement.world.base_attributes_and_modifiers(entity).ok().flatten();
@@ -990,14 +1014,13 @@ impl BattleRuntime{
         let flight_rule=self.actions.cast_rule(token);
         let (active_skill,active_area)=self.fighters.get(&token.id).map_or((None,None),|f|(f.skill,f.area));
         let component_scope=self.component_scopes.get(&token.id).copied();
-        let cadence=self.actions.player_cadence(token)?.clone();
-        let skills = self.remove_attached_actor(token, entity)?;
-        Ok(OfflinePlayer{
+        let cadence = self.actions.snapshot_cadence(token)?;
+        Ok((OfflinePlayer{
             position,
             health,
             resource,
             cadence,
-            skills,
+            skills: Vec::new(),
             status_rules,
             control_rules,
             charge_rules,
@@ -1008,7 +1031,7 @@ impl BattleRuntime{
             component_scope,
             shield_break_survival_floor,
             debuff_duration_bps,
-        })
+        }, entity))
     }
 
     /// Permanently retire an actor created with attach, including its current actions and followers.
