@@ -23,6 +23,11 @@ impl GuestProfile {
     }
 }
 pub trait BattleApplication:Send{
+    /// Capture a complete, versioned application image for a replicated
+    /// world. None retains the previous image. Do no I/O under the shard lock.
+    fn world_checkpoint(&mut self, _runtime: &BattleRuntime) -> Result<Option<Vec<u8>>,String> {
+        Ok(None)
+    }
     /// Return true only when this session's client and relays can read
     /// packed ITB2 records. Legacy deployments keep the original format.
     fn supports_packed_records(&self, _account: u64, _token: infinite_runtime::ControlToken) -> bool {

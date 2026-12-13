@@ -85,6 +85,21 @@
 
 自定义宿主可参考 `web/app.mjs`，跨重连保留一个 `AdaptiveTransport` 实例。每次取得新凭据后用 `policy.open(session)` 创建连接，在握手前调用 `client.setDatagramMode(Boolean(socket.isWebTransport))`，成功解码后调用 `policy.observe(socket, update, client.ready, isDatagram)`，并每 500 ms 用可靠流发送时钟请求。关闭时停止定时器并执行 `client.disconnect()`，若 `socket.retryViaWebSocket` 为真，重新申请会话再调用 `open`。切勿重放旧票据或已封装的输入。
 
+### 多入口获取新会话
+
+浏览器宿主 [app.mjs](../crates/infinite-client/web/app.mjs) 使用 [SessionPool](../crates/infinite-client/web/session.mjs)。未配置时保持当前站点的 `/session`。启用[三副本地图托管](PERSISTENCE.md#整机故障后的地图与入口接管)时，可以在加载脚本之前列出最多 8 个可信入口，列表包含首选站点。仅填写能为同一组玩家和地图签发会话的固定地址。
+
+~~~html
+<meta name="infinite-session" content="https://edge-a.example.com/session">
+<meta name="infinite-session" content="https://edge-b.example.com/session">
+~~~
+
+- 每次接入都重新申请凭据。优先复用上次可用的入口。单次请求含读取响应体限时 3.5 秒，网络异常、服务端错误、无效票据格式或旧代次会话会尝试下一入口。全部失败时错峰退避。拒绝 HTTP 跳转。401、403 等认证错误停止自动重试，429 等待后再试同一入口。
+- 同源请求保留页面查询参数。跨域请求不转发页面参数和来源页面地址，使用浏览器允许发送的目标站点凭据。公网配置 HTTPS 和 WSS。应用须让备用入口能验证同一登录身份，例如部署同站点的认证代理，配置确切的页面来源白名单及适当的 Cookie 作用域。浏览器的跨站 Cookie 限制仍然生效。切勿依赖客户端提交的账号或分线号鉴权。
+- 托管入口返回原有的 `ws`、`token`、可选 `wireBootstrap`，以及 `nodeId`、`mapId`、`channelId` 和十进制字符串 `mapEpoch`。按照地图和分线各自检查代次，避免大整数被截断。切换入口时清理旧连接和未确认的输入，重新握手，再由新宿主下发权威状态。
+- 前台 WebSocket 约 5.5 秒没有完成握手，或就绪后约 6.5 秒没有解码到可靠时钟回复，会主动结束本次连接。页面进入后台或定时器长时间停顿会重新计算观察窗口。WT 降级仍优先尝试原入口的新 WS 票据。1013 容量限制保留原有退避。
+- 该列表解决已加载客户端的会话与游戏连接切换。首次访问、刷新和跨图资源加载仍需能独立访问的网页、WASM 和静态资源。若入口共用一个反向代理或同一电源、网络和磁盘，这些仍会形成共同故障点。
+
 ### 直接使用底层连接
 
 浏览器可从 `crates/infinite-client/web/battle-client.mjs` 导入 `NativeBattleClient` 和 `connectWebTransportSocket`。以下片段假设宿主已加载地图、创建 `client`、配置会话，并取得当前的 `url`、`pin` 和 `ticket`。时间单位为微秒。

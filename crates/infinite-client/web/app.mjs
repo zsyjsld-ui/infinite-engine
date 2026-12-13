@@ -1,4 +1,5 @@
 import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
+import { SessionPool, watchSocket } from './session.mjs';
 import { SpriteView } from './renderer.mjs';
 import { viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
@@ -21,6 +22,8 @@ let boot, wasmModule, wasmInstance = null, activeMapId;
 let applyMapDeltaFn = null;
 let client, view, scene, socket, session, heartbeat, ping, reconnectTimer;
 const transport = new AdaptiveTransport();
+const sessions = SessionPool.fromPage();
+let socketWatch;
 let capacityRetries = 0, sessionRetries = 0, connection = 0;
 let showBlocked = false, diagnostics = false, goal = null, lastSample;
 let dragGoal = null, pendingRoute = null, lastTime = performance.now();
@@ -225,6 +228,8 @@ function destinations() {
       sound?.play('ui');
       stop();
       ++connection;
+      sessions.cancel();
+      socketWatch?.stop();
       clearInterval(heartbeat);
       clearInterval(ping);
       clearTimeout(reconnectTimer);
@@ -314,6 +319,8 @@ function navigate(point, radiusUnits, trigger = point) {
 
 async function connect(handover = null) {
   const generation = ++connection;
+  sessions.cancel();
+  socketWatch?.stop();
   gestures?.pointerCancel();
   joystick?.pointerCancel();
   primaryHold.clear();
@@ -332,22 +339,13 @@ async function connect(handover = null) {
   lifecycle('connect');
 
   if (!handover) {
-    let response, fresh;
+    let fresh;
     try {
-      response = await fetch('/session' + location.search, { cache: 'no-store' });
-      if (!response.ok) throw Error('获取会话失败（HTTP ' + response.status + '）');
-      fresh = await response.json();
+      fresh = await sessions.fresh(location.search);
     } catch (e) {
       if (generation !== connection) return;
-      if (
-        response &&
-        response.status >= 400 &&
-        response.status < 500 &&
-        ![408, 429].includes(response.status)
-      ) {
-        throw e;
-      }
-      const delay = Math.min(30000, 1500 * 2 ** Math.min(sessionRetries++, 5));
+      if (e.terminal) throw e;
+      const delay = Math.max(e.busy ? 5000 : 0, sessions.delay(sessionRetries++));
       $('status').textContent = lastStatusText = '会话暂时不可用，正在重试…';
       reconnectTimer = setTimeout(() => {
         if (generation === connection) connect().catch(error);
@@ -403,6 +401,12 @@ async function connect(handover = null) {
   client.setDatagramMode(Boolean(socket.isWebTransport));
   socket.binaryType = 'arraybuffer';
   const ws = socket;
+  socketWatch = ws.isWebTransport ? null : watchSocket(() => {
+    if (generation !== connection) return;
+    // Browser TCP shutdown may take minutes. Retire handlers immediately.
+    ws.onclose?.({code:1006});
+    ws.close();
+  });
   if (performanceCapture) {
     const nativeSend = ws.send.bind(ws);
     ws.send = data => {
@@ -431,6 +435,7 @@ async function connect(handover = null) {
       const packet = client.receive(bytes, us(), { isDatagram: !!event.isDatagram });
       if (!packet) return;
       transport.observe(ws, packet, client.ready, event.isDatagram);
+      socketWatch?.observe(packet, client.ready, event.isDatagram);
       const updates = packet.updates ?? [packet];
 
       if (battlePanel?.receiveBatch) {
@@ -532,6 +537,9 @@ async function connect(handover = null) {
 
   ws.onclose = event => {
     if (generation !== connection) return;
+    socketWatch?.stop();
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    if (!ws.retryViaWebSocket && event.code !== 1013) sessions.rotate();
     clearInterval(heartbeat);
     clearInterval(ping);
     heartbeat = ping = null;
@@ -541,7 +549,7 @@ async function connect(handover = null) {
     primaryHold.clear();
     dragGoal = pendingRoute = null;
     goal = null;
-    let delay = 1500;
+    let delay = sessions.entries.length > 1 ? sessions.delay(0) : 1500;
     let message = '连接已断开，正在恢复…';
     if (ws.retryViaWebSocket) {
       metrics.webSocketFallbacks++;
@@ -555,7 +563,9 @@ async function connect(handover = null) {
       if ($('loading').style.display !== 'none') $('loading').textContent = message;
     }
     $('status').textContent = lastStatusText = message;
-    reconnectTimer = setTimeout(() => connect().catch(error), delay);
+    reconnectTimer = setTimeout(() => {
+      if (generation === connection) connect().catch(error);
+    }, delay);
   };
 
   ws.onerror = () => {

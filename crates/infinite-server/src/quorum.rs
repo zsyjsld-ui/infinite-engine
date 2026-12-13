@@ -8,6 +8,9 @@ use sha2::{Digest,Sha256};
 use std::{collections::VecDeque,net::SocketAddr,path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
 use tokio::{net::TcpListener,sync::{watch,Semaphore},task::{JoinHandle,JoinSet},time::{timeout,sleep}};
 mod wire;
+mod fence;
+pub(crate) use fence::Fence;
+pub mod world;
 pub(crate) mod players;
 pub use players::{Archives, ArchiveSpec};
 use wire::*;
@@ -39,10 +42,10 @@ pub struct Member {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub enum Layout { Critical, Transfer, Players }
+pub enum Layout { Critical, Transfer, Players, World }
 impl Layout {
     fn domain(self) -> &'static [u8] {
-        match self { Self::Critical => b"", Self::Transfer => crate::transfer::DOMAIN, Self::Players => b"players-v1" }
+        match self { Self::Critical => b"", Self::Transfer => crate::transfer::DOMAIN, Self::Players => b"players-v1", Self::World => b"world-v1" }
     }
 }
 
@@ -260,7 +263,7 @@ struct Mirror {
     rows: Records,
     recent:VecDeque<Request>,
     recent_bytes:usize,
-    alive: Arc<AtomicBool>,
+    alive: Arc<Fence>,
     repairing: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
 }
@@ -308,12 +311,13 @@ impl Group {
         let mut send=[false;3];
         for (i,s) in votes.yes { send[i]=s.mark!=best.mark; }
         if send.contains(&true) { install=install.data(bytes); }
-        if self.contact(install,send).await?.highest>term ||
-            self.round(Request::new(PULSE,term,best.mark)).await?.highest>term {
+        if self.contact(install,send).await?.highest>term { return Err(Error::NoMajority); }
+        let start=fence::Start::now();
+        if self.round(Request::new(PULSE,term,best.mark)).await?.highest>term {
             return Err(Error::NoMajority);
         }
         Ok(Mirror { group:self.clone(),term,mark:best.mark,rows,recent:VecDeque::new(),recent_bytes:0,
-            alive:Arc::new(AtomicBool::new(true)), repairing:Arc::new(AtomicBool::new(false)),
+            alive:Arc::new(Fence::new(self.layout,start)), repairing:Arc::new(AtomicBool::new(false)),
             runtime:tokio::runtime::Handle::current() })
     }
 }
@@ -321,10 +325,11 @@ impl Group {
 impl Mirror {
     fn round(&mut self, q:Request) -> Result<Round,TxError> {
         if self.stopped() { return Err(TxError::Stopped); }
+        let start=fence::Start::now();
         match self.runtime.block_on(self.group.round(q)) {
-            Ok(r) if r.highest<=self.term && !self.stopped() => Ok(r),
+            Ok(r) if r.highest<=self.term && self.alive.renew(start) => Ok(r),
             _ => {
-                self.alive.store(false,Ordering::Release);
+                self.alive.revoke();
                 Err(TxError::Stopped)
             }
         }
@@ -363,7 +368,7 @@ impl Mirror {
 impl Backend for Mirror {
     fn records(&self) -> &Records { &self.rows }
     fn mark(&self) -> JournalMark { self.mark }
-    fn stopped(&self) -> bool { !self.alive.load(Ordering::Acquire) }
+    fn stopped(&self) -> bool { !self.alive.valid() }
     fn heartbeat(&self) -> Option<Duration> { Some(BEAT) }
     fn barrier(&mut self) -> Result<(),TxError> {
         self.round(Request::new(PULSE,self.term,self.mark))?;
@@ -392,7 +397,7 @@ impl Backend for Mirror {
 }
 
 impl Drop for Mirror {
-    fn drop(&mut self) { self.alive.store(false,Ordering::Release); }
+    fn drop(&mut self) { self.alive.revoke(); }
 }
 
 /// A session is a hint for routing. The actual read and write paths still
@@ -401,7 +406,7 @@ impl Drop for Mirror {
 pub struct Session<C> {
     pub term:u128,
     pub client:C,
-    alive:Arc<AtomicBool>,
+    alive:Arc<Fence>,
 }
 
 pub struct Failover<C> {
@@ -411,7 +416,7 @@ pub struct Failover<C> {
 
 impl<C:Clone> Failover<C> {
     pub fn active(&self) -> Option<Session<C>> {
-        self.state.borrow().as_ref().filter(|s|s.alive.load(Ordering::Acquire)).cloned()
+        self.state.borrow().as_ref().filter(|s|s.alive.valid()).cloned()
     }
     pub async fn wait_active(&mut self,limit:Duration) -> Result<Session<C>,Error> {
         timeout(limit,async {
@@ -429,7 +434,7 @@ impl<C:Clone> Failover<C> {
 }
 impl<C> Failover<C> {
     fn stop(&self) {
-        if let Some(s)=self.state.borrow().as_ref() { s.alive.store(false,Ordering::Release); }
+        if let Some(s)=self.state.borrow().as_ref() { s.alive.revoke(); }
         self.task.abort();
     }
 }
@@ -450,14 +455,15 @@ impl Group {
                         let (term,alive)=(mirror.term,mirror.alive.clone());
                         let Ok(log)=CriticalJournal::from_backend(mirror,group.layout.domain()) else { break };
                         match start(log).await {
-                            Ok((owner,client))=>{
+                            Ok((owner,client)) if alive.valid()=>{
                                 eprintln!("存档副本多数已确认，开始服务，代次 {term}");
                                 tx.send_replace(Some(Session { term,client,alive:alive.clone() }));
-                                while alive.load(Ordering::Acquire) { sleep(Duration::from_millis(100)).await; }
+                                while alive.valid() { sleep(Duration::from_millis(100)).await; }
                                 tx.send_replace(None);
                                 drop(owner);
                                 eprintln!("存档失去多数确认，已停止原代次读写，等待重新接管");
                             }
+                            Ok(_)=>{},
                             Err(error)=>eprintln!("存档接管启动失败。{error:?}"),
                         }
                     }

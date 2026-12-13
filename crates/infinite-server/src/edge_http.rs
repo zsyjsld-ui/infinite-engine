@@ -464,7 +464,7 @@ fn parse_single_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64
     }
 }
 
-fn json_quote(s: &str) -> String {
+pub(crate) fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

@@ -427,6 +427,7 @@ struct EdgeDaemonShared {
     start_instant: Instant,
     start_unix_ms: u64,
     stopping: watch::Sender<bool>,
+    world_fence: Option<Arc<crate::quorum::Fence>>,
     reconnect_grace: Duration,
     view_half_width: i32,
     view_half_height: i32,
@@ -493,8 +494,18 @@ impl EdgeDaemonShared {
     /// Register before spawning so shutdown can also wait for tasks not yet polled.
     fn spawn_transport(&self, task: impl std::future::Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
         let lifetime = self.stopping.subscribe();
+        let fence = self.world_fence.clone();
         tokio::spawn(async move {
-            task.await;
+            if let Some(gate) = fence {
+                // Check again on every wake, including after a process pause.
+                let mut task = std::pin::pin!(task);
+                std::future::poll_fn(|cx| {
+                    if !gate.ready() { return std::task::Poll::Ready(()); }
+                    task.as_mut().poll(cx)
+                }).await;
+            } else {
+                task.await;
+            }
             drop(lifetime);
         })
     }
@@ -718,7 +729,7 @@ impl MultiRoomEdgeServer {
 
     /// Configure how long disconnected players retain their live entity on hosted shards.
     pub async fn start_with_reconnect_grace(config: MultiRoomEdgeConfig, reconnect_grace: Duration) -> Result<Self, String> {
-        Self::start_inner(config, reconnect_grace, None, groups::MAX_GROUPS).await
+        Self::start_inner(config, reconnect_grace, None, groups::MAX_GROUPS, None).await
     }
 
     /// Restore all pending generations before admitting connections.
@@ -727,7 +738,7 @@ impl MultiRoomEdgeServer {
         reconnect_grace: Duration,
         outbox: FederatedOutbox,
     ) -> Result<Self, String> {
-        Self::start_inner(config, reconnect_grace, Some(outbox), groups::MAX_GROUPS).await
+        Self::start_inner(config, reconnect_grace, Some(outbox), groups::MAX_GROUPS, None).await
     }
 
     /// Limit independent scheduling groups without changing the worker budget.
@@ -740,7 +751,12 @@ impl MultiRoomEdgeServer {
         outbox: Option<FederatedOutbox>,
     ) -> Result<Self, String> {
         Self::start_inner(config, reconnect_grace.unwrap_or(crate::world_worker_pool::DEFAULT_RECONNECT_GRACE),
-            outbox, limit.get()).await
+            outbox, limit.get(), None).await
+    }
+
+    pub(crate) async fn start_world(config: MultiRoomEdgeConfig, gate: Arc<crate::quorum::Fence>) -> Result<Self,String> {
+        Self::start_inner(config, crate::world_worker_pool::DEFAULT_RECONNECT_GRACE,
+            None, groups::MAX_GROUPS, Some(gate)).await
     }
 
     async fn start_inner(
@@ -748,6 +764,7 @@ impl MultiRoomEdgeServer {
         reconnect_grace: Duration,
         outbox: Option<FederatedOutbox>,
         group_limit: usize,
+        world_fence: Option<Arc<crate::quorum::Fence>>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(config.bind_addr)
             .await
@@ -812,6 +829,7 @@ impl MultiRoomEdgeServer {
             start_unix_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| "system clock before Unix epoch")?.as_millis() as u64,
             stopping: watch::channel(false).0,
+            world_fence,
             reconnect_grace,
             view_half_width: config.view_half_width,
             view_half_height: config.view_half_height,

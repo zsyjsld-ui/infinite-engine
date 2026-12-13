@@ -1,0 +1,318 @@
+use super::*;
+use crate::quorum::tests::Lab;
+use crate::battle_application::{OwnerProjection,NoApplication};
+use infinite_cluster::{MapId,ChannelId};
+use infinite_core::{EntityId,CollisionMap,GridPosition};
+use infinite_runtime::{BattleRuntime,ControlToken};
+use infinite_protocol::asset::MapAsset;
+use futures_util::{SinkExt,StreamExt};
+use std::{fs,num::NonZeroU32,time::Instant};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{client_async,tungstenite::Message};
+
+const LIMIT:Duration=Duration::from_secs(25);
+const MAP:MapId=MapId(18);
+const CHANNEL:ChannelId=ChannelId::PRIMARY;
+const PLAYER:Admission=Admission {account:78,slot:2};
+
+fn config(node:u32,root:PathBuf)->Config {
+    let edge=UnifiedEdgeConfig::loopback_2c_5m(NodeId(node),[95;32]);
+    let archive=ArchiveSpec {slot:2,map:MAP,channel:CHANNEL,hash:[7;32]};
+    let mut c=Config::new(edge,root,vec![Map {
+        archive,demand:WorkloadDemand::dedicated_open_world_map(16,0,16),initial:Arc::from([1])
+    }]);
+    c.checkpoint_interval=Duration::from_millis(500);
+    c
+}
+
+fn spec()->WorldShardSpec {
+    let n=|v|NonZeroU32::new(v).unwrap();
+    WorldShardSpec::new(MapAsset {
+        map:CollisionMap::new(GridPosition::default(),n(16),n(16),n(256)).unwrap(),hash:[7;32],
+    })
+}
+
+fn authorize(request:&EdgeHttpRequest)->Option<Admission> {
+    (request.bearer_token()==Some("local-drill")).then_some(PLAYER)
+}
+
+struct App { first:bool, health:Arc<Mutex<Vec<u32>>> }
+impl BattleApplication for App {
+    fn can_spawn(&self,_:usize)->bool {true}
+    fn born(&mut self,_:&[EntityId])->Result<(),String>{Ok(())}
+    fn joined(&mut self,_:u64,_:EntityId)->Result<(),String>{Ok(())}
+    fn observe(&mut self,_:&BattleRuntime)->Result<(),String>{Ok(())}
+    fn projections(&self)->&[OwnerProjection]{&[]}
+    fn admit_session(&mut self,runtime:&mut BattleRuntime,_:u64,token:ControlToken,_:EntityId)->Result<bool,String>{
+        if self.first { runtime.apply_trusted_damage(token,7).unwrap(); }
+        self.health.lock().unwrap().push(runtime.snapshot_player(token).unwrap().health.current);
+        Ok(true)
+    }
+    fn world_checkpoint(&mut self,_:&BattleRuntime)->Result<Option<Vec<u8>>,String> {
+        Ok(Some(vec![42;160_000]))
+    }
+}
+
+fn candidate(group:&Group,c:Config,health:Arc<Mutex<Vec<u32>>>)->Failover<World> {
+    let first=c.edge.node_id==NodeId(1);
+    group.worlds(c,move |image| {
+        if !image.verify() || image.stamp.authority.key.map!=MAP { return Err("bad stamp".into()); }
+        if first { assert_eq!(image.bytes,[1]); } else {
+            assert_eq!(image.stamp.revision,2);
+            assert_eq!(image.bytes,vec![42;160_000]);
+        }
+        Ok((spec(),Box::new(App {first,health:health.clone()})))
+    },authorize).unwrap()
+}
+
+async fn socket(world:&World,token:Vec<u8>,allowed:bool)->tokio_tungstenite::WebSocketStream<TcpStream> {
+    let addr=world.host.upgrade().unwrap().local_addr();
+    let tcp=TcpStream::connect(addr).await.unwrap();
+    let (mut ws,_)=client_async(world.ws_endpoint(),tcp).await.unwrap();
+    ws.send(Message::Binary(token.into())).await.unwrap();
+    let reply=timeout(LIMIT,ws.next()).await.unwrap();
+    assert_eq!(matches!(reply,Some(Ok(Message::Binary(_)))),allowed);
+    ws
+}
+
+#[tokio::test]
+async fn drain_restores_map_and_player_but_never_reuses_the_previous_ticket() {
+    let mut lab=Lab::new(Layout::World).await;
+    let health=Arc::new(Mutex::new(Vec::new()));
+    let mut first=candidate(&lab.group,config(1,lab.dir.clone()),health.clone());
+    let old=first.wait_active(LIMIT).await.unwrap().client;
+    let ticket=old.grant(PLAYER).await.unwrap();
+    let _live=socket(&old,ticket.token_bytes.clone(),true).await;
+    assert_eq!(*health.lock().unwrap(),[93]);
+    first.drain_world(LIMIT).await.unwrap();
+    assert!(old.grant(PLAYER).await.is_err());
+    lab.down(0).await;
+    let mut second=candidate(&lab.group,config(2,lab.dir.clone()),health.clone());
+    let new=second.wait_active(LIMIT).await.unwrap().client;
+    assert!(new.epoch()>old.epoch());
+    let _rejected=socket(&new,ticket.token_bytes,false).await;
+    let _restored=socket(&new,new.grant(PLAYER).await.unwrap().token_bytes,true).await;
+    assert_eq!(*health.lock().unwrap(),[93,93]);
+    second.shutdown().await;
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn minority_revokes_live_socket_and_stops_granting_sessions() {
+    let mut lab=Lab::new(Layout::World).await;
+    let mut first=candidate(&lab.group,config(1,lab.dir.clone()),Default::default());
+    let old=first.wait_active(LIMIT).await.unwrap().client;
+    let mut ws=socket(&old,old.grant(PLAYER).await.unwrap().token_bytes,true).await;
+    lab.down(1).await;
+    lab.down(2).await;
+    assert!(old.grant(PLAYER).await.is_err());
+    timeout(Duration::from_secs(5),async {
+        while matches!(ws.next().await,Some(Ok(Message::Binary(_)))) {}
+    }).await.unwrap();
+    assert!(first.active().is_none());
+    first.shutdown().await;
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn reject_capacity_shortfall_and_missing_application_state() {
+    let mut lab=Lab::new(Layout::World).await;
+    let mut c=config(1,lab.dir.clone());
+    c.edge.capacity.total_egress_kbps=100;
+    assert!(lab.group.worlds(c,|_|Ok((spec(),Box::new(NoApplication))),authorize).is_err());
+    let mut bad=lab.group.worlds(config(1,lab.dir.clone()),|_|Err("refused image".into()),authorize).unwrap();
+    assert!(bad.wait_active(Duration::from_secs(1)).await.is_err());
+    bad.shutdown().await;
+    lab.stop().await;
+}
+
+#[tokio::test]
+#[ignore="launches an edge/voter child and a WebSocket client"]
+async fn world_process_exit_switches_session_origin_and_restores_role() {
+    const ROOT:&str="INFINITE_WORLD_DRILL_TEMP";
+    if let Some(dir)=std::env::var_os(ROOT) {
+        let root=PathBuf::from(dir);
+        let members=std::array::from_fn(|i|Member {
+            address:std::env::var(format!("INFINITE_WORLD_REPLICA_{i}")).unwrap().parse().unwrap(),
+            key:[1+i as u8;32],
+        });
+        let group=Group::new([5;16],Layout::World,members).unwrap();
+        let listener=TcpListener::bind(group.members[0].address).await.unwrap();
+        let _replica=group.create_replica(0,root.join("primary-disk"),listener).unwrap();
+        let mut service=candidate(&group,config(1,root.clone()),Default::default());
+        let world=service.wait_active(LIMIT).await.unwrap().client;
+        let host=world.host.upgrade().unwrap();
+        world.checkpoint().await.unwrap();
+        let path=root.join("address");
+        fs::write(&path,format!("http://{}/session",host.local_addr())).unwrap();
+        fs::write(root.join("ready"),[]).unwrap();
+        timeout(LIMIT,async {
+            loop {
+                let stats=host.with_world_map_shard_mut(MAP,CHANNEL,|s|s.offline_archive_stats().unwrap()).unwrap();
+                if stats.checkpoints_written>0 { break; }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        eprintln!("exiting original host with live WebSocket after confirmed role checkpoint");
+        std::process::exit(83);
+    }
+
+    let mut lab=Lab::new(Layout::World).await;
+    lab.down(0).await;
+    let mut command=std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--ignored","--nocapture","world_process_exit_switches_session_origin"]).env(ROOT,&lab.dir);
+    for (i,m) in lab.group.members.iter().enumerate() {
+        command.env(format!("INFINITE_WORLD_REPLICA_{i}"),m.address.to_string());
+    }
+    let mut child=command.spawn().unwrap();
+    timeout(LIMIT,async {
+        while !lab.dir.join("ready").exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let health=Arc::new(Mutex::new(Vec::new()));
+    let mut c=config(2,lab.dir.clone());
+    c.edge.bind_addr=TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let backup=format!("http://{}/session",c.edge.bind_addr);
+    let mut standby=candidate(&lab.group,c,health.clone());
+    let primary=fs::read_to_string(lab.dir.join("address")).unwrap();
+    let client=match std::process::Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"),"/../infinite-client/web/tests/world_probe.mjs"))
+        .args([&primary,&backup]).spawn() {
+        Ok(mut process)=>tokio::task::spawn_blocking(move ||assert!(process.wait().unwrap().success())),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>tokio::spawn(native_probe(primary,backup)),
+        Err(e)=>panic!("could not start client: {e}"),
+    };
+    let status=tokio::task::spawn_blocking(move ||child.wait().unwrap()).await.unwrap();
+    assert_eq!(status.code(),Some(83));
+    assert!(lab.dir.join("primary-disk/writer.lock").exists());
+    let start=Instant::now();
+    let world=standby.wait_active(LIMIT).await.unwrap().client;
+    assert_eq!(world.node(),NodeId(2));
+    timeout(LIMIT,client).await.unwrap().unwrap();
+    assert_eq!(*health.lock().unwrap(),[93]);
+    eprintln!("world restored, new HTTP session, WS welcome, HP 93 in {:?}",start.elapsed());
+    standby.drain_world(LIMIT).await.unwrap();
+    lab.stop().await;
+}
+
+async fn proxy(target:SocketAddr)->(SocketAddr,JoinHandle<()>) {
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr=listener.local_addr().unwrap();
+    let task=tokio::spawn(async move {
+        let mut connections=JoinSet::new();
+        loop {
+            tokio::select! {
+                _=connections.join_next(), if !connections.is_empty()=>{}
+                incoming=listener.accept()=>{
+                    let (mut peer,_)=incoming.unwrap();
+                    connections.spawn(async move {
+                        let mut upstream=TcpStream::connect(target).await.unwrap();
+                        let _=tokio::io::copy_bidirectional(&mut peer,&mut upstream).await;
+                    });
+                }
+            }
+        }
+    });
+    (addr,task)
+}
+
+#[tokio::test]
+async fn isolated_host_loses_its_public_route_while_majority_recovers() {
+    let mut lab=Lab::new(Layout::World).await;
+    let mut members=lab.group.members.clone();
+    let (one,a)=proxy(members[1].address).await;
+    let (two,b)=proxy(members[2].address).await;
+    members[1].address=one;
+    members[2].address=two;
+    let left=Group::new(lab.group.history,Layout::World,members).unwrap();
+    let mut first=candidate(&left,config(1,lab.dir.clone()),Default::default());
+    let old=first.wait_active(LIMIT).await.unwrap().client;
+    old.checkpoint().await.unwrap();
+    let addr=old.host.upgrade().unwrap().local_addr();
+    let token=old.grant(PLAYER).await.unwrap().token_bytes;
+    let mut ws=socket(&old,token.clone(),true).await;
+    // Split the network in both directions. No replica or world process
+    // exits, and clients could still reach the old address.
+    a.abort();
+    b.abort();
+    let _=tokio::join!(a,b);
+    let mut right=lab.group.clone();
+    right.members[0].address=one;
+    let mut standby=candidate(&right,config(2,lab.dir.clone()),Default::default());
+    let new=standby.wait_active(LIMIT).await.unwrap().client;
+    assert!(new.epoch()>old.epoch());
+    assert!(!old.fence.ready());
+    assert!(old.grant(PLAYER).await.is_err());
+    assert!(TcpStream::connect(addr).await.is_err());
+    timeout(LIMIT,async { while matches!(ws.next().await,Some(Ok(Message::Binary(_)))) {} }).await.unwrap();
+    let _bad=socket(&new,token,false).await;
+    let _good=socket(&new,new.grant(PLAYER).await.unwrap().token_bytes,true).await;
+    first.shutdown().await;
+    standby.shutdown().await;
+    lab.stop().await;
+}
+
+async fn request(url:&str,auth:&str)->std::io::Result<String> {
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
+    let addr=url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+    let mut tcp=TcpStream::connect(addr).await?;
+    let raw=format!("GET /session?account=999 HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://client.test\r\nAuthorization: Bearer {auth}\r\nConnection: close\r\n\r\n");
+    tcp.write_all(raw.as_bytes()).await?;
+    let mut response=String::new();
+    timeout(Duration::from_secs(4),tcp.read_to_string(&mut response)).await??;
+    Ok(response)
+}
+
+#[tokio::test]
+async fn authenticated_session_is_scoped_and_cross_origin_requires_explicit_allowlist() {
+    let mut lab=Lab::new(Layout::World).await;
+    let mut c=config(1,lab.dir.clone());
+    c.edge.allowed_origins=Some(vec!["https://client.test".into()]);
+    let mut first=candidate(&lab.group,c,Default::default());
+    let active=first.wait_active(LIMIT).await.unwrap().client;
+    let addr=active.host.upgrade().unwrap().http_endpoint();
+    assert!(request(&addr,"invalid").await.unwrap().starts_with("HTTP/1.1 401"));
+    let response=request(&addr,"local-drill").await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let lower=response.to_lowercase();
+    assert!(lower.contains("access-control-allow-origin: https://client.test"));
+    assert!(lower.contains("cache-control: no-store"));
+    let token=response.split("\"token\":\"").nth(1).unwrap().split('"').next().unwrap();
+    let bytes=Base64::decode_vec(token).unwrap();
+    let decoded=infinite_protocol::cluster::ClientRedirectResumeWire::decode(&bytes).unwrap();
+    assert_eq!(decoded.account_id,PLAYER.account);
+    assert_eq!(decoded.epoch,active.epoch());
+    first.shutdown().await;
+    lab.stop().await;
+}
+
+// Exercise the same HTTP and WebSocket services on Rust-only CI hosts.
+async fn native_probe(primary:String,backup:String) {
+    eprintln!("Node unavailable, using the native WebSocket drill client");
+    for (i,url) in [primary,backup].into_iter().enumerate() {
+        let addr=url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        let response=timeout(LIMIT,async {
+            loop {
+                if let Ok(response)=request(&url,"local-drill").await {
+                    if response.starts_with("HTTP/1.1 200") { break response; }
+                }
+                sleep(Duration::from_millis(120)).await;
+            }
+        }).await.unwrap();
+        let field=|key:&str|response.split(&format!("\"{key}\":\"")).nth(1).unwrap().split('"').next().unwrap();
+        let bytes=Base64::decode_vec(field("token")).unwrap();
+        let ticket=infinite_protocol::cluster::ClientRedirectResumeWire::decode(&bytes).unwrap();
+        assert_eq!(ticket.target_node_id,i as u32+1);
+        assert_eq!(ticket.account_id,PLAYER.account);
+        let tcp=TcpStream::connect(addr).await.unwrap();
+        let (mut ws,_)=client_async(field("ws"),tcp).await.unwrap();
+        ws.send(Message::Binary(bytes.into())).await.unwrap();
+        assert!(matches!(timeout(LIMIT,ws.next()).await.unwrap(),Some(Ok(Message::Binary(_)))));
+        eprintln!("native world welcome from node {} epoch {}",ticket.target_node_id,ticket.epoch);
+        if i==0 {
+            while matches!(ws.next().await,Some(Ok(Message::Binary(_)))) {}
+        }
+    }
+}

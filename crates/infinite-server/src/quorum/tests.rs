@@ -6,14 +6,14 @@ use tokio::time::sleep;
 const LIMIT: Duration=Duration::from_secs(20);
 const KEY:RecordKey=RecordKey { table:2,id:41 };
 
-struct Lab {
-    dir:PathBuf,
-    group:Group,
+pub(super) struct Lab {
+    pub(super) dir:PathBuf,
+    pub(super) group:Group,
     voters:Vec<Option<Replica>>,
 }
 
 impl Lab {
-    async fn new(layout:Layout) -> Self {
+    pub(super) async fn new(layout:Layout) -> Self {
         let dir=std::env::temp_dir().join(format!("quorum-{:016x}",getrandom::u64().unwrap()));
         fs::create_dir(&dir).unwrap();
         let mut listeners=Vec::new();
@@ -26,12 +26,12 @@ impl Lab {
         Self { dir,group,voters }
     }
 
-    async fn down(&mut self,i:usize) { self.voters[i].take().unwrap().shutdown().await; }
-    async fn up(&mut self,i:usize) {
+    pub(super) async fn down(&mut self,i:usize) { self.voters[i].take().unwrap().shutdown().await; }
+    pub(super) async fn up(&mut self,i:usize) {
         let listener=TcpListener::bind(self.group.members[i].address).await.unwrap();
         self.voters[i]=Some(self.group.open_replica(i,self.dir.join(i.to_string()),listener).await.unwrap());
     }
-    async fn stop(&mut self) {
+    pub(super) async fn stop(&mut self) {
         for i in 0..3 { if self.voters[i].is_some() { self.down(i).await; } }
     }
 }

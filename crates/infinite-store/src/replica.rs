@@ -87,7 +87,7 @@ impl Voter {
         let mut rows=verify(bytes,state.mark,id.domain)?;
         rows.insert(META,metadata(id,state));
         let disk=Journal::create_with_records(dir,id.history,rows,options())?;
-        Ok(Self { id,disk,state,contact:None })
+        Ok(Self { id,disk,state,contact:Some(Instant::now()) })
     }
 
     pub fn open(dir:impl AsRef<Path>,id:Identity) -> Result<Self,Error> {
@@ -101,7 +101,10 @@ impl Voter {
                 digest:raw[77..].try_into().unwrap() },
         };
         if state.accepted > state.promise || metadata(id,state) != *raw { return Err(Error::Invalid); }
-        let voter = Self { id,disk,state,contact:None };
+        // A reboot must not shorten the exclusion period for a world
+        // that may still be serving from its previous quorum proof.
+        let contact=(state.promise!=0 && id.domain==b"world-v1").then(Instant::now);
+        let voter = Self { id,disk,state,contact };
         critical::validate(&voter.rows(),state.mark.sequence,id.domain).map_err(|_|Error::Invalid)?;
         Ok(voter)
     }

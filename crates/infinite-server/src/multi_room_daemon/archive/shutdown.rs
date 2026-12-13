@@ -3,6 +3,26 @@
 use super::*;
 
 impl MultiRoomEdgeServer {
+    pub(crate) fn world_stopping(&self) -> bool { *self.shared.stopping.borrow() }
+
+    /// Unlike try_shutdown, retain the stopped shards for the final application
+    /// snapshot. The owning world supervisor drops them after confirmation.
+    pub(crate) async fn flush_world_for_stop(&self) -> Result<(),String> {
+        self.shared.stopping.send_replace(true);
+        for t in &self.tick_tasks { t.thread().unpark(); }
+        #[cfg(feature = "webtransport")]
+        if let Some(ep) = &self.wt_quinn_endpoint { ep.close(0u32.into(), b"shutdown"); }
+        while self.tick_tasks.iter().any(|t| !t.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.shared.stopping.closed().await;
+        self.shared.pool.lock()?.stop_workers();
+        loop {
+            if self.shared.pool.lock()?.poll_archive_shutdown()?.is_none() { return Ok(()); }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Stop network input and simulation, retire archived players (including
     /// reconnect grace) and release map journals only after confirmation.
     /// A timeout or cancellation leaves this host stopped and retryable.

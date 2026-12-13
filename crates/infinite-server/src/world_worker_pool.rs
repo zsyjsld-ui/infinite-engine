@@ -795,6 +795,10 @@ impl BattleWorldShard {
         self.inbound_tx.clone()
     }
 
+    pub(crate) fn world_checkpoint(&mut self) -> Result<Option<Vec<u8>>,String> {
+        self.application.world_checkpoint(&self.runtime)
+    }
+
     pub fn runtime(&self) -> &BattleRuntime {
         &self.runtime
     }
@@ -1589,6 +1593,9 @@ impl ManagedWorldShard for BattleWorldShard {
         self.delayed_motion_players = 0;
         if let Some(archive) = &mut self.archive {
             archive.check_authority()?;
+            if archive.authority.as_ref().is_some_and(|a| !a.ready()) {
+                return Ok(ShardStepStats { shard_id:self.shard_id,..Default::default() });
+            }
             archive.poll(&mut self.offline);
             self.checkpoint_due(t0);
         }

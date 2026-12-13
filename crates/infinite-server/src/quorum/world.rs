@@ -1,0 +1,332 @@
+//! Dedicated active/standby edge. All channels of a group move together.
+//! Generic durable director assignments must never be mixed with this group.
+use super::*;
+use crate::{UnifiedEdgeConfig,UnifiedEdgeHost,WorldShardSpec,EdgeHttpRequest,EdgeHttpResponse,
+    async_http_handler,critical_store::RecordKey,battle_application::BattleApplication,
+    cluster_edge::HostedWorldMapShard};
+use infinite_cluster::{NodeId,WorkloadDemand,durable::{Authority,ChannelKey,ImageStamp,MapImage}};
+use std::{path::PathBuf,sync::Weak};
+use tokio::sync::{mpsc,oneshot};
+use base64ct::{Base64,Encoding};
+mod images;
+use images::{Images,CONTROL};
+
+#[derive(Clone)]
+pub struct Map {
+    pub archive:ArchiveSpec,
+    pub demand:WorkloadDemand,
+    /// Only used before the first image is published. Identical on all candidates.
+    pub initial:Arc<[u8]>,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub edge:UnifiedEdgeConfig,
+    pub cache_parent:PathBuf,
+    pub maps:Vec<Map>,
+    pub checkpoint_interval:Duration,
+    /// Externally reachable endpoint behind a reverse proxy, if needed.
+    pub public_ws:Option<String>,
+}
+
+impl Config {
+    pub fn new(edge:UnifiedEdgeConfig,cache_parent:PathBuf,maps:Vec<Map>)->Self {
+        Self { edge,cache_parent,maps,checkpoint_interval:Duration::from_secs(10),public_ws:None }
+    }
+
+    fn check(&mut self)->Result<[u8;32],Error> {
+        self.maps.sort_by_key(|m|m.archive.slot);
+        let specs:Vec<_>=self.maps.iter().map(|m|m.archive).collect();
+        players::check(&self.cache_parent,&specs,true)?;
+        let c=&self.edge;
+        if c.node_id.0==0 || c.vpc_bind_addr.is_some() || c.cluster_secret==[0;32]
+            || !(Duration::from_millis(250)..=Duration::from_secs(3600)).contains(&self.checkpoint_interval)
+            || self.public_ws.as_ref().is_some_and(|url| {
+                !url.starts_with("wss://") || url.len()<=6 || url.contains(['@','#','?'])
+                    || url.chars().any(char::is_whitespace)
+            }) { return Err(Error::Configuration); }
+        let mut hash=Sha256::new().chain_update(b"world-manifest-v1");
+        let (mut cpu,mut net,mut ram)=(0u64,0u64,u64::from(c.base_memory_mib));
+        for item in &self.maps {
+            if !(1..=images::LIMIT).contains(&item.initial.len()) { return Err(Error::Configuration); }
+            let a=item.archive;
+            hash.update(a.slot.to_le_bytes());
+            hash.update(a.map.0.to_le_bytes());
+            hash.update(a.channel.0.to_le_bytes());
+            hash.update(a.hash);
+            hash.update(Sha256::digest(&item.initial));
+            let d=item.demand;
+            cpu+=u64::from(d.cpu_millicores);
+            net+=u64::from(d.egress_kbps);
+            ram+=u64::from(d.memory_mib);
+        }
+        let cap=c.capacity;
+        if cpu>u64::from(cap.safe_cpu_ceiling_mcpu())
+            || net>u64::from(cap.safe_egress_ceiling_kbps())
+            || ram>u64::from(cap.safe_memory_ceiling_mib()) {
+            return Err(Error::Archive("world exceeds candidate CPU, egress or memory budget".into()));
+        }
+        Ok(hash.finalize().into())
+    }
+}
+
+/// Returned exclusively by the application's trusted authentication callback.
+/// The client cannot choose a slot or account by editing a URL.
+#[derive(Clone,Copy)]
+pub struct Admission { pub account:u64,pub slot:u16 }
+
+type Load=Arc<dyn Fn(&MapImage)->Result<(WorldShardSpec,Box<dyn BattleApplication>),String>+Send+Sync>;
+type Authorize=Arc<dyn Fn(&EdgeHttpRequest)->Option<Admission>+Send+Sync>;
+type ResultTx=oneshot::Sender<Result<(),Error>>;
+enum Command { Save(ResultTx), Drain(ResultTx) }
+
+#[derive(Clone)]
+pub struct World {
+    host:Weak<UnifiedEdgeHost>,
+    db:CriticalClient,
+    fence:Arc<Fence>,
+    slots:Arc<Vec<ArchiveSpec>>,
+    commands:mpsc::Sender<Command>,
+    epoch:u64,
+    node:NodeId,
+    ws:Arc<str>,
+}
+
+impl World {
+    pub fn epoch(&self)->u64 { self.epoch }
+    pub fn node(&self)->NodeId { self.node }
+    pub fn ws_endpoint(&self)->&str { &self.ws }
+
+    /// Wait for the current application images to reach a majority.
+    /// Role checkpoints have a separate schedule and are flushed by drain_world.
+    pub async fn checkpoint(&self)->Result<(),Error> {
+        self.command(Command::Save).await
+    }
+
+    async fn command(&self,cmd:fn(ResultTx)->Command)->Result<(),Error> {
+        if !self.fence.ready() { return Err(Error::Stopped); }
+        let (tx,rx)=oneshot::channel();
+        self.commands.send(cmd(tx)).await.map_err(|_|Error::Stopped)?;
+        rx.await.map_err(|_|Error::Stopped)?
+    }
+
+    /// Only after authenticating the caller and resolving its authoritative location.
+    pub async fn grant(&self,player:Admission)->Result<crate::DirectMapSessionGrant,Error> {
+        if player.account==0 || !self.fence.ready() { return Err(Error::Stopped); }
+        let slot=*self.slots.iter().find(|s|s.slot==player.slot).ok_or(Error::Configuration)?;
+        let host=self.host.upgrade().ok_or(Error::Stopped)?;
+        let ticket=tokio::task::spawn_blocking(move || {
+            let id=getrandom::u64().map_err(|_|Error::Stopped)?.max(1);
+            host.issue_direct_map_entry_session(player.account,id,slot.map,slot.channel,10_000)
+                .map_err(Error::Archive)
+        }).await.map_err(|_|Error::Stopped)??;
+        // Cross a fresh barrier *after* admission, including any wait for the pool.
+        let row=self.db.read(CONTROL).await.map_err(Error::Storage)?;
+        let data=row.value.ok_or(Error::Stopped)?;
+        if !self.fence.ready() || ticket.map_epoch!=self.epoch || data.len()!=60
+            || data[32..40]!=self.epoch.to_le_bytes() || data[40..44]!=self.node.0.to_le_bytes() {
+            return Err(Error::Stopped);
+        }
+        Ok(crate::DirectMapSessionGrant { ws_endpoint:self.ws.to_string(),..ticket })
+    }
+
+    async fn session(&self,player:Admission)->EdgeHttpResponse {
+        let Ok(ticket)=self.grant(player).await else { return unavailable(); };
+        let mut fields=format!(r#""ws":{},"token":"{}","mapId":{},"channelId":{},"mapEpoch":"{}","nodeId":{}"#,
+            crate::edge_http::json_quote(&ticket.ws_endpoint),Base64::encode_string(&ticket.token_bytes),
+            ticket.map_id.0,ticket.channel_id.0,ticket.map_epoch,self.node.0);
+        if let Some(keys)=ticket.bootstrap_keys {
+            fields.push_str(&format!(r#","wireBootstrap":"{}""#,Base64::encode_string(&keys)));
+        }
+        #[cfg(feature="webtransport")]
+        if let Some(host)=self.host.upgrade().filter(|h|h.ws_endpoint()==self.ws_endpoint()) {
+            if let (Some(wt),Some(pin))=(host.webtransport_endpoint(),host.webtransport_cert_hash_sha256()) {
+                fields.push_str(&format!(r#","wt":{},"wtCertHashSha256":"{}""#,
+                    crate::edge_http::json_quote(wt),Base64::encode_string(&pin)));
+            }
+        }
+        EdgeHttpResponse::json(200,format!("{{{fields}}}")).with_header("Cache-Control","no-store")
+    }
+}
+
+fn unavailable()->EdgeHttpResponse {
+    EdgeHttpResponse::new(503).with_header("Retry-After","1").with_header("Cache-Control","no-store")
+}
+
+struct Owner { task:JoinHandle<()>, _store:CriticalStore, fence:Arc<Fence> }
+impl Drop for Owner {
+    fn drop(&mut self) { self.fence.revoke(); self.task.abort(); }
+}
+
+impl Failover<World> {
+    /// Use this for planned stops. Retain the supervisor and retry on timeout.
+    /// Dropping the supervisor or calling shutdown directly simulates a crash.
+    pub async fn drain_world(&mut self,limit:Duration)->Result<(),Error> {
+        let session=self.active().ok_or(Error::Stopped)?;
+        timeout(limit,session.client.command(Command::Drain)).await.map_err(|_|Error::Stopped)??;
+        if !session.alive.valid() { return Err(Error::Stopped); }
+        self.stop();
+        while !self.task.is_finished() { tokio::task::yield_now().await; }
+        Ok(())
+    }
+}
+
+impl Group {
+    /// Start this on each candidate. The application supplies the image loader
+    /// and authenticates GET /session. Other HTTP requests go to edge.http_handler.
+    pub fn worlds(&self,mut config:Config,
+        load:impl Fn(&MapImage)->Result<(WorldShardSpec,Box<dyn BattleApplication>),String>+Send+Sync+'static,
+        authorize:impl Fn(&EdgeHttpRequest)->Option<Admission>+Send+Sync+'static,
+    )->Result<Failover<World>,Error> {
+        if self.layout!=Layout::World { return Err(Error::Configuration); }
+        let manifest=config.check()?;
+        let (load,auth,history)=(Arc::new(load),Arc::new(authorize),self.history);
+        Ok(self.supervise(move |log|start(log,config.clone(),manifest,history,load.clone(),auth.clone())))
+    }
+}
+
+async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],history:[u8;16],
+    load:Load,authorize:Authorize)->Result<(Owner,World),Error>
+{
+    let (fence,term)=(log.backend().alive.clone(),log.backend().term);
+    let rows=log.backend().rows.clone();
+    // Reject drift before the archive loader can create a new slot.
+    if let Some(existing)=rows.get(&CONTROL) {
+        if existing.get(9..41)!=Some(manifest.as_slice()) { return Err(Error::Configuration); }
+    }
+    let slots:Arc<Vec<_>>=Arc::new(config.maps.iter().map(|m|m.archive).collect());
+    let (store,archives)=players::restore(log,history,config.cache_parent,slots.as_ref().clone(),true).await?;
+    let db=store.client();
+    let node=config.edge.node_id;
+    let mut images=Images::open(db.clone(),&rows,manifest)?;
+    drop(rows);
+    let epoch=images.bind(manifest,node,term).await?;
+    let fallback=config.edge.http_handler.take();
+    let origins=Arc::new(config.edge.allowed_origins.clone().unwrap_or_default());
+    // Never let a ticket from an earlier instance (even at the same
+    // address and node ID) enter a new hosted generation.
+    config.edge.cluster_secret=Sha256::new().chain_update(b"world-tickets-v1")
+        .chain_update(config.edge.cluster_secret).chain_update(history)
+        .chain_update(term.to_le_bytes()).finalize().into();
+    let host=Arc::new(UnifiedEdgeHost::start_world(config.edge,fence.clone()).await.map_err(Error::Archive)?);
+    for map in config.maps {
+        let a=map.archive;
+        let key=ChannelKey { map:a.map,channel:a.channel };
+        let authority=Authority {key,node,epoch};
+        let image=match images.read(a.slot,authority)? {
+            Some(image)=>image,
+            None=>{
+                images.save(a.slot,&map.initial).await?;
+                images.read(a.slot,authority)?.ok_or(Error::Stopped)?
+            }
+        };
+        let archive=archives.take(a.slot).ok_or(Error::Stopped)?;
+        let (target,load)=(host.clone(),load.clone());
+        tokio::task::spawn_blocking(move || {
+            let (spec,app)=load(&image).map_err(Error::Archive)?;
+            if spec.map.hash!=a.hash { return Err(Error::Configuration); }
+            target.mount_archived_world_shard(HostedWorldMapShard {
+                map_id:a.map,channel_id:a.channel,map_epoch:epoch,demand:map.demand,
+            },spec,app,archive).map_err(Error::Archive)?;
+            Ok::<_,Error>(())
+        }).await.map_err(|_|Error::Stopped)??;
+    }
+    let inventory=host.control_inventory().ok_or(Error::Stopped)?;
+    if inventory.node!=node || inventory.maps.len()!=slots.len() || slots.iter().any(|a|
+        inventory.maps.get(&ChannelKey{map:a.map,channel:a.channel})!=Some(&epoch)) {
+        return Err(Error::Stopped);
+    }
+    let (commands,rx)=mpsc::channel(8);
+    let ws=config.public_ws.unwrap_or_else(||host.ws_endpoint().to_owned()).into();
+    let client=World {host:Arc::downgrade(&host),db:db.clone(),fence:fence.clone(),
+        slots:slots.clone(),commands,epoch,node,ws};
+    let service=client.clone();
+    host.set_http_handler(Some(async_http_handler(move |request| {
+        let (service,auth,other,origins)=(service.clone(),authorize.clone(),fallback.clone(),origins.clone());
+        async move {
+            if request.path!="/session" {
+                return match other {
+                    Some(handler)=>handler.handle(request).await,
+                    None=>EdgeHttpResponse::not_found(),
+                };
+            }
+            if request.method!="GET" { return EdgeHttpResponse::new(405); }
+            let origin=request.header("origin");
+            if !origins.is_empty() && origin.is_some_and(|o|!origins.iter().any(|s|s==o)) {
+                return EdgeHttpResponse::forbidden("unexpected origin");
+            }
+            let response=match auth(&request) {
+                Some(player)=>service.session(player).await,
+                None=>EdgeHttpResponse::unauthorized("authentication required").with_header("Cache-Control","no-store"),
+            };
+            if let Some(value)=origin.filter(|o|*o!="null" && origins.iter().any(|s|s==o)) {
+                return response.with_header("Access-Control-Allow-Origin",value)
+                    .with_header("Access-Control-Allow-Credentials","true").with_header("Vary","Origin");
+            }
+            response
+        }
+    })));
+    db.read(CONTROL).await.map_err(Error::Storage)?;
+    if !fence.valid() { return Err(Error::Stopped); }
+    fence.publish();
+    let guard=Running(fence.clone());
+    let task=tokio::spawn(async move {
+        let _stop=guard;
+        drive(host,slots,images,rx,config.checkpoint_interval).await;
+    });
+    Ok((Owner {task,_store:store,fence},client))
+}
+
+struct Running(Arc<Fence>);
+impl Drop for Running {
+    fn drop(&mut self) { self.0.revoke(); }
+}
+
+async fn capture(host:&Arc<UnifiedEdgeHost>,slots:&[ArchiveSpec],images:&mut Images)->Result<(),Error> {
+    for &a in slots {
+        let target=host.clone();
+        let result=tokio::task::spawn_blocking(move || {
+            target.with_world_map_shard_mut(a.map,a.channel,|shard|shard.world_checkpoint())
+        }).await.map_err(|_|Error::Stopped)?.ok_or(Error::Stopped)?.map_err(Error::Archive)?;
+        if let Some(bytes)=result { images.save(a.slot,&bytes).await?; }
+    }
+    Ok(())
+}
+
+async fn drive(host:Arc<UnifiedEdgeHost>,slots:Arc<Vec<ArchiveSpec>>,mut images:Images,
+    mut commands:mpsc::Receiver<Command>,period:Duration)
+{
+    let mut timer=tokio::time::interval_at(tokio::time::Instant::now()+period,period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut monitor=tokio::time::interval(BEAT);
+    let mut draining=false;
+    loop {
+        let command=tokio::select! {
+            _=timer.tick(),if !draining=>None,
+            _=monitor.tick(),if !draining=>{
+                if host.world_stopping() || !host.failed_world_maps().is_empty() { break; }
+                continue;
+            }
+            request=commands.recv()=>match request { Some(request)=>Some(request),None=>break },
+        };
+        let reply=match command {
+            Some(Command::Drain(tx))=>{
+                draining=true;
+                if let Err(e)=host.flush_world_for_stop().await {
+                    let _=tx.send(Err(Error::Archive(e)));
+                    continue;
+                }
+                Some(tx)
+            }
+            Some(Command::Save(tx)) if draining=>{ let _=tx.send(Err(Error::Stopped)); continue; }
+            Some(Command::Save(tx))=>Some(tx),
+            None=>None,
+        };
+        let result=capture(&host,&slots,&mut images).await;
+        if let Err(e)=&result { eprintln!("地图快照未确认，保留上次完整版本。{e:?}"); }
+        if let Some(tx)=reply { let _=tx.send(result); }
+    }
+}
+
+#[cfg(test)]
+mod tests;

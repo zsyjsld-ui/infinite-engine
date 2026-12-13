@@ -139,7 +139,7 @@ pub struct OfflineArchive {
     hash: [u8; 32],
     dir: PathBuf,
     cold: BTreeMap<u64, Entry>,
-    pub(crate) authority: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) authority: Option<Arc<crate::quorum::Fence>>,
     checkpoints: checkpoints::Checkpoints,
     disk: Option<Disk>,
     metadata_bytes: usize,
@@ -309,7 +309,7 @@ impl OfflineArchive {
     // The reservation is local until the entire player admission succeeds.
     // A retained or dirty player already owns one, even during an old write.
     pub(super) fn check_authority(&self) -> Result<(),String> {
-        if self.authority.as_ref().is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire)) {
+        if self.authority.as_ref().is_some_and(|a| !a.valid()) {
             return Err("archive authority lost".into());
         }
         Ok(())
