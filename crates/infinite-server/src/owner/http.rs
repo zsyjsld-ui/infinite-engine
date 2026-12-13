@@ -187,6 +187,7 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
     }
     if r.method=="POST" && matches!(r.path.as_str(),"/api/deploy"|"/api/check") {
         let body=r.body_utf8().map_err(|_|400u16)?;
+        if pairing.is_some_and(|p|p.installed()) {return Err(409)}
         return launch::deploy(nodes,body,r.path=="/api/check").await.map(|s|Response::text(200,s));
     }
     let (index,action) = r.path.strip_prefix("/api/").and_then(|s|s.split_once('/')).ok_or(404u16)?;
@@ -194,6 +195,7 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
         ("GET","state") => {},
         ("POST","live"|"save"|"preview") => {},
         ("POST","offer"|"validate"|"stage"|"verify"|"activate") if index=="local"=>{
+            if pairing.is_some_and(|p|p.installed()) {return Err(409)}
             let Some(Source::Local(local))=nodes.first().map(|n|&n.source) else {return Err(403)};
             let data=local.setup(action,r.body_utf8().map_err(|_|400u16)?).await?;
             return Ok(Response::text(200,data));
@@ -205,7 +207,10 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
     let node = nodes.get(i).ok_or(404u16)?;
     let body = r.body_utf8().map_err(|_|400u16)?;
     let result = match &node.source {
+        Source::Local(local) if matches!(action,"live"|"save") && pairing.is_some() =>
+            pairing.unwrap().manage(local.id,action,body).await?,
         Source::Local(local) => local.handle(action,body).await?,
+        Source::Managed(id) if !direct =>pairing.ok_or(403u16)?.manage(*id,action,body).await?,
         Source::Paired(peer) if !direct =>peer.call(action,body).await?,
         Source::Tunnel { port,key } if !direct =>
             timeout(Duration::from_secs(3),forward(*port,key,action,body)).await.map_err(|_|504u16)??,

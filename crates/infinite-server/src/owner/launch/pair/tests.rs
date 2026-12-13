@@ -110,3 +110,91 @@ fn invitations_reject_public_or_ambiguous_addresses() {
     assert!(endpoint("2@10.0.0.2:8911").is_ok());
     assert!(endpoint("2@[fd00::2]:8911").is_ok());
 }
+
+async fn deployed(lab:&Lab)->[Agent;3] {
+    let a=Agent::new(lab,3).await;
+    let b=Agent::new(lab,1).await;
+    let c=Agent::new(lab,2).await;
+    let hub=&a.pair;
+    assert_eq!(hub.change("enable","").await,Err(CONFLICT));
+    for agent in [&b,&c] {hub.change("add",&agent.code().await).await.unwrap();}
+    let mut nodes=vec![hub.node.clone()];
+    nodes.extend(hub.nodes().into_iter().map(Arc::new));
+    let mut selection=Vec::new();
+    for (i,p) in [hub,&b.pair,&c.pair].into_iter().enumerate() {
+        selection.push(format!("{i}/{}",p.local().saved.lock().await.revision));
+    }
+    deploy(&nodes,&selection.join(","),false).await.unwrap();
+    [a,b,c]
+}
+
+async fn await_primary(members:&[&Agent],ids:&[u32])->u32 {
+    tokio::time::timeout(Duration::from_secs(16),async {
+        loop {
+            for id in ids {
+                if members.iter().all(|p|p.pair.info().contains(&format!(r#""primary":{id}}}"#))) {
+                    return *id
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn management_listener_loss_elects_a_survivor_and_one_site_cannot_write() {
+    let lab=Lab::new();
+    let [a,b,c]=deployed(&lab).await;
+    for site in [&b,&c] {site.pair.change("permit","").await.unwrap();}
+    a.pair.change("enable","").await.unwrap();
+    await_primary(&[&a,&b,&c],&[3]).await;
+    // Leave the game supervisors and the entire replica group running.
+    a.task.abort();
+    let next=await_primary(&[&b,&c],&[1,2]).await;
+    let (leader,member)=if next==1 {(&b,&c)} else {(&c,&b)};
+    let command=|v|format!("{v}\n{}",crate::DeploymentProfile::new(1,2000,None,7200).unwrap());
+    let v=leader.pair.local().saved.lock().await.revision;
+    assert!(member.pair.manage(next,"save",&command(v)).await.is_ok());
+    member.task.abort();
+    assert_eq!(leader.pair.manage(next,"save",&command(v.wrapping_add(1))).await,Err(503));
+    assert_eq!(leader.pair.local().saved.lock().await.revision,v.wrapping_add(1));
+    assert!(leader.pair.local().snapshot().is_ok());
+}
+
+#[tokio::test]
+async fn managed_group_requires_consent_routes_changes_and_fences_old_links() {
+    let lab=Lab::new();
+    let [a,b,c]=deployed(&lab).await;
+    let hub=&a.pair;
+    b.pair.change("permit","").await.unwrap();
+    assert_eq!(hub.change("enable","").await,Err(423));
+    assert!(!hub.installed() && !b.pair.installed());
+    c.pair.change("permit","").await.unwrap();
+    let old=hub.access.lock().unwrap().links[0].clone();
+    hub.change("enable","").await.unwrap();
+    hub.change("enable","").await.unwrap();
+    assert_eq!(hub.change("forget","1").await,Err(400));
+    assert_eq!(b.pair.nodes().len(),2);
+    let data=|v|format!("{v}\n{}",crate::DeploymentProfile::new(1,2000,None,7200).unwrap());
+    let v=b.pair.local().saved.lock().await.revision;
+    let body=data(v);
+    assert_eq!(old.call("save",&body).await,Err(503));
+    assert!(b.pair.control_request(3,"issue","").await.is_err());
+    assert!(b.pair.control_request(1,"state","").await.is_err());
+    assert_eq!(b.pair.control_request(2,"vote","3/12").await.unwrap(),"no");
+    await_primary(&[&a,&b,&c],&[3]).await;
+    assert!(c.pair.manage(1,"save",&body).await.is_ok());
+    assert_eq!(hub.manage(1,"save",&body).await,Err(CONFLICT));
+    assert_eq!(b.pair.local().saved.lock().await.revision,v.wrapping_add(1));
+    c.pair.change("withdraw","").await.unwrap();
+    assert!(c.pair.manage(3,"state","").await.is_err());
+    assert!(hub.manage(2,"state","").await.is_err());
+    b.pair.change("revoke","").await.unwrap();
+    assert!(b.pair.change("permit","").await.is_err());
+    let command=data(hub.local().saved.lock().await.revision);
+    assert_eq!(hub.manage(3,"save",&command).await,Err(503));
+    hub.change("add",&b.code().await).await.unwrap();
+    assert!(b.pair.nodes().is_empty());
+    b.pair.change("permit","").await.unwrap();
+    assert_eq!(b.pair.nodes().len(),2);
+}

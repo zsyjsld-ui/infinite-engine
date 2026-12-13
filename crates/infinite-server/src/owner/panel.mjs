@@ -38,10 +38,12 @@ function hint(msg) {
 async function api(path, body) {
   const r=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',body,
     headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',credentials:'omit',
-    signal:AbortSignal.timeout(['check','deploy'].includes(path)?35000:path.startsWith('pair/')?12000:7500)});
+    signal:AbortSignal.timeout(['check','deploy','pair/enable'].includes(path)?35000:path.startsWith('pair/')?12000:7500)});
   if(!r.ok) {
     if(r.status===401 && !$('console').hidden) location.reload();
     if(path.startsWith('pair/')) {
+      if(path==='pair/enable' && r.status===423) throw Error('请先在另外两台的开服组网页面允许管理接管。');
+      if(path==='pair/enable' && [502,504].includes(r.status)) throw Error('请检查三台配对端口双向互通、版本和授权，恢复后再次启用。');
       const errors={400:'配对码格式错误',409:'节点已绑定或状态有变，请刷新后核对原主控和编号',410:'配对码无效、已过期或已被使用，请重新生成',422:'节点身份或地图清单不匹配',500:'无法保存配对记录，请检查磁盘和目录权限',502:'配对端口不可达，请检查私网地址和防火墙',504:'请求超时，请刷新核对结果'};
       if(errors[r.status]) throw Error(errors[r.status]);
     }
@@ -76,6 +78,7 @@ function record(events) {
 }
 function track(next) {
   const now=next.flatMap((n,i)=>alarms(n,i).map(s=>names[i]+' · '+s));
+  if(pair.readonly()) now.unshift('管理接管未就绪 · 暂停写入，请在开服组网核对授权和连接');
   if(!pair.member() && !next.some(n=>n?.live) && next.some(n=>n && (!n.setup || n.setup.phase==='running'))) now.unshift('尚未观测到活动宿主，请检查候选节点和副本状态');
   const groups=new Set(next.filter(n=>n?.setup?.phase==='running').map(n=>n.setup.group));
   for(const group of groups) {
@@ -173,8 +176,8 @@ function details() {
   const n=nodes[current], r=n?.live, valid=!!n;
   $('about').innerHTML=[['当前状态',role(n)],['地图代次',r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
     ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],['存档状态',phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>detailPair(...row)).join('');
-  switches.forEach((box,i)=>{box.disabled=!r || saving;box.checked=r?.switches[i]??false});
-  for(const el of $('profile').elements) el.disabled=!valid || saving;
+  switches.forEach((box,i)=>{box.disabled=!r || saving || pair.readonly();box.checked=r?.switches[i]??false});
+  for(const el of $('profile').elements) el.disabled=!valid || saving || (pair.readonly() && el.type==='submit');
   if(!edit && n) {draft=n; fill(n.next)}
   if(!n) { if(!edit) fields.forEach(id=>$(id).value=''); $('pending').textContent='节点当前不可达，暂不可编辑。';return }
   $('net').min=n.netFloor/1000;
@@ -182,7 +185,7 @@ function details() {
   $('margin').max=n.ceiling/100;
   $('limit').textContent='宿主允许的上限为 '+n.ceiling/100+'%';
   const changed=n.running.some((x,i)=>n.next[i]!==x);
-  $('pending').textContent=(edit && draft?.version!==n.version?'其他窗口已修改配置，请重新载入。':changed?'有已保存配置等待重启。':'已保存配置与运行值一致。')+
+  $('pending').textContent=(pair.readonly()?'管理只读，可导出配置。':edit && draft?.version!==n.version?'其他窗口已修改配置，请重新载入。':changed?'有已保存配置等待重启。':'已保存配置与运行值一致。')+
     ' 当前使用 '+n.running[0]+' 线程，'+n.running[1]/1000+' 核，'+n.running[2]/1000+' Mbps，CPU 安全水位 '+n.running[3]/100+'%。';
 }
 function confirmChange(title,lines) {
@@ -197,7 +200,7 @@ function confirmChange(title,lines) {
 }
 async function update(action,payload,title,lines){
   const index=current;
-  if(saving || !await confirmChange(title,lines)) return;
+  if(saving || pair.readonly() || !await confirmChange(title,lines)) return;
   saving=true;
   details();
   try {
@@ -289,6 +292,11 @@ async function refresh(){
     render();
   })();
   try {await refreshing}
+  catch(e) {
+    pair.disconnected();
+    if(page==='settings') details();
+    throw e;
+  }
   finally {refreshing=false;$('refresh').disabled=false}
 }
 const pair=pairing({$,api,confirmChange,refresh,record,pill,busy:()=>setup.busy() || saving});

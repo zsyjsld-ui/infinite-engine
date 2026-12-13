@@ -22,16 +22,18 @@ fn read(path: &Path) -> io::Result<Option<String>> {
     Ok(Some(data))
 }
 
-fn replace(path: &Path, data: &str) -> io::Result<()> {
+fn replace(path: &Path, data: &str, valid:impl FnOnce()->bool) -> io::Result<bool> {
     let temp = path.with_extension(format!("{:016x}.tmp", getrandom::u64().map_err(|_| io::Error::other("random"))?));
     let mut file = fs::File::create_new(&temp)?;
     let result = (|| {
         file.write_all(data.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        if !valid() {return Ok(false)}
+        fs::rename(&temp, path)?;
+        Ok(true)
     })();
-    if result.is_err() { let _ = fs::remove_file(temp); }
+    if !matches!(result,Ok(true)) { let _ = fs::remove_file(temp); }
     result
 }
 
@@ -63,7 +65,12 @@ impl Saved {
             values(self.current), values(self.pending), self.ceiling, self.required_cpu, self.minimum_kbps, self.revision)
     }
 
+    #[cfg(test)]
     pub(super) fn update(&mut self, cmd: &str, persist: bool) -> Result<String,u16> {
+        self.checked(cmd,persist,||true)
+    }
+
+    pub(super) fn checked(&mut self, cmd:&str, persist:bool, valid:impl FnOnce()->bool)->Result<String,u16> {
         let (rev, data) = cmd.split_once('\n').ok_or(400u16)?;
         if rev != self.revision.to_string() { return Err(409); }
         let input = data.parse::<Profile>().map_err(|_| 400u16)?;
@@ -79,7 +86,7 @@ impl Saved {
         if persist {
             if read(&self.path).map_err(|_| 500u16)? != self.original { return Err(409); }
             let data = next.to_string();
-            replace(&self.path, &data).map_err(|_| 500u16)?;
+            if !replace(&self.path,&data,valid).map_err(|_|500u16)? {return Err(503)}
             self.original = Some(data);
             self.pending = next;
             self.revision = self.revision.wrapping_add(1);

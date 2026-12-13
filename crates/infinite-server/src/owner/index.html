@@ -30,12 +30,14 @@
     <div class="toolbar">
       <h1 id="title">运行总览</h1>
       <div class="actions">
+        <span id="controlBadge" role="status" hidden></span>
         <span class="muted" id="last"></span>
         <button id="auto" class="btn" aria-pressed="true">自动刷新</button>
         <button id="refresh" class="btn" aria-label="立即刷新" title="立即刷新" data-icon="refresh"></button>
       </div>
     </div>
     <div role="alert" id="notice" hidden></div>
+    <p id="controlLost" class="amber" role="alert" hidden>本机管理页无法刷新，以下为上次数据。请检查连接，或用存活节点的地址和对应密钥登录。</p>
     <section id="home" hidden>
       <div id="summary" class="cards"></div>
       <article class="panel fleet">
@@ -58,6 +60,11 @@
         <div class="body">
           <div class="pairTitle"><span class="icon blue" data-icon="server"></span>
             <div><b id="pairSelf"></b><small id="pairHint"></small></div>
+          </div>
+          <div id="handoff" hidden>
+            <div class="row"><b>管理主控自动接管</b><span id="controlRole"></span></div>
+            <small id="controlTip"></small>
+            <button id="controlAction" type="button" class="primary"></button>
           </div>
           <div class="pairLayout">
             <form id="addPeer" autocomplete="off">

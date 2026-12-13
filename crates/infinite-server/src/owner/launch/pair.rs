@@ -2,6 +2,7 @@
 //! Each link gets an independent random credential scoped to the local node.
 use super::*;
 use base64ct::{Base64UrlUnpadded,Encoding};
+mod control;
 mod disk;
 mod transport;
 
@@ -33,6 +34,7 @@ struct Code {
 struct Access {
     code:Option<Code>,
     remote:Option<Secret>,
+    permit:bool,
     links:Vec<Peer>,
 }
 
@@ -42,6 +44,7 @@ pub(in crate::owner) struct Pairing {
     addr:SocketAddr,
     access:Mutex<Access>,
     edit:Arc<AsyncMutex<()>>,
+    control:std::sync::OnceLock<control::Control>,
 }
 
 fn invalid()->io::Error {io::Error::other("invalid pairing record")}
@@ -88,13 +91,19 @@ impl Pairing {
         let listener=TcpListener::bind(SocketAddr::new(site.address.ip(),port)).await?;
         let addr=listener.local_addr()?;
         if pinned.is_none() {create(&path,&addr.port().to_string())?}
+        let mut permit=false;
         let remote=match disk::read(&site,"pair-access")?.as_deref() {
             None|Some("off")=>None,
-            Some(key) if site.binding.get().is_some_and(|b|b.hub!=site.id())=>Some(decode(key)?),
+            Some(key) if site.binding.get().is_some_and(|b|b.hub!=site.id())=>{
+                let key=if let Some(k)=key.strip_prefix("allow/") {permit=true;k} else {key};
+                Some(decode(key)?)
+            }
             _=>return Err(invalid()),
         };
-        let access=Mutex::new(Access {remote,links:disk::load_links(&site)?,code:None});
-        Ok((Arc::new(Self {site,node,addr,access,edit:Default::default()}),listener))
+        let access=Mutex::new(Access {remote,permit,links:disk::load_links(&site)?,code:None});
+        let pair=Arc::new(Self {site,node,addr,access,edit:Default::default(),control:Default::default()});
+        pair.restore_control()?;
+        Ok((pair,listener))
     }
 
     fn local(&self)->&Local {
@@ -112,6 +121,7 @@ impl Pairing {
     }
 
     pub(in crate::owner) fn nodes(&self)->Vec<Node> {
+        if let Some(list)=self.managed_nodes() {return list}
         self.access.lock().unwrap().links.iter().map(|p|Node {
             name:format!("配对节点 {:02}",p.id),source:Source::Paired(p.clone()),
         }).collect()
@@ -121,11 +131,12 @@ impl Pairing {
         let s=&self.site;
         let hub=s.binding.get().map_or(0,|b|b.hub);
         let access=self.access.lock().unwrap();
+        let control=self.control_info(&access);
         let code=access.code.as_ref().filter(|c|c.expires>Instant::now());
         let seconds=code.map_or(0,|c|c.expires.saturating_duration_since(Instant::now()).as_secs()+1);
         let generation=code.map_or(0,|c|c.generation);
         let links=access.links.iter().map(|p|p.id).collect::<Vec<_>>();
-        format!(r#"{{"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
+        format!(r#"{{"control":{control},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
             s.id(),self.addr,s.fresh(),access.remote.is_some())
     }
 
@@ -166,13 +177,22 @@ impl Pairing {
             this.access.lock().unwrap().code=None;
             this.bind(hub,authority)?;
             disk::save(&this.site,"pair-access",&encode(&link)).map_err(|_|500u16)?;
-            this.access.lock().unwrap().remote=Some(link);
+            let mut access=this.access.lock().unwrap();
+            access.remote=Some(link);
+            access.permit=false;
             saved.revision=saved.revision.wrapping_add(1);
             Ok("ok".into())
         }).await.map_err(|_|500u16)?
     }
 
     pub(in crate::owner) async fn change(self:&Arc<Self>,action:&str,input:&str)->Result<String,u16> {
+        if input.is_empty() {
+            match action {
+                "enable"=>return self.enable().await,
+                "permit"|"withdraw"=>return self.permit(action=="permit").await,
+                _=>{}
+            }
+        }
         let edit=self.edit.clone().try_lock_owned().map_err(|_|CONFLICT)?;
         let mut saved=self.local().saved.clone().try_lock_owned().map_err(|_|CONFLICT)?;
         let mut links=self.access.lock().unwrap().links.clone();
@@ -192,10 +212,11 @@ impl Pairing {
                     let mut access=this.access.lock().unwrap();
                     access.code=None;
                     access.remote=None;
+                    access.permit=false;
                     Ok("ok".into())
                 }).await.map_err(|_|500u16)?
             }
-            "forget"=>{
+            "forget" if !self.installed()=>{
                 let id=input.parse::<u32>().map_err(|_|400u16)?;
                 let n=links.len();
                 links.retain(|p|p.id!=id);
@@ -204,6 +225,11 @@ impl Pairing {
             "add"=>{
                 let peer=invite(input)?;
                 let s=&self.site;
+                if self.installed() {
+                    // Only refresh the original link to a withdrawn member.
+                    links.retain(|p|p.id!=peer.id || p.addr!=peer.addr);
+                    if links.len()!=1 {return Err(CONFLICT)}
+                }
                 if peer.id==s.id() || self.addr==peer.addr || links.len()>=2 ||
                     links.iter().any(|p|p.id==peer.id || p.addr==peer.addr) ||
                     s.binding.get().map_or(!s.fresh(),|b|b.hub!=s.id()) {return Err(CONFLICT)}

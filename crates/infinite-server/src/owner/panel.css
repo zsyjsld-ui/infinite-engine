@@ -113,3 +113,9 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 #pairing[aria-busy] button{opacity:.6;pointer-events:none}#pairHelp{padding:14px 20px}
 #pairHelp summary{color:var(--green);cursor:pointer;font-weight:550}#pairHelp p{margin-top:10px;overflow-wrap:anywhere}
 @media(max-width:520px){.pairInput{flex-wrap:wrap;gap:0}.pairInput button{width:100%;margin-bottom:8px}.pairTitle{overflow-wrap:anywhere}.pairTitle .icon{display:none}.pairLayout{gap:0}#pairRole .pill{font-size:11px}}
+
+#handoff{background:#f2f9f7;border:1px solid #cce7df;border-radius:10px;padding:16px;margin-top:16px}
+#controlTip{display:block;margin:7px 0 0}#controlAction{margin-top:12px}
+#controlBadge .pill{white-space:normal}
+
+#controlLost{border-radius:8px;padding:12px 16px;margin-bottom:18px}

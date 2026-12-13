@@ -33,6 +33,7 @@ enum Source {
     Local(Local),
     Tunnel { port: u16, key: Key },
     Paired(pair::Peer),
+    Managed(u32),
 }
 
 pub struct Node {
@@ -120,7 +121,7 @@ impl Local {
             self.id,self.world,replicas,settings,details))
     }
 
-    fn switches(&self, body: &str) -> Result<String,u16> {
+    fn switches(&self, body: &str, valid: impl FnOnce()->bool) -> Result<String,u16> {
         let mut version = self.edits.lock().unwrap();
         let a = self.active().ok().flatten().ok_or(409u16)?;
         let mut parts = body.split('/');
@@ -136,6 +137,7 @@ impl Local {
         let after = bits(parts.next())?;
         if parts.next().is_some() { return Err(400); }
         if a.host.owner_switches()!=before { return Err(409); }
+        if !valid() {return Err(503)}
         a.host.set_bandwidth_logging(after[0]);
         a.host.set_capacity_logging(after[1]);
         a.host.set_adaptive_packing(after[2]);
@@ -144,14 +146,18 @@ impl Local {
     }
 
     async fn handle(&self, action: &str, body: &str) -> Result<String,u16> {
+        self.checked(action,body,||true).await
+    }
+
+    async fn checked(&self, action:&str, body:&str, valid:impl FnOnce()->bool+Send+'static)->Result<String,u16> {
         match action {
             "state" => self.snapshot(),
-            "live" => self.switches(body),
+            "live" => self.switches(body,valid),
             "preview" | "save" => {
                 let mut saved = self.saved.clone().try_lock_owned().map_err(|_|409u16)?;
                 let persist = action=="save";
                 let text = body.to_owned();
-                tokio::task::spawn_blocking(move ||saved.update(&text,persist)).await.map_err(|_|500u16)?
+                tokio::task::spawn_blocking(move ||saved.checked(&text,persist,valid)).await.map_err(|_|500u16)?
             }
             _ => Err(404),
         }

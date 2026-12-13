@@ -296,6 +296,7 @@ impl Local {
 async fn request(node:&Node,action:&str,body:&str)->Result<String,u16> {
     match &node.source {
         Source::Local(local)=>local.setup(action,body).await,
+        Source::Managed(_)=>Err(409),
         Source::Paired(peer)=>peer.call(action,body).await,
         Source::Tunnel {port,key}=>tokio::time::timeout(Duration::from_secs(6),
             http::forward(*port,key,action,body)).await.map_err(|_|504u16)?,

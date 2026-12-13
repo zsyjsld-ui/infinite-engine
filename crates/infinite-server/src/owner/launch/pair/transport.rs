@@ -1,5 +1,5 @@
 //! The pair listener serves one enrolled node. It never forwards HTTP,
-//! accepts player traffic or delegates to a different management console.
+//! or player traffic. Control messages have a separate, fixed RPC allowlist.
 use super::*;
 use crate::quorum::{read_frame,write_frame};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::TcpStream,time::timeout};
@@ -39,15 +39,19 @@ impl Exchange {
 }
 
 impl Peer {
-    async fn exchange(&self,first:bool,body:&str,site:Option<&Station>)->Result<String,u16> {
+    async fn exchange(&self,first:bool,body:&str,site:Option<&Station>,sender:u32)->Result<String,u16> {
         let mut socket=TcpStream::connect(self.addr).await.map_err(|_|502u16)?;
         let _=socket.set_nodelay(true);
         let mut hello=[0;24];
         socket.read_exact(&mut hello).await.map_err(|_|502u16)?;
         if &hello[..8]!=MAGIC {return Err(502)}
-        let client=random()?;
-        socket.write_all(&[&[first as u8][..],&client].concat()).await.map_err(|_|502u16)?;
-        let mut stream=Exchange::new(socket,&self.key,self.addr,hello[8..].try_into().unwrap(),client,first as u8);
+        let mut client=random()?;
+        let mode=if sender==0 {u8::from(first)} else {
+            client[..4].copy_from_slice(&sender.to_be_bytes());
+            2
+        };
+        socket.write_all(&[&[mode][..],&client].concat()).await.map_err(|_|502u16)?;
+        let mut stream=Exchange::new(socket,&self.key,self.addr,hello[8..].try_into().unwrap(),client,mode);
         // The issuer proves possession of the current code before receiving
         // any group material. An unrelated service cannot elicit credentials.
         let challenge=encode(&stream.context);
@@ -78,13 +82,18 @@ impl Peer {
     }
 
     pub(in crate::owner) async fn call(&self,action:&str,body:&str)->Result<String,u16> {
-        timeout(Duration::from_secs(6),self.exchange(false,&format!("{action}/{body}"),None))
+        timeout(Duration::from_secs(6),self.exchange(false,&format!("{action}/{body}"),None,0))
+            .await.map_err(|_|504u16)?
+    }
+
+    pub(super) async fn control(&self,sender:u32,action:&str,body:&str)->Result<String,u16> {
+        timeout(Duration::from_secs(6),self.exchange(false,&format!("{action}/{body}"),None,sender))
             .await.map_err(|_|504u16)?
     }
 
     pub(super) async fn claim(&self,site:&Station,key:&Secret)->Result<(),u16> {
         let data=format!("{}/{}/{}",site.id(),encode(&site.link_key()),encode(key));
-        let result=timeout(Duration::from_secs(8),self.exchange(true,&data,Some(site))).await.map_err(|_|504u16)??;
+        let result=timeout(Duration::from_secs(8),self.exchange(true,&data,Some(site),0)).await.map_err(|_|504u16)??;
         if result!="ok" {return Err(502)}
         Ok(())
     }
@@ -97,7 +106,9 @@ impl Pairing {
         socket.write_all(&[&MAGIC[..],&random].concat()).await.map_err(|_|502u16)?;
         let mut request=[0;17];
         timeout(HELLO,socket.read_exact(&mut request)).await.map_err(|_|504u16)?.map_err(|_|502u16)?;
-        let credential=self.credential(request[0])?;
+        let sender=u32::from_be_bytes(request[1..5].try_into().unwrap());
+        let key=||if request[0]==2 {self.control_key(sender)} else {self.credential(request[0])};
+        let credential=key()?;
         let mut stream=Exchange::new(socket,&credential,self.addr,random,request[1..].try_into().unwrap(),request[0]);
         let binding=if request[0]==1 {
             self.site.binding.get().map(|b|encode(&plan::derive(&b.key,b"rejoin",&encode(&stream.context))))
@@ -107,13 +118,20 @@ impl Pairing {
         let result=if request[0]==1 {
             self.accept(credential,&body).await
         } else {
-            if self.credential(0)?!=credential {return Err(403)}
+            if key()?!=credential {return Err(403)}
             let (action,input)=body.split_once('/').ok_or(400u16)?;
-            let local=self.local();
-            match action {
-                "state"|"live"|"save"|"preview"=>local.handle(action,input).await,
-                "offer"|"validate"|"stage"|"verify"|"activate"=>local.setup(action,input).await,
-                _=>Err(403),
+            if request[0]==2 {
+                self.control_request(sender,action,input).await
+            } else {
+                match action {
+                    "control-check"|"control-stage"|"control-probe"|"control-arm"=>
+                        self.install(action,input,Some(credential)).await,
+                    "state"|"preview"=>self.local().handle(action,input).await,
+                    "save"|"live"=>self.legacy(action,input,Some(credential)).await,
+                    "offer"|"validate"|"stage"|"verify"|"activate" if !self.installed()=>
+                        self.local().setup(action,input).await,
+                    _=>Err(403),
+                }
             }
         };
         stream.send(&match result {Ok(s)=>format!("200/{s}"),Err(e)=>format!("{e}/")}).await
@@ -121,12 +139,13 @@ impl Pairing {
 
     pub(in crate::owner) async fn run(self:Arc<Self>,listener:TcpListener) {
         let mut work=JoinSet::new();
+        work.spawn(self.clone().heartbeat());
         loop {
             tokio::select! {
                 _=work.join_next(), if !work.is_empty()=>{},
                 conn=listener.accept()=>{
                     let Ok((socket,_))=conn else {break};
-                    if work.len()>=16 {continue}
+                    if work.len()>=17 {continue}
                     let this=self.clone();
                     work.spawn(async move {let _=timeout(Duration::from_secs(12),this.connection(socket)).await;});
                 }

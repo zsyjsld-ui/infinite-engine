@@ -103,6 +103,9 @@ async fn edits_preview_validate_compare_and_apply_only_after_reopening() {
     }
     let data=local.handle("preview",&line).await.unwrap();
     assert!(data.contains("total_egress_kbps = 5000") && !f.file().exists());
+    assert_eq!(local.checked("save",&line,||false).await,Err(503));
+    assert!(!f.file().exists());
+    assert_eq!(local.saved.lock().await.revision,rev);
     let (a,b)=tokio::join!(local.handle("save",&line),local.handle("save",&line));
     assert!(matches!((a,b),(Ok(_),Err(409))|(Err(409),Ok(_))));
     assert_eq!(fs::read_to_string(f.file()).unwrap(),data);
