@@ -1,7 +1,7 @@
 //! Read a retired player before entering the simulation turn. A ticket is
 //! verified before doing I/O and checked again by the normal admission path.
 use super::*;
-use crate::world_worker_pool::ArchiveLookup;
+use crate::world_worker_pool::ArchiveRead;
 
 impl EdgeDaemonShared {
     pub(super) async fn prefetch_hello(&self, hello: &[u8]) -> Result<Option<ArchiveImage>, EdgeAdmissionError> {
@@ -20,12 +20,16 @@ impl EdgeDaemonShared {
         if self.consumed_handshakes.lock().map_err(|_| UnknownLease)?.is_replayed(&resume.resume_ticket_mac, now) {
             return Err(EdgeAdmissionError::Ticket(infinite_cluster::TicketVerifyError::Expired));
         }
-        self.prefetch_player(MapId(resume.aux_u32), ChannelId(resume.channel_id), resume.epoch,
-            ShardAccount::from_parts(resume.account_id, realm)).await
+        match self.lookup_player(MapId(resume.aux_u32), ChannelId(resume.channel_id), resume.epoch,
+            ShardAccount::from_parts(resume.account_id, realm))? {
+            None => Ok(None),
+            Some(ArchiveLookup::Warm(warm)) => Ok(Some(warm)),
+            Some(ArchiveLookup::Cold(read)) => self.read_archive(read).await.map(Some),
+        }
     }
 
-    pub(super) async fn prefetch_player(&self, map: MapId, channel: ChannelId, epoch: u64, identity: ShardAccount)
-        -> Result<Option<ArchiveImage>, EdgeAdmissionError> {
+    pub(super) fn lookup_player(&self, map: MapId, channel: ChannelId, epoch: u64, identity: ShardAccount)
+        -> Result<Option<ArchiveLookup>, EdgeAdmissionError> {
         use EdgeAdmissionError::UnknownLease;
         if !self.has_archives.load(Ordering::Acquire) { return Ok(None); }
         if self.edge.lock().map_err(|_| UnknownLease)?.world_map_epoch(map, channel) != Some(epoch) {
@@ -36,22 +40,59 @@ impl EdgeDaemonShared {
         let request = self.pool.lock().map_err(|_| UnknownLease)?.with_shard_mut(id, |s| {
             s.as_any_mut().downcast_mut::<BattleWorldShard>()?.archive_read(identity)
         }).ok_or(UnknownLease)?;
-        let read = match request {
-            None => return Ok(None),
-            Some(ArchiveLookup::Warm(warm)) => return Ok(Some(warm)),
-            Some(ArchiveLookup::Cold(read)) => read,
-        };
+        Ok(request)
+    }
+
+    pub(super) async fn read_archive(&self, read: ArchiveRead) -> Result<ArchiveImage, EdgeAdmissionError> {
+        use EdgeAdmissionError::UnknownLease;
         // Even cancelled or timed-out handshakes keep their permit until the
         // blocking OS read finishes. No pool, shard or topology lock is held.
         let work = async {
+            // A local backlog must not consume the host's remaining slots.
+            let local = read.limit.clone().acquire_owned().await.map_err(|_| UnknownLease)?;
             let permit = self.archive_reads.clone().acquire_owned().await.map_err(|_| UnknownLease)?;
             tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _permits = (local, permit);
                 read.read()
-            }).await.map(Some).map_err(|_| UnknownLease)
+            }).await.map_err(|_| UnknownLease)
         };
         let mut stop = self.stopping.subscribe();
         until_shutdown(&mut stop, timeout(WS_HANDSHAKE_TIMEOUT, work))
             .await.map_err(|_| UnknownLease)?.map_err(|_| UnknownLease)?
     }
 }
+
+impl MultiRoomEdgeServer {
+    /// After stopping admission and retiring players, drain a single map.
+    /// Neither I/O nor the polling delay runs under the shared pool lock.
+    /// Timeout leaves the shard and all pending jobs intact.
+    pub async fn flush_world_map_archive(&self, map: MapId, channel: ChannelId, epoch: u64,
+        limit: Duration) -> Result<(), String> {
+        let id = self.world_map_shard_id(map, channel).ok_or("map not mounted")?;
+        let mut stop = self.shared.stopping.subscribe();
+        let work = async {
+            loop {
+                let done = {
+                    let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
+                    if self.world_map_shard_id(map, channel) != Some(id)
+                        || self.shared.edge.lock().map_err(|_| "edge lock")?.world_map_epoch(map, channel) != Some(epoch) {
+                        return Err("map changed during archive flush".into());
+                    }
+                    self.with_world_map_shard_mut(map, channel, |s| {
+                        if s.player_count() != 0 || s.pending_retirement_count() != 0 {
+                            return Err("retire players before archive flush".into());
+                        }
+                        s.poll_offline_archive()
+                    }).ok_or("map unavailable")??
+                };
+                if done { return Ok(()); }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        until_shutdown(&mut stop, timeout(limit, work)).await?
+            .map_err(|_| "map archive flush timed out")?
+    }
+}
+
+#[cfg(test)]
+mod tests;

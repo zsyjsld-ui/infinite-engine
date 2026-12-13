@@ -202,6 +202,8 @@ impl Disk {
             }
             #[cfg(unix)]
             File::open(&self.dir).and_then(|dir| dir.sync_all()).map_err(io)?;
+            // Service order is FIFO, but journal transactions require canonical key order.
+            changes.sort_unstable_by_key(|c| c.key);
             Ok::<_, String>(changes)
         })();
         drop(file);

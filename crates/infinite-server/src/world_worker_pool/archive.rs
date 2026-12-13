@@ -1,15 +1,17 @@
-//! Optional offline player archive. One bounded background writer is shared
-//! across maps. A shard keeps its image until the matching commit completes.
+//! Offline archives share a bounded worker pool. Each map owns its journal
+//! and keeps the resident image until the matching commit completes.
 mod disk;
+mod writer;
+use writer::Writers;
 use super::{BattleWorldShard, ShardAccount};
 use disk::Disk;
 use infinite_cluster::{ChannelId, MapId};
 use infinite_runtime::{ControlToken, OfflinePlayer};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     time::{Duration, Instant},
-    sync::{Arc, OnceLock, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
+    sync::{Arc, mpsc::{self, Receiver, TryRecvError, TrySendError}},
 };
 
 pub(super) enum Source {
@@ -31,6 +33,7 @@ pub(crate) enum ArchiveLookup {
 }
 
 pub(crate) struct ArchiveRead {
+    pub(crate) limit: Arc<tokio::sync::Semaphore>,
     dir: PathBuf,
     shard_id: u64,
     entry: Entry,
@@ -65,6 +68,7 @@ struct Write {
     identity: ShardAccount,
     token: ControlToken,
     clock_ms: u64,
+    queued_at: Instant,
     state: Arc<OfflinePlayer>,
 }
 
@@ -78,21 +82,17 @@ struct Receipt {
     disk: Disk,
     jobs: Vec<Write>,
     result: Result<Vec<(u64, Entry)>, String>,
+    wait: Duration,
+    elapsed: Duration,
 }
 
-fn writer() -> Result<&'static SyncSender<Batch>, String> {
-    static WRITER: OnceLock<Result<SyncSender<Batch>, String>> = OnceLock::new();
-    WRITER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Batch>(64);
-        std::thread::Builder::new().name("offline-archive".into()).spawn(move || {
-            while let Ok(Batch { mut disk, jobs, reply }) = rx.recv() {
-                let result = disk.save(&jobs);
-                let _ = reply.send(Receipt { disk, jobs, result });
-            }
-        }).map_err(|e| e.to_string())?;
-        Ok(tx)
-    }).as_ref().map_err(Clone::clone)
+struct Flight {
+    rx: Receiver<Receipt>,
+    count: usize,
+    oldest: Instant,
 }
+
+fn millis(d: Duration) -> u64 { d.as_millis().min(u128::from(u64::MAX)) as u64 }
 
 /// Per-shard snapshot. Pending writes can include an older generation of a
 /// player already back online. Only resident images contribute to warm bytes.
@@ -101,6 +101,13 @@ pub struct OfflineArchiveStats {
     pub resident: usize,
     pub archived: usize,
     pub pending: usize,
+    /// Includes time waiting in the shard, in the shared queue and in I/O.
+    pub oldest_pending_ms: u64,
+    pub writer_threads: usize,
+    /// Number of polls deferred because the shared queue was saturated.
+    pub queue_full: u64,
+    pub last_queue_ms: u64,
+    pub last_write_ms: u64,
     pub confirmed: u64,
     pub restored: u64,
     pub read_errors: u64,
@@ -118,14 +125,19 @@ pub struct OfflineArchive {
     disk: Option<Disk>,
     metadata_bytes: usize,
     queued: BTreeMap<u64, Write>,
-    flight: Option<(Receiver<Receipt>, usize)>,
+    order: VecDeque<u64>,
+    flight: Option<Flight>,
+    queue_full: u64,
+    last_queue_ms: u64,
+    last_write_ms: u64,
     confirmed: u64,
     restored: u64,
     read_errors: u64,
     error: Option<String>,
     retry_at: Option<Instant>,
     failures: u32,
-    writer: &'static SyncSender<Batch>,
+    writer: Writers,
+    reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl OfflineArchive {
@@ -142,11 +154,14 @@ impl OfflineArchive {
 
     fn prepare(path: &Path, history: [u8; 16], map: MapId, channel: ChannelId,
         hash: [u8; 32], create: bool) -> Result<Self, String> {
-        let writer = writer()?;
+        let writer = Writers::shared()?;
         let (disk, cold) = Disk::open(path, history, map, channel, hash, create)?;
         Ok(Self {
+            reads: Arc::new(tokio::sync::Semaphore::new(2)),
             map, channel, hash, dir: disk.dir.clone(), cold, metadata_bytes: disk.metadata_bytes(), disk: Some(disk),
-            queued: BTreeMap::new(), flight: None, confirmed: 0, restored: 0, read_errors: 0, error: None, retry_at: None, failures: 0, writer,
+            queued: BTreeMap::new(), order: VecDeque::new(), flight: None,
+            queue_full: 0, last_queue_ms: 0, last_write_ms: 0,
+            confirmed: 0, restored: 0, read_errors: 0, error: None, retry_at: None, failures: 0, writer,
         })
     }
 
@@ -160,13 +175,27 @@ impl OfflineArchive {
     pub(super) fn queue(&mut self, id: u64, identity: ShardAccount, token: ControlToken,
         clock_ms: u64, state: Arc<OfflinePlayer>) {
         self.cold.remove(&id);
-        self.queued.insert(id, Write { id, identity, token, clock_ms, state });
+        // A hot account replaces its payload without overtaking older work.
+        let queued_at = self.queued.get(&id).map(|job| job.queued_at).unwrap_or_else(|| {
+            self.order.push_back(id);
+            Instant::now()
+        });
+        self.queued.insert(id, Write { id, identity, token, clock_ms, queued_at, state });
     }
 
-    pub(super) fn load(&mut self, shard_id: u64, token: ControlToken, source: Source)
-        -> Result<Option<Arc<OfflinePlayer>>, String> {
+    pub(super) fn load(&mut self, shard_id: u64, token: ControlToken, source: Source,
+        warm: Option<ControlToken>) -> Result<Option<Arc<OfflinePlayer>>, String> {
         let id = token.id;
-        let Some(entry) = self.cold.get(&id) else { return Ok(None) };
+        let Some(entry) = self.cold.get(&id) else {
+            if let Source::Host(Some(image)) = source {
+                // A newer admission can consume the image while an earlier
+                // read is pending. Never let that completion replace it.
+                if image.shard_id != shard_id || warm != Some(image.token) {
+                    return Err("archived session already superseded".into());
+                }
+            }
+            return Ok(None);
+        };
         if entry.token.id != id || entry.token.epoch >= token.epoch {
             return Err("stale or mismatched archived session".into());
         }
@@ -190,7 +219,8 @@ impl OfflineArchive {
         use std::mem::size_of;
         size_of::<Self>() + self.metadata_bytes + self.cold.len() * size_of::<(u64, Entry)>()
             + self.queued.len() * size_of::<(u64, Write)>()
-            + self.flight.as_ref().map_or(0, |(_, n)| n * size_of::<Write>())
+            + self.order.capacity() * size_of::<u64>()
+            + self.flight.as_ref().map_or(0, |flight| flight.count * size_of::<Write>())
     }
 
     pub(super) fn poll_delay_ms(&self) -> Option<u64> {
@@ -203,16 +233,27 @@ impl OfflineArchive {
     }
 
     fn put_back(&mut self, jobs: Vec<Write>) {
-        for job in jobs { self.queued.entry(job.id).or_insert(job); }
+        for job in jobs.into_iter().rev() {
+            // Re-entry during I/O may already have queued a newer generation.
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.queued.entry(job.id) {
+                self.order.push_front(job.id);
+                slot.insert(job);
+            }
+        }
     }
 
     fn complete(&mut self, receipt: Receipt, images: &mut Images) {
+        self.last_queue_ms = millis(receipt.wait);
+        self.last_write_ms = millis(receipt.elapsed);
         self.metadata_bytes = receipt.disk.metadata_bytes();
         let retryable = receipt.disk.retryable;
         self.disk = Some(receipt.disk);
         match receipt.result {
             Ok(entries) => {
                 self.failures = 0;
+                if self.order.is_empty() && self.order.capacity() > 4 * BATCH {
+                    self.order = VecDeque::new();
+                }
                 for (id, entry) in entries {
                     self.confirmed = self.confirmed.saturating_add(1);
                     if images.get(&id).is_some_and(|(token, _)| *token == entry.token) {
@@ -235,11 +276,13 @@ impl OfflineArchive {
     }
 
     fn advance(&mut self, images: &mut Images, wait: bool) {
-        if let Some((rx, count)) = self.flight.take() {
-            let result = if wait { rx.recv().map_err(|_| TryRecvError::Disconnected) } else { rx.try_recv() };
+        if let Some(flight) = self.flight.take() {
+            let result = if wait {
+                flight.rx.recv().map_err(|_| TryRecvError::Disconnected)
+            } else { flight.rx.try_recv() };
             match result {
                 Ok(receipt) => self.complete(receipt, images),
-                Err(TryRecvError::Empty) => { self.flight = Some((rx, count)); return; }
+                Err(TryRecvError::Empty) => { self.flight = Some(flight); return; }
                 Err(TryRecvError::Disconnected) => {
                     self.error = Some("offline writer unavailable".into());
                     return;
@@ -247,22 +290,28 @@ impl OfflineArchive {
             }
         }
         if self.error.is_some() || self.queued.is_empty() { return; }
+        if !wait && self.writer.full() {
+            self.queue_full = self.queue_full.saturating_add(1);
+            return;
+        }
         let Some(disk) = self.disk.take() else {
             self.error = Some("offline writer unavailable".into());
             return;
         };
-        let jobs: Vec<_> = (0..BATCH).filter_map(|_| self.queued.pop_first().map(|(_, job)| job)).collect();
+        let jobs: Vec<_> = self.order.drain(..self.order.len().min(BATCH))
+            .map(|id| self.queued.remove(&id).expect("queued archive job")).collect();
+        let oldest = jobs[0].queued_at;
         let count = jobs.len();
         let (reply, rx) = mpsc::channel();
         let batch = Batch { disk, jobs, reply };
-        let sent = if wait {
-            self.writer.send(batch).map_err(|e| TrySendError::Disconnected(e.0))
-        } else { self.writer.try_send(batch) };
-        match sent {
-            Ok(()) => self.flight = Some((rx, count)),
+        match self.writer.submit(batch, wait) {
+            Ok(()) => self.flight = Some(Flight { rx, count, oldest }),
             Err(error) => {
                 let batch = match error {
-                    TrySendError::Full(b) => b,
+                    TrySendError::Full(b) => {
+                        self.queue_full = self.queue_full.saturating_add(1);
+                        b
+                    }
                     TrySendError::Disconnected(b) => {
                         self.error = Some("offline writer stopped".into());
                         b
@@ -310,7 +359,9 @@ impl BattleWorldShard {
         let a = self.archive.as_ref()?;
         let id = self.accounts.ids.get(&identity)?;
         if let Some(entry) = a.cold.get(id) {
-            return Some(ArchiveLookup::Cold(ArchiveRead { dir: a.dir.clone(), shard_id: self.shard_id, entry: *entry }));
+            return Some(ArchiveLookup::Cold(ArchiveRead {
+                limit: Arc::clone(&a.reads), dir: a.dir.clone(), shard_id: self.shard_id, entry: *entry,
+            }));
         }
         let (token, state) = self.offline.get(id)?;
         Some(ArchiveLookup::Warm(ArchiveImage { shard_id: self.shard_id, identity, token: *token, digest: None,
@@ -347,9 +398,23 @@ impl BattleWorldShard {
         let a = self.archive.as_ref()?;
         Some(OfflineArchiveStats {
             resident: self.offline.len(), archived: a.cold.len(),
-            pending: a.queued.len() + a.flight.as_ref().map_or(0, |(_, n)| *n),
+            pending: a.queued.len() + a.flight.as_ref().map_or(0, |f| f.count),
+            oldest_pending_ms: a.flight.as_ref().map(|f| f.oldest)
+                .or_else(|| a.order.front().map(|id| a.queued[id].queued_at))
+                .map_or(0, |t| millis(t.elapsed())),
+            writer_threads: a.writer.threads, queue_full: a.queue_full,
+            last_queue_ms: a.last_queue_ms, last_write_ms: a.last_write_ms,
             confirmed: a.confirmed, restored: a.restored, read_errors: a.read_errors, last_error: a.error.clone(),
         })
+    }
+
+    /// Advance the archive without waiting on the writer. A successful true
+    /// result covers only the retired players observed by this poll.
+    pub fn poll_offline_archive(&mut self) -> Result<bool, String> {
+        let archive = self.archive.as_mut().ok_or("offline archive not enabled")?;
+        archive.poll(&mut self.offline);
+        if let Some(error) = &archive.error { return Err(error.clone()); }
+        Ok(!archive.needs_poll())
     }
 
     /// Blocking management barrier for already retired players. Also retries
@@ -358,3 +423,6 @@ impl BattleWorldShard {
         self.archive.as_mut().ok_or("offline archive not enabled")?.flush(&mut self.offline)
     }
 }
+
+#[cfg(test)]
+mod tests;

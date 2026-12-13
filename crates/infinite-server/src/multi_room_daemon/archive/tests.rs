@@ -1,0 +1,144 @@
+use super::*;
+use crate::{OfflineArchive, WorldShardSpec, battle_application::NoApplication, cluster_edge::HostedWorldMapShard};
+use infinite_cluster::WorkloadDemand;
+use infinite_core::CollisionMap;
+use infinite_protocol::asset::MapAsset;
+use std::{fs, num::NonZeroU32, path::PathBuf};
+
+const CH: ChannelId = ChannelId::PRIMARY;
+const EPOCH: u64 = 7;
+const LIMIT: Duration = Duration::from_secs(2);
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("map-reads-{:016x}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    async fn mount(&self, host: &UnifiedEdgeHost, map: MapId) -> Arc<tokio::sync::Semaphore> {
+        let n = |n| NonZeroU32::new(n).unwrap();
+        let spec = WorldShardSpec::new(MapAsset {
+            map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
+            hash: [11; 32],
+        });
+        let archive = OfflineArchive::create(self.0.join(map.0.to_string()),
+            [map.0 as u8;16], map, CH, [11;32]).unwrap();
+        host.mount_archived_world_shard(HostedWorldMapShard {
+            map_id: map, channel_id: CH, map_epoch: EPOCH,
+            demand: WorkloadDemand::dedicated_open_world_map(30, 20, 80),
+        }, spec, Box::new(NoApplication), archive).unwrap();
+        host.with_world_map_shard_mut(map, CH, |s| {
+            s.set_reconnect_grace(Duration::from_secs(1));
+            for id in 1..=34 {
+                s.attach_default_player(id, ControlToken { id, epoch: host.shared.allocate_session_order().unwrap() }, None, mpsc::channel(8).0).unwrap();
+                s.detach_player_with_grace(id, Some(Duration::ZERO)).unwrap();
+            }
+        }).unwrap();
+        assert!(host.flush_world_map_archive(map, CH, EPOCH + 1, LIMIT).await.is_err());
+        host.flush_world_map_archive(map, CH, EPOCH, LIMIT).await.unwrap();
+        match host.shared.lookup_player(map, CH, EPOCH, ShardAccount::Local(1)).unwrap().unwrap() {
+            ArchiveLookup::Cold(read) => read.limit,
+            ArchiveLookup::Warm(_) => panic!("flush left a warm image"),
+        }
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+#[tokio::test]
+async fn single_map_read_backlog_does_not_reserve_host_permits() {
+    let tmp = Temp::new();
+    let host = UnifiedEdgeHost::start(UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [24;32])).await.unwrap();
+    let local = tmp.mount(&host, MapId(1)).await;
+    assert_eq!(local.available_permits(), 2);
+    let blocked = local.clone().acquire_many_owned(2).await.unwrap();
+    for id in 1..=34 {
+        let Some(ArchiveLookup::Cold(read)) = host.shared.lookup_player(MapId(1), CH, EPOCH,
+            ShardAccount::Local(id)).unwrap() else { panic!("expected cold record") };
+        let work = host.shared.read_archive(read);
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        assert_eq!(host.shared.archive_reads.available_permits(), 8);
+    }
+    drop(blocked);
+    assert_eq!(local.available_permits(), 2);
+    host.shutdown().await;
+}
+
+async fn opening(trunk: &VpcTrunkClientHandle, map: MapId, account_id: u64)
+    -> Result<u64, &'static str> {
+    let (packets, _rx) = mpsc::channel(32);
+    let (lifetime, _closed) = oneshot::channel();
+    let route = RelayRoute { packets, _lifetime: lifetime };
+    let resume = ClientRedirectResumeWire {
+        is_map_cutover: true, channel_id: CH.0, account_id, lease_id: 9, epoch: EPOCH,
+        target_node_id: 2, authority_node_id: 1, aux_u32: map.0, guest_stats: None,
+        resume_ticket_mac: [0;32],
+    };
+    timeout(LIMIT, trunk.open_player_tunnel(ShardAccount::Local(account_id), resume, route))
+        .await.expect("another map blocked this trunk").map(|r| r.0)
+}
+
+#[tokio::test]
+async fn same_trunk_keeps_serving_other_maps_and_close_cancels_cold_admission() {
+    let tmp = Temp::new();
+    let mut cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [24;32]);
+    cfg.vpc_bind_addr = Some(([127,0,0,1],0).into());
+    let host = UnifiedEdgeHost::start(cfg).await.unwrap();
+    let limit = tmp.mount(&host, MapId(1)).await;
+    tmp.mount(&host, MapId(2)).await;
+    let relay = UnifiedEdgeHost::start(UnifiedEdgeConfig::loopback_2c_5m(NodeId(2), [24;32])).await.unwrap();
+    relay.register_vpc_peer(NodeId(1), host.vpc_addr().unwrap());
+    let trunk = get_or_connect_vpc_trunk(&relay.shared, NodeId(1)).await.unwrap();
+    let blocked = limit.clone().acquire_many_owned(2).await.unwrap();
+    for id in 1..=32 {
+        trunk.out_tx.send(VpcTrunkFrame::OpenPlayerTunnel {
+            tunnel_id: 100 + id, account_id: id, map_id: 1, channel_id: CH.0, map_epoch: EPOCH,
+        }).await.unwrap();
+    }
+    assert_eq!(opening(&trunk, MapId(1), 33).await, Err("vpc tunnel rejected"));
+    let start = Instant::now();
+    let healthy = opening(&trunk, MapId(2), 34).await.unwrap();
+    eprintln!("healthy cold restore with 32 blocked opens on one trunk: {:?}", start.elapsed());
+    assert!(host.flush_world_map_archive(MapId(2), CH, EPOCH, LIMIT).await.is_err());
+    trunk.close_player_tunnel(healthy, 34).await;
+    for id in 1..=32 { trunk.close_player_tunnel(100 + id, id).await; }
+    // A following open is an ordered barrier for all the close frames.
+    let barrier = opening(&trunk, MapId(2), 50).await.unwrap();
+    drop(blocked);
+    let recovered = opening(&trunk, MapId(1), 33).await.unwrap();
+    host.with_world_map_shard_mut(MapId(1), CH, |s| {
+        assert_eq!(s.player_count(), 1);
+        assert_eq!(s.offline_archive_stats().unwrap().restored, 1);
+        assert!(s.runtime().movement().view(33).is_ok());
+    }).unwrap();
+    trunk.close_player_tunnel(barrier, 50).await;
+    trunk.close_player_tunnel(recovered, 33).await;
+    relay.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_trunk_poll_preserves_partial_header_and_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (_, tx) = client.into_split();
+    let (rx, _) = server.into_split();
+    let bytes = VpcTrunkFrame::ClosePlayerTunnel { tunnel_id: 11, account_id: 22 }.encode().unwrap();
+    let count = AtomicU64::new(0);
+    let stream = trunk_opens::frames(rx, Vec::new(), &count);
+    tokio::pin!(stream);
+    for split in [2, VPC_TRUNK_HEADER_BYTES + 2] {
+        tcp_write_all(&tx, &bytes[..split]).await.unwrap();
+        assert!(timeout(Duration::from_millis(10), stream.next()).await.is_err());
+        tcp_write_all(&tx, &bytes[split..]).await.unwrap();
+        assert!(matches!(timeout(LIMIT, stream.next()).await.unwrap(),
+            Some(Ok(VpcTrunkFrame::ClosePlayerTunnel { tunnel_id: 11, account_id: 22 }))));
+    }
+    assert_eq!(count.load(Ordering::Relaxed), (bytes.len()*2) as u64);
+}

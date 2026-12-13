@@ -76,7 +76,8 @@ use crate::{
 pub mod recovery;
 pub(crate) mod admission;
 mod archive;
-use crate::world_worker_pool::ArchiveImage;
+mod trunk_opens;
+use crate::world_worker_pool::{ArchiveImage, ArchiveLookup};
 pub use admission::AdmissionStats;
 mod bandwidth;
 mod groups;
@@ -1232,6 +1233,8 @@ impl MultiRoomEdgeServer {
         shard_meta: HostedWorldMapShard,
         pack_id: &str,
     ) -> Result<PackInstanceHandle, String> {
+        // Declare before the locks: the previous archive can block in Drop.
+        let _retired;
         let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         installs.check_mount((shard_meta.map_id, shard_meta.channel_id))?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
@@ -1248,9 +1251,7 @@ impl MultiRoomEdgeServer {
             return Err("edge rejected world map shard mount".into());
         }
         installs.forget(key);
-        if let Some(old) = backing.insert(key, shard_id) {
-            pool.remove_shard(old);
-        }
+        _retired = backing.insert(key, shard_id).and_then(|old| pool.remove_shard(old));
         Ok(handle)
     }
 
@@ -1286,6 +1287,8 @@ impl MultiRoomEdgeServer {
         application: Box<dyn crate::battle_application::BattleApplication>,
         archive: Option<crate::OfflineArchive>,
     ) -> Result<u64, String> {
+        // Declare before the locks: the previous archive can block in Drop.
+        let _retired;
         let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         installs.check_mount((shard_meta.map_id, shard_meta.channel_id))?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
@@ -1310,9 +1313,7 @@ impl MultiRoomEdgeServer {
             return Err("edge rejected world map shard mount".into());
         }
         installs.forget(key);
-        if let Some(old) = backing.insert(key, shard_id) {
-            pool.remove_shard(old);
-        }
+        _retired = backing.insert(key, shard_id).and_then(|old| pool.remove_shard(old));
         Ok(shard_id)
     }
 
@@ -1358,6 +1359,7 @@ impl MultiRoomEdgeServer {
             ),
         >,
     {
+        let mut retired = Vec::new();
         let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let raw_items: Vec<_> = entries.into_iter().collect();
@@ -1408,7 +1410,7 @@ impl MultiRoomEdgeServer {
             pool.insert_shard(Box::new(shard), 262_144)?;
             installs.forget(key);
             if let Some(old) = backing.insert(key, shard_id) {
-                pool.remove_shard(old);
+                retired.extend(pool.remove_shard(old));
             }
             mounted_ids.push(shard_id);
             mounted_metas.push((key, epoch, shard_id));
@@ -1545,6 +1547,8 @@ impl MultiRoomEdgeServer {
 
     /// Retire only the specified map generation, even if an earlier handover retries late.
     pub fn unmount_open_world_pack_shard(&self, map: MapId, channel: ChannelId, epoch: u64) -> bool {
+        // Draining a removed map must not keep the host topology locked.
+        let _retired;
         let mut installs = self.shared.map_installation.lock().expect("map installation lock");
         let _change = self.shared.topology.lock().expect("topology lock");
         let mut edge = self.shared.edge.lock().expect("edge lock");
@@ -1553,7 +1557,7 @@ impl MultiRoomEdgeServer {
         if edge.unmount_world_map_shard(map, channel, epoch).is_none() { return false; }
         installs.forget((map, channel));
         backing.remove(&(map, channel));
-        self.shared.pool.lock().expect("pool lock").remove_shard(id);
+        _retired = self.shared.pool.lock().expect("pool lock").remove_shard(id);
         true
     }
 
@@ -3664,10 +3668,25 @@ async fn handle_authority_vpc_trunk(
     ));
 
     let mut tunnels: BTreeMap<u64, AuthorityTunnelEntry> = BTreeMap::new();
-
+    let mut pending = trunk_opens::Pending::default();
+    let frames = trunk_opens::frames(reader, body_buf, &shared.vpc_bytes_rcvd);
+    tokio::pin!(frames);
     loop {
-        let Ok(frame) = (tokio::select! { _ = wait_shutdown(&mut stop) => break, result = read_vpc_frame(&reader, &mut body_buf, &shared.vpc_bytes_rcvd) => result, _ = &mut writer_task => break }) else {
-            break;
+        let (frame, prepared) = tokio::select! {
+            _ = wait_shutdown(&mut stop) => break,
+            _ = &mut writer_task => break,
+            result = frames.next() => match result {
+                Some(Ok(frame)) => (frame, None),
+                _ => break,
+            },
+            result = pending.next(), if !pending.is_empty() => match result {
+                Some((_, frame, Ok(image))) => (frame, Some(image)),
+                Some((tunnel_id, _, Err(_))) => {
+                    let _ = out_tx.try_send(VpcTrunkFrame::PlayerTunnelRejected { tunnel_id, reason: 1 });
+                    continue;
+                }
+                None => continue,
+            },
         };
         let opening = match &frame {
             VpcTrunkFrame::OpenPlayerTunnel { tunnel_id, account_id, map_id, channel_id, map_epoch } =>
@@ -3692,11 +3711,27 @@ async fn handle_authority_vpc_trunk(
             _ => None,
         };
         if let Some((tunnel_id, identity, guest_stats, map_id, channel_id, map_epoch)) = opening {
-            let image = match shared.prefetch_player(MapId(map_id), ChannelId(channel_id), map_epoch, identity).await {
-                Ok(image) => image,
-                Err(_) => {
-                    let _ = out_tx.send(VpcTrunkFrame::PlayerTunnelRejected { tunnel_id, reason: 1 }).await;
-                    continue;
+            let key = (MapId(map_id), ChannelId(channel_id));
+            if tunnels.contains_key(&tunnel_id) || pending.conflicts(tunnel_id, identity) {
+                let _ = out_tx.try_send(VpcTrunkFrame::PlayerTunnelRejected { tunnel_id, reason: 1 });
+                continue;
+            }
+            let image = if let Some(image) = prepared {
+                Some(image)
+            } else {
+                match shared.lookup_player(key.0, key.1, map_epoch, identity) {
+                    Ok(None) => None,
+                    Ok(Some(ArchiveLookup::Warm(warm))) => Some(warm),
+                    Ok(Some(ArchiveLookup::Cold(read))) => {
+                        if !pending.start(&shared, tunnel_id, identity, key, frame, read) {
+                            let _ = out_tx.try_send(VpcTrunkFrame::PlayerTunnelRejected { tunnel_id, reason: 1 });
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = out_tx.try_send(VpcTrunkFrame::PlayerTunnelRejected { tunnel_id, reason: 1 });
+                        continue;
+                    }
                 }
             };
             let account_id = identity.account_id();
@@ -3704,7 +3739,6 @@ async fn handle_authority_vpc_trunk(
             let joined = {
                 let _turn = shared.simulation_turn.lock().await;
                 let _change = shared.topology.lock().expect("topology lock");
-                let key = (MapId(map_id), ChannelId(channel_id));
                 let ticket_valid = match &frame {
                     VpcTrunkFrame::OpenProfiledGuest { home_realm, resume, .. } =>
                         ClusterPlacementTicket::verify_scoped_redirect_at(&shared.cluster_secret,
@@ -3797,6 +3831,7 @@ async fn handle_authority_vpc_trunk(
                 }
             }
             VpcTrunkFrame::ClosePlayerTunnel { tunnel_id, .. } => {
+                pending.cancel(tunnel_id);
                 if let Some(entry) = tunnels.remove(&tunnel_id) {
                     entry.pump_task.abort();
                     if let Ok(mut live) = shared.live_clients.lock() {

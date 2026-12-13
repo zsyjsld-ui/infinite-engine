@@ -495,7 +495,7 @@ pub(crate) const DEFAULT_RECONNECT_GRACE: std::time::Duration = std::time::Durat
 
 mod archive;
 pub use archive::{OfflineArchive, OfflineArchiveStats};
-pub(crate) use archive::{ArchiveImage, ArchiveLookup};
+pub(crate) use archive::{ArchiveImage, ArchiveLookup, ArchiveRead};
 
 /// Ready-to-run authoritative world/room shard combining `BattleRuntime`, `BattleApplication`,
 /// and G9 `Bandwidth 2.0` (`IS\x03` + `MotionLodPolicy` + `NB01\x83` + `NM04\x85`) `BattleVisibility`.
@@ -1013,7 +1013,9 @@ impl BattleWorldShard {
             self.retire_expired(now, 1)?;
         }
         let cold = if let Some(archive) = &mut self.archive {
-            archive.load(self.shard_id, token, source)?
+            archive.load(self.shard_id, token, source, self.offline.get(&account_id).map(|(t, _)| *t))?
+        } else if matches!(source, archive::Source::Host(Some(_))) {
+            return Err("archived shard replaced during admission".into());
         } else { None };
         let saved = cold.or_else(|| self.offline.get(&account_id).map(|(_, s)| Arc::clone(s)));
         if self.offline.get(&account_id).is_some_and(|(old, _)| old.id != token.id || old.epoch >= token.epoch) {
