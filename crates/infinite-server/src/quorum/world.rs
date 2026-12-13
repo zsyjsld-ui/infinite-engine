@@ -9,6 +9,8 @@ use std::{path::PathBuf,sync::Weak};
 use tokio::sync::{mpsc,oneshot};
 use base64ct::{Base64,Encoding};
 mod images;
+pub(crate) mod reconnect;
+pub use reconnect::{Stats as ReconnectStats,Retry as ReconnectRetry,Pressure as ReconnectPressure};
 use images::{Images,CONTROL};
 
 #[derive(Clone)]
@@ -87,6 +89,7 @@ pub struct World {
     fence:Arc<Fence>,
     slots:Arc<Vec<ArchiveSpec>>,
     commands:mpsc::Sender<Command>,
+    queue:Arc<reconnect::Gate>,
     epoch:u64,
     node:NodeId,
     ws:Arc<str>,
@@ -94,6 +97,7 @@ pub struct World {
 
 impl World {
     pub fn epoch(&self)->u64 { self.epoch }
+    pub fn reconnect_stats(&self)->ReconnectStats { self.queue.stats() }
     pub fn node(&self)->NodeId { self.node }
     pub fn ws_endpoint(&self)->&str { &self.ws }
 
@@ -113,13 +117,22 @@ impl World {
     /// Only after authenticating the caller and resolving its authoritative location.
     pub async fn grant(&self,player:Admission)->Result<crate::DirectMapSessionGrant,Error> {
         if player.account==0 || !self.fence.ready() { return Err(Error::Stopped); }
-        let slot=*self.slots.iter().find(|s|s.slot==player.slot).ok_or(Error::Configuration)?;
+        let index=self.slots.binary_search_by_key(&player.slot,|slot|slot.slot).map_err(|_|Error::Configuration)?;
+        let slot=self.slots[index];
+        let pass=self.queue.enter(index,player).await?;
         let host=self.host.upgrade().ok_or(Error::Stopped)?;
-        let ticket=tokio::task::spawn_blocking(move || {
+        if !self.fence.ready() || host.world_stopping() { return Err(Error::Stopped); }
+        let result=tokio::task::spawn_blocking(move || {
             let id=getrandom::u64().map_err(|_|Error::Stopped)?.max(1);
-            host.issue_direct_map_entry_session(player.account,id,slot.map,slot.channel,10_000)
-                .map_err(Error::Archive)
-        }).await.map_err(|_|Error::Stopped)??;
+            let ticket=host.issue_direct_map_entry_session(player.account,id,slot.map,slot.channel,10_000)
+                .map_err(Error::Archive)?;
+            Ok::<_,Error>((ticket,pass))
+        }).await.map_err(|_|Error::Stopped)?;
+        let (ticket,_pass)=match result {
+            Err(Error::Archive(_)) if self.fence.ready() && self.queue.stats().pressure!=ReconnectPressure::Healthy=>
+                return Err(self.queue.defer()),
+            other=>other?,
+        };
         // Cross a fresh barrier *after* admission, including any wait for the pool.
         let row=self.db.read(CONTROL).await.map_err(Error::Storage)?;
         let data=row.value.ok_or(Error::Stopped)?;
@@ -127,11 +140,21 @@ impl World {
             || data[32..40]!=self.epoch.to_le_bytes() || data[40..44]!=self.node.0.to_le_bytes() {
             return Err(Error::Stopped);
         }
+        self.queue.issued();
         Ok(crate::DirectMapSessionGrant { ws_endpoint:self.ws.to_string(),..ticket })
     }
 
     async fn session(&self,player:Admission)->EdgeHttpResponse {
-        let Ok(ticket)=self.grant(player).await else { return unavailable(); };
+        let ticket=match self.grant(player).await {
+            Ok(ticket)=>ticket,
+            Err(Error::Reconnecting(r))=>return EdgeHttpResponse::new(429)
+                .with_header("Retry-After",r.retry_ms.div_ceil(1000).to_string())
+                .with_header("X-Reconnect-Ms",r.retry_ms.to_string())
+                .with_header("X-Reconnect-Queue",r.waiting.to_string())
+                .with_header("Access-Control-Expose-Headers","Retry-After, X-Reconnect-Ms, X-Reconnect-Queue")
+                .with_header("Cache-Control","no-store"),
+            Err(_)=>return unavailable(),
+        };
         let mut fields=format!(r#""ws":{},"token":"{}","mapId":{},"channelId":{},"mapEpoch":"{}","nodeId":{}"#,
             crate::edge_http::json_quote(&ticket.ws_endpoint),Base64::encode_string(&ticket.token_bytes),
             ticket.map_id.0,ticket.channel_id.0,ticket.map_epoch,self.node.0);
@@ -153,9 +176,9 @@ fn unavailable()->EdgeHttpResponse {
     EdgeHttpResponse::new(503).with_header("Retry-After","1").with_header("Cache-Control","no-store")
 }
 
-struct Owner { task:JoinHandle<()>, _store:CriticalStore, fence:Arc<Fence> }
+struct Owner { task:JoinHandle<()>, pump:JoinHandle<()>, _store:CriticalStore, fence:Arc<Fence> }
 impl Drop for Owner {
-    fn drop(&mut self) { self.fence.revoke(); self.task.abort(); }
+    fn drop(&mut self) { self.fence.revoke(); self.task.abort(); self.pump.abort(); }
 }
 
 impl Failover<World> {
@@ -188,6 +211,7 @@ impl Group {
 async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],history:[u8;16],
     load:Load,authorize:Authorize)->Result<(Owner,World),Error>
 {
+    let queue=reconnect::Gate::new(&config);
     let (fence,term)=(log.backend().alive.clone(),log.backend().term);
     let rows=log.backend().rows.clone();
     // Reject drift before the archive loader can create a new slot.
@@ -208,7 +232,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     config.edge.cluster_secret=Sha256::new().chain_update(b"world-tickets-v1")
         .chain_update(config.edge.cluster_secret).chain_update(history)
         .chain_update(term.to_le_bytes()).finalize().into();
-    let host=Arc::new(UnifiedEdgeHost::start_world(config.edge,fence.clone()).await.map_err(Error::Archive)?);
+    let host=Arc::new(UnifiedEdgeHost::start_world(config.edge,fence.clone(),queue.clone()).await.map_err(Error::Archive)?);
     for map in config.maps {
         let a=map.archive;
         let key=ChannelKey { map:a.map,channel:a.channel };
@@ -239,7 +263,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     let (commands,rx)=mpsc::channel(8);
     let ws=config.public_ws.unwrap_or_else(||host.ws_endpoint().to_owned()).into();
     let client=World {host:Arc::downgrade(&host),db:db.clone(),fence:fence.clone(),
-        slots:slots.clone(),commands,epoch,node,ws};
+        slots:slots.clone(),queue:queue.clone(),commands,epoch,node,ws};
     let service=client.clone();
     host.set_http_handler(Some(async_http_handler(move |request| {
         let (service,auth,other,origins)=(service.clone(),authorize.clone(),fallback.clone(),origins.clone());
@@ -258,7 +282,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
             let response=match auth(&request) {
                 Some(player)=>service.session(player).await,
                 None=>EdgeHttpResponse::unauthorized("authentication required").with_header("Cache-Control","no-store"),
-            };
+            }.with_header("Connection","close");
             if let Some(value)=origin.filter(|o|*o!="null" && origins.iter().any(|s|s==o)) {
                 return response.with_header("Access-Control-Allow-Origin",value)
                     .with_header("Access-Control-Allow-Credentials","true").with_header("Vary","Origin");
@@ -269,12 +293,14 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     db.read(CONTROL).await.map_err(Error::Storage)?;
     if !fence.valid() { return Err(Error::Stopped); }
     fence.publish();
+    let (target,proof)=(host.clone(),fence.clone());
+    let pump=tokio::spawn(async move { queue.run(&target,&proof).await; });
     let guard=Running(fence.clone());
     let task=tokio::spawn(async move {
         let _stop=guard;
         drive(host,slots,images,rx,config.checkpoint_interval).await;
     });
-    Ok((Owner {task,_store:store,fence},client))
+    Ok((Owner {task,pump,_store:store,fence},client))
 }
 
 struct Running(Arc<Fence>);

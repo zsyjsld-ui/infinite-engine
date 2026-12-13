@@ -345,8 +345,12 @@ async function connect(handover = null) {
     } catch (e) {
       if (generation !== connection) return;
       if (e.terminal) throw e;
-      const delay = Math.max(e.busy ? 5000 : 0, sessions.delay(sessionRetries++));
-      $('status').textContent = lastStatusText = '会话暂时不可用，正在重试…';
+      const delay = sessions.retryDelay(e, sessionRetries++);
+      const message = e.busy
+        ? `服务器正在分批接入${e.waiting ? '，排队中 ' + e.waiting + ' 人' : ''}，约 ${Math.ceil(delay / 1000)} 秒后自动重试…`
+        : '会话暂时不可用，正在重试…';
+      $('status').textContent = lastStatusText = message;
+      if ($('loading').style.display !== 'none') $('loading').textContent = message;
       reconnectTimer = setTimeout(() => {
         if (generation === connection) connect().catch(error);
       }, delay);
@@ -549,7 +553,7 @@ async function connect(handover = null) {
     primaryHold.clear();
     dragGoal = pendingRoute = null;
     goal = null;
-    let delay = sessions.entries.length > 1 ? sessions.delay(0) : 1500;
+    let delay = sessions.delay(0);
     let message = '连接已断开，正在恢复…';
     if (ws.retryViaWebSocket) {
       metrics.webSocketFallbacks++;
@@ -558,8 +562,8 @@ async function connect(handover = null) {
       message = '正在切换到 WebSocket…';
     } else if (event.code === 1013) {
       capacityRetries = Math.min(capacityRetries + 1, 4);
-      delay = Math.min(30000, 5000 * 2 ** (capacityRetries - 1));
-      message = `服务端暂未接纳角色，${delay / 1000}秒后重试…`;
+      delay = Math.min(30000, 5000 * 2 ** (capacityRetries - 1)) + Math.floor(Math.random() * 1500);
+      message = `服务端暂未接纳角色，约 ${Math.ceil(delay / 1000)} 秒后重试…`;
       if ($('loading').style.display !== 'none') $('loading').textContent = message;
     }
     $('status').textContent = lastStatusText = message;

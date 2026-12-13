@@ -428,6 +428,8 @@ struct EdgeDaemonShared {
     start_unix_ms: u64,
     stopping: watch::Sender<bool>,
     world_fence: Option<Arc<crate::quorum::Fence>>,
+    recovery: Option<Arc<crate::quorum::world::reconnect::Gate>>,
+    connections: Arc<Semaphore>,
     reconnect_grace: Duration,
     view_half_width: i32,
     view_half_height: i32,
@@ -754,9 +756,10 @@ impl MultiRoomEdgeServer {
             outbox, limit.get(), None).await
     }
 
-    pub(crate) async fn start_world(config: MultiRoomEdgeConfig, gate: Arc<crate::quorum::Fence>) -> Result<Self,String> {
+    pub(crate) async fn start_world(config: MultiRoomEdgeConfig, gate: Arc<crate::quorum::Fence>,
+        recovery: Arc<crate::quorum::world::reconnect::Gate>) -> Result<Self,String> {
         Self::start_inner(config, crate::world_worker_pool::DEFAULT_RECONNECT_GRACE,
-            None, groups::MAX_GROUPS, Some(gate)).await
+            None, groups::MAX_GROUPS, Some((gate,recovery))).await
     }
 
     async fn start_inner(
@@ -764,7 +767,7 @@ impl MultiRoomEdgeServer {
         reconnect_grace: Duration,
         outbox: Option<FederatedOutbox>,
         group_limit: usize,
-        world_fence: Option<Arc<crate::quorum::Fence>>,
+        world: Option<(Arc<crate::quorum::Fence>,Arc<crate::quorum::world::reconnect::Gate>)>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(config.bind_addr)
             .await
@@ -829,7 +832,9 @@ impl MultiRoomEdgeServer {
             start_unix_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| "system clock before Unix epoch")?.as_millis() as u64,
             stopping: watch::channel(false).0,
-            world_fence,
+            world_fence:world.as_ref().map(|(f,_)|f.clone()),
+            recovery:world.map(|(_,r)|r),
+            connections:Arc::new(Semaphore::new(config.max_connections.max(8))),
             reconnect_grace,
             view_half_width: config.view_half_width,
             view_half_height: config.view_half_height,
@@ -885,9 +890,13 @@ impl MultiRoomEdgeServer {
         );
         let tick_tasks = scheduling::start(&shared, tick_ms, monitor, egress)?;
 
-        let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(8)));
+        // Keep HTTP waiters off the pool for established WS/WT sessions.
+        // Classify only a bounded number of pending TCP connections.
+        let conn_sem = if shared.recovery.is_some() {
+            Arc::new(Semaphore::new(config.max_connections.clamp(32,512)))
+        } else { shared.connections.clone() };
         #[cfg(feature = "webtransport")]
-        let wt_conn_sem = Arc::clone(&conn_sem);
+        let wt_conn_sem = shared.connections.clone();
         let accept_shared = Arc::clone(&shared);
         let accept_task = tokio::spawn(async move {
             let mut stop = accept_shared.stopping.subscribe();
@@ -901,8 +910,7 @@ impl MultiRoomEdgeServer {
                 };
                 let c_shared = Arc::clone(&accept_shared);
                 accept_shared.spawn_transport(async move {
-                    let _permit = permit;
-                    let _ = handle_edge_tcp_connection(stream, peer_addr, c_shared).await;
+                    let _ = handle_edge_tcp_connection(stream, peer_addr, c_shared, permit).await;
                 });
             }
         });
@@ -2080,6 +2088,12 @@ impl MultiRoomEdgeServer {
         self.shared.admission.stats(&self.shared)
     }
 
+    pub(crate) fn recovery_load(&self) -> (crate::EgressHealth,bool) {
+        // Don't feed the temporary thinning of motion back into admission.
+        (self.shared.egress_health.lock().expect("egress health").measured,
+            self.shared.connections.available_permits()==0)
+    }
+
     pub fn egress_health(&self) -> crate::EgressHealth {
         self.shared.egress_health.lock().expect("egress health").effective
     }
@@ -2178,6 +2192,7 @@ async fn handle_edge_tcp_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     shared: Arc<EdgeDaemonShared>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(), &'static str> {
     let opt_http = shared
         .http_handler
@@ -2201,6 +2216,11 @@ async fn handle_edge_tcp_connection(
             return Ok(());
         }
     }
+    let _connection = if shared.recovery.is_some() {
+        let session = shared.connections.clone().try_acquire_owned().map_err(|_|"edge full")?;
+        drop(permit);
+        session
+    } else { permit };
     handle_edge_ws_connection(stream, shared).await
 }
 
@@ -2268,12 +2288,13 @@ async fn handle_edge_ws_connection(
     let mut gateway = GatewayConnection {shared: &shared, slot: None, seat: None, control:Some(control_tx)};
     let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), false).await {
         Ok(s) => s,
-        Err(_err) => {
+        Err(err) => {
             drop(gateway);
+            let busy=shared.recovery.is_some() && matches!(err,EdgeAdmissionError::NodeNotAcceptingNewWorkloads);
             let _ = timeout(
                 WS_SEND_TIMEOUT,
                 ws.send(Message::Close(Some(CloseFrame {
-                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                    code: if busy { 1013.into() } else { 1008.into() },
                     reason: "edge admission denied".into(),
                 }))),
             )
@@ -2282,6 +2303,7 @@ async fn handle_edge_ws_connection(
         }
     };
 
+    let mut startup = crate::quorum::world::reconnect::StartBytes::default();
     let mut packing = packing::Session::default();
     let (route_lifetime, mut route_closed) = oneshot::channel();
     let (pub_acc, guest_stats, mut session_guard, inbound_route) = match admitted {
@@ -2331,6 +2353,7 @@ async fn handle_edge_ws_connection(
                     return Err("room retired during admission");
                 }
             }
+            startup.record(shared.recovery.as_ref(),w_len);
             shared
                 .bytes_sent_total
                 .fetch_add(w_len, Ordering::Relaxed);
@@ -2381,6 +2404,7 @@ async fn handle_edge_ws_connection(
                 trunk.close_player_tunnel(tunnel_id, identity.account_id()).await;
                 return Err("relay welcome send io");
             }
+            startup.record(shared.recovery.as_ref(),w_len);
             shared
                 .bytes_sent_total
                 .fetch_add(w_len, Ordering::Relaxed);
@@ -2480,6 +2504,7 @@ async fn handle_edge_ws_connection(
                 {
                     break;
                 }
+                startup.record(shared.recovery.as_ref(),out_len);
                 shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                 let sent = shared.now_ms();
                 if sent.saturating_sub(now) >= 50 { packing.slow_path(sent); }
@@ -2703,13 +2728,16 @@ async fn handle_edge_wt_connection(
     let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), true).await
     {
         Ok(s) => s,
-        Err(_) => {
+        Err(err) => {
             drop(gateway);
-            quinn_conn.close(4003u32.into(), b"edge admission denied");
+            let busy=shared.recovery.is_some() && matches!(err,EdgeAdmissionError::NodeNotAcceptingNewWorkloads);
+            let code=if busy { 1013u32 } else { 4003u32 };
+            quinn_conn.close(code.into(), b"edge admission denied");
             return Err("wt admission denied");
         }
     };
 
+    let mut startup = crate::quorum::world::reconnect::StartBytes::default();
     let mut packing = packing::Session::default();
     let (route_lifetime, mut route_closed) = oneshot::channel();
     let (pub_acc, guest_stats, mut session_guard, inbound_route) = match admitted {
@@ -2761,6 +2789,7 @@ async fn handle_edge_wt_connection(
                     return Err("room retired during wt admission");
                 }
             }
+            startup.record(shared.recovery.as_ref(),w_len);
             shared
                 .bytes_sent_total
                 .fetch_add(w_len, Ordering::Relaxed);
@@ -2963,6 +2992,7 @@ async fn handle_edge_wt_connection(
                     if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
                         break;
                     }
+                    startup.record(shared.recovery.as_ref(),out_len);
                     shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                     let sent = shared.now_ms();
                     if sent.saturating_sub(now) >= 50 { packing.slow_path(sent); }
@@ -2976,6 +3006,7 @@ async fn handle_edge_wt_connection(
                     let framed = encode_h3_datagram(quarter_stream_id, &sealed_dgram);
                     let out_len = framed.len() as u64;
                     if quinn_conn.send_datagram(framed).is_ok() {
+                        startup.record(shared.recovery.as_ref(),out_len);
                         shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                     } else {
                         packing.slow_path(shared.now_ms());

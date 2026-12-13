@@ -46,6 +46,9 @@ test('session retries recover without a page reload or another render loop', asy
   let attempts = 0;
   globals.fetch = async () => {
     if (++attempts === 1) throw Error('offline');
+    if (attempts === 3) return {ok:false,status:429,headers:new Headers({
+      'Retry-After':'4','X-Reconnect-Ms':'3200','X-Reconnect-Queue':'17',
+    })};
     return attempts === 2 ? {ok:false,status:503} : {ok:true,json:async()=>({ws:'ws://localhost/',token:''})};
   };
   for (const [key,value] of Object.entries(globals)) {
@@ -68,10 +71,15 @@ test('session retries recover without a page reload or another render loop', asy
   t.after(()=>hooks.deregister());
   await import('../app.mjs');
   assert.equal(frames.length,1);
-  for (const delay of [1500,3000]) {
+  for (const delay of [1500,3000,4000]) {
     assert.equal(timers.size,1);
     const [id,retry]=[...timers][0];
-    assert.equal(retry.delay,delay);
+    assert.ok(retry.delay>=delay && retry.delay<delay*1.5);
+    if (delay===4000) {
+      assert.match(el('status').textContent,/排队中 17 人/);
+      assert.match(el('status').textContent,/秒后自动重试/);
+      assert.equal(sockets.length,0);
+    }
     timers.delete(id);
     retry.cb();
     await new Promise(resolve=>setImmediate(resolve));

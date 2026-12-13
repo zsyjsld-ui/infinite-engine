@@ -24,6 +24,7 @@ const RESTART: Duration = Duration::from_secs(45);
 #[derive(Debug)]
 pub enum Error {
     Configuration,
+    Reconnecting(world::ReconnectRetry),
     Archive(String),
     Replica(replica::Error),
     Storage(crate::critical_store::Error),

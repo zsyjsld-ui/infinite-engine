@@ -93,3 +93,43 @@ test('lost WS welcome or reliable clock triggers exactly one reconnect even with
   tick(20);
   assert.equal(expired,2);
 });
+
+test('read recovery hints, spread clients and keep the active origin on 429', async t => {
+  const pool = new SessionPool(paths,page);
+  const urls = [];
+  const headers = new Headers({'Retry-After':'3', 'X-Reconnect-Ms':'2300', 'X-Reconnect-Queue':'32'});
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(url);
+    return urls.length === 1 ? {ok:false,status:429,headers} : ok('3');
+  });
+  const error = await pool.fresh().catch(e => e);
+  assert.equal(error.busy,true);
+  assert.equal(error.waiting,32);
+  assert.equal(error.retryMs,3000);
+  const jitter = t.mock.method(Math,'random',()=>0);
+  assert.equal(pool.retryDelay(error,0),3000);
+  jitter.mock.mockImplementation(()=>0.9);
+  assert.equal(pool.retryDelay(error,0),4350);
+  assert.ok(pool.retryDelay(error,5)>=8000);
+  await pool.fresh();
+  assert.deepEqual(urls,['https://play.test/session','https://play.test/session']);
+});
+
+test('missing or malformed retry headers retain a bounded fallback', async t => {
+  const pool = new SessionPool([],page);
+  t.mock.method(globalThis,'fetch',async()=>({ok:false,status:429,
+    headers:new Headers({'Retry-After':'-10','X-Reconnect-Ms':'Infinity','X-Reconnect-Queue':'abc'})}));
+  const error = await pool.fresh().catch(e=>e);
+  const delay = pool.retryDelay(error,0);
+  assert.equal(error.waiting,undefined);
+  assert.ok(delay>=5000 && delay<7500);
+});
+
+test('single origin transport failures also disperse retries before HTTP becomes reachable', t => {
+  const pool = new SessionPool([], page);
+  const jitter = t.mock.method(Math, 'random', () => 0);
+  assert.equal(pool.delay(0), 1500);
+  jitter.mock.mockImplementation(() => 0.8);
+  assert.equal(pool.retryDelay({}, 0), 2100);
+  assert.equal(pool.delay(8), 32400);
+});

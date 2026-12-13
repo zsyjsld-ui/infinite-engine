@@ -21,6 +21,20 @@ impl EdgeDaemonShared {
         if self.consumed_handshakes.lock().map_err(|_| UnknownLease)?.is_replayed(&resume.resume_ticket_mac, now) {
             return Err(EdgeAdmissionError::Ticket(infinite_cluster::TicketVerifyError::Expired));
         }
+        if let Some(gate)=&self.recovery {
+            let mut stop=self.stopping.subscribe();
+            if !until_shutdown(&mut stop,gate.hello()).await.unwrap_or(false) {
+                return Err(EdgeAdmissionError::NodeNotAcceptingNewWorkloads);
+            }
+            let now=self.now_ms();
+            if self.world_fence.as_ref().is_none_or(|f|!f.ready()) ||
+                self.consumed_handshakes.lock().map_err(|_|UnknownLease)?.is_replayed(&resume.resume_ticket_mac,now) {
+                return Err(UnknownLease);
+            }
+            ClusterPlacementTicket::verify_scoped_redirect_at(
+                &self.cluster_secret,self.node_id,&resume,realm,self.start_unix_ms.saturating_add(now),
+            ).map_err(EdgeAdmissionError::Ticket)?;
+        }
         match self.lookup_player(MapId(resume.aux_u32), ChannelId(resume.channel_id), resume.epoch,
             ShardAccount::from_parts(resume.account_id, realm))? {
             None => Ok(None),

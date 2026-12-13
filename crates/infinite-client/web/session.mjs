@@ -37,8 +37,20 @@ export class SessionPool {
   }
 
   delay(attempt) {
-    if (this.entries.length === 1) return Math.min(30000, 1500 * 2 ** Math.min(attempt, 5));
+    if (this.entries.length === 1) {
+      const base = Math.min(30000, 1500 * 2 ** Math.min(attempt, 5));
+      return base + Math.floor(Math.random() * Math.min(3000, base / 2));
+    }
     return Math.min(8000, 400 * 2 ** Math.min(attempt, 5)) + Math.floor(Math.random() * 500);
+  }
+
+  retryDelay(error, attempt) {
+    if (!error.busy) return this.delay(attempt);
+    // The active host owns this queue. Never race other origins while
+    // waiting, and never let all clients wake on the same second.
+    const floor = error.retryMs || 5000;
+    const base = Math.max(floor, Math.min(8000, 500 * 2 ** Math.min(attempt, 4)));
+    return base + Math.floor(Math.random() * Math.max(500, base / 2));
   }
 
   async fresh(search = '') {
@@ -59,6 +71,16 @@ export class SessionPool {
           error.terminal = response.status >= 400 && response.status < 500 &&
             ![408, 429].includes(response.status);
           error.busy = response.status === 429;
+          if (error.busy) {
+            const read = name => {
+              const value = response.headers?.get(name);
+              return /^[0-9]{1,7}$/.test(value) ? Number(value) : undefined;
+            };
+            const seconds = read('Retry-After') ?? 0;
+            const ms = read('X-Reconnect-Ms') ?? 0;
+            error.retryMs = Math.min(60000, Math.max(seconds * 1000, ms));
+            error.waiting = read('X-Reconnect-Queue');
+          }
           throw error;
         }
         const grant = await response.json();

@@ -222,12 +222,19 @@ async fn storage_memory_is_shared_and_checks_cold_reads_tickets_and_map_handoffs
     let outstanding = ticket(1, 2, 1).unwrap();
     let prefetched = host.shared.prefetch_hello(&outstanding).await.unwrap().unwrap();
     let active = join(&host, ticket(4001, 1, 2).unwrap(), true).await;
+    // Keep the simulated peers online. A dropped receiver is a real
+    // disconnect as soon as the worker attempts its first visibility write.
+    let mut peers = Vec::new();
     host.with_world_map_shard_mut(MapId(1), CH, |s| {
         for id in 101..=139 {
             let epoch = host.shared.allocate_session_order().unwrap();
-            s.attach_default_player(id, ControlToken { id, epoch }, None, mpsc::channel(8).0).unwrap();
+            let (tx, rx) = mpsc::channel(128);
+            s.attach_default_player(id, ControlToken { id, epoch }, None, tx).unwrap();
+            peers.push(rx);
         }
     }).unwrap();
+    // Exercise at least one outbound turn before checking the reservation.
+    timeout(LIMIT, peers[0].recv()).await.unwrap().unwrap();
     let full = host.storage_health();
     assert_eq!((full.memory.budget_bytes, full.memory.reserved_accounts), (20 * 131072, 40));
     assert!(full.memory.blocked);
@@ -265,7 +272,7 @@ async fn storage_memory_is_shared_and_checks_cold_reads_tickets_and_map_handoffs
     assert!(!host.storage_health().memory.blocked);
     let recovered = join(&host, outstanding, true).await;
     assert_eq!(host.storage_health().memory.reserved_accounts, 2);
-    drop((active, resumed, recovered, rejected));
+    drop((active, resumed, recovered, rejected, peers));
     relay.shutdown().await;
     host.shutdown().await;
 }

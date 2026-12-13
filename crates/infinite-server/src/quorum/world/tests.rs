@@ -68,7 +68,10 @@ fn candidate(group:&Group,c:Config,health:Arc<Mutex<Vec<u32>>>)->Failover<World>
 async fn socket(world:&World,token:Vec<u8>,allowed:bool)->tokio_tungstenite::WebSocketStream<TcpStream> {
     let addr=world.host.upgrade().unwrap().local_addr();
     let tcp=TcpStream::connect(addr).await.unwrap();
-    let (mut ws,_)=client_async(world.ws_endpoint(),tcp).await.unwrap();
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request=world.ws_endpoint().into_client_request().unwrap();
+    request.headers_mut().insert("Origin","https://client.test".parse().unwrap());
+    let (mut ws,_)=client_async(request,tcp).await.unwrap();
     ws.send(Message::Binary(token.into())).await.unwrap();
     let reply=timeout(LIMIT,ws.next()).await.unwrap();
     assert_eq!(matches!(reply,Some(Ok(Message::Binary(_)))),allowed);
@@ -315,4 +318,40 @@ async fn native_probe(primary:String,backup:String) {
             while matches!(ws.next().await,Some(Ok(Message::Binary(_)))) {}
         }
     }
+}
+
+mod crowd;
+
+#[tokio::test]
+async fn full_world_keeps_session_route_available_for_retry_advice() {
+    let mut lab=Lab::new(Layout::World).await;
+    let mut c=config(1,lab.dir.clone());
+    c.edge.max_connections=8;
+    c.edge.allowed_origins=Some(vec!["https://client.test".into()]);
+    let mut first=candidate(&lab.group,c,Default::default());
+    let world=first.wait_active(LIMIT).await.unwrap().client;
+    let addr=world.host.upgrade().unwrap().http_endpoint();
+    let mut live=Vec::new();
+    for account in 1..=8 {
+        let ticket=world.grant(Admission {account,..PLAYER}).await.unwrap();
+        live.push(socket(&world,ticket.token_bytes,true).await);
+    }
+    timeout(LIMIT,async {
+        while world.reconnect_stats().pressure!=ReconnectPressure::Full { sleep(Duration::from_millis(20)).await; }
+    }).await.unwrap();
+    let response=request(&addr,"local-drill").await.unwrap().to_ascii_lowercase();
+    assert!(response.starts_with("http/1.1 429"));
+    for header in ["cache-control: no-store","retry-after: ","x-reconnect-ms: ","x-reconnect-queue: 0",
+        "access-control-expose-headers: retry-after, x-reconnect-ms, x-reconnect-queue"] {
+        assert!(response.contains(header));
+    }
+    assert_eq!(world.reconnect_stats().issued,8);
+    drop(live.pop());
+    timeout(LIMIT,async {
+        while world.reconnect_stats().pressure==ReconnectPressure::Full { sleep(Duration::from_millis(20)).await; }
+    }).await.unwrap();
+    let next=world.grant(PLAYER).await.unwrap();
+    let _restored=socket(&world,next.token_bytes,true).await;
+    first.shutdown().await;
+    lab.stop().await;
 }
