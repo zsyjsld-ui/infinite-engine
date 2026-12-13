@@ -61,6 +61,36 @@ pub fn image(mark:JournalMark, records:&Records) -> Result<Vec<u8>,Error> {
     encode_checkpoint(mark,&rows,options().limits).map_err(|_|Error::Invalid)
 }
 
+/// Ranges in the canonical image of these rows, including the envelope.
+/// Keep large values independent. For small rows, use stable key boundaries
+/// so an insertion does not shift every subsequent block.
+pub fn image_blocks(records: &Records) -> Vec<std::ops::Range<usize>> {
+    const MIN: usize = 16 * 1024;
+    const TARGET: usize = 64 * 1024;
+    let mut start = crate::codec::HEADER;
+    let mut at = start;
+    let mut ranges = Vec::new();
+    ranges.push(0..start);
+    for (&key, value) in records {
+        let row = Change { key, value: Some(value.clone()) };
+        let size = crate::encoded_change_bytes(&row).expect("bounded replica row");
+        // Multiplicative hash also distributes sequential or strided IDs.
+        let anchor = key.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58 == 0;
+        if at != start && (size >= MIN || (at - start >= MIN && anchor)) {
+            ranges.push(start..at);
+            start = at;
+        }
+        at += size;
+        if size >= MIN || at - start >= TARGET {
+            ranges.push(start..at);
+            start = at;
+        }
+    }
+    if at > start { ranges.push(start..at); }
+    ranges.push(at..at + crate::codec::DIGEST);
+    ranges
+}
+
 pub fn verify(bytes:&[u8], mark:JournalMark, domain:&[u8]) -> Result<Records,Error> {
     let frame = decode_frame(bytes,options().limits).map_err(|_|Error::Invalid)?;
     if frame.checkpoint_mark() != Ok(mark) { return Err(Error::Invalid); }
@@ -149,9 +179,15 @@ impl Voter {
         Ok(())
     }
 
-    pub fn fetch(&self,term:u128,mark:JournalMark) -> Result<Vec<u8>,Error> {
+    /// Clone immutable values under the voter lock. Encoding and hashing can
+    /// then run outside the lock without mixing in concurrent transactions.
+    pub fn snapshot(&self, term: u128, mark: JournalMark) -> Result<Records, Error> {
         if term != self.state()?.promise || mark != self.state.mark { return Err(Error::Fenced); }
-        image(mark,&self.rows())
+        Ok(self.rows())
+    }
+
+    pub fn fetch(&self,term:u128,mark:JournalMark) -> Result<Vec<u8>,Error> {
+        image(mark,&self.snapshot(term,mark)?)
     }
 
     /// A newly elected proposer installs the highest accepted prefix it

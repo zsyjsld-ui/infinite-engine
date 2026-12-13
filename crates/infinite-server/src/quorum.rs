@@ -8,6 +8,8 @@ use sha2::{Digest,Sha256};
 use std::{collections::VecDeque,net::SocketAddr,path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
 use tokio::{net::TcpListener,sync::{watch,Semaphore},task::{JoinHandle,JoinSet},time::{timeout,sleep}};
 mod wire;
+mod snapshot;
+pub use snapshot::SnapshotTransfers;
 pub(crate) use wire::{read as read_frame, write as write_frame};
 mod fence;
 pub(crate) use fence::Fence;
@@ -52,6 +54,9 @@ impl Layout {
 }
 
 struct Tail {
+    // Weak references only. A candidate cannot keep a stopped voter alive.
+    local: [Mutex<std::sync::Weak<Mutex<Voter>>>; 3],
+    transfers: Mutex<SnapshotTransfers>,
     slots:[Arc<Semaphore>;3],
     behind:[Mutex<Option<State>>;3],
 }
@@ -76,6 +81,8 @@ impl Group {
             hash.update(member.key);
         }
         let tail=Arc::new(Tail {
+            local:std::array::from_fn(|_|Mutex::new(std::sync::Weak::new())),
+            transfers:Mutex::default(),
             slots:std::array::from_fn(|_|Arc::new(Semaphore::new(2))),
             behind:std::array::from_fn(|_|Mutex::new(None)),
         });
@@ -111,7 +118,7 @@ impl Group {
         -> Result<Replica,Error>
     {
         let id=self.identity(index)?;
-        Replica::serve(listener,id,self.members[index].key,Voter::create(dir,id)?)
+        self.serve_replica(listener,id,self.members[index].key,Voter::create(dir,id)?)
     }
 
     /// Replace a lost disk only after permanently retiring the previous
@@ -137,7 +144,7 @@ impl Group {
         let path=dir.as_ref().to_owned();
         let voter=tokio::task::spawn_blocking(move ||Voter::rebuild(path,id,state,&data))
             .await.map_err(|_|Error::Stopped)??;
-        Replica::serve(listener,id,self.members[index].key,voter)
+        self.serve_replica(listener,id,self.members[index].key,voter)
     }
 
     pub async fn open_replica(&self,index:usize,dir:impl AsRef<Path>,listener:TcpListener)
@@ -157,25 +164,31 @@ impl Group {
             }
         };
         let voter=timeout(RESTART,open).await.map_err(|_|Error::Transport)??;
-        Replica::serve(listener,id,self.members[index].key,voter)
+        self.serve_replica(listener,id,self.members[index].key,voter)
+    }
+    fn serve_replica(&self,listener:TcpListener,id:Identity,key:[u8;32],voter:Voter) -> Result<Replica,Error> {
+        let shared=Arc::new(Mutex::new(voter));
+        *self.tail.local[id.member as usize].lock().unwrap()=Arc::downgrade(&shared);
+        Replica::serve(listener,id,key,shared)
     }
 }
 
 /// Each replica owns its own local journal. No player-facing listener.
 pub struct Replica { task:JoinHandle<()> }
 impl Replica {
-    fn serve(listener:TcpListener,id:Identity,key:[u8;32],voter:Voter) -> Result<Self,Error> {
-        let shared=Arc::new(Mutex::new(voter));
+    fn serve(listener:TcpListener,id:Identity,key:[u8;32],shared:Shared) -> Result<Self,Error> {
         let task=tokio::spawn(async move {
             let mut jobs=JoinSet::new();
+            let snapshots=Arc::new(Semaphore::new(1));
             loop {
                 tokio::select! {
                     _=jobs.join_next(), if !jobs.is_empty()=>{}
                     conn=listener.accept(), if jobs.len()<4=>{
                         let Ok((socket,_))=conn else { sleep(BEAT).await; continue };
                         let shared=shared.clone();
+                        let snapshots=snapshots.clone();
                         jobs.spawn(async move {
-                            if let Ok(Err(Error::Replica(e)))=timeout(RECOVERY,wire::handle(socket,id,key,shared)).await {
+                            if let Ok(Err(Error::Replica(e)))=timeout(RECOVERY,wire::handle(socket,id,key,shared,snapshots)).await {
                                 eprintln!("存档副本 {} 拒绝处理，请核对磁盘和日志。{e:?}",id.member);
                             }
                         });
@@ -221,7 +234,7 @@ impl Group {
             if permit.is_none() { may_detach=false; }
             work.spawn(async move {
                 let _permit=permit;
-                let answer=timeout(limit,call(&g,i,&q)).await;
+                let answer=timeout(limit,snapshot::send(&g,i,&q)).await;
                 if data {
                     if let Ok(Ok(reply))=&answer {
                         if reply.code==BEHIND {
@@ -301,18 +314,11 @@ impl Group {
     }
 
     async fn restore(&self,term:u128,source:usize,best:State,votes:Round) -> Result<Mirror,Error> {
-        let q=Request::new(FETCH,term,best.mark);
-        let image=timeout(RECOVERY,call(self,source,&q)).await.map_err(|_|Error::Transport)??;
-        if image.code!=YES || image.state!=best { return Err(Error::NoMajority); }
-        let domain=self.layout.domain();
-        let (rows,bytes)=tokio::task::spawn_blocking(move || {
-            let rows=replica::verify(&image.body,best.mark,domain)?;
-            Ok::<_,Error>((rows,image.body))
-        }).await.map_err(|_|Error::Stopped)??;
-        let mut install=Request::new(INSTALL,term,best.mark);
         let mut send=[false;3];
-        for (i,s) in votes.yes { send[i]=s.mark!=best.mark; }
-        if send.contains(&true) { install=install.data(bytes); }
+        for &(i,s) in &votes.yes { send[i]=s.mark!=best.mark; }
+        let (rows,install)=timeout(RECOVERY,
+            snapshot::recover(self,source,best,&votes,send.contains(&true)))
+            .await.map_err(|_|Error::Transport)??;
         if self.contact(install,send).await?.highest>term { return Err(Error::NoMajority); }
         let start=fence::Start::now();
         if self.round(Request::new(PULSE,term,best.mark)).await?.highest>term {
@@ -357,9 +363,11 @@ impl Mirror {
                     if !matches!(result,Ok(Ok(reply)) if reply.code==YES) { break; }
                 }
             } else if let Some(rows)=rows {
-                if let Ok(Ok(data))=tokio::task::spawn_blocking(move ||replica::image(head,&rows)).await {
-                    let request=Request::new(INSTALL,term,head).data(data);
-                    let _=timeout(RECOVERY,call(&group,index,&request)).await;
+                if let Ok(Ok(request))=tokio::task::spawn_blocking(move || {
+                    let data=replica::image(head,&rows)?;
+                    Ok::<_,Error>(snapshot::install(term,head,data,&rows))
+                }).await {
+                    let _=timeout(RECOVERY,snapshot::send(&group,index,&request)).await;
                 }
             }
             flag.store(false,Ordering::Release);

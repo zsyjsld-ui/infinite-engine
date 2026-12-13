@@ -13,6 +13,11 @@ pub(super) const INSTALL: u8 = 3;
 pub(super) const PULSE: u8 = 4;
 pub(super) const APPEND: u8 = 5;
 pub(super) const HOLD: u8 = 6;
+pub(super) const FETCH_BLOCKS: u8 = 7;
+pub(super) const INVENTORY: u8 = 8;
+pub(super) const INSTALL_BLOCKS: u8 = 9;
+pub(super) const PATCH: u8 = 3;
+pub(super) const NEED_FULL: u8 = 4;
 pub(super) const YES: u8 = 1;
 pub(super) const BEHIND: u8 = 2;
 
@@ -22,10 +27,11 @@ pub(super) struct Request {
     pub term:u128,
     pub mark:JournalMark,
     pub body:Arc<Vec<u8>>,
+    pub ranges:Option<Arc<Vec<std::ops::Range<usize>>>>,
 }
 impl Request {
     pub fn new(kind:u8,term:u128,mark:JournalMark) -> Self {
-        Self { kind,term,mark,body:Arc::new(Vec::new()) }
+        Self { kind,term,mark,body:Arc::new(Vec::new()),ranges:None }
     }
     pub fn data(mut self, bytes:Vec<u8>) -> Self { self.body=Arc::new(bytes); self }
 }
@@ -95,7 +101,11 @@ pub(super) async fn call(group:&Group,index:usize,q:&Request) -> Result<Response
     bytes.extend_from_slice(&q.body);
     let n=write(&mut socket,&member.key,&aad,bytes).await?;
     aad.extend(n);
-    let max=if q.kind==FETCH { IMAGE_LIMIT+73 } else { 73 };
+    let max = 73 + match q.kind {
+        FETCH | FETCH_BLOCKS => IMAGE_LIMIT,
+        INVENTORY => snapshot::MAX_MANIFEST,
+        _ => 0,
+    };
     let (_,mut bytes)=read(&mut socket,&member.key,&aad,max,RECOVERY).await?;
     if bytes.len()<73 { return Err(Error::Transport); }
     let state=State { promise:u128::from_le_bytes(bytes[1..17].try_into().unwrap()),
@@ -106,7 +116,8 @@ pub(super) async fn call(group:&Group,index:usize,q:&Request) -> Result<Response
     Ok(Response { code:code & 0x7f,synced:code & 0x80 != 0,state,body:bytes })
 }
 
-pub(super) async fn handle(mut socket:TcpStream,id:Identity,key:[u8;32],voter:Shared) -> Result<(),Error> {
+pub(super) async fn handle(mut socket:TcpStream,id:Identity,key:[u8;32],voter:Shared,
+    snapshots:Arc<Semaphore>) -> Result<(),Error> {
     socket.set_nodelay(true)?;
     let challenge=nonce()?;
     socket.write_all(&challenge).await?;
@@ -120,26 +131,16 @@ pub(super) async fn handle(mut socket:TcpStream,id:Identity,key:[u8;32],voter:Sh
     let term=u128::from_le_bytes(bytes[1..17].try_into().unwrap());
     let head=mark(id.history,&bytes[17..57]);
     bytes.drain(..57);
+    // Bound peak assembly memory when multiple candidates contact the same
+    // voter. Heartbeats and promises never wait for this permit. Keep it
+    // through blocking work even if the caller disconnects or times out.
+    let permit=if matches!(kind,FETCH|FETCH_BLOCKS|INVENTORY|INSTALL_BLOCKS)
+        || (kind==INSTALL && !bytes.is_empty()) {
+        Some(snapshots.acquire_owned().await.map_err(|_|Error::Stopped)?)
+    } else { None };
     let out=tokio::task::spawn_blocking(move || {
-        let mut v=voter.lock().map_err(|_|Error::Stopped)?;
-        let mut body=Vec::new();
-        let result=match kind {
-            STATUS => if v.available() { Ok(()) } else { Err(replica::Error::Fenced) },
-            PREPARE => v.prepare(term),
-            HOLD => v.hold(term),
-            FETCH => v.fetch(term,head).map(|data| body=data),
-            INSTALL => v.install(term,head,&bytes),
-            PULSE => v.pulse(term,head),
-            APPEND => v.append(term,&bytes),
-            _ => return Err(Error::Transport),
-        };
-        let code=match result {
-            Ok(()) => YES,
-            Err(replica::Error::Stale) => BEHIND,
-            Err(replica::Error::Fenced) => 0,
-            Err(e) => return Err(Error::Replica(e)),
-        };
-        let state=v.state()?;
+        let _permit=permit;
+        let (code,state,mut body) = respond(&voter,kind,term,head,&bytes)?;
         let mut out=Vec::with_capacity(89+body.len());
         out.push(code | if cfg!(unix) { 0x80 } else { 0 });
         out.extend(state.promise.to_le_bytes());
@@ -147,8 +148,35 @@ pub(super) async fn handle(mut socket:TcpStream,id:Identity,key:[u8;32],voter:Sh
         out.extend(state.mark.sequence.to_le_bytes());
         out.extend(state.mark.digest);
         out.append(&mut body);
-        Ok(out)
+        Ok::<_,Error>(out)
     }).await.map_err(|_|Error::Stopped)??;
     write(&mut socket,&key,&aad,out).await?;
     Ok(())
+}
+
+fn respond(voter: &Shared, kind: u8, term: u128, head: JournalMark, bytes: &[u8])
+    -> Result<(u8, State, Vec<u8>), Error>
+{
+    if matches!(kind, FETCH_BLOCKS | INVENTORY | INSTALL_BLOCKS) {
+        return snapshot::respond(voter, kind, term, head, bytes);
+    }
+    let mut v=voter.lock().map_err(|_|Error::Stopped)?;
+    let mut body=Vec::new();
+    let result=match kind {
+        STATUS => if v.available() { Ok(()) } else { Err(replica::Error::Fenced) },
+        PREPARE => v.prepare(term),
+        HOLD => v.hold(term),
+        FETCH => v.fetch(term,head).map(|data| body=data),
+        INSTALL => v.install(term,head,bytes),
+        PULSE => v.pulse(term,head),
+        APPEND => v.append(term,bytes),
+        _ => return Err(Error::Transport),
+    };
+    let code=match result {
+        Ok(()) => YES,
+        Err(replica::Error::Stale) => BEHIND,
+        Err(replica::Error::Fenced) => 0,
+        Err(e) => return Err(Error::Replica(e)),
+    };
+    Ok((code,v.state()?,body))
 }

@@ -121,7 +121,13 @@ impl Local {
                 storage.checkpoint_overdue(),storage.memory.blocked,admission.accepted,admission.timed_out,recovery)
         } else { "null".into() };
         let setup=self.station.as_ref().map(|s|s.status()).unwrap_or_else(||"null".into());
-        Ok(format!(r#"{{"setup":{setup},"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"live":{}}}"#,
+        let transfers=self.group.clone().or_else(||self.station.as_ref().and_then(|s|s.group()))
+            .map(|group| {
+                let t=group.snapshot_transfers();
+                format!(r#"{{"local":{},"received":{},"sent":{},"full":{},"image":{},"payload":{}}}"#,
+                    t.local,t.delta_fetches,t.delta_installs,t.full,t.image_bytes,t.payload_bytes)
+            }).unwrap_or_else(||"null".into());
+        Ok(format!(r#"{{"setup":{setup},"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"transfers":{transfers},"live":{}}}"#,
             self.id,self.world,replicas,settings,details))
     }
 

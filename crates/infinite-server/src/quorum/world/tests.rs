@@ -377,3 +377,52 @@ async fn full_world_keeps_session_route_available_for_retry_advice() {
     first.shutdown().await;
     lab.stop().await;
 }
+
+#[tokio::test]
+async fn stale_local_world_reuses_map_blocks_and_repairs_a_returning_peer() {
+    let mut lab = Lab::new(Layout::World).await;
+    let hp = Arc::new(Mutex::new(Vec::new()));
+    let mut first = candidate(&lab.group, config(1,lab.dir.clone()), hp.clone());
+    let old = first.wait_active(LIMIT).await.unwrap().client;
+    old.checkpoint().await.unwrap();
+    timeout(LIMIT, async {
+        loop {
+            let states = lab.group.inspect().await;
+            if states[0].is_some() && states[0]==states[1] && states[0]==states[2] { break; }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+
+    // Member 0 has the complete map but does not see the new role.
+    lab.down(0).await;
+    let ticket = old.grant(PLAYER).await.unwrap();
+    let _ws = socket(&old,ticket.token_bytes,true).await;
+    first.drain_world(LIMIT).await.unwrap();
+    lab.down(2).await;
+    let g = Group::new(lab.group.history,Layout::World,lab.group.members.clone()).unwrap();
+    let listener = TcpListener::bind(g.members[0].address).await.unwrap();
+    let local = g.open_replica(0,lab.dir.join("0"),listener).await.unwrap();
+    let mut next = candidate(&g,config(2,lab.dir.clone()),hp.clone());
+    let world = next.wait_active(LIMIT).await.unwrap().client;
+    let bootstrap = g.snapshot_transfers();
+    assert_eq!((bootstrap.delta_fetches,bootstrap.delta_installs,bootstrap.full),(1,1,0));
+    assert_eq!(world.archive_recovery().shared_roles,1);
+    let _restored = socket(&world,world.grant(PLAYER).await.unwrap().token_bytes,true).await;
+    assert_eq!(*hp.lock().unwrap(),[93,93]);
+
+    // Member 2 missed the election and the new world binding. There is no
+    // common replay prefix in this term, so the background repair uses blocks.
+    lab.up(2).await;
+    timeout(LIMIT,async {
+        while g.snapshot_transfers().delta_installs < 2 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    let stats = g.snapshot_transfers();
+    assert!(stats.payload_bytes < stats.image_bytes / 10);
+    assert_eq!(stats.full,0);
+    eprintln!("world bootstrap {bootstrap:?}, with background repair {stats:?}");
+    next.drain_world(LIMIT).await.unwrap();
+    local.shutdown().await;
+    lab.stop().await;
+}

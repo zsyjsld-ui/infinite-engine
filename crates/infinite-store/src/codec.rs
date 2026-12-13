@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
-const HEADER: usize = 64;
-const DIGEST: usize = 32;
+pub(crate) const HEADER: usize = 64;
+pub(crate) const DIGEST: usize = 32;
 pub const TRANSACTION_ENVELOPE_BYTES: usize = HEADER + DIGEST;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RecordKey { pub table: u16, pub id: u64 }
