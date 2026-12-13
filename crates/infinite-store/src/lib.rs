@@ -2,6 +2,7 @@
 //! saves implicitly and does not publish changes into a live simulation.
 #![forbid(unsafe_code)]
 mod codec;
+pub mod critical;
 mod group_commit;
 mod journal;
 mod service;
