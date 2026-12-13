@@ -1054,7 +1054,7 @@ impl BattleWorldShard {
                 .visibility
                 .attach_owner(view, entity, pkt_tx)
                 .map_err(|e| format!("attach visibility: {e:?}"))?;
-            self.visibility.set_packed_records(conn_id, self.application.supports_packed_records(account_id, token));
+            self.visibility.set_packed_records(conn_id, self.application.record_packing(account_id, token));
             Ok((conn_id, stream_id, view))
         })();
         let (conn_id, stream_id, view) = match admission {

@@ -205,7 +205,9 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
         } else {
             peer.client.receive(&welcome, 0).unwrap();
             if auto {
-                let ack = peer.client.edge_packed_records_ack().unwrap();
+                let mut ack = peer.client.edge_packed_records_ack().unwrap();
+                // Keep v1 and v2 readers on each node during the same workload.
+                if i / HOSTS % 2 == 0 { ack[5] = 1; }
                 peer.acks.push_back((half_rtt, ack.to_vec(), false));
             }
             peers.push(peer);
@@ -247,6 +249,7 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
         telemetry
     });
     let mut ages = Vec::new();
+    let mut returning_ages = Vec::new();
     let mut combat_ages = Vec::new();
     let mut receipts = vec![Vec::new(); PLAYERS];
     let mut times = [0; LAST as usize + 1];
@@ -292,13 +295,16 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
                 }
             }
             if auto && packet.starts_with(b"NB01\x80") {
-                let offer = p.client.edge_packed_records_ack().unwrap();
+                let mut offer = p.client.edge_packed_records_ack().unwrap();
+                if i / HOSTS % 2 == 0 { offer[5] = 1; }
                 p.acks.push_back((at + half_rtt, offer.to_vec(), false));
             }
             if let Some(a) = p.client.movement().authority() {
                 if i >= resident && prev.is_none() {
                     joined += 1;
                     max_join = max_join.max(at - REJOIN * 50_000);
+                } else if i >= resident && a.tick <= LAST && prev != Some(a.tick) {
+                    returning_ages.push(at - times[a.tick as usize]);
                 } else if i < resident && (51..=LAST).contains(&a.tick) && prev != Some(a.tick) {
                     ages.push(at - times[a.tick as usize]);
                     if let Some(last) = last_owner[i].replace(at) {
@@ -436,9 +442,10 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
                 let peer = &mut peers[i];
                 let mut enqueue = |peer: &Peer, packet: Vec<u8>, lossy: bool| {
                     let meter = &counters[i % HOSTS];
-                    let packet = if auto && peer.packing.should_pack(meter, now / 1000, &packet) {
+                    let mode = peer.packing.mode(meter, now / 1000, &packet);
+                    let packet = if mode != infinite_protocol::bundle::RecordPacking::Off {
                         let (out, saved) = crate::guard_session::SessionGuardContext::Plaintext
-                            .prepare_edge_outbound_mode(packet, now / 1000, lossy, true).unwrap();
+                            .prepare_edge_outbound_mode(packet, now / 1000, lossy, mode).unwrap();
                         meter.record(saved);
                         out
                     } else { packet };
@@ -501,6 +508,10 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
     if stress {
         assert!(dropped > 100);
         assert_eq!(joined, PLAYERS - resident);
+        returning_ages.sort_unstable();
+        let p99 = returning_ages[(returning_ages.len() * 99).div_ceil(100) - 1];
+        eprintln!("returning players after first update, P99 age {p99} us");
+        assert!(p99 < 900_000);
         assert!(max_join < 900_000, "last rejoin {max_join} us");
         assert!(last_owner.iter().all(Option::is_some));
         assert!(

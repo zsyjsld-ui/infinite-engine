@@ -25,7 +25,7 @@ use infinite_guard::{
 use infinite_protocol::{
     battle,
     bundle::{
-        BundleError, CombinedAck, is_coalesced_bundle, rewrite_bundle_for_peer_into,
+        BundleError, CombinedAck, is_coalesced_bundle, rewrite_bundle_with_packing_into, RecordPacking,
     },
     state_delta::StateHistory,
 };
@@ -617,13 +617,14 @@ impl SessionGuardContext {
         wire_pkt: Vec<u8>,
         now_ms: u64,
         as_datagram: bool,
-        pack: bool,
+        pack: impl Into<RecordPacking>,
     ) -> Result<(Vec<u8>, usize), &'static str> {
+        let pack = pack.into();
         match self {
-            Self::Plaintext if pack && is_coalesced_bundle(&wire_pkt) => {
+            Self::Plaintext if pack != RecordPacking::Off && is_coalesced_bundle(&wire_pkt) => {
                 let mut out = Vec::with_capacity(wire_pkt.len());
-                let saved = rewrite_bundle_for_peer_into::<BundleError, _>(
-                    &wire_pkt, &mut out, true, |sub| Ok(std::borrow::Cow::Borrowed(sub)),
+                let saved = rewrite_bundle_with_packing_into::<BundleError, _>(
+                    &wire_pkt, &mut out, pack, |sub| Ok(std::borrow::Cow::Borrowed(sub)),
                 ).map_err(|_| "edge bundle packing")?;
                 if out.len() < wire_pkt.len() { Ok((out, saved)) } else { Ok((wire_pkt, 0)) }
             }
@@ -656,7 +657,7 @@ impl SessionGuardContext {
                 }
 
                 if is_coalesced_bundle(&wire_pkt) {
-                    let saved = rewrite_bundle_for_peer_into::<BundleError, _>(&wire_pkt, bundle_scratch, pack, |sub| {
+                    let saved = rewrite_bundle_with_packing_into::<BundleError, _>(&wire_pkt, bundle_scratch, pack, |sub| {
                         observe_edge_subframe(
                             sub,
                             config,

@@ -70,7 +70,7 @@ test('WASM advertises packing on edge Welcome only, bound to the current epoch a
     const { ack, ackUnreliable } = client.receive(welcome, 1000);
     assert.equal(ackUnreliable, false);
     const expected = Buffer.alloc(22);
-    expected.write('IACK'); expected[4] = 32; expected[5] = 1;
+    expected.write('IACK'); expected[4] = 32; expected[5] = 2;
     expected.writeBigUInt64LE(epoch, 6); expected.writeBigUInt64LE(33n, 14);
     assert.deepEqual(Buffer.from(ack), expected);
     client.disconnect();
@@ -95,6 +95,28 @@ test('WASM receives a packed ITB2 combat subframe and acknowledges the original 
   assert.equal(updates[0].events.length, 20);
   assert.ok(updates[0].events.every(e => e.a === 7));
   assert.deepEqual([...ack], [...Buffer.from('IACK'), 2, 1, 1]);
+});
+
+test('WASM restores v2 hit records in order with one combat receipt', async () => {
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMapBin();
+  const client = new NativeBattleClient(instance, map);
+  const welcome = buildWelcome(map);
+  welcome.writeBigUInt64LE(5n, 72);
+  client.receive(welcome, 1000);
+  // Same wire vector as the Rust edge test. The target is the next entity.
+  const body = [0];
+  const damage = [];
+  for (let i = 0; i < 20; i++) {
+    const amount = (i * 13) % 53 + 1;
+    damage.push(amount);
+    body.push(...(i === 0 ? [0x8a, 0] : [0x8e]), (i * 47) % 113, amount, 100 - amount);
+  }
+  const wire = Uint8Array.of(...Buffer.from('ITB2'), 0x81, 5,
+    0x82, 9, 1, 1, 1, 0, 0, 0, 20, 0, 0x8e, 1, 82, 0x40, ...body);
+  const { updates, ack } = client.receive(wire, 1100);
+  assert.deepEqual(updates[0].events.map(e => e.a), damage);
+  assert.deepEqual([...ack], [...Buffer.from('IACK'), 2, 5, 1]);
 });
 
 test('WASM goal selection follows a single passage closing and reopening at a block seam', async () => {

@@ -3,9 +3,25 @@
 //! Eliminates per-tick duplicate `28-Byte ISG1` cryptographic envelopes, WebSocket framing, and
 //! `40-Byte` TCP/IPv4 segment headers when `IS` (motion), `IC` (combat), `IP` (components), and
 //! `NB01` (`Owner`) fire on the same simulation tick.
-//! Pure byte codecs — WASM-clean, `#![forbid(unsafe_code)]`, zero heap allocation on unpack.
+//! Pure byte codecs — WASM-clean, `#![forbid(unsafe_code)]`, bounded scratch space on unpack.
 
+mod dense;
 mod packed;
+
+/// Highest encoding explicitly supported by the receiving connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordPacking {
+    #[default]
+    Off,
+    V1,
+    V2,
+}
+
+impl From<bool> for RecordPacking {
+    fn from(enabled: bool) -> Self {
+        if enabled { Self::V1 } else { Self::Off }
+    }
+}
 
 pub const BUNDLE_MAGIC: [u8; 4] = *b"ITB1";
 pub const BUNDLE_V2_MAGIC: [u8; 4] = *b"ITB2";
@@ -43,6 +59,13 @@ pub fn packed_records_ack(epoch: u64, stream: u64) -> Option<[u8; 22]> {
     ack[5] = 1; // ITB2 packed records v1
     ack[6..14].copy_from_slice(&epoch.to_le_bytes());
     ack[14..].copy_from_slice(&stream.to_le_bytes());
+    Some(ack)
+}
+
+/// Advertise v2 support, including the original v1 modes.
+pub fn packed_records_v2_ack(epoch: u64, stream: u64) -> Option<[u8; 22]> {
+    let mut ack = packed_records_ack(epoch, stream)?;
+    ack[5] = 2;
     Some(ack)
 }
 
@@ -144,7 +167,7 @@ fn detect_stream_subframe(s: &[u8]) -> Option<u64> {
     None
 }
 
-fn encode_itb2<S: AsRef<[u8]>>(subframes: &[S], pack: bool) -> Result<Vec<u8>, BundleError> {
+fn encode_itb2<S: AsRef<[u8]>>(subframes: &[S], pack: RecordPacking) -> Result<Vec<u8>, BundleError> {
     let mut shared_stream: Option<u64> = None;
     let mut total_est = 8usize;
     for s in subframes {
@@ -178,7 +201,7 @@ fn encode_itb2<S: AsRef<[u8]>>(subframes: &[S], pack: bool) -> Result<Vec<u8>, B
 }
 
 // Return the byte savings so rewrites can check the expanded bundle limit.
-fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack: bool) -> usize {
+fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack: RecordPacking) -> usize {
     let tag = out.len();
     if f.len() >= 22 && &f[..3] == b"IS\x03" && Some(u64_at(f, 4)) == shared_stream {
         out.push(1);
@@ -186,7 +209,7 @@ fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack
         put_var_u64(out, u64_at(f, 12));
         let rest = &f[20..];
         put_var_u32(out, rest.len() as u32);
-        return packed::append(out, tag, rest, pack);
+        return packed::append(out, tag, rest, pack, None);
     } else if f.len() >= 40
         && &f[..2] == b"IC"
         && (1..=9).contains(&f[2])
@@ -205,7 +228,7 @@ fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack
         out.extend_from_slice(&f[36..40]);
         let body = &f[40..];
         put_var_u32(out, body.len() as u32);
-        return packed::append(out, tag, body, pack);
+        return packed::append(out, tag, body, pack, dense::layout(out[tag], f[2], &f[36..40]));
     } else if f.len() >= 40
         && &f[..2] == b"IP"
         && (1..=2).contains(&f[2])
@@ -223,7 +246,7 @@ fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack
         out.extend_from_slice(&f[36..40]);
         let body = &f[40..];
         put_var_u32(out, body.len() as u32);
-        return packed::append(out, tag, body, pack);
+        return packed::append(out, tag, body, pack, dense::layout(out[tag], f[2], &f[36..40]));
     } else if f.len() >= PRIVATE_DELTA_HEADER_BYTES
         && f.len() <= MAX_PRIVATE_DELTA_FRAME_BYTES
         && &f[..4] == &PRIVATE_DELTA_MAGIC
@@ -260,7 +283,18 @@ where
 /// Pack after the edge transform in the same pass. Returns body bytes saved
 /// by this edge only, excluding records already packed by the worker.
 pub fn rewrite_bundle_for_peer_into<E, F>(
-    bytes: &[u8], out: &mut Vec<u8>, allow_packing: bool, mut transform: F,
+    bytes: &[u8], out: &mut Vec<u8>, allow_packing: bool, transform: F,
+) -> Result<usize, E>
+where
+    E: From<BundleError>,
+    F: for<'a> FnMut(&'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, E>,
+{
+    rewrite_bundle_with_packing_into(bytes, out, allow_packing.into(), transform)
+}
+
+/// Like `rewrite_bundle_for_peer_into`, with an explicit negotiated version.
+pub fn rewrite_bundle_with_packing_into<E, F>(
+    bytes: &[u8], out: &mut Vec<u8>, packing: RecordPacking, mut transform: F,
 ) -> Result<usize, E>
 where
     E: From<BundleError>,
@@ -287,7 +321,8 @@ where
     visit_with_ranges::<E, _>(bytes, |frame, start, _| {
         let frame = transform(frame)?;
         let packed = bytes.starts_with(&BUNDLE_V2_MAGIC) && bytes[start] & packed::FLAG != 0;
-        let saved = append_subframe(out, shared, &frame, packed || allow_packing);
+        let mode = if packed && packing == RecordPacking::Off { RecordPacking::V1 } else { packing };
+        let saved = append_subframe(out, shared, &frame, mode);
         savings += saved;
         if !packed { additional += saved; }
         if out.len() + savings > MAX_BUNDLE_TOTAL_BYTES { return Err(BundleError::PayloadTooLarge.into()); }
@@ -325,14 +360,14 @@ pub fn encode_coalesced_or_single<S: AsRef<[u8]>>(
             return Err(BundleError::PayloadTooLarge);
         }
         if detect_stream_subframe(single).is_some() {
-            let compressed = encode_itb2(subframes, false)?;
+            let compressed = encode_itb2(subframes, RecordPacking::Off)?;
             if compressed.len() < single.len() {
                 return Ok(compressed);
             }
         }
         return Ok(single.to_vec());
     }
-    encode_itb2(subframes, false)
+    encode_itb2(subframes, RecordPacking::Off)
 }
 
 /// Worker-local owned coalescing helper (`G17`):
@@ -356,6 +391,17 @@ pub fn encode_for_peer(
     max_recycle_len: usize,
     max_recycle_cap: usize,
     pack: bool,
+) -> Result<Vec<u8>, BundleError> {
+    encode_with_packing(staged, recycle, max_recycle_len, max_recycle_cap, pack.into())
+}
+
+/// Owned coalescing for a known packing version. A v2 peer can also read v1.
+pub fn encode_with_packing(
+    staged: &mut Vec<Vec<u8>>,
+    recycle: &mut Vec<Vec<u8>>,
+    max_recycle_len: usize,
+    max_recycle_cap: usize,
+    pack: RecordPacking,
 ) -> Result<Vec<u8>, BundleError> {
     #[inline]
     fn recycle_one(
@@ -391,8 +437,8 @@ pub fn encode_for_peer(
             recycle_one(bad, recycle, max_recycle_len, max_recycle_cap);
             return Err(BundleError::PayloadTooLarge);
         }
-        if pack && packed::eligible(single) && detect_stream_subframe(single).is_some() {
-            let encoded = encode_itb2(staged, true)?;
+        if pack != RecordPacking::Off && packed::eligible(single, pack) && detect_stream_subframe(single).is_some() {
+            let encoded = encode_itb2(staged, pack)?;
             if encoded.len() < single.len() {
                 recycle_one(staged.pop().unwrap(), recycle, max_recycle_len, max_recycle_cap);
                 return Ok(encoded);
@@ -567,7 +613,7 @@ where
                     if total < 22 || total > MAX_BUNDLE_TOTAL_BYTES {
                         return Err(BundleError::Malformed.into());
                     }
-                    let rest = packed::read(&mut r, rest_len, raw_tag, &mut unpacked, &mut remaining)?;
+                    let rest = packed::read(&mut r, rest_len, raw_tag, None, &mut unpacked, &mut remaining)?;
                     if total <= stack_buf.len() {
                         stack_buf[0..3].copy_from_slice(b"IS\x03");
                         stack_buf[3] = flags;
@@ -605,7 +651,8 @@ where
                     if total > MAX_BUNDLE_TOTAL_BYTES {
                         return Err(BundleError::Malformed.into());
                     }
-                    let body = packed::read(&mut r, body_len, raw_tag, &mut unpacked, &mut remaining)?;
+                    let layout = dense::layout(tag, ver_flags[0], counts);
+                    let body = packed::read(&mut r, body_len, raw_tag, layout, &mut unpacked, &mut remaining)?;
                     if total <= stack_buf.len() {
                         stack_buf[0..2].copy_from_slice(&magic_two);
                         stack_buf[2..4].copy_from_slice(ver_flags);

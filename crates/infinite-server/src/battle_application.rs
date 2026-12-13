@@ -28,6 +28,11 @@ pub trait BattleApplication:Send{
     fn supports_packed_records(&self, _account: u64, _token: infinite_runtime::ControlToken) -> bool {
         false
     }
+    /// Override only for forced worker packing with a known end-to-end version.
+    /// Leave this at its default for automatic negotiation on the public edge.
+    fn record_packing(&self, account: u64, token: infinite_runtime::ControlToken) -> infinite_protocol::bundle::RecordPacking {
+        self.supports_packed_records(account, token).into()
+    }
     fn guest_profile(&self, stats: infinite_cluster::NormalizedGuestStats) -> GuestProfile {
         GuestProfile::from_approved(stats, 3200)
     }

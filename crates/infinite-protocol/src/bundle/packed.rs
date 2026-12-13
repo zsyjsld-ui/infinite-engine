@@ -1,22 +1,27 @@
 //! Optional, packet-local compression for regular IS / IC / IP record sequences.
 //! Two previous records predict a constant byte or a monotonically changing
 //! field. Only verified, byte-exact runs are emitted. No cross-frame history.
-use super::{BundleError, SliceReader};
+use super::{BundleError, RecordPacking, SliceReader, dense};
 
 pub(super) const FLAG: u8 = 0x80;
 const MIN: usize = 128;
+const DENSE_MIN: usize = 64;
 const MAX: usize = 16 * 1024;
 const MAX_STRIDE: usize = 32;
 const MIN_RUN: usize = 8;
 const PREFIX: u16 = 1 << 15;
+// The encoded length is strictly smaller than MAX (2^14), so v1 never
+// sets bit 14. Only v2 peers can opt in to this additional representation.
+const DENSE: u16 = 1 << 14;
 
-pub(super) fn eligible(frame: &[u8]) -> bool {
+pub(super) fn eligible(frame: &[u8], mode: RecordPacking) -> bool {
     let header = match frame.get(..2) {
         Some(b"IS") => 20,
         Some(b"IC" | b"IP") => 40,
         _ => return false,
     };
-    (MIN..=MAX).contains(&frame.len().saturating_sub(header))
+    let min = if mode == RecordPacking::V2 && header == 40 { DENSE_MIN } else { MIN };
+    (min..=MAX).contains(&frame.len().saturating_sub(header))
 }
 
 // Frequent byte values in position steps and in variable-length records.
@@ -91,13 +96,8 @@ fn literals(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-pub(super) fn append(out: &mut Vec<u8>, tag: usize, body: &[u8], enabled: bool) -> usize {
-    if !enabled || !(MIN..=MAX).contains(&body.len()) {
-        out.extend_from_slice(body);
-        return 0;
-    }
-    let start = out.len();
-    out.extend_from_slice(&[0, 0]);
+// Try the v1 stride predictor first. Return the start of the literal tail.
+fn strides(out: &mut Vec<u8>, body: &[u8]) -> usize {
     let (mut literal, mut i) = (0, 2);
     // Bound the cost of searching noisy data for record strides.
     while i + MIN_RUN <= body.len() && i - literal < 96 {
@@ -121,13 +121,47 @@ pub(super) fn append(out: &mut Vec<u8>, tag: usize, body: &[u8], enabled: bool) 
         }
         if !matched { i += 4; }
     }
+    literal
+}
+
+pub(super) fn append(
+    out: &mut Vec<u8>, tag: usize, body: &[u8], packing: RecordPacking, layout: Option<dense::Layout>,
+) -> usize {
+    let candidate = layout.filter(|_| packing == RecordPacking::V2);
+    let min = if candidate.is_some() { DENSE_MIN } else { MIN };
+    if packing == RecordPacking::Off || !(min..=MAX).contains(&body.len()) {
+        out.extend_from_slice(body);
+        return 0;
+    }
+    let start = out.len();
+    out.extend_from_slice(&[0, 0]);
+    let tail = if body.len() >= MIN { strides(out, body) } else { 0 };
     let mut mode = 0;
-    if out.len() - start + body.len() - literal > body.len() / 2 {
+    if out.len() - start + body.len() - tail > body.len() / 2 {
         out.truncate(start + 2);
-        encode_prefix(out, body, out[tag] == 1);
-        mode = PREFIX;
+        // Cost the prefix representation without emitting a second copy.
+        // A short body was raw in v1, so only compare against raw there.
+        let better = candidate.is_some_and(|layout| {
+            if dense::encode(layout, body, out).is_err() { return false; }
+            if body.len() < MIN { return true; }
+            let bits: u32 = body.iter().map(|&b| TABLES[0][b as usize].1).sum();
+            out.len() - start - 2 < bits.div_ceil(8) as usize
+        });
+        if better {
+            mode = DENSE;
+        } else {
+            out.truncate(start + 2);
+            if body.len() >= MIN {
+                encode_prefix(out, body, out[tag] == 1);
+                mode = PREFIX;
+            } else {
+                out.truncate(start);
+                out.extend_from_slice(body);
+                return 0;
+            }
+        }
     } else {
-        literals(out, &body[literal..]);
+        literals(out, &body[tail..]);
     }
     let written = out.len() - start;
     if written < body.len() {
@@ -142,19 +176,25 @@ pub(super) fn append(out: &mut Vec<u8>, tag: usize, body: &[u8], enabled: bool) 
 }
 
 pub(super) fn read<'a, 'b: 'a>(
-    input: &mut SliceReader<'b>, raw: usize, raw_tag: u8, scratch: &'a mut Vec<u8>,
+    input: &mut SliceReader<'b>, raw: usize, raw_tag: u8, layout: Option<dense::Layout>, scratch: &'a mut Vec<u8>,
     budget: &mut usize,
 ) -> Result<&'a [u8], BundleError> {
     if raw_tag & FLAG == 0 { return input.take(raw); }
     let code = u16::from_le_bytes(input.take(2)?.try_into().unwrap());
-    let encoded = usize::from(code & !PREFIX);
-    if !(MIN..=MAX).contains(&raw) || encoded + 2 >= raw {
+    let encoded = usize::from(code & !(PREFIX | DENSE));
+    let min = if code & DENSE != 0 { DENSE_MIN } else { MIN };
+    if !(min..=MAX).contains(&raw) || encoded + 2 >= raw {
         return Err(BundleError::Malformed);
     }
     *budget = budget.checked_sub(raw - encoded - 2).ok_or(BundleError::PayloadTooLarge)?;
     let mut src = SliceReader { b: input.take(encoded)?, at: 0 };
     scratch.clear();
     scratch.reserve(raw);
+    if code & DENSE != 0 {
+        if code & PREFIX != 0 { return Err(BundleError::Malformed); }
+        dense::decode(layout.ok_or(BundleError::Malformed)?, src.b, scratch, raw)?;
+        return Ok(scratch);
+    }
     if code & PREFIX != 0 {
         decode_prefix(src.b, scratch, raw, raw_tag == (FLAG | 1))?;
         return Ok(scratch);
@@ -267,6 +307,32 @@ mod tests {
     }
 
     #[test]
+    fn dense_flag_needs_the_matching_layout_and_a_bounded_expansion() {
+        let body: Vec<u8> = (0..32).flat_map(|i| [i, 0, 2, i, 0]).collect();
+        let layout = dense::Layout::Components(32);
+        let mut packet = vec![4, 0, 0];
+        dense::encode(layout, &body, &mut packet).unwrap();
+        let n = packet.len() - 3;
+        packet[1..3].copy_from_slice(&(DENSE | n as u16).to_le_bytes());
+        let decode = |data: &[u8], shape, raw, mut budget| {
+            let mut input = SliceReader { b: data, at: 1 };
+            let mut out = vec![];
+            let bytes = read(&mut input, raw, FLAG | 4, shape, &mut out, &mut budget)?;
+            Ok::<_, BundleError>((bytes.to_vec(), budget))
+        };
+        let raw = body.len();
+        let expansion = raw - n - 2;
+        assert_eq!(decode(&packet, Some(layout), raw, expansion), Ok((body, 0)));
+        assert_eq!(decode(&packet, Some(layout), raw, expansion - 1), Err(BundleError::PayloadTooLarge));
+        assert!(decode(&packet, None, raw, expansion).is_err());
+        for bad in [DENSE_MIN - 1, MAX + 1] {
+            assert!(decode(&packet, Some(layout), bad, MAX_BUNDLE_TOTAL_BYTES).is_err());
+        }
+        packet[2] |= 0x80;
+        assert!(decode(&packet, Some(layout), raw, expansion).is_err());
+    }
+
+    #[test]
     fn rejects_bad_lengths_strides_tags_padding_and_over_expansion() {
         let good = encode(vec![frame(b"IC\x09", &[1; 512])], true);
         assert_eq!(good[6], FLAG | 2);
@@ -280,11 +346,11 @@ mod tests {
         for data in [[2, 0, 0xff, 0], [2, 0, 0xff, 4], [2, 0, 127, 0], [2, 128, 0, 0]] {
             let mut r = SliceReader { b: &data, at: 0 };
             let mut budget = MAX_BUNDLE_TOTAL_BYTES;
-            assert!(read(&mut r, MIN, FLAG | 2, &mut vec![], &mut budget).is_err());
+            assert!(read(&mut r, MIN, FLAG | 2, None, &mut vec![], &mut budget).is_err());
         }
         let mut budget = 1;
         let mut r = SliceReader { b: &[2, 0, 0, 0], at: 0 };
-        assert_eq!(read(&mut r, MIN, FLAG | 1, &mut vec![], &mut budget), Err(BundleError::PayloadTooLarge));
+        assert_eq!(read(&mut r, MIN, FLAG | 1, None, &mut vec![], &mut budget), Err(BundleError::PayloadTooLarge));
         assert!(decode_prefix(&[128], &mut Vec::new(), 1, false).is_err());
         assert!(decode_prefix(&[0, 0], &mut Vec::new(), 1, true).is_err());
     }

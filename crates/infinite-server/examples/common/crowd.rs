@@ -1,7 +1,7 @@
 //! Synthetic shard tick, real battle replicas, no sockets, sleeping or game assets.
 use infinite_client::battle::{BattleClient, Update};
 use infinite_core::{BuffModifiers, CadenceTiming, EntityId, GridPosition};
-use infinite_protocol::asset::MapAsset;
+use infinite_protocol::{asset::MapAsset, bundle::RecordPacking};
 use infinite_runtime::{BattleInput, BattleRuntime, BattleSkill, BuffSkill, ControlToken, Input};
 use infinite_server::{
     WorldShardSpec,
@@ -11,9 +11,9 @@ use infinite_server::{
 use std::{num::NonZeroU32, time::Instant};
 use tokio::sync::mpsc;
 
-struct Arena(bool);
+struct Arena(RecordPacking);
 impl BattleApplication for Arena {
-    fn supports_packed_records(&self, _: u64, _: ControlToken) -> bool { self.0 }
+    fn record_packing(&self, _: u64, _: ControlToken) -> RecordPacking { self.0 }
     fn can_spawn(&self, _: usize) -> bool { true }
     fn born(&mut self, _: &[EntityId]) -> Result<(), String> { Ok(()) }
     fn joined(&mut self, _: u64, _: EntityId) -> Result<(), String> { Ok(()) }
@@ -24,7 +24,7 @@ impl BattleApplication for Arena {
 /// Run the same workload for standalone diagnostics and deployment checks.
 /// The optional uplink enables verbose console output. Return the decoded
 /// digest and the actual application payload in kbps over the skill phase.
-pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: bool, egress: Option<f64>) -> (u64, u64) {
+pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: RecordPacking, egress: Option<f64>) -> (u64, u64) {
     let mut bytes = b"IPACKMAP-V1:arena\0".to_vec();
     for value in [1024u32, 128, 256, 0] { bytes.extend_from_slice(&value.to_le_bytes()); }
     let map = || MapAsset::decode(&bytes).unwrap();
@@ -152,7 +152,7 @@ pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: bool
         samples.sort_unstable();
         let p = |n| samples[(samples.len() * n + 99) / 100 - 1] as f64 / 1e6;
         let mbps = total[phase] as f64 * 8.0 / (samples.len() as f64 * 50_000.0);
-        println!("players={count} groups={groups} stalls={stalls} packed={packed} phase={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} bytes={} mbps={mbps:.2} raw_channels={:?}",
+        println!("players={count} groups={groups} stalls={stalls} packing={packed:?} phase={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} bytes={} mbps={mbps:.2} raw_channels={:?}",
             ["movement", "skills"][phase], p(50), p(95), p(100), total[phase], by_channel[phase]);
         if mbps > 0.88 * egress {
             println!("WARNING payload exceeds {:.2} Mbps target at 12% reserve. Test smaller groups or more bandwidth.", 0.88 * egress);

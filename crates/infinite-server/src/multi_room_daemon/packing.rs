@@ -27,6 +27,7 @@ pub(crate) struct Meter {
     disabled: AtomicBool,
     state: AtomicU8,
     negotiated: AtomicU64,
+    negotiated_v2: AtomicU64,
     batches: AtomicU64,
     saved: AtomicU64,
 }
@@ -41,6 +42,10 @@ impl Meter {
             self.saved.fetch_add(saved as u64, Relaxed);
             self.batches.fetch_add(1, Relaxed);
         }
+    }
+
+    pub fn v2_sessions(&self) -> u64 {
+        self.negotiated_v2.load(Relaxed)
     }
 
     pub fn stats(&self) -> PackingStats {
@@ -100,7 +105,7 @@ impl Controller {
 #[derive(Default)]
 pub(crate) struct Session {
     expected: Option<[u8; 22]>,
-    enabled: bool,
+    packing: bundle::RecordPacking,
     slow_until: u64,
 }
 
@@ -116,10 +121,21 @@ impl Session {
     /// envelope validation. No data ACK, command, or sequence is synthesized.
     pub fn consume(&mut self, bytes: &[u8], meter: &Meter) -> bool {
         if !bytes.starts_with(bundle::PACKED_ACK_PREFIX) { return false; }
-        if self.expected.as_ref().is_some_and(|expected| bytes == expected) {
-            self.expected = None;
-            self.enabled = true;
-            meter.negotiated.fetch_add(1, Relaxed);
+        if let Some(mut expected) = self.expected {
+            let mode = match bytes.get(5) {
+                Some(1) => bundle::RecordPacking::V1,
+                Some(2) => bundle::RecordPacking::V2,
+                _ => return true,
+            };
+            expected[5] = bytes[5];
+            if bytes == expected {
+                self.expected = None;
+                self.packing = mode;
+                meter.negotiated.fetch_add(1, Relaxed);
+                if mode == bundle::RecordPacking::V2 {
+                    meter.negotiated_v2.fetch_add(1, Relaxed);
+                }
+            }
         }
         true
     }
@@ -128,8 +144,13 @@ impl Session {
         self.slow_until = now.saturating_add(HOLD_MS);
     }
 
-    pub fn should_pack(&self, meter: &Meter, now: u64, packet: &[u8]) -> bool {
-        if !self.enabled || packet.len() < 128 || !packet.starts_with(&bundle::BUNDLE_V2_MAGIC)
+    pub fn mode(&self, meter: &Meter, now: u64, packet: &[u8]) -> bundle::RecordPacking {
+        if self.should_pack(meter, now, packet) { self.packing } else { bundle::RecordPacking::Off }
+    }
+
+    fn should_pack(&self, meter: &Meter, now: u64, packet: &[u8]) -> bool {
+        let min = if self.packing == bundle::RecordPacking::V2 { 64 } else { 128 };
+        if self.packing == bundle::RecordPacking::Off || packet.len() < min || !packet.starts_with(&bundle::BUNDLE_V2_MAGIC)
             || packet[4] & 0x80 == 0 {
             return false;
         }

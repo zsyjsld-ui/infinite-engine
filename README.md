@@ -66,7 +66,7 @@ cargo test --locked -p infinite-server --features webtransport --lib
 
 宿主默认启用[出口调速和带宽不足提示](docs/CORE.md#整机出口自适应)。单机可直接填写标称 Mbps。多台服务器确实共用同一条出口时，配置一次带宽和成员，在[心跳循环](docs/PERSISTENCE.md#共享出口配置)中自动分配在线额度。
 
-多人边缘服支持[按连接协商无损压缩](docs/PROTOCOL.md#可选的-itb2-记录压缩)。更新浏览器桥接代码和 WASM 后，宿主会根据出口压力、单连接积压与调度耗时自动切换。旧客户端可继续连接。使用 `host.packing_stats()` 查看协商和节省量。
+多人边缘服支持[按连接协商无损压缩](docs/PROTOCOL.md#可选的-itb2-记录压缩)。更新浏览器桥接代码和 WASM 后，宿主会根据出口压力、单连接积压与调度耗时自动切换。旧客户端可继续连接。战斗和组件支持 v2 无损记录压缩。使用 `host.packing_stats()` 查看协商和节省量，`host.packing_v2_sessions()` 查看 v2 累计协商次数。
 
 `host.capacity_assessment()` 可查询[近期负载下的建议人数](docs/CORE.md#宿主承载人数估算)。控制端用 `cluster.channel_advice(map_id, now_ms)` 查看[开线时机和扩容缺口](docs/PERSISTENCE.md#按负载开线)。
 

@@ -520,16 +520,16 @@ impl EdgeDaemonShared {
     }
 
     fn prepare_outbound(&self, guard: &mut SessionGuardContext, packet: Vec<u8>) -> Result<Vec<u8>, &'static str> {
-        self.prepare_batch(guard, packet, false, false)
+        self.prepare_batch(guard, packet, false, infinite_protocol::bundle::RecordPacking::Off)
     }
 
     #[cfg(feature = "webtransport")]
     fn prepare_outbound_datagram(&self, guard: &mut SessionGuardContext, packet: Vec<u8>) -> Result<Vec<u8>, &'static str> {
-        self.prepare_batch(guard, packet, true, false)
+        self.prepare_batch(guard, packet, true, infinite_protocol::bundle::RecordPacking::Off)
     }
 
-    fn prepare_batch(&self, guard: &mut SessionGuardContext, packet: Vec<u8>, datagram: bool, pack: bool) -> Result<Vec<u8>, &'static str> {
-        if !pack && matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
+    fn prepare_batch(&self, guard: &mut SessionGuardContext, packet: Vec<u8>, datagram: bool, pack: infinite_protocol::bundle::RecordPacking) -> Result<Vec<u8>, &'static str> {
+        if pack == infinite_protocol::bundle::RecordPacking::Off && matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
         let start = Instant::now();
         let result = guard.prepare_edge_outbound_mode(packet, self.now_ms(), datagram, pack);
         self.edge_transform_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1950,6 +1950,12 @@ impl MultiRoomEdgeServer {
         self.shared.packing.stats()
     }
 
+    /// Cumulative v2 subset of packing_stats().negotiated_sessions.
+    /// Includes reconnects. This does not count live peers or packed batches.
+    pub fn packing_v2_sessions(&self) -> u64 {
+        self.shared.packing.v2_sessions()
+    }
+
     pub fn egress_health(&self) -> crate::EgressHealth {
         *self.shared.egress_health.lock().expect("egress health")
     }
@@ -2361,7 +2367,7 @@ async fn handle_edge_ws_connection(
                 let Some(Ok(wire_pkt)) = maybe_out else { break };
                 let now = shared.now_ms();
                 if pkt_rx.len() >= 4 { packing.slow_path(now); }
-                let pack = packing.should_pack(&shared.packing, now, &wire_pkt);
+                let pack = packing.mode(&shared.packing, now, &wire_pkt);
                 let Ok(sealed_pkt) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack)
                 else {
                     break;
@@ -2849,7 +2855,7 @@ async fn handle_edge_wt_connection(
                 };
 
                 if let Some(wire_pkt) = reliable {
-                    let pack = packing.should_pack(&shared.packing, now, &wire_pkt);
+                    let pack = packing.mode(&shared.packing, now, &wire_pkt);
                     let Ok(sealed) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack) else { break };
                     let out_len = sealed.len() as u64;
                     if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
@@ -2861,7 +2867,7 @@ async fn handle_edge_wt_connection(
                 }
 
                 if let Some(unrel_pkt) = datagram {
-                    let pack = packing.should_pack(&shared.packing, now, &unrel_pkt);
+                    let pack = packing.mode(&shared.packing, now, &unrel_pkt);
                     let Ok(sealed_dgram) = shared.prepare_batch(&mut session_guard, unrel_pkt, true, pack) else {
                         break;
                     };

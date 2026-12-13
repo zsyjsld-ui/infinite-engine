@@ -19,6 +19,75 @@ fn hits(stream: u64) -> Vec<u8> {
     frame
 }
 
+// Use assorted tags, variable damage and adjacent targets. The predictable
+// record layout benefits from v2 while v1 can still decode the full batch.
+fn varied_hits(stream: u64) -> Vec<u8> {
+    let mut frame = hits(stream);
+    frame.truncate(41);
+    for i in 0..20u8 {
+        let source = (u16::from(i) * 47 % 113) as u8;
+        let amount = (u16::from(i) * 13 % 53) as u8 + 1;
+        if i == 0 { frame.extend_from_slice(&[2, 0]); } else { frame.push(6); }
+        frame.extend_from_slice(&[source, 0, source + 1, 0, amount, 100 - amount]);
+    }
+    frame
+}
+
+#[test]
+fn packing_versions_are_bound_to_one_welcome_and_preserve_event_replay() {
+    let meter = Meter::default();
+    meter.state.store(LINK, Relaxed);
+    let frame = varied_hits(5);
+    let raw = encode_coalesced_or_single(&[&frame]).unwrap();
+    let v1 = bundle::packed_records_ack(7, 5).unwrap();
+    let v2 = bundle::packed_records_v2_ack(7, 5).unwrap();
+    let mut old = Session::default();
+    let mut new = Session::default();
+    for session in [&mut old, &mut new] {
+        session.bind(&welcome(7));
+        session.consume(&bundle::packed_records_v2_ack(7, 6).unwrap(), &meter);
+        assert_eq!(session.mode(&meter, 10, &raw), bundle::RecordPacking::Off);
+    }
+    for (peer, offer, later) in [(&mut old, v1, v2), (&mut new, v2, v1)] {
+        assert!(peer.consume(&offer, &meter));
+        assert!(peer.consume(&later, &meter));
+    }
+    assert_eq!(meter.stats().negotiated_sessions, 2);
+    assert_eq!(meter.v2_sessions(), 1);
+    assert_eq!(old.mode(&meter, 10, &raw), bundle::RecordPacking::V1);
+    assert_eq!(new.mode(&meter, 10, &raw), bundle::RecordPacking::V2);
+    let wire = |p: &Session| {
+        let (out, saved) = SessionGuardContext::Plaintext
+            .prepare_edge_outbound_mode(raw.clone(), 10, false, p.mode(&meter, 10, &raw)).unwrap();
+        assert_eq!(out.len() + saved, raw.len());
+        out
+    };
+    let (a, b) = (wire(&old), wire(&new));
+    assert!(b.len() < a.len(), "v1={} v2={}", a.len(), b.len());
+    // Pin the encoder output used by the independent WASM bridge fixture.
+    let mut expected = b"ITB2".to_vec();
+    expected.extend_from_slice(&[0x81, 5, 0x82, 9, 1, 1, 1, 0, 0, 0, 20, 0, 0x8e, 1, 82, 0x40, 0]);
+    for i in 0..20u16 {
+        if i == 0 { expected.extend_from_slice(&[0x8a, 0]); } else { expected.push(0x8e); }
+        let amount = (i * 13 % 53) as u8 + 1;
+        expected.extend_from_slice(&[(i * 47 % 113) as u8, amount, 100 - amount]);
+    }
+    assert_eq!(b, expected);
+    let mut replica = CombatSet::new(5);
+    for (packet, count) in [(&b, 20), (&a, 0), (&raw, 0)] {
+        visit_coalesced_subframes::<BundleError, _>(packet, |sub| {
+            assert_eq!(sub, frame);
+            let receipt = replica.apply(sub).unwrap();
+            assert_eq!(receipt.events.len(), count);
+            assert_eq!(&receipt.acknowledgement[12..], &1u64.to_le_bytes());
+            Ok(())
+        }).unwrap();
+    }
+    new.bind(&welcome(8));
+    new.consume(&v2, &meter);
+    assert_eq!(new.mode(&meter, 10, &raw), bundle::RecordPacking::Off);
+}
+
 fn welcome(epoch: u64) -> Vec<u8> {
     battle::welcome(&battle::Welcome {
         epoch, actor: 1, instance: 1, map: [0; 32], stream: 5,
@@ -38,18 +107,18 @@ fn only_the_current_session_can_opt_in_and_normal_acks_pass_through() {
     peer.bind(&welcome(7));
     assert!(!peer.consume(&normal, &meter));
     let mut wrong_version = ack;
-    wrong_version[5] += 1;
+    wrong_version[5] = 3;
     for bad in [wrong_version, bundle::packed_records_ack(7, 6).unwrap(), bundle::packed_records_ack(6, 5).unwrap()] {
         assert!(peer.consume(&bad, &meter));
     }
     assert!(peer.consume(&ack[..21], &meter));
-    assert!(!peer.enabled);
+    assert_eq!(peer.packing, bundle::RecordPacking::Off);
     assert!(peer.consume(&ack, &meter));
     assert!(peer.consume(&ack, &meter));
-    assert!(peer.enabled);
+    assert_eq!(peer.packing, bundle::RecordPacking::V1);
     peer.bind(&welcome(8));
     assert!(peer.consume(&ack, &meter));
-    assert!(!peer.enabled);
+    assert_eq!(peer.packing, bundle::RecordPacking::Off);
     assert_eq!(meter.stats().negotiated_sessions, 1);
 }
 
@@ -103,8 +172,9 @@ fn sealed_edge_packs_after_transform_and_preserves_combat_receipts() {
     client.open(&hello).unwrap();
     let batch = encode_coalesced_or_single(&[hits(5)]).unwrap();
     let mut reference = Vec::new();
-    for pack in [false, true] {
-        let (sealed, saved) = guard.prepare_edge_outbound_mode(batch.clone(), 50, false, pack).unwrap();
+    for mode in [bundle::RecordPacking::Off, bundle::RecordPacking::V1, bundle::RecordPacking::V2] {
+        let pack = mode != bundle::RecordPacking::Off;
+        let (sealed, saved) = guard.prepare_edge_outbound_mode(batch.clone(), 50, false, mode).unwrap();
         assert_eq!(saved > 0, pack);
         let payload = client.open(&sealed).unwrap().payload;
         visit_coalesced_subframes::<BundleError, _>(&payload, |sub| {
@@ -162,7 +232,7 @@ async fn live_ws_uses_the_negotiated_format_only_under_pressure() {
     let Message::Binary(raw) = timeout(Duration::from_secs(2), ws.next()).await.unwrap().unwrap().unwrap()
         else { panic!("welcome") };
     let battle::ServerFrame::Welcome(w) = battle::decode_server(&raw).unwrap() else { panic!("welcome") };
-    let ack = bundle::packed_records_ack(w.epoch, w.stream).unwrap();
+    let ack = bundle::packed_records_v2_ack(w.epoch, w.stream).unwrap();
     ws.send(Message::Binary(ack.to_vec().into())).await.unwrap();
     timeout(Duration::from_secs(2), async {
         while host.packing_stats().negotiated_sessions == 0 { tokio::task::yield_now().await; }
@@ -171,7 +241,7 @@ async fn live_ws_uses_the_negotiated_format_only_under_pressure() {
     // Freeze the live sampler while injecting deterministic egress and tick pressure.
     let turn = host.shared.simulation_turn.lock().await;
     let tx = host.shared.live_clients.lock().unwrap()[&ShardAccount::Local(8)].pkt_tx.clone();
-    let frame = hits(w.stream);
+    let frame = varied_hits(w.stream);
     let raw = encode_coalesced_or_single(&[&frame]).unwrap();
     let mut control = Controller::default();
     for (now, bytes, cpu, pack) in [(500, 0, false, false), (1000, 60_000, false, true),
@@ -193,6 +263,7 @@ async fn live_ws_uses_the_negotiated_format_only_under_pressure() {
         assert_eq!(size < raw.len(), pack, "time {now}");
     }
     assert_eq!(host.packing_stats().packed_batches, 2);
+    assert_eq!(host.packing_v2_sessions(), 1);
     drop(turn);
     drop(ws);
     host.shutdown().await;
