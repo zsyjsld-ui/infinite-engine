@@ -36,21 +36,35 @@ impl Console {
 
     /// Hold this handle for the lifetime of the console. No public bind option.
     pub async fn start(port: u16, key: Key, nodes: Vec<Node>) -> io::Result<Self> {
-        if nodes.is_empty() || nodes.len()>32 || nodes.iter().any(|n|n.name.trim().is_empty() || n.name.len()>96) {
+        Self::listen(port,key,nodes,None).await
+    }
+
+    /// Discover opt-in SSH forwards from an operator-controlled directory.
+    pub async fn discover(port:u16,key:Key,nodes:Vec<Node>,directory:std::path::PathBuf)->io::Result<Self> {
+        std::fs::create_dir_all(&directory)?;
+        Self::listen(port,key,nodes,Some(directory.canonicalize()?)).await
+    }
+
+    async fn listen(port:u16,key:Key,nodes:Vec<Node>,directory:Option<std::path::PathBuf>)->io::Result<Self> {
+        if (nodes.is_empty() && directory.is_none()) || nodes.len()>32 || nodes.iter().any(|n|n.name.trim().is_empty() || n.name.len()>96) {
             return Err(io::Error::other("expected 1 to 32 named nodes"));
         }
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port)).await?;
         let port = listener.local_addr()?.port();
-        let nodes = Arc::new(nodes);
+        let nodes:Vec<_> = nodes.into_iter().map(Arc::new).collect();
         let task = tokio::spawn(async move {
             let mut samples = JoinSet::new();
             for (i,node) in nodes.iter().enumerate() {
-                if let Source::Local(Local { group: Some(_), .. }) = &node.source {
-                    let all = nodes.clone();
+                if matches!(&node.source,Source::Local(l) if l.world) {
+                    let all = nodes[i].clone();
                     samples.spawn(async move {
-                        let Source::Local(local) = &all[i].source else {return};
-                        let Some(group) = &local.group else {return};
+                        let Source::Local(local) = &all.source else {return};
                         loop {
+                            let group=local.group.clone().or_else(||local.station.as_ref().and_then(|s|s.group()));
+                            let Some(group)=group else {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                continue;
+                            };
                             let data = group.inspect().await.map(|sample|sample.map(|state|state.mark.sequence));
                             *local.replicas.lock().unwrap() = Some((Instant::now(),data));
                             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -58,9 +72,27 @@ impl Console {
                     });
                 }
             }
+            let registry=Arc::new(Mutex::new(Arc::new(nodes.clone())));
+            if let Some(dir)=directory {
+                let target=registry.clone();
+                samples.spawn(async move {
+                    loop {
+                        let path=dir.clone();
+                        let mut list=nodes.clone();
+                        if let Ok(Ok(entries))=tokio::task::spawn_blocking(move ||paired(&path)).await {
+                            for node in entries {
+                                if list.len()>=32 {break}
+                                if !list.iter().any(|n|n.name==node.name) {list.push(Arc::new(node));}
+                            }
+                        }
+                        *target.lock().unwrap()=Arc::new(list);
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                });
+            }
             let digest = Sha256::digest(key.0.as_bytes());
             let handler = async_http_handler(move |r| {
-                let nodes = nodes.clone();
+                let nodes = registry.lock().unwrap().clone();
                 async move {
                     let reply = route(&r,&nodes,&digest).await.unwrap_or_else(|code|Response::new(code));
                     reply.with_header("Cache-Control","no-store")
@@ -79,7 +111,7 @@ impl Console {
                         let Ok((socket,addr)) = conn else {break};
                         if jobs.len()>=48 { continue; }
                         let work = crate::edge_http::serve_http_connection(socket,addr,handler.clone(),16384,signal.clone());
-                        jobs.spawn(async move { let _ = timeout(Duration::from_secs(8),work).await; });
+                        jobs.spawn(async move { let _ = timeout(Duration::from_secs(35),work).await; });
                     }
                 }
             }
@@ -88,7 +120,7 @@ impl Console {
     }
 }
 
-async fn route(r: &Request, nodes: &[Node], digest: &[u8]) -> Result<Response,u16> {
+async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8]) -> Result<Response,u16> {
     let host = r.header("host").ok_or(403u16)?;
     let name = host.split_once(':').map_or(host, |(n,_)|n);
     if !matches!(name,"127.0.0.1"|"localhost") || r.query.is_some() ||
@@ -100,6 +132,7 @@ async fn route(r: &Request, nodes: &[Node], digest: &[u8]) -> Result<Response,u1
         match r.path.as_str() {
             "/" => return Ok(Response::html(200,include_str!("index.html"))),
             "/panel.css" => return Ok(Response::bytes(200,"text/css; charset=utf-8",include_bytes!("panel.css").as_slice())),
+            "/wizard.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("wizard.mjs").as_slice())),
             "/panel.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("panel.mjs").as_slice())),
             _ => {}
         }
@@ -115,10 +148,19 @@ async fn route(r: &Request, nodes: &[Node], digest: &[u8]) -> Result<Response,u1
         let list = nodes.iter().map(|n|json_quote(&n.name)).collect::<Vec<_>>().join(",");
         return Ok(Response::json(200,format!("[{list}]")));
     }
+    if r.method=="POST" && matches!(r.path.as_str(),"/api/deploy"|"/api/check") {
+        let body=r.body_utf8().map_err(|_|400u16)?;
+        return launch::deploy(nodes,body,r.path=="/api/check").await.map(|s|Response::text(200,s));
+    }
     let (index,action) = r.path.strip_prefix("/api/").and_then(|s|s.split_once('/')).ok_or(404u16)?;
     match (r.method.as_str(),action) {
         ("GET","state") => {},
         ("POST","live"|"save"|"preview") => {},
+        ("POST","offer"|"validate"|"stage"|"verify"|"activate") if index=="local"=>{
+            let Some(Source::Local(local))=nodes.first().map(|n|&n.source) else {return Err(403)};
+            let data=local.setup(action,r.body_utf8().map_err(|_|400u16)?).await?;
+            return Ok(Response::text(200,data));
+        }
         _ => return Err(405),
     }
     let direct = index=="local";
@@ -135,7 +177,7 @@ async fn route(r: &Request, nodes: &[Node], digest: &[u8]) -> Result<Response,u1
 }
 
 // No redirects, DNS, client-provided targets or peer-to-peer recursion.
-async fn forward(port: u16,key: &Key,action: &str,body: &str) -> Result<String,u16> {
+pub(super) async fn forward(port: u16,key: &Key,action: &str,body: &str) -> Result<String,u16> {
     let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.map_err(|_|502u16)?;
     let method = if action=="state" {"GET"} else {"POST"};
     let request = format!("{method} /api/local/{action} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",key.expose(),body.len());
@@ -149,7 +191,27 @@ async fn forward(port: u16,key: &Key,action: &str,body: &str) -> Result<String,u
     if length.and_then(|(_,v)|v.trim().parse::<usize>().ok())!=Some(content.len()) { return Err(502); }
     match code {
         Some(200) => Ok(content.to_owned()),
-        Some(c @ (400|409|422|500|503)) => Err(c),
+        Some(c @ (400|409|422|423|500|503)) => Err(c),
         _ => Err(502),
     }
+}
+
+fn paired(dir:&std::path::Path)->io::Result<Vec<Node>> {
+    let mut nodes=Vec::new();
+    for entry in std::fs::read_dir(dir)?.take(256).flatten() {
+        let path=entry.path();
+        if path.extension().and_then(|e|e.to_str())!=Some("peer") ||
+            !entry.file_type().is_ok_and(|t|t.is_file()) ||
+            !entry.metadata().is_ok_and(|m|m.len()<=256) {continue}
+        let Some(name)=path.file_stem().and_then(|s|s.to_str()).filter(|s|!s.trim().is_empty() && s.len()<=96) else {continue};
+        let Ok(text)=std::fs::read_to_string(path.as_path()) else {continue};
+        let parts=text.split_whitespace().collect::<Vec<_>>();
+        if let [port,secret]=parts.as_slice() {
+            if let (Ok(port),Ok(key))=(port.parse::<u16>(),Key::parse(secret)) {
+                if port!=0 {nodes.push(Node::tunnel(name,port,key));}
+            }
+        }
+    }
+    nodes.sort_by(|a,b|a.name.cmp(&b.name));
+    Ok(nodes)
 }

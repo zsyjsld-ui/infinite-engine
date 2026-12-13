@@ -47,6 +47,13 @@ pub(super) struct Saved {
 }
 
 impl Saved {
+    pub(super) fn launch(&mut self, config: &mut UnifiedEdgeConfig, apply: bool) -> Result<(),u16> {
+        if read(&self.path).map_err(|_|500u16)? != self.original {return Err(409)}
+        self.pending.apply(config);
+        if apply {self.current=self.pending;}
+        Ok(())
+    }
+
     pub(super) fn json(&self) -> String {
         let values = |p: Profile| {
             let (workers, cpu, net, margin) = p.values();

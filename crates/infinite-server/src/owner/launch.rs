@@ -1,0 +1,329 @@
+//! Enrolled world hosts. The web client only selects already registered
+//! nodes. No shell commands, listener addresses or file paths come from it.
+use super::*;
+use crate::{EdgeHttpRequest, WorldShardSpec, battle_application::BattleApplication,
+    quorum::{Replica, world::{Admission,Config}}};
+use infinite_cluster::durable::MapImage;
+use std::{fs, io::Write, net::SocketAddr, path::{Path,PathBuf}};
+use tokio::net::TcpListener;
+mod plan;
+mod ready;
+use plan::Plan;
+
+type Start = dyn Fn(&Group,Config)->Result<Failover<World>,u16> + Send + Sync;
+struct Mounted {
+    plan: Plan,
+    group: Group,
+    _voters: Vec<Replica>,
+    service: Option<Failover<World>>,
+}
+
+struct State {
+    socket: Option<ready::Ready>,
+    mounted: Option<Mounted>,
+}
+
+pub(super) struct Station {
+    dir: PathBuf,
+    config: Config,
+    tag: String,
+    offer: String,
+    address: SocketAddr,
+    start: Box<Start>,
+    state: Mutex<State>,
+}
+
+// Enrollment and membership are immutable. Never replace a lost journal
+// with a new empty one, even if creation failed halfway through.
+fn create(path:&Path, data:&str) -> io::Result<()> {
+    let mut file=fs::File::create_new(path)?;
+    file.write_all(data.as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    fs::File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
+
+fn existing(path:&Path)->io::Result<Option<String>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind()==io::ErrorKind::NotFound => Ok(None),
+        Ok(meta) if meta.is_file() && meta.len()>0 && meta.len()<=2048 =>
+            fs::read_to_string(path).map(Some),
+        _ => Err(io::Error::other("invalid enrollment record")),
+    }
+}
+
+/// Keep a handle independently of the console, for application routing and
+/// planned shutdown. The host is elected by the normal quorum supervisor.
+#[derive(Clone)]
+pub struct Launch(Arc<Station>);
+
+impl Launch {
+    /// Use a dedicated persistent cache_parent per node. The supplied cluster
+    /// secret must be private, random and common to the intended sites.
+    pub async fn enroll(name:&str, mut config:Config, bind:SocketAddr,
+        load:impl Fn(&MapImage)->Result<(WorldShardSpec,Box<dyn BattleApplication>),String>+Send+Sync+'static,
+        auth:impl Fn(&EdgeHttpRequest)->Option<Admission>+Send+Sync+'static,
+    ) -> io::Result<(Self,Node)> {
+        let private=match bind.ip() {
+            std::net::IpAddr::V4(v)=>v.is_loopback() || v.is_private(),
+            std::net::IpAddr::V6(v)=>v.is_loopback() || v.is_unique_local(),
+        };
+        if !private {
+            return Err(io::Error::other("choose an explicit private interface"));
+        }
+        let root=config.cache_parent.clone();
+        let original=config.edge.clone();
+        let mut prepared=Prepared::load_world(&root,&mut config)?;
+        let digest=config.check().map_err(|_|io::Error::other("invalid world configuration"))?;
+        let tag=plan::manifest_tag(&config,digest);
+        config.edge=original;
+        let dir=root.join("membership");
+        fs::create_dir_all(&dir)?;
+        let path=dir.join("site");
+        let prior=existing(&path)?;
+        let (address,nonce)=if let Some(text)=&prior {
+            let mut fields=text.split(',');
+            let addr:SocketAddr=fields.nth(1).and_then(|v|v.parse().ok()).ok_or(io::Error::other("site address"))?;
+            if addr.ip()!=bind.ip() || (bind.port()!=0 && bind!=addr) {return Err(io::Error::other("site address changed"))}
+            (addr,fields.next().and_then(|v|v.parse::<u128>().ok()).ok_or(io::Error::other("site identity"))?)
+        } else {
+            if fs::read_dir(&dir)?.next().is_some() {return Err(io::Error::other("missing enrollment identity"))}
+            let mut bytes=[0;16];
+            getrandom::fill(&mut bytes).map_err(|_|io::Error::other("random"))?;
+            (bind,u128::from_le_bytes(bytes))
+        };
+        let socket=TcpListener::bind(address).await?;
+        let address=socket.local_addr()?;
+        let offer=plan::sign(&config,&tag,address,nonce);
+        if let Some(text)=prior {
+            if text!=offer {return Err(io::Error::other("site identity, manifest or key changed"))}
+        } else {create(&path,&offer)?;}
+        let (load,auth)=(Arc::new(load),Arc::new(auth));
+        let ready=ready::Ready::listen(socket,&offer);
+        let site=Arc::new(Station {
+            dir,config,tag,offer,address,
+            start:Box::new(move |group,config| {
+                let (a,b)=(load.clone(),auth.clone());
+                group.worlds(config,move |m|a(m),move |r|b(r)).map_err(|_|422)
+            }),
+            state:Mutex::new(State {socket:Some(ready),mounted:None}),
+        });
+        let enabled=existing(&site.dir.join("enabled"))?;
+        if let Some(text)=existing(&site.dir.join("plan"))? {
+            let plan=Plan::check(&site,&text).map_err(|_|io::Error::other("invalid world membership"))?;
+            if enabled.as_ref().is_some_and(|s|s!=&plan.label) {return Err(io::Error::other("invalid activation"))}
+            site.mount(plan,true).await.map_err(|_|io::Error::other("cannot reopen original replica"))?;
+            if enabled.is_some() {
+                let station=site.clone();
+                prepared=tokio::task::spawn_blocking(move || {
+                    station.activate(&mut prepared.saved,true).map_err(|_|io::Error::other("cannot resume world"))?;
+                    Ok::<_,io::Error>(prepared)
+                }).await??;
+            }
+        } else if enabled.is_some() || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
+            return Err(io::Error::other("missing membership, refusing to initialize"));
+        }
+        let observer=site.clone();
+        let mut node=prepared.node(name,None,move ||observer.observe());
+        if let Source::Local(local)=&mut node.source {
+            local.world=true;
+            local.station=Some(site.clone());
+        }
+        Ok((Self(site),node))
+    }
+
+    /// After stopping the console, stop standby candidates first and
+    /// drain the leader while all voters are still running. Retry on error.
+    pub async fn stop_candidate(&self, limit:Duration) -> Result<(),crate::quorum::Error> {
+        let service=self.0.state.lock().unwrap().mounted.as_mut().and_then(|m|m.service.take());
+        if let Some(mut service)=service {
+            if service.active().is_some() {
+                if let Err(e)=service.drain_world(limit).await {
+                    self.0.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
+                    return Err(e);
+                }
+            } else {service.shutdown().await;}
+        }
+        Ok(())
+    }
+
+    pub fn active(&self) -> Option<World> {
+        Some(self.0.state.lock().unwrap().mounted.as_ref()?.service.as_ref()?.active()?.client)
+    }
+}
+
+impl Station {
+    pub(super) fn group(&self)->Option<Group> {
+        self.state.lock().unwrap().mounted.as_ref().map(|m|m.group.clone())
+    }
+
+    fn observe(&self)->Result<Option<Active>,()> {
+        let state=self.state.lock().unwrap();
+        let Some(service)=state.mounted.as_ref().and_then(|m|m.service.as_ref()) else {return Ok(None)};
+        let observe=service.observe_host();
+        Ok(observe()?.map(|(host,epoch,stats)|Active {host,epoch,recovery:Some(stats)}))
+    }
+
+    pub(super) fn status(&self)->String {
+        let state=self.state.lock().unwrap();
+        let (phase,group,ids)=match &state.mounted {
+            Some(m)=>(if m.service.is_some() {"running"} else {"staged"},m.plan.label.as_str(),m.plan.ids.as_slice()),
+            None=>(if state.socket.is_some() {"ready"} else {"blocked"},"",&[][..]),
+        };
+        format!(r#"{{"phase":"{phase}","group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
+            &self.tag[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
+    }
+
+    async fn mount(&self,plan:Plan,reopen:bool)->Result<(),u16> {
+        let mut extra=Vec::new();
+        if plan.ids.len()==1 {
+            for _ in 0..2 {extra.push(TcpListener::bind("127.0.0.1:0").await.map_err(|_|503u16)?)}
+        }
+        let group=plan.group(self,&extra)?;
+        let ready=self.state.lock().unwrap().socket.take().ok_or(409u16)?;
+        let socket=ready.take().await?;
+        if !reopen {
+            let path=self.dir.join("plan");
+            let text=plan.text.clone();
+            tokio::task::spawn_blocking(move ||create(&path,&text)).await.map_err(|_|500u16)?.map_err(|_|500u16)?;
+        }
+        let mut voters=Vec::new();
+        for (i,socket) in std::iter::once(socket).chain(extra).enumerate() {
+            let idx=i+plan.index;
+            let path=self.dir.join(format!("voter-{idx}"));
+            let voter=if reopen {
+                if !path.is_dir() {return Err(500)}
+                group.open_replica(idx,&path,socket).await
+            } else {
+                let group=group.clone();
+                tokio::task::spawn_blocking(move ||group.create_replica(idx,path,socket)).await.map_err(|_|500u16)?
+            };
+            voters.push(voter.map_err(|_|500u16)?);
+        }
+        self.state.lock().unwrap().mounted=Some(Mounted {plan,group,_voters:voters,service:None});
+        Ok(())
+    }
+
+    fn activate(&self, saved:&mut settings::Saved, reopen:bool) -> Result<(),u16> {
+        let (group,label)={
+            let state=self.state.lock().unwrap();
+            let m=state.mounted.as_ref().ok_or(409u16)?;
+            if m.service.is_some() {return Ok(())}
+            (m.group.clone(),m.plan.label.clone())
+        };
+        let mut config=self.config.clone();
+        saved.launch(&mut config.edge,true)?;
+        config.check().map_err(|_|422u16)?;
+        if !reopen {create(&self.dir.join("enabled"),&label).map_err(|_|500u16)?}
+        let service=(self.start)(&group,config)?;
+        self.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
+        Ok(())
+    }
+}
+
+impl Station {
+    async fn operation(self:Arc<Self>, mut saved:tokio::sync::OwnedMutexGuard<settings::Saved>, action:&str, body:&str)->Result<String,u16> {
+        let (version,input)=body.split_once('/').ok_or(400u16)?;
+        if version!=saved.revision.to_string() {return Err(409)}
+        if action=="offer" {return Ok(self.offer.clone())}
+        let plan=Plan::check(&self,input)?;
+        let (mounted,running)={
+            let state=self.state.lock().unwrap();
+            match &state.mounted {
+                Some(m) if m.plan.text==input => (true,m.service.is_some()),
+                None if state.socket.is_some() => (false,false),
+                _=>return Err(409),
+            }
+        };
+        match action {
+            "validate" if !running => {
+                let mut config=self.config.clone();
+                let (_guard,addr)=tokio::task::spawn_blocking(move || {
+                    saved.launch(&mut config.edge,false)?;
+                    config.check().map_err(|_|422u16)?;
+                    Ok::<_,u16>((saved,config.edge.bind_addr))
+                }).await.map_err(|_|500u16)??;
+                let socket=TcpListener::bind(addr).await.map_err(|_|423u16)?;
+                drop(socket);
+                plan.preflight(&self).await?;
+            }
+            "stage" if !mounted => self.mount(plan,false).await?,
+            "verify"|"activate" if !running => {
+                let group=self.group().ok_or(409u16)?;
+                if group.inspect().await.iter().any(Option::is_none) {return Err(503)}
+                if action=="activate" {
+                    tokio::task::spawn_blocking(move ||self.activate(&mut saved,false)).await.map_err(|_|500u16)??;
+                }
+            }
+            "stage"|"validate"|"verify"|"activate"=>{},
+            _=>return Err(404),
+        }
+        Ok("ok".into())
+    }
+}
+
+impl Local {
+    pub(super) async fn setup(&self,action:&str,body:&str)->Result<String,u16> {
+        let station=self.station.clone().ok_or(409u16)?;
+        let settings=self.saved.clone().try_lock_owned().map_err(|_|409u16)?;
+        let (action,body)=(action.to_owned(),body.to_owned());
+        // Keep the slot until disk work finishes, even after disconnect.
+        tokio::spawn(async move {station.operation(settings,&action,&body).await})
+            .await.map_err(|_|500u16)?
+    }
+}
+
+async fn request(node:&Node,action:&str,body:&str)->Result<String,u16> {
+    match &node.source {
+        Source::Local(local)=>local.setup(action,body).await,
+        Source::Tunnel {port,key}=>tokio::time::timeout(Duration::from_secs(6),
+            http::forward(*port,key,action,body)).await.map_err(|_|504u16)?,
+    }
+}
+
+// All sites must agree before creating any voter. A staged or running
+// node cannot be rebound. Retry the same selection after a lost reply.
+pub(super) async fn deploy(nodes:&[Arc<Node>], input:&str, check_only:bool)->Result<String,u16> {
+    if input.len()>200 {return Err(400)}
+    let mut targets=Vec::new();
+    for part in input.split(',') {
+        let (index,revision)=part.split_once('/').ok_or(400u16)?;
+        let index=index.parse::<usize>().map_err(|_|400u16)?;
+        let revision=revision.parse::<u64>().map_err(|_|400u16)?;
+        if index>=nodes.len() || targets.iter().any(|&(i,_)|i==index) {return Err(400)}
+        targets.push((index,revision));
+    }
+    if !matches!(targets.len(),1|3) {return Err(400)}
+    let mut plan=String::new();
+    for phase in ["offer","validate","stage","verify","activate"] {
+        if check_only && phase=="stage" {break}
+        let mut work=JoinSet::new();
+        for &(i,v) in &targets {
+            let node=nodes[i].clone();
+            let body=format!("{v}/{plan}");
+            work.spawn(async move {request(&node,phase,&body).await});
+        }
+        let mut offers=Vec::new();
+        let mut error=None;
+        while let Some(reply)=work.join_next().await {
+            match reply.map_err(|_|500u16)? {
+                Ok(data) if phase=="offer"=>{
+                    let id=data.split(',').next().and_then(|s|s.parse::<u32>().ok()).ok_or(502u16)?;
+                    offers.push((id,data));
+                }
+                Ok(_)=>{},
+                Err(code)=>error=Some(code),
+            }
+        }
+        if let Some(code)=error {return Err(code)}
+        if phase=="offer" {
+            offers.sort_by_key(|(id,_)|*id);
+            plan=offers.into_iter().map(|(_,s)|s).collect::<Vec<_>>().join(";");
+        }
+    }
+    Ok("ok".into())
+}
+
+#[cfg(test)]
+mod tests;

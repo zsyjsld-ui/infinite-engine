@@ -1,5 +1,7 @@
+import {wizard} from './wizard.mjs';
 const $ = id => document.getElementById(id);
 const icons = {
+ network:'M9 3h6v5H9z M12 8v4 M5 16v-4h14v4 M2 16h6v5H2z M16 16h6v5h-6z',
  grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
  sliders:'M3 7h5m4 0h9M3 17h10m4 0h4 M8 4h4v6H8z M13 14h4v6h-4z',
  bell:'M4 17h16l-2-4V9a6 6 0 0 0-12 0v4z M10 20q2 2 4 0',
@@ -24,7 +26,7 @@ const pair = (label,text) => `<div><small>${esc(label)}</small><b>${esc(text)}</
 let key='', names=[], nodes=[], page='home', current=0, draft=null, edit=false;
 let refreshing=false, auto=true, history=[], incidents=[], timeline=[], toastTimer, saving=false;
 const messages = {400:'配置格式有误，请检查数值及 TOML 字段',401:'密钥无效或已更换',403:'管理入口不允许此请求',
-  409:'配置或节点代次已变更，请重新载入再编辑',422:'请检查安全水位、地图最低 CPU 和出口带宽要求',
+  409:'配置或节点代次已变更，请重新载入再编辑',422:'请核对地图清单、组密钥和资源预算',423:'游戏端口已被占用',503:'请检查副本连通性，或稍后重试',
   500:'配置文件读写失败，请检查目录权限',502:'远端管理入口不可达，请检查隧道和密钥',504:'节点响应超时'};
 function hint(msg) {
   clearTimeout(toastTimer);
@@ -35,7 +37,7 @@ function hint(msg) {
 async function api(path, body) {
   const r=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',body,
     headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',credentials:'omit',
-    signal:AbortSignal.timeout(6000)});
+    signal:AbortSignal.timeout(['check','deploy'].includes(path)?35000:6000)});
   if(!r.ok) {
     if(r.status===401 && !$('console').hidden) location.reload();
     throw Error(messages[r.status] || '管理服务暂不可用');
@@ -45,11 +47,12 @@ async function api(path, body) {
 const reasons={Cpu:'模拟计算压力偏高',Scheduling:'模拟步进不稳定',Egress:'出口带宽不足',Bandwidth:'重连受带宽压力限制',
   SharedEgress:'共享出口额度不足',Network:'网络确认延迟',Connections:'连接数接近上限',Storage:'存档压力偏高',Full:'游戏连接已满'};
 const phases={Healthy:'正常',Limited:'限流',Paused:'暂停新增',Recovering:'恢复中'};
-function role(n) {return !n?'不可达':n.live?(n.world?'主用':'运行中'):n.stopped?'已停止':'未接管'}
+function role(n) {return !n?'不可达':n.live?(n.world?'主用':'运行中'):n.stopped?'已停止':({ready:'待部署',staged:'已准备',blocked:'需检修',running:'候选'})[n.setup?.phase]??'未接管'}
 function alarms(n,i) {
   if(!n) return ['管理入口不可达，请检查服务和隧道'];
   const r=n.live, a=[];
   if(n.replicas?.includes(null)) a.push(n.replicas.filter(x=>x!==null).length<2?'少于两份副本响应，请立即检查':'一份副本未响应，请检查线路和磁盘');
+  if(n.setup?.phase==='blocked') a.push('部署中断，请检查原存档目录');
   if(!r) return n.stopped?[...a,'宿主已停止']:a;
   if(r.warning) a.push(r.warning);
   else if(r.saturated) a.push('出口拥堵，检查带宽和连接确认延迟');
@@ -68,7 +71,13 @@ function record(events) {
 }
 function track(next) {
   const now=next.flatMap((n,i)=>alarms(n,i).map(s=>names[i]+' · '+s));
-  if(!next.some(n=>n?.live)) now.unshift('尚未观测到活动宿主，请检查候选节点和副本状态');
+  if(!next.some(n=>n?.live) && next.some(n=>n && (!n.setup || n.setup.phase==='running'))) now.unshift('尚未观测到活动宿主，请检查候选节点和副本状态');
+  const groups=new Set(next.filter(n=>n?.setup?.phase==='running').map(n=>n.setup.group));
+  for(const group of groups) {
+    const members=next.filter(n=>n?.setup?.group===group);
+    if(members.length<members[0].setup.members.length) now.push('组 '+group+' · 部分节点不可见，请检查管理隧道');
+    if(next.some(n=>n?.live) && !members.some(n=>n.live)) now.push('组 '+group+' · 暂未观测到主用节点');
+  }
   if(nodes.length) record(next.flatMap((n,i)=>role(n)!==role(nodes[i]) ? [names[i]+' · '+role(nodes[i])+' → '+role(n)] : []));
   record([...now.filter(s=>!incidents.includes(s)).map(s=>'出现 · '+s),
           ...incidents.filter(s=>!now.includes(s)).map(s=>'解除 · '+s)]);
@@ -124,13 +133,14 @@ function replicas() {
 function render() {
   const s=history.at(-1);
   if(!s) return;
+  setup.render(nodes,names);
   $('count').hidden=!incidents.length;
   $('count').textContent=incidents.length;
   const noHost=!s.open;
-  $('notice').hidden=!(noHost||incidents.length);
+  $('notice').hidden=!incidents.length;
   $('notice').innerHTML=incidents.length?esc(incidents[0])+' <button data-page="alerts">查看全部告警</button>':'';
   const missing=nodes.some(n=>!n);
-  $('health').innerHTML=pill(missing?'数据不完整':noHost?'等待接管':incidents.length?'需要关注':'运行正常',missing||noHost||incidents.length?'amber':'green');
+  $('health').innerHTML=pill(missing?'数据不完整':noHost?(incidents.length?'等待接管':'等待开服'):incidents.length?'需要关注':'运行正常',missing||noHost||incidents.length?'amber':'green');
   $('summary').innerHTML=card('活跃玩家',num(s.players),'人',s.players===null?'等待有效采样':num(s.maps)+' 张已挂载地图','users','blue')+
     card('出口流量',mb(s.out),'Mbps','当前总额度 '+mb(s.target)+' Mbps','traffic','green')+
     card('待写存档',num(s.pending),'份','最久等待 '+num(s.open?Math.max(...nodes.map(n=>n?.live?.oldest??0)):null)+' ms','disk','purple')+
@@ -191,7 +201,7 @@ async function update(action,payload,title,lines){
     record([names[index]+' · '+title]);
     hint(action==='save'?'已保存，节点下次启动时读取。':'运行开关已更新');
   } catch(e) {hint(e.message)}
-  finally {saving=false; await refresh(); details()}
+  finally {saving=false; await refresh().catch(err=>hint(err.message)); details()}
 }
 $('profile').oninput=()=>{edit=true};
 $('profile').onsubmit=async e=>{
@@ -233,7 +243,7 @@ switches.forEach((el,i)=>el.onchange=async ()=>{
   await update('live',[live.edit,live.epoch,before.join(''),after.join('')].join('/'),action+'？',[names[current]+' · 节点 '+nodes[current].id,'仅对当前实例生效，自动负载保护保持开启。']);
 });
 async function navigate(target,id=current) {
-  if(saving) return;
+  if(saving || setup.busy()) return;
   if(edit && (target!==page || current!==id) && !await confirmChange('放弃未保存的部署配置？',['继续将丢弃表单中的修改。'])) {
     $('node').value=current;return;
   }
@@ -243,20 +253,41 @@ async function navigate(target,id=current) {
     const yes=b.dataset.page===page;
     $(b.dataset.page).hidden=!yes;
     b.classList.toggle('active',yes);
-    if(yes) $('title').textContent=({home:'运行总览',settings:'节点设置',alerts:'告警中心'})[page];
+    if(yes) $('title').textContent=({home:'运行总览',setup:'开服组网',settings:'节点设置',alerts:'告警中心'})[page];
   }
   render();
   window.scrollTo(0,0);
 }
 async function refresh(){
-  if(refreshing) return;
-  refreshing=true; $('refresh').disabled=true;
-  try {
-    const next=await Promise.all(names.map((_,i)=>api(i+'/state').catch(()=>null)));
+  if(refreshing) await refreshing.catch(()=>{});
+  if(refreshing) return refreshing;
+  $('refresh').disabled=true;
+  refreshing=(async()=>{
+    const labels=await api('nodes');
+    const next=await Promise.all(labels.map((_,i)=>api(i+'/state').catch(()=>null)));
+    // A registration can move indices. Discard samples taken during a change.
+    if(JSON.stringify(await api('nodes'))!==JSON.stringify(labels)) throw Error('节点清单已更新，请刷新。');
+    if(JSON.stringify(labels)!==JSON.stringify(names)) {
+      const replica=names[+$('replica').value];
+      const index=labels.indexOf(names[current]);
+      if(index<0) {edit=false;draft=null}
+      current=Math.max(0,index);
+      nodes=labels.map(s=>nodes[names.indexOf(s)]);
+      names=labels;
+      for(const id of ['node','replica']) $(id).replaceChildren(...names.map((s,i)=>new Option(s,i)));
+      $('node').value=current;
+      $('replica').value=Math.max(0,names.indexOf(replica));
+    }
     track(next);
     $('last').textContent='更新于 '+time();
     render();
-  } finally {refreshing=false;$('refresh').disabled=false}
+  })();
+  try {await refreshing}
+  finally {refreshing=false;$('refresh').disabled=false}
+}
+const setup=wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,record});
+function sample() {
+  if(!setup.busy() && !saving && !refreshing) refresh().catch(e=>hint(e.message));
 }
 document.addEventListener('click',e=>{
   const b=e.target.closest('button');
@@ -266,12 +297,12 @@ document.addEventListener('click',e=>{
 $('metric').onchange=chart;
 $('replica').onchange=replicas;
 $('node').onchange=()=>navigate('settings',+$('node').value);
-$('refresh').onclick=refresh;
+$('refresh').onclick=sample;
 $('auto').onclick=()=>{
   auto=!auto;
   $('auto').setAttribute('aria-pressed',String(auto));
   $('auto').textContent=auto?'自动刷新':'已暂停';
-  if(auto) refresh();
+  if(auto) sample();
 };
 $('logout').onclick=()=>location.reload();
 $('login').onsubmit=async e=>{
@@ -279,15 +310,13 @@ $('login').onsubmit=async e=>{
   key=$('key').value.trim().toLowerCase();
   $('loginError').textContent='正在连接…';
   try {
-    names=await api('nodes');
-    for(const id of ['node','replica']) $(id).replaceChildren(...names.map((s,i)=>new Option(s,i)));
     $('key').value='';
     $('login').hidden=true;
     await refresh();
     $('replica').value=Math.max(0,nodes.findIndex(n=>n?.world));
     for(const el of [document.querySelector('nav'),$('logout'),$('console')]) el.hidden=false;
-    await navigate('home');
-    setInterval(()=>{if(auto && !document.hidden) refresh()},3000);
-    document.addEventListener('visibilitychange',()=>{if(auto && !document.hidden) refresh()});
+    await navigate(nodes.some(n=>n?.setup) && !nodes.some(n=>n?.live)?'setup':'home');
+    setInterval(()=>{if(auto && !document.hidden) sample()},3000);
+    document.addEventListener('visibilitychange',()=>{if(auto && !document.hidden) sample()});
   } catch(e) { $('login').hidden=false; $('loginError').textContent=e.message }
 };

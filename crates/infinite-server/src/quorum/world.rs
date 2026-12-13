@@ -36,7 +36,7 @@ impl Config {
         Self { edge,cache_parent,maps,checkpoint_interval:Duration::from_secs(10),public_ws:None }
     }
 
-    fn check(&mut self)->Result<[u8;32],Error> {
+    pub(crate) fn check(&mut self)->Result<[u8;32],Error> {
         self.maps.sort_by_key(|m|m.archive.slot);
         let specs:Vec<_>=self.maps.iter().map(|m|m.archive).collect();
         players::check(&self.cache_parent,&specs,true)?;

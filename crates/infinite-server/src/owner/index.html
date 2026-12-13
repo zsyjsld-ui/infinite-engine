@@ -12,7 +12,7 @@
 <header>
   <div class="wrap bar">
     <div class="brand"><svg width="36" height="30" viewBox="0 0 38 28" fill="none"><path d="M19 14C13 6 12 5 9 5a9 9 0 0 0 0 18c7 0 13-18 20-18a9 9 0 0 1 0 18c-4 0-6-4-10-9Z" stroke="#57e3c0" stroke-width="4" transform="translate(2 1) scale(.89)"/></svg>Infinite <span>服主管理台</span></div>
-    <nav hidden><button data-page="home" data-icon="grid">运行总览</button><button data-page="settings" data-icon="sliders">节点设置</button><button data-page="alerts" data-icon="bell">告警中心<span id="count" hidden></span></button></nav>
+    <nav hidden><button data-page="home" data-icon="grid">运行总览</button><button data-page="setup" data-icon="network" hidden>开服组网</button><button data-page="settings" data-icon="sliders">节点设置</button><button data-page="alerts" data-icon="bell">告警中心<span id="count" hidden></span></button></nav>
     <button id="logout" data-icon="lock" hidden>锁定</button>
   </div>
 </header>
@@ -51,6 +51,19 @@
         </article>
         <article class="panel"><div class="head"><h2>存档副本</h2><select id="replica" aria-label="副本观察节点"></select></div><div id="replicas"></div></article>
       </div>
+    </section>
+    <section id="setup" hidden>
+      <div id="topology"></div>
+      <article id="guide" class="panel">
+        <div class="head"><h2>开服向导</h2><span id="discovered" class="muted"></span></div>
+        <div class="body">
+          <div id="steps"></div>
+          <form id="configure"><div id="stage"></div>
+            <p id="feedback" class="hint" role="status"></p>
+            <div class="row end"><button id="back" type="button" class="btn">上一步</button><button class="primary" id="proceed" type="submit">下一步</button></div>
+          </form>
+        </div>
+      </article>
     </section>
     <section id="settings" hidden>
       <article class="panel">

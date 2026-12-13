@@ -1,0 +1,143 @@
+use super::*;
+use crate::{UnifiedEdgeConfig, battle_application::NoApplication,quorum::{ArchiveSpec,world::Map}};
+use infinite_cluster::{NodeId, WorkloadDemand,MapId,ChannelId};
+use infinite_core::{GridPosition,CollisionMap};
+use infinite_protocol::asset::MapAsset;
+use std::num::NonZeroU32;
+
+struct Lab(PathBuf);
+impl Lab {
+    fn new()->Self {
+        let path=std::env::temp_dir().join(format!("infinite-launch-{:016x}",getrandom::u64().unwrap()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    async fn enroll(&self,id:u32,secret:u8)->io::Result<(Launch,Node)> {
+        let edge=UnifiedEdgeConfig::loopback_2c_5m(NodeId(id),[secret;32]);
+        let map=Map {
+            archive:ArchiveSpec {slot:1,map:MapId(1),channel:ChannelId::PRIMARY,hash:[1;32]},
+            demand:WorkloadDemand::dedicated_open_world_map(8,0,8),initial:Arc::from([0]),
+        };
+        let cfg=Config::new(edge,self.0.join(id.to_string()),vec![map]);
+        Launch::enroll("test",cfg,"127.0.0.1:0".parse().unwrap(), |_|{
+            let n=|i|NonZeroU32::new(i).unwrap();
+            let map=CollisionMap::new(GridPosition::default(),n(8),n(8),n(256)).unwrap();
+            Ok((WorldShardSpec::new(MapAsset {map,hash:[1;32]}),Box::new(NoApplication)))
+        }, |_|None).await
+    }
+}
+impl Drop for Lab {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+
+fn local(node:&Node)->&Local {
+    match &node.source {Source::Local(l)=>l,_=>panic!()}
+}
+
+async fn request_list(nodes:&[Arc<Node>])->String {
+    let mut parts=Vec::new();
+    for (i,node) in nodes.iter().enumerate() {
+        parts.push(format!("{i}/{}",local(node).saved.lock().await.revision));
+    }
+    parts.join(",")
+}
+
+const LIMIT:Duration=Duration::from_secs(30);
+async fn leader(all:&[Launch])->(usize,World) {
+    tokio::time::timeout(LIMIT,async {
+        loop {
+            let live:Vec<_>=all.iter().enumerate().filter_map(|(i,n)|Some((i,n.active()?))).collect();
+            assert!(live.len()<=1);
+            if let Some(first)=live.into_iter().next() {return first}
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn single_machine_reopens_original_history_and_rejects_lost_member() {
+    let lab=Lab::new();
+    let first;
+    {
+        let (site,node)=lab.enroll(1,2).await.unwrap();
+        let all=[Arc::new(node)];
+        let body=request_list(&all).await;
+        deploy(&all,&body,true).await.unwrap();
+        assert!(!site.0.dir.join("plan").exists());
+        deploy(&all,&body,false).await.unwrap();
+        let (_,world)=leader(std::slice::from_ref(&site)).await;
+        first=world.epoch();
+        deploy(&all,&body,false).await.unwrap();
+        assert_eq!(site.active().unwrap().epoch(),first);
+        site.stop_candidate(LIMIT).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    {
+        let (site,_)=lab.enroll(1,2).await.unwrap();
+        let (_,world)=leader(std::slice::from_ref(&site)).await;
+        assert!(world.epoch()>first);
+        site.stop_candidate(LIMIT).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let dir=lab.0.join("1/membership");
+    fs::rename(dir.join("voter-0"),dir.join("offline")).unwrap();
+    assert!(lab.enroll(1,2).await.is_err());
+    assert!(!dir.join("voter-0").exists());
+}
+
+#[tokio::test]
+async fn mismatched_or_duplicate_sites_cannot_start_or_leave_partial_plans() {
+    let lab=Lab::new();
+    let mut nodes=Vec::new();
+    for i in 1..=3 {nodes.push(Arc::new(lab.enroll(i,if i==3 {5} else {3}).await.unwrap().1));}
+    let selection=request_list(&nodes).await;
+    assert_eq!(deploy(&nodes,&selection,false).await.unwrap_err(),422);
+    assert_eq!(deploy(&nodes,"0/1,0/1,0/1",false).await.unwrap_err(),400);
+    assert_eq!(deploy(&nodes,"1/0",false).await.unwrap_err(),409);
+    for i in 1..=3 {assert!(!lab.0.join(format!("{i}/membership/plan")).exists());}
+}
+
+#[tokio::test]
+async fn partial_staging_can_resume_through_a_tunnel_and_take_over() {
+    let lab=Lab::new();
+    let mut sites=Vec::new();
+    let mut nodes=Vec::new();
+    for i in 1..=3 {
+        let (site,node)=lab.enroll(i,2).await.unwrap();
+        sites.push(site);
+        nodes.push(Arc::new(node));
+    }
+    let selection=request_list(&nodes).await;
+    let plan=sites.iter().map(|s|s.0.offer.as_str()).collect::<Vec<_>>().join(";");
+    let rev=local(&nodes[0]).saved.lock().await.revision;
+    request(&nodes[0],"stage",&format!("{rev}/{plan}")).await.unwrap();
+    assert!(sites[0].active().is_none());
+    assert_eq!(deploy(&nodes,&format!("0/{rev}"),false).await.unwrap_err(),409);
+    let key=Key::generate().unwrap();
+    let node=Arc::try_unwrap(nodes.pop().unwrap()).ok().unwrap();
+    let remote=Console::start(0,key.clone(),vec![node]).await.unwrap();
+    nodes.push(Arc::new(Node::tunnel("third",remote.port(),key)));
+    deploy(&nodes,&selection,false).await.unwrap();
+    let (first,w)=leader(&sites).await;
+    assert_eq!(sites[first].0.group().unwrap().inspect().await.iter().flatten().count(),3);
+    sites[first].stop_candidate(LIMIT).await.unwrap();
+    let (second,new)=leader(&sites).await;
+    assert_ne!(first,second);
+    assert!(new.epoch()>w.epoch());
+    for (i,site) in sites.iter().enumerate() {
+        if i!=second {site.stop_candidate(LIMIT).await.unwrap();}
+    }
+    sites[second].stop_candidate(LIMIT).await.unwrap();
+}
+
+#[tokio::test]
+async fn wrong_listener_fails_preflight_before_any_membership_is_written() {
+    let lab=Lab::new();
+    let mut nodes=Vec::new();
+    for id in 1..=3 {nodes.push(Arc::new(lab.enroll(id,7).await.unwrap().1));}
+    let selection=request_list(&nodes).await;
+    let third=local(&nodes[2]).station.as_ref().unwrap();
+    let socket=third.state.lock().unwrap().socket.take().unwrap();
+    let impostor=ready::Ready::listen(socket.take().await.unwrap(),"different enrollment");
+    third.state.lock().unwrap().socket=Some(impostor);
+    assert_eq!(deploy(&nodes,&selection,false).await.unwrap_err(),503);
+    for id in 1..=3 {assert!(!lab.0.join(format!("{id}/membership/plan")).exists());}
+}

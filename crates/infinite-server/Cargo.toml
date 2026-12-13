@@ -12,7 +12,7 @@ publish = false
 webtransport = [
     "dep:bytes", "dep:quinn", "dep:quinn-proto",
     "dep:rustls", "dep:rustls-rustcrypto", "dep:h3", "dep:h3-quinn",
-    "dep:h3-webtransport", "dep:hmac", "dep:hkdf",
+    "dep:h3-webtransport", "dep:hkdf",
     "dep:p256", "dep:rand_core_06",
 ]
 
@@ -34,7 +34,7 @@ h3-webtransport = { version = "0.1", optional = true }
 aes-gcm = "0.10"
 base64ct = { version = "=1.8.3", features = ["alloc"] }
 getrandom = "=0.3.4"
-hmac = { version = "0.12", optional = true }
+hmac = "0.12"
 hkdf = { version = "0.12", optional = true }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
 rand_core_06 = { package = "rand_core", version = "0.6", features = ["getrandom"], optional = true }

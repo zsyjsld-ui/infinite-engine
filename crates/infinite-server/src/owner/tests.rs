@@ -129,3 +129,32 @@ fn cannot_save_a_profile_that_would_prevent_the_current_world_from_starting() {
     }
     assert!(!f.file().exists());
 }
+
+#[tokio::test]
+async fn discovery_follows_only_valid_local_pairings_and_forgets_removed_peers() {
+    let f=Fixture::new();
+    let mut config=f.config();
+    let prepared=Prepared::load(&f.0,&mut config).unwrap();
+    let host=Arc::new(Host::start(config).await.unwrap());
+    let peer=Key::generate().unwrap();
+    let agent=Console::start(0,peer.clone(),vec![prepared.edge("local",&host)]).await.unwrap();
+    let key=Key::generate().unwrap();
+    let path=f.0.join("west.peer");
+    fs::write(&path,format!("{} {}",agent.port(),peer.expose())).unwrap();
+    fs::write(f.0.join("bad.peer"),format!("example.org:80 {}",peer.expose())).unwrap();
+    let hub=Console::discover(0,key.clone(),vec![],f.0.clone()).await.unwrap();
+    for expected in [r#"["west"]"#,"[]"] {
+        tokio::time::timeout(Duration::from_secs(10),async {
+            loop {
+                let list=request(&hub,"GET","/api/nodes",key.expose(),"localhost","").await;
+                if list.ends_with(expected) {break}
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        if expected!="[]" {
+            let reply=request(&hub,"GET","/api/0/state",key.expose(),"localhost","").await;
+            assert!(reply.contains(r#""id":7"#) && !reply.contains(peer.expose()));
+            fs::remove_file(&path).unwrap();
+        }
+    }
+}

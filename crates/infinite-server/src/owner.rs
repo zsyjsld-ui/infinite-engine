@@ -5,6 +5,8 @@ use crate::{UnifiedEdgeHost as Host, edge_http::json_quote,
     quorum::{Failover, Group, world::{World,ReconnectStats}}};
 
 mod settings;
+mod launch;
+pub use launch::Launch;
 mod http;
 pub use settings::Prepared;
 pub use http::{Console,Key};
@@ -20,6 +22,7 @@ struct Local {
     saved: Arc<AsyncMutex<settings::Saved>>,
     live: Box<dyn Fn() -> Result<Option<Active>,()> + Send + Sync>,
     world: bool,
+    station: Option<Arc<launch::Station>>,
     group: Option<Group>,
     replicas: Mutex<Option<(Instant,[Option<u64>;3])>>,
     edits: Mutex<u64>,
@@ -38,7 +41,7 @@ pub struct Node {
 impl Prepared {
     fn node(self, name: &str, group: Option<Group>, live: impl Fn() -> Result<Option<Active>,()> + Send + Sync + 'static) -> Node {
         Node { name: name.into(), source: Source::Local(Local {
-            id: self.id, world: group.is_some(), group, live: Box::new(live),
+            id: self.id, world: group.is_some(), group, station:None, live: Box::new(live),
             replicas: Mutex::new(None), edits: Mutex::new(self.saved.revision),
             saved: Arc::new(AsyncMutex::new(self.saved)),
         }) }
@@ -98,11 +101,11 @@ impl Local {
                 r.open_maps,r.total_maps,r.grants_per_second,r.waiting,r.peak_waiting,r.deferred,r.pressure
             )).unwrap_or_else(||"null".into());
             format!(concat!(
-                r#"{{"epoch":"{}","edit":"{}","switches":{:?},"maps":{},"players":{},"recommended":{},"compute":{},"pressure":{},"#,
+                r#"{{"socket":"{}","epoch":"{}","edit":"{}","switches":{:?},"maps":{},"players":{},"recommended":{},"compute":{},"pressure":{},"#,
                 r#""out":{},"target":{},"saturated":{},"warning":{},"missed":{},"busy":{},"tickUs":{},"#,
                 r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
                 r#""accepted":{},"timeouts":{},"recovery":{}}}"#),
-                a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
+                host.local_addr(),a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
                 number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
                 number(assessment.map(|s|s.compute_bps)),json_quote(&pressure),
                 net.payload_kbps,net.target_kbps,net.saturated,json_quote(&warning),
@@ -110,7 +113,8 @@ impl Local {
                 storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
                 storage.checkpoint_overdue(),storage.memory.blocked,admission.accepted,admission.timed_out,recovery)
         } else { "null".into() };
-        Ok(format!(r#"{{"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"live":{}}}"#,
+        let setup=self.station.as_ref().map(|s|s.status()).unwrap_or_else(||"null".into());
+        Ok(format!(r#"{{"setup":{setup},"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"live":{}}}"#,
             self.id,self.world,replicas,settings,details))
     }
 
