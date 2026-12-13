@@ -364,6 +364,9 @@ fn repeated_reentry_releases_perception_history_and_preserves_offline_state() {
     }
 }
 
+#[path = "shard_isolation/retirement.rs"]
+mod retirement;
+
 #[path = "shard_isolation/recovery.rs"]
 mod recovery;
 

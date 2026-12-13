@@ -312,7 +312,7 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
             for i in peers.len()..PLAYERS {
                 if paced {
                     let h = i % HOSTS;
-                    let limit = admission::batch_size(meters[h].effective_health(), pacer.health.under_pressure);
+                    let limit = admission::batch_size(meters[h].snapshot().measured, pacer.health.under_pressure);
                     if windows[h].wait_ms(now / 1000, limit) != 0 { break; }
                     if let Some(until) = windows[h].record(now / 1000, limit) {
                         protect_until[h] = until;

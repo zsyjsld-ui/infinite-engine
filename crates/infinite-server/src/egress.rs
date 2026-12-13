@@ -22,6 +22,14 @@ pub struct EgressHealth {
     pub saturated: bool,
 }
 
+/// One sampling instant. A proactive join hold affects outgoing motion only.
+/// Feeding that hold into admission would renew it on every subsequent batch.
+#[derive(Clone, Copy)]
+pub(crate) struct EgressSnapshot {
+    pub measured: EgressHealth,
+    pub effective: EgressHealth,
+}
+
 pub(crate) struct EgressController {
     pub health: EgressHealth,
     last_ms: u64,
@@ -70,16 +78,24 @@ impl EgressController {
         self.join_burst = active;
     }
 
-    pub fn effective_health(&self) -> EgressHealth {
+    pub fn snapshot(&self) -> EgressSnapshot {
         let mut h = self.health;
         if self.delay.busy && h.target_kbps > 0 {
             h.saturated = true;
             h.coordinate_stride = SHARED_DELAY_STRIDE;
         }
-        if self.queue.active() || (self.join_burst && h.target_kbps > 0) {
+        if self.queue.active() {
             h.coordinate_stride = BURST_STRIDE;
         }
-        h
+        let measured = h;
+        if self.join_burst && h.target_kbps > 0 {
+            h.coordinate_stride = BURST_STRIDE;
+        }
+        EgressSnapshot { measured, effective: h }
+    }
+
+    pub fn effective_health(&self) -> EgressHealth {
+        self.snapshot().effective
     }
 
     pub fn current_share(&self) -> Option<EgressShare> {

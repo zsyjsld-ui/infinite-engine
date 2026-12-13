@@ -437,7 +437,7 @@ struct EdgeDaemonShared {
     consumed_handshakes: Mutex<ConsumedHandshakeRegistry>,
     bytes_sent_total: AtomicU64,
     last_heartbeat_bytes: AtomicU64,
-    egress_health: Mutex<crate::EgressHealth>,
+    egress_health: Mutex<crate::egress::EgressSnapshot>,
     admission: admission::Gate,
     packing: packing::Meter,
     bandwidth: bandwidth::Bandwidth,
@@ -801,7 +801,7 @@ impl MultiRoomEdgeServer {
             consumed_handshakes: Mutex::new(ConsumedHandshakeRegistry::default()),
             bytes_sent_total: AtomicU64::new(0),
             last_heartbeat_bytes: AtomicU64::new(0),
-            egress_health: Mutex::new(egress.health),
+            egress_health: Mutex::new(egress.snapshot()),
             admission: admission::Gate::default(),
             packing: packing::Meter::default(),
             bandwidth: bandwidth::Bandwidth::default(),
@@ -1966,7 +1966,7 @@ impl MultiRoomEdgeServer {
     }
 
     pub fn egress_health(&self) -> crate::EgressHealth {
-        *self.shared.egress_health.lock().expect("egress health")
+        self.shared.egress_health.lock().expect("egress health").effective
     }
 
     /// Five recent measurement windows. No heartbeat polling is required.
@@ -3890,7 +3890,7 @@ mod migration_pressure_tests {
             }
             let now = i * 500;
             meter.sample(now, now * 200);
-            *server.shared.egress_health.lock().unwrap() = meter.effective_health();
+            *server.shared.egress_health.lock().unwrap() = meter.snapshot();
             let hb = server.sample_heartbeat(now);
             assert!(hb.measured_egress_kbps < cap.safe_egress_ceiling_kbps());
             assert_eq!(hb.reserved_egress_kbps == cap.total_egress_kbps, (2..8).contains(&i));

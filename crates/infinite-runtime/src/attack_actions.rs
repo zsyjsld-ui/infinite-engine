@@ -10,6 +10,37 @@ use crate::{ControlToken,MovementRuntime,StepReport,RuntimeError,Impact,ImpactEr
 use crate::area_attack::{AreaResolver,key};
 use infinite_core::{InteractionPolicy,InteractionKind,OpenInteractions};
 use crate::{AttackSkill,ability::DamageSnapshot};
+
+// Rules sort by controller, then skill. Limit retirement to this controller's
+// contiguous keys, including the highest possible guest handle and skill.
+pub(crate) fn snapshot_rules<T: Copy>(
+    rules: &BTreeMap<(u64, u16), T>, id: u64,
+) -> Box<[(u16, T)]> {
+    rules.range((id, 0)..=(id, u16::MAX))
+        .map(|(&(_, skill), &rule)| (skill, rule))
+        .collect()
+}
+
+pub(crate) fn remove_rules<T>(rules: &mut BTreeMap<(u64, u16), T>, id: u64) {
+    while let Some((&key, _)) = rules.range((id, 0)..=(id, u16::MAX)).next() {
+        rules.remove(&key);
+    }
+}
+
+#[test]
+fn retiring_extreme_controller_handles_preserves_neighbor_rules() {
+    let mut rules = BTreeMap::from([
+        ((0, 0), 1), ((1, 1), 2), ((u64::MAX - 1, u16::MAX), 3),
+        ((u64::MAX, 0), 4), ((u64::MAX, u16::MAX), 5),
+    ]);
+    let saved = snapshot_rules(&rules, u64::MAX);
+    assert_eq!(&*saved, &[(0, 4), (u16::MAX, 5)]);
+    remove_rules(&mut rules, u64::MAX);
+    remove_rules(&mut rules, 0);
+    remove_rules(&mut rules, 7);
+    assert_eq!(rules, BTreeMap::from([((1, 1), 2), ((u64::MAX - 1, u16::MAX), 3)]));
+}
+
 pub(crate) mod effect_reservation;
 mod work_admission;
 
@@ -167,7 +198,9 @@ impl AttackActions{
         let actor=self.actors.get(&id).ok_or(AttackActionError::UnknownActor)?;
         if runtime.control_for(actor.entity).is_some(){return Err(AttackActionError::Identity);}
         let actor=self.actors.remove(&id).unwrap();if let Some(task)=actor.pending{if let Some(lease)=self.queue.cancel(task).and_then(|task|task.value.effect_lease){self.effect_releases.push(lease);}}
-        self.control_rules.retain(|&(owner,_),_|owner!=id);self.flight_rules.remove(&id);self.status_rules.retain(|&(owner,_),_|owner!=id);
+        remove_rules(&mut self.control_rules, id);
+        self.flight_rules.remove(&id);
+        remove_rules(&mut self.status_rules, id);
         if let Some(area)=&mut self.area{area.targets.remove(&key(actor.entity));}Ok(())
     }
     pub(crate) fn set_flight(&mut self,token:ControlToken,rule:Option<crate::ProjectileRule>){if let Some(rule)=rule{self.area.get_or_insert_with(AreaResolver::new);self.flight_rules.insert(token.id,rule);}else{self.flight_rules.remove(&token.id);}}

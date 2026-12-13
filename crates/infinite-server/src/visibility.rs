@@ -401,6 +401,18 @@ impl BattleVisibility{
   Ok(())
  }
  pub fn acknowledge(&mut self,id:ConnectionId,ack:&[u8])->Result<(),NetworkError>{self.net.acknowledge(id,ack).map(|_|())}
+ /// Drop reconstructible snapshots only after the final peer has retired.
+ /// Preserve connection generations, stream numbering and transport settings.
+ pub(crate) fn release_idle_frames(&mut self) {
+  if !self.active_indices.is_empty() { return; }
+  self.frame = None;
+  self.components = None;
+  self.fanout = (0, 0);
+  self.notices = Vec::new();
+  self.faults = Vec::new();
+  self.dirty_staged = Vec::new();
+  self.active_indices = Vec::new();
+ }
  pub(crate) fn fanout(&self)->(usize,usize){self.fanout}
  pub fn capture(&mut self,battle:&mut infinite_runtime::BattleRuntime)->Result<(),NetworkError>{
   self.fanout=(0,0);

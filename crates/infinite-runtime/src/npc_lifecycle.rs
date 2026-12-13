@@ -181,6 +181,7 @@ impl BattleRuntime{
             self.actions.flights.cancel_owner(&mut self.movement.world,token);
             self.movement.forget_despawned(token,event.entity)?;
             self.actions.remove_despawned(&self.movement,token.id)?;
+            crate::attack_actions::remove_rules(&mut self.charge_rules, token.id);
             self.forget_monster(token,event.entity);
             self.fighters.remove(&token.id);self.followers.remove(&super::key(event.entity));
             self.books.remove(&token.id);self.component_scopes.remove(&token.id);self.component_dirty.remove(&token.id);removed=true;

@@ -80,9 +80,10 @@ impl Node {
             let bytes = host.bytes_sent_total.load(Ordering::Relaxed);
             self.egress.set_join_burst(host.admission.protecting(now));
             let event = self.egress.sample(now, bytes);
-            let health = self.egress.effective_health();
+            let snapshot = self.egress.snapshot();
+            let health = snapshot.effective;
             self.packing.observe(&host.packing, now, bytes, health, self.lanes.iter().any(|l| l.defer));
-            *host.egress_health.lock().expect("egress health") = health;
+            *host.egress_health.lock().expect("egress health") = snapshot;
             if let Some(state) = event {
                 host.bandwidth.publish(crate::BandwidthNotice {
                     node_id: host.node_id, state, health, shared: self.egress.current_share(),

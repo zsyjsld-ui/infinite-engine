@@ -118,9 +118,9 @@ pub struct OfflinePlayer {
     resource: Option<infinite_core::ResourceState>,
     cadence: infinite_core::ActionCadence,
     skills: Vec<crate::BattleSkill>,
-    status_rules: Vec<(u16, infinite_core::HitStatus)>,
-    control_rules: Vec<(u16, crate::HitControl)>,
-    charge_rules: Vec<(u16, ChargeRule)>,
+    status_rules: Box<[(u16, infinite_core::HitStatus)]>,
+    control_rules: Box<[(u16, crate::HitControl)]>,
+    charge_rules: Box<[(u16, ChargeRule)]>,
     flight_rule: Option<crate::ProjectileRule>,
     active_skill: Option<AttackSkill>,
     active_area: Option<AreaRule>,
@@ -135,9 +135,9 @@ impl OfflinePlayer {
         use std::mem::{size_of, size_of_val};
         size_of::<Self>()
             + self.skills.capacity() * size_of::<crate::BattleSkill>()
-            + self.status_rules.capacity() * size_of::<(u16, infinite_core::HitStatus)>()
-            + self.control_rules.capacity() * size_of::<(u16, crate::HitControl)>()
-            + self.charge_rules.capacity() * size_of::<(u16, ChargeRule)>()
+            + size_of_val(&*self.status_rules)
+            + size_of_val(&*self.control_rules)
+            + size_of_val(&*self.charge_rules)
             + size_of_val(self.cadence.cooldowns()) + size_of_val(self.cadence.recoveries())
     }
 }
@@ -976,9 +976,9 @@ impl BattleRuntime{
         let attributes=self.movement.world.base_attributes_and_modifiers(entity).ok().flatten();
         let shield_break_survival_floor=self.movement.world.shield_break_survival_floor(entity).unwrap_or(false);
         let debuff_duration_bps=self.movement.world.debuff_duration_bps(entity).unwrap_or(10_000);
-        let status_rules:Vec<_>=self.actions.status_rules.iter().filter_map(|(&(owner,skill),&status)|(owner==token.id).then_some((skill,status))).collect();
-        let control_rules:Vec<_>=self.actions.control_rules.iter().filter_map(|(&(owner,skill),&rule)|(owner==token.id).then_some((skill,rule))).collect();
-        let charge_rules:Vec<_>=self.charge_rules.iter().filter_map(|(&(owner,skill),&rule)|(owner==token.id).then_some((skill,rule))).collect();
+        let status_rules = crate::attack_actions::snapshot_rules(&self.actions.status_rules, token.id);
+        let control_rules = crate::attack_actions::snapshot_rules(&self.actions.control_rules, token.id);
+        let charge_rules = crate::attack_actions::snapshot_rules(&self.charge_rules, token.id);
         let flight_rule=self.actions.cast_rule(token);
         let (active_skill,active_area)=self.fighters.get(&token.id).map_or((None,None),|f|(f.skill,f.area));
         let component_scope=self.component_scopes.get(&token.id).copied();
@@ -1028,7 +1028,7 @@ impl BattleRuntime{
         }
         self.fighters.remove(&token.id);
         self.active.retain(|&id|id!=token.id);
-        self.charge_rules.retain(|&(owner,_),_|owner!=token.id);
+        crate::attack_actions::remove_rules(&mut self.charge_rules, token.id);
         self.component_scopes.remove(&token.id);
         self.component_dirty.remove(&token.id);
         Ok(self.books.remove(&token.id).unwrap_or_default())

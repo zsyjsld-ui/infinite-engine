@@ -220,6 +220,9 @@ struct MapDelivery {
     next: usize,
 }
 
+// Empty maps can spread a simultaneous grace expiry over several turns.
+// Never defer an expiry past an authoritative gameplay step.
+const IDLE_RETIREMENTS_PER_TURN: usize = 128;
 const PER_PEER_INBOUND_QUEUE_CAP: usize = 64;
 const PER_PEER_TICK_PACKET_CAP: usize = 16;
 const MAX_UNACKED_PRIVATE_DELTAS: usize = 64;
@@ -840,16 +843,41 @@ impl BattleWorldShard {
         }
     }
 
-    fn retire_expired(&mut self, now: Instant) -> Result<(), String> {
-        while let Some(&(when, account_id)) = self.retire_queue.first() {
+    /// Players still in grace or waiting for an idle retirement turn.
+    pub fn pending_retirement_count(&self) -> usize {
+        self.retire_queue.len()
+    }
+
+    fn retire_account(&mut self, account_id: u64) -> Result<(), String> {
+        let &(token, _) = self.retained_players.get(&account_id)
+            .ok_or("retiring untracked account")?;
+        let state = self.runtime.retire_player(token)
+            .map_err(|e| format!("retire player: {e:?}"))?;
+        self.offline.insert(account_id, (token, Box::new(state)));
+        self.retained_players.remove(&account_id);
+        if let Some(when) = self.retire_at.remove(&account_id) {
+            self.retire_queue.remove(&(when, account_id));
+        }
+        if self.retained_players.is_empty() {
+            // Transient snapshots may dwarf a cold resident map. Keep the
+            // geometry, account images and all session fences across dormancy.
+            self.visibility.release_idle_frames();
+            self.map_transfers.clear();
+            self.map_diff_scratch = Vec::new();
+            self.peer_keys_scratch = Vec::new();
+            self.peer_packets_scratch = Vec::new();
+            self.player_entities_scratch = Vec::new();
+            self.owner_inner_scratch = Vec::new();
+            self.private_delta_scratch = Vec::new();
+        }
+        Ok(())
+    }
+
+    fn retire_expired(&mut self, now: Instant, limit: usize) -> Result<(), String> {
+        for _ in 0..limit {
+            let Some(&(when, account)) = self.retire_queue.first() else { break };
             if when > now { break; }
-            let (token, _) = self.retained_players[&account_id];
-            let state = self.runtime.retire_player(token)
-                .map_err(|e| format!("retire player: {e:?}"))?;
-            self.offline.insert(account_id, (token, Box::new(state)));
-            self.retained_players.remove(&account_id);
-            self.retire_at.remove(&account_id);
-            self.retire_queue.pop_first();
+            self.retire_account(account)?;
         }
         Ok(())
     }
@@ -951,7 +979,14 @@ impl BattleWorldShard {
     fn attach_player_inner(&mut self, account_id: u64, token: ControlToken, pos: GridPosition, speed: u16,
         hp: std::num::NonZeroU32, attack: infinite_runtime::TargetedAttack, pkt_tx: mpsc::Sender<Vec<u8>>,
         guest: Option<crate::battle_application::GuestProfile>) -> Result<(EntityId, ConnectionId, u64), String> {
-        self.retire_expired(Instant::now())?;
+        // An expired returning player needs its own image even if placed
+        // last in the queue. For a new arrival, free one due controller slot.
+        let now = Instant::now();
+        if self.retire_at.get(&account_id).is_some_and(|&when| when <= now) {
+            self.retire_account(account_id)?;
+        } else if !self.retained_players.contains_key(&account_id) {
+            self.retire_expired(now, 1)?;
+        }
         if self.offline.get(&account_id).is_some_and(|(old, _)| old.id != token.id || old.epoch >= token.epoch) {
             return Err("stale or mismatched player session".into());
         }
@@ -1142,23 +1177,12 @@ impl BattleWorldShard {
         let closed = self.application.session_detaching(&mut self.runtime, peer.token, peer.entity);
         self.runtime.revoke(peer.token).map_err(|e|format!("revoke player: {e:?}"))?;
         let grace = grace_override.unwrap_or(self.reconnect_grace);
-        if grace.is_zero() && self.reconnect_grace.is_zero() {
-            self.schedule_retirement_after(account_id, grace);
-        } else if grace_override == Some(std::time::Duration::ZERO) {
-            if let Some(when) = self.retire_at.remove(&account_id) {
-                self.retire_queue.remove(&(when, account_id));
-            }
-            if let Some((tok, _)) = self.retained_players.remove(&account_id) {
-                let state = self
-                    .runtime
-                    .retire_player(tok)
-                    .map_err(|e| format!("retire player: {e:?}"))?;
-                self.offline.insert(account_id, (tok, Box::new(state)));
-            }
+        let _ = self.visibility.remove(peer.conn_id);
+        if grace_override == Some(std::time::Duration::ZERO) && !self.reconnect_grace.is_zero() {
+            self.retire_account(account_id)?;
         } else {
             self.schedule_retirement_after(account_id, grace);
         }
-        let _ = self.visibility.remove(peer.conn_id);
         closed.map(|()| true)
     }
 
@@ -1179,15 +1203,8 @@ impl BattleWorldShard {
                 .map_err(|e| format!("revoke player for cutover: {e:?}"))?;
             let _ = self.visibility.remove(peer.conn_id);
         }
-        if let Some(when) = self.retire_at.remove(&account_id) {
-            self.retire_queue.remove(&(when, account_id));
-        }
-        if let Some((token, _)) = self.retained_players.remove(&account_id) {
-            let state = self
-                .runtime
-                .retire_player(token)
-                .map_err(|e| format!("retire player for cutover: {e:?}"))?;
-            self.offline.insert(account_id, (token, Box::new(state)));
+        if self.retained_players.contains_key(&account_id) {
+            self.retire_account(account_id)?;
         }
         Ok(lifetime)
     }
@@ -1404,7 +1421,7 @@ impl ManagedWorldShard for BattleWorldShard {
             return;
         }
         if self.players.is_empty() && !self.simulate_when_empty() {
-            let _ = self.retire_expired(Instant::now());
+            let _ = self.retire_expired(Instant::now(), IDLE_RETIREMENTS_PER_TURN);
             self.runtime.clear_feedback();
             if self.application.match_finished() {
                 self.last_stepped_pool_tick = current_pool_tick;
@@ -1528,8 +1545,8 @@ impl ManagedWorldShard for BattleWorldShard {
             .saturating_sub(1);
         self.last_stepped_pool_tick = tick;
 
-        self.retire_expired(t0)?;
         if self.players.is_empty() && !self.simulate_when_empty() {
+            self.retire_expired(t0, IDLE_RETIREMENTS_PER_TURN)?;
             self.runtime.clear_feedback();
             if self.application.match_finished() {
                 return Ok(ShardStepStats {
@@ -1565,6 +1582,8 @@ impl ManagedWorldShard for BattleWorldShard {
                 });
             }
         }
+        // A due map event or a live observer must never see expired bodies.
+        self.retire_expired(t0, usize::MAX)?;
         self.application.before_commands(&mut self.runtime)?;
 
         // 1) Drain any direct/test packets submitted through `session_rx` or `inbound_rx`.

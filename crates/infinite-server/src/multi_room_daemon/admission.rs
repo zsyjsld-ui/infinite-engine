@@ -67,7 +67,7 @@ pub(super) struct Gate {
 }
 
 fn budget(host: &EdgeDaemonShared) -> usize {
-    let health = *host.egress_health.lock().expect("egress health");
+    let health = host.egress_health.lock().expect("egress health").measured;
     let busy = host.tick_health.lock().expect("tick health").under_pressure;
     batch_size(health, busy)
 }
@@ -155,6 +155,36 @@ mod tests {
         health.saturated = false;
         health.payload_kbps = u32::MAX;
         assert_eq!(batch_size(health, false), MIN_BATCH);
+    }
+
+    #[test]
+    fn sustained_arrivals_do_not_renew_their_own_protection_after_recovery() {
+        let mut window = Window::default();
+        let mut meter = crate::egress::EgressController::new(4400);
+        let mut until = 0;
+        let mut accepted = 0;
+        // Every window has enough waiting clients to fill the entire budget.
+        // Periodic scheduler stalls trigger short holds even on a cool link.
+        for turn in 0..2_000 {
+            let now = turn * WINDOW_MS;
+            let stalled = turn % 20 == 0;
+            meter.set_join_burst(now < until);
+            let snap = meter.snapshot();
+            assert_eq!(snap.effective.coordinate_stride > 1, (1..10).contains(&(turn % 20)));
+            let limit = batch_size(snap.measured, stalled);
+            assert_eq!(limit, if stalled { MIN_BATCH } else { MAX_BATCH });
+            for _ in 0..limit {
+                assert_eq!(window.wait_ms(now, limit), 0);
+                if let Some(end) = window.record(now, limit) { until = end; }
+                accepted += 1;
+            }
+            assert_eq!(window.wait_ms(now, limit), WINDOW_MS);
+        }
+        assert_eq!(accepted, 100 * (MIN_BATCH + 19 * MAX_BATCH));
+        // Genuine measured backlog still limits arrivals after the join hold.
+        meter.set_join_burst(false);
+        meter.sample(50, 100_000);
+        assert_eq!(batch_size(meter.snapshot().measured, false), MIN_BATCH);
     }
 
     #[test]
