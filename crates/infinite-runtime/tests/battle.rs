@@ -95,6 +95,14 @@ fn offline_player_retire_restore_directional_status_and_projectile_windup_compon
  // Retire and restore player: skills, hit rules, attributes, component scope, and survival floor survive!
  b.revoke(t(1)).unwrap();
  let saved=b.retire_player(t(1)).unwrap();
+ let bytes=saved.encode_snapshot();
+ let saved=infinite_runtime::OfflinePlayer::decode_snapshot(&bytes,0).unwrap();
+ assert_eq!(saved.encode_snapshot(),bytes);
+ for n in 0..bytes.len(){
+    assert!(infinite_runtime::OfflinePlayer::decode_snapshot(&bytes[..n],0).is_none());
+ }
+ let mut extra=bytes;extra.push(0);
+ assert!(infinite_runtime::OfflinePlayer::decode_snapshot(&extra,0).is_none());
  let fresh=T{id:1,epoch:2};
  let restored_entity=b.attach(fresh,saved.position,3200,saved.health.current,saved.health.maximum,profile()).unwrap();
  b.restore_player(fresh,&saved).unwrap();

@@ -493,6 +493,10 @@ struct ShardPlayerPeer {
 
 pub(crate) const DEFAULT_RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
+mod archive;
+pub use archive::{OfflineArchive, OfflineArchiveStats};
+pub(crate) use archive::{ArchiveImage, ArchiveLookup};
+
 /// Ready-to-run authoritative world/room shard combining `BattleRuntime`, `BattleApplication`,
 /// and G9 `Bandwidth 2.0` (`IS\x03` + `MotionLodPolicy` + `NB01\x83` + `NM04\x85`) `BattleVisibility`.
 pub struct BattleWorldShard {
@@ -512,7 +516,8 @@ pub struct BattleWorldShard {
     account_by_controller: BTreeMap<u64, u64>,
     retained_players: BTreeMap<u64, (ControlToken, EntityId)>,
     // Keep the large actor image out of spare B-tree slots and splits.
-    offline: BTreeMap<u64, (ControlToken, Box<infinite_runtime::OfflinePlayer>)>,
+    offline: BTreeMap<u64, (ControlToken, Arc<infinite_runtime::OfflinePlayer>)>,
+    archive: Option<Box<OfflineArchive>>,
     retire_queue: std::collections::BTreeSet<(Instant, u64)>,
     retire_at: BTreeMap<u64,Instant>,
     reconnect_grace: std::time::Duration,
@@ -603,6 +608,7 @@ impl BattleWorldShard {
             account_by_controller: BTreeMap::new(),
             retained_players: BTreeMap::new(),
             offline: BTreeMap::new(),
+            archive: None,
             retire_queue: Default::default(),
             retire_at: BTreeMap::new(),
             reconnect_grace: DEFAULT_RECONNECT_GRACE,
@@ -801,7 +807,7 @@ impl BattleWorldShard {
         &mut self.visibility
     }
 
-    /// Reconnect images retained after the live entity has retired.
+    /// Reconnect images resident in memory, excluding confirmed disk-only records.
     pub fn offline_player_count(&self) -> usize {
         self.offline.len()
     }
@@ -853,7 +859,12 @@ impl BattleWorldShard {
             .ok_or("retiring untracked account")?;
         let state = self.runtime.retire_player(token)
             .map_err(|e| format!("retire player: {e:?}"))?;
-        self.offline.insert(account_id, (token, Box::new(state)));
+        let state = Arc::new(state);
+        if let Some(archive) = &mut self.archive {
+            archive.queue(account_id, self.accounts.identity_for_handle(account_id), token,
+                self.runtime.movement().tick().0.saturating_mul(50), Arc::clone(&state));
+        }
+        self.offline.insert(account_id, (token, state));
         self.retained_players.remove(&account_id);
         if let Some(when) = self.retire_at.remove(&account_id) {
             self.retire_queue.remove(&(when, account_id));
@@ -889,19 +900,23 @@ impl BattleWorldShard {
         guest: Option<infinite_cluster::NormalizedGuestStats>,
         pkt_tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<(EntityId, ConnectionId, u64), String> {
-        let defs = self.spawn_defaults;
+        self.attach_from_defaults(account_id, token, guest, pkt_tx, archive::Source::Direct)
+    }
+
+    pub(crate) fn attach_prepared_player(&mut self, token: ControlToken,
+        guest: Option<infinite_cluster::NormalizedGuestStats>, pkt_tx: mpsc::Sender<Vec<u8>>,
+        image: Option<ArchiveImage>) -> Result<(EntityId, ConnectionId, u64), String> {
+        self.attach_from_defaults(token.id, token, guest, pkt_tx, archive::Source::Host(image))
+    }
+
+    fn attach_from_defaults(&mut self, account_id: u64, token: ControlToken,
+        guest: Option<infinite_cluster::NormalizedGuestStats>, pkt_tx: mpsc::Sender<Vec<u8>>,
+        source: archive::Source) -> Result<(EntityId, ConnectionId, u64), String> {
+        let d = self.spawn_defaults;
         if let Some(stats) = guest {
-            self.attach_guest(account_id, token, defs.spawn, stats, defs.attack, pkt_tx)
+            self.attach_guest_inner(account_id, token, d.spawn, stats, d.attack, pkt_tx, source)
         } else {
-            self.attach_player(
-                account_id,
-                token,
-                defs.spawn,
-                defs.speed,
-                defs.max_hp,
-                defs.attack,
-                pkt_tx,
-            )
+            self.attach_player_inner(account_id, token, d.spawn, d.speed, d.max_hp, d.attack, pkt_tx, None, source)
         }
     }
 
@@ -964,21 +979,31 @@ impl BattleWorldShard {
         attack: infinite_runtime::TargetedAttack,
         pkt_tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<(EntityId, ConnectionId, u64), String> {
-        self.attach_player_inner(account_id, token, pos, speed, hp, attack, pkt_tx, None)
+        self.attach_player_inner(account_id, token, pos, speed, hp, attack, pkt_tx, None, archive::Source::Direct)
     }
 
     pub fn attach_guest(&mut self, account_id: u64, token: ControlToken, pos: GridPosition,
-        stats: infinite_cluster::NormalizedGuestStats, mut attack: infinite_runtime::TargetedAttack,
+        stats: infinite_cluster::NormalizedGuestStats, attack: infinite_runtime::TargetedAttack,
         pkt_tx: mpsc::Sender<Vec<u8>>) -> Result<(EntityId, ConnectionId, u64), String> {
+        self.attach_guest_inner(account_id, token, pos, stats, attack, pkt_tx, archive::Source::Direct)
+    }
+
+    fn attach_guest_inner(&mut self, account_id: u64, token: ControlToken, pos: GridPosition,
+        stats: infinite_cluster::NormalizedGuestStats, mut attack: infinite_runtime::TargetedAttack,
+        pkt_tx: mpsc::Sender<Vec<u8>>, source: archive::Source) -> Result<(EntityId, ConnectionId, u64), String> {
         let profile = self.application.guest_profile(stats);
         let hp = std::num::NonZeroU32::new(profile.hp.max(1)).unwrap();
         attack.damage = std::num::NonZeroU32::new(profile.attack.max(1)).unwrap();
-        self.attach_player_inner(account_id, token, pos, profile.speed, hp, attack, pkt_tx, Some(profile))
+        self.attach_player_inner(account_id, token, pos, profile.speed, hp, attack, pkt_tx, Some(profile), source)
     }
 
     fn attach_player_inner(&mut self, account_id: u64, token: ControlToken, pos: GridPosition, speed: u16,
         hp: std::num::NonZeroU32, attack: infinite_runtime::TargetedAttack, pkt_tx: mpsc::Sender<Vec<u8>>,
-        guest: Option<crate::battle_application::GuestProfile>) -> Result<(EntityId, ConnectionId, u64), String> {
+        guest: Option<crate::battle_application::GuestProfile>, source: archive::Source)
+        -> Result<(EntityId, ConnectionId, u64), String> {
+        if self.archive.is_some() && account_id != token.id {
+            return Err("archived shards require the stable account handle as controller".into());
+        }
         // An expired returning player needs its own image even if placed
         // last in the queue. For a new arrival, free one due controller slot.
         let now = Instant::now();
@@ -987,6 +1012,10 @@ impl BattleWorldShard {
         } else if !self.retained_players.contains_key(&account_id) {
             self.retire_expired(now, 1)?;
         }
+        let cold = if let Some(archive) = &mut self.archive {
+            archive.load(self.shard_id, token, source)?
+        } else { None };
+        let saved = cold.or_else(|| self.offline.get(&account_id).map(|(_, s)| Arc::clone(s)));
         if self.offline.get(&account_id).is_some_and(|(old, _)| old.id != token.id || old.epoch >= token.epoch) {
             return Err("stale or mismatched player session".into());
         }
@@ -1003,7 +1032,7 @@ impl BattleWorldShard {
             self.runtime.renew(token).map_err(|e| format!("renew player: {e:?}"))?;
             entity
         } else {
-            let saved=self.offline.get(&account_id).map(|(_,saved)|saved);
+            let saved = saved.as_deref();
             let position=saved.map(|s|s.position).filter(|&p|self.runtime.movement().world().collision_map().is_some_and(|map|map.is_walkable(p))).unwrap_or(spawn_pos);
             let health=saved.map(|s|s.health).unwrap_or(infinite_core::HealthState{current:hp.get(),maximum:hp});
             self.runtime.attach(token, position, speed, health.current, health.maximum, attack)
@@ -1026,7 +1055,7 @@ impl BattleWorldShard {
                 self.runtime.update_base_movement_and_damage(token, speed, attack.damage).map_err(|e| format!("renew guest: {e:?}"))?;
             }
             if retained.is_none(){
-                if let Some((_,saved))=self.offline.get(&account_id){
+                if let Some(saved) = saved.as_deref() {
                     self.runtime.restore_player(token,saved).map_err(|e|format!("restore player: {e:?}"))?;
                 } else if self.spawn_defaults.install_baseline {
                     let res = self.application.initial_resource(account_id).unwrap_or(
@@ -1097,11 +1126,18 @@ impl BattleWorldShard {
             Err(error) => {
                 let _ = self.application.session_closed(token, entity);
                 let _ = self.runtime.revoke(token);
-                self.schedule_retirement(account_id);
+                if retained.is_none() && (saved.is_some() || self.archive.is_some()) {
+                    // Never retire a partially admitted player over the rejected image.
+                    self.runtime.retire_player(token).map_err(|e| format!("rollback player: {e:?}"))?;
+                    self.retained_players.remove(&account_id);
+                } else {
+                    self.schedule_retirement(account_id);
+                }
                 return Err(error);
             }
         };
         self.offline.remove(&account_id);
+        if let Some(a) = &mut self.archive { a.admitted(account_id); }
         if account_id != token.id {
             self.account_by_controller.insert(token.id, account_id);
         }
@@ -1486,6 +1522,7 @@ impl ManagedWorldShard for BattleWorldShard {
             + self.label.capacity()
             + self.runtime.retained_battle_bytes()
             + self.offline_player_bytes()
+            + self.archive.as_ref().map_or(0, |a| a.retained_bytes())
             + (self.accounts.ids.len() + self.accounts.reverse.len()) * std::mem::size_of::<(ShardAccount, u64)>()
             + map_bytes
             + geo_bytes
@@ -1500,6 +1537,9 @@ impl ManagedWorldShard for BattleWorldShard {
         }
         let mut earliest = u64::MAX;
         let tick_ms = u64::from(self.runtime.movement().world().tick_ms().get()).max(1);
+        if let Some(ms) = self.archive.as_ref().and_then(|a| a.poll_delay_ms()) {
+            earliest = next_pool_tick.saturating_add(ms / tick_ms);
+        }
         if let Some(&(when, _)) = self.retire_queue.first() {
             let rem_ms = when.saturating_duration_since(Instant::now()).as_millis() as u64;
             earliest = earliest.min(next_pool_tick.saturating_add(rem_ms / tick_ms));
@@ -1540,6 +1580,9 @@ impl ManagedWorldShard for BattleWorldShard {
     ) -> Result<ShardStepStats, String> {
         let t0 = Instant::now();
         self.delayed_motion_players = 0;
+        if let Some(archive) = &mut self.archive {
+            archive.poll(&mut self.offline);
+        }
         let skipped_pool_ticks = tick
             .saturating_sub(self.last_stepped_pool_tick)
             .saturating_sub(1);

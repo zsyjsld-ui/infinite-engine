@@ -1,0 +1,230 @@
+//! Immutable batches with independently verifiable player records. The journal
+//! publishes only ranges and identities. Previous ranges stay readable until
+//! the replacement index commit succeeds and their final reference goes away.
+use super::{BATCH, Entry, Write};
+use infinite_cluster::{ChannelId, MapId};
+use infinite_runtime::{ControlToken, OfflinePlayer};
+use infinite_store::{
+    Change, FrameKind, Journal, JournalOptions, Limits, RecordKey, Records, decode_frame,
+    encode_transaction,
+};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+const HEADER: RecordKey = RecordKey { table: 0, id: 0 };
+const MAX_BODY: usize = 65_536;
+const ROW_SIZE: usize = 77;
+const CHECKPOINT_EVERY: u64 = 512;
+const BAD: &str = "invalid offline archive record";
+
+pub(super) struct Disk {
+    index: Journal,
+    pub dir: PathBuf,
+    refs: BTreeMap<u64, usize>,
+    next: u64,
+    pub retryable: bool,
+}
+
+fn key(id: u64) -> RecordKey { RecordKey { table: 1, id } }
+fn batch_path(dir: &Path, number: u64) -> PathBuf { dir.join(format!("{number:016x}.pack")) }
+fn io(e: std::io::Error) -> String { format!("offline archive I/O: {e}") }
+fn journal(e: infinite_store::JournalError) -> String { format!("offline index: {e:?}") }
+
+impl Entry {
+    fn metadata(&self) -> Arc<[u8]> {
+        let mut buf = Vec::with_capacity(ROW_SIZE);
+        buf.extend(self.token.epoch.to_le_bytes());
+        buf.extend(self.identity.account_id().to_le_bytes());
+        let realm = self.identity.home_realm();
+        buf.push(u8::from(realm.is_some()));
+        buf.extend(realm.unwrap_or_default().to_le_bytes());
+        buf.extend(self.origin_ms.to_le_bytes());
+        buf.extend(self.file.to_le_bytes());
+        buf.extend(self.offset.to_le_bytes());
+        buf.extend(self.len.to_le_bytes());
+        buf.extend(self.digest);
+        buf.into()
+    }
+
+    fn parse(id: u64, buf: &[u8]) -> Result<Self, String> {
+        if buf.len() != ROW_SIZE { return Err(BAD.into()); }
+        let word = |start: usize| u64::from_le_bytes(buf[start..start+8].try_into().unwrap());
+        let short = |start: usize| u32::from_le_bytes(buf[start..start+4].try_into().unwrap());
+        let home = match (buf[16], short(17)) {
+            (0, 0) => None,
+            (1, realm) => Some(realm),
+            _ => return Err(BAD.into()),
+        };
+        let entry = Self {
+            token: ControlToken { id, epoch: word(0) },
+            identity: super::ShardAccount::from_parts(word(8), home),
+            origin_ms: word(21),
+            file: word(29),
+            offset: short(37),
+            len: short(41),
+            digest: buf[45..].try_into().unwrap(),
+        };
+        if entry.len == 0 || entry.len as usize > MAX_BODY
+            || u64::from(entry.offset) + u64::from(entry.len) > (BATCH * MAX_BODY) as u64 {
+            return Err(BAD.into());
+        }
+        Ok(entry)
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<OfflinePlayer, String> {
+        let frame = decode_frame(bytes, Limits::default()).map_err(|_| BAD)?;
+        if frame.kind != FrameKind::Transaction || frame.checksum != self.digest
+            || frame.changes.len() != 1 || frame.changes[0].key != key(self.token.id)
+        { return Err(BAD.into()); }
+        let data = frame.changes[0].value.as_deref().ok_or(BAD)?;
+        OfflinePlayer::decode_snapshot(data, self.origin_ms).ok_or_else(|| BAD.into())
+    }
+
+    pub(super) fn read(&self, dir: &Path) -> Result<OfflinePlayer, String> {
+        let path = batch_path(dir, self.file);
+        if !fs::symlink_metadata(&path).map_err(io)?.is_file() { return Err(BAD.into()); }
+        let mut file = File::open(path).map_err(io)?;
+        file.seek(SeekFrom::Start(u64::from(self.offset))).map_err(io)?;
+        let mut bytes = vec![0; self.len as usize];
+        file.read_exact(&mut bytes).map_err(io)?;
+        self.decode(&bytes)
+    }
+}
+
+impl Disk {
+    pub fn open(
+        path: &Path, history: [u8; 16], map: MapId, channel: ChannelId, hash: [u8; 32], create: bool,
+    ) -> Result<(Self, BTreeMap<u64, Entry>), String> {
+        if history == [0; 16] { return Err("empty archive history".into()); }
+        let mut header = b"IOA1".to_vec();
+        header.extend(map.0.to_le_bytes());
+        header.extend(channel.0.to_le_bytes());
+        header.extend(hash);
+        if create { fs::create_dir(path).map_err(io)?; }
+        let root = fs::canonicalize(path).map_err(io)?;
+        let dir = root.join("players");
+        let manifest = root.join("index");
+        let options = JournalOptions::default();
+        let index = if create {
+            fs::create_dir(&dir).map_err(io)?;
+            let mut initial = Records::new();
+            initial.insert(HEADER, header.clone().into());
+            let index = Journal::create_with_records(manifest, history, initial, options).map_err(journal)?;
+            #[cfg(unix)]
+            File::open(root.parent().ok_or(BAD)?).and_then(|dir| dir.sync_all()).map_err(io)?;
+            index
+        } else {
+            Journal::open_with_lease_recovery(manifest, options, Duration::from_secs(30)).map_err(journal)?
+        };
+        if !fs::symlink_metadata(&dir).map_err(io)?.is_dir() || index.mark().history != history
+            || index.records().get(&HEADER).map(AsRef::as_ref) != Some(header.as_slice())
+        { return Err("offline archive history, map, channel or format mismatch".into()); }
+        let mut entries = BTreeMap::new();
+        let mut refs = BTreeMap::new();
+        for (&k, bytes) in index.records() {
+            if k == HEADER { continue; }
+            if k != key(k.id) { return Err(BAD.into()); }
+            let entry = Entry::parse(k.id, bytes)?;
+            *refs.entry(entry.file).or_default() += 1;
+            entries.insert(k.id, entry);
+        }
+        let next = refs.keys().next_back().copied().unwrap_or(0).max(index.mark().sequence);
+        Ok((Self { dir, index, refs, next, retryable: false }, entries))
+    }
+
+    pub fn metadata_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.index.records().len() * (size_of::<(RecordKey, Arc<[u8]>)>() + ROW_SIZE)
+            + self.refs.len() * size_of::<(u64, usize)>()
+    }
+
+    fn new_file(&mut self) -> Result<(PathBuf, File), String> {
+        loop {
+            self.next = self.next.checked_add(1).ok_or(BAD)?;
+            let path = batch_path(&self.dir, self.next);
+            match OpenOptions::new().create_new(true).write(true).read(true).open(&path) {
+                Ok(file) => return Ok((path, file)),
+                // An interrupted publication may have left an orphan.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io(e)),
+            }
+        }
+    }
+
+    pub fn save(&mut self, jobs: &[Write]) -> Result<Vec<(u64, Entry)>, String> {
+        self.retryable = false;
+        if self.index.stopped() { return Err("offline index stopped, reopen required".into()); }
+        let base = self.index.mark();
+        if base.sequence != 0 && base.sequence % CHECKPOINT_EVERY == 0 {
+            self.index.checkpoint().map_err(journal)?;
+        }
+        let mut committed = Vec::with_capacity(jobs.len());
+        let mut obsolete = Vec::new();
+        let mut bytes = Vec::new();
+        for job in jobs {
+            let k = key(job.id);
+            if let Some(raw) = self.index.records().get(&k) {
+                let prev = Entry::parse(job.id, raw)?;
+                if prev.token.epoch >= job.token.epoch || prev.identity != job.identity {
+                    return Err("stale offline archive write".into());
+                }
+                obsolete.push(prev.file);
+            }
+            let data = Change { key: k, value: Some(job.state.encode_snapshot().into()) };
+            let (body, mark) = encode_transaction(base, &[data], Limits::default()).map_err(|_| BAD)?;
+            if body.len() > MAX_BODY { return Err(BAD.into()); }
+            committed.push((job.id, Entry {
+                token: job.token, identity: job.identity, origin_ms: job.clock_ms, digest: mark.digest,
+                file: 0, offset: bytes.len() as u32, len: body.len() as u32,
+            }));
+            bytes.extend(body);
+        }
+        self.retryable = true;
+        let (path, mut file) = self.new_file()?;
+        let prepare = (|| {
+            file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(io)?;
+            file.rewind().and_then(|_| file.read_exact(&mut bytes)).map_err(io)?;
+            let mut changes = Vec::with_capacity(committed.len());
+            for (id, entry) in &mut committed {
+                entry.file = self.next;
+                changes.push(Change { key: key(*id), value: Some(entry.metadata()) });
+                // Same process, same clock. The persisted row stores retirement
+                // time for loading on a new clock after restart.
+                entry.origin_ms = 0;
+                let start = entry.offset as usize;
+                entry.decode(&bytes[start..start + entry.len as usize])?;
+            }
+            #[cfg(unix)]
+            File::open(&self.dir).and_then(|dir| dir.sync_all()).map_err(io)?;
+            Ok::<_, String>(changes)
+        })();
+        drop(file);
+        let changes = prepare.map_err(|e| { let _ = fs::remove_file(&path); e })?;
+        // A failed publication can leave a visible commit. Keep that file,
+        // stop retrying and require recovery of the journal before proceeding.
+        self.retryable = false;
+        if let Err(error) = self.index.commit(base, &changes) {
+            if !matches!(error, infinite_store::JournalError::Published { .. }) {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(journal(error));
+        }
+        self.refs.insert(self.next, jobs.len());
+        for number in obsolete {
+            if let Some(count) = self.refs.get_mut(&number) {
+                *count -= 1;
+                if *count == 0 {
+                    self.refs.remove(&number);
+                    let _ = fs::remove_file(batch_path(&self.dir, number));
+                }
+            }
+        }
+        Ok(committed)
+    }
+}

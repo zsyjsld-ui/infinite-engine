@@ -22,6 +22,31 @@ pub struct ActionCadence {
 }
 impl ActionCadence {
     pub fn new(grace:CadenceGrace)->Self {Self{grace,last_skill:None,last_accepted:Tick(0),cooldowns:Vec::new(),recoveries:Vec::new()}}
+    /// Restore a trusted offline ledger. A new simulation clock subtracts
+    /// the old origin from deadlines without granting extra casts.
+    pub fn from_snapshot(
+        grace: CadenceGrace, last_skill: Option<u16>, last_accepted: Tick,
+        mut cooldowns: Vec<CadenceDeadline>, mut recoveries: Vec<CadenceDeadline>,
+        origin: Tick,
+    ) -> Option<Self> {
+        fn unique(rows: &[CadenceDeadline]) -> bool {
+            rows.iter().enumerate().all(|(i, row)| rows[..i].iter().all(|r| row.key != r.key))
+        }
+        if cooldowns.len() > MAX_CADENCE_SKILLS || recoveries.len() > MAX_CADENCE_GROUPS
+            || !unique(&cooldowns) || !unique(&recoveries)
+            || last_skill.is_some_and(|skill| !cooldowns.iter().any(|c| c.key == skill))
+            || (last_skill.is_none() && (!cooldowns.is_empty() || !recoveries.is_empty()))
+        {
+            return None;
+        }
+        for row in cooldowns.iter_mut().chain(&mut recoveries) {
+            row.ready.0 = row.ready.0.saturating_sub(origin.0);
+        }
+        Some(Self {
+            grace, last_skill, last_accepted: Tick(last_accepted.0.saturating_sub(origin.0)),
+            cooldowns, recoveries,
+        })
+    }
     pub fn grace(&self)->CadenceGrace{self.grace}
     pub fn last_skill(&self)->Option<u16>{self.last_skill}
     pub fn last_accepted(&self)->Tick{self.last_accepted}

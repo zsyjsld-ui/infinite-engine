@@ -13,6 +13,52 @@ cargo run -p infinite-store --example background
 
 示例与测试使用本地被 Git 忽略的临时目录，`fault-injection` 特性默认关闭。正式玩家存档、密钥与迁移策略由应用层负责。
 
+## 常驻分片的离线角色归档
+
+当历史账号远多于同时在线人数时，可给每个地图分线挂载一个 `OfflineArchive`。默认挂载继续保存在内存中。归档保存该分片最近确认的 `OfflinePlayer` 重连镜像，包含位置、生命、资源、基础属性和修正、技能、冷却与关联规则。角色背包、交易、任务、跨图状态交接和其他应用数据由应用单独维护。应用需要保留自己的存档和迁移流程。
+
+### 创建与重开
+
+由宿主指定独占的本地目录和稳定、非零、每份历史唯一的 16 字节标识。父目录应已存在。首次创建时目录本身必须不存在。重新启动选用 `open`，沿用原标识、地图编号、分线和地图哈希。打开失败时停止挂载并核对原因，不要在新目录自动创建空档。
+
+```rust
+use infinite_server::{OfflineArchive, UnifiedEdgeHost, WorldShardSpec};
+use infinite_server::battle_application::BattleApplication;
+use infinite_server::cluster_edge::HostedWorldMapShard;
+use std::path::Path;
+
+fn mount(
+    host: &UnifiedEdgeHost, meta: HostedWorldMapShard, spec: WorldShardSpec,
+    app: Box<dyn BattleApplication>, dir: &Path, history: [u8; 16], first_run: bool,
+) -> Result<u64, String> {
+    let archive = if first_run {
+        OfflineArchive::create(dir, history, meta.map_id, meta.channel_id, spec.map.hash)?
+    } else {
+        OfflineArchive::open(dir, history, meta.map_id, meta.channel_id, spec.map.hash)?
+    };
+    host.mount_archived_world_shard(meta, spec, app, archive)
+}
+```
+
+打开时从索引重建账号、访客来源和控制器保留关系。旧写入进程异常退出时，日志会检查本机独占锁并尝试回收超过 30 秒的旧标记。切勿让两个节点共享同一套可写文件。地图哈希或角色格式升级前，先离线备份整份目录并规划迁移。
+
+统一宿主自动提高会话代次下限。直接管理 `BattleWorldShard` 时，在第一名玩家接入前读取 `archive.next_epoch()?`，用 `shard.enable_offline_archive(archive)?` 挂载。通过 `account_handle(identity)` 取得稳定编号，传给接入函数的账号参数和 `ControlToken.id` 都使用该编号，并保证新代次单调增加。应用预留的实体编号与历史控制器冲突时挂载失败。
+
+### 自动回收与恢复
+
+- 重连宽限期结束或显式退场后，分片保留内存镜像。进程内共享一条后台写线程，队列最多容纳 64 批，每个分片至多有一批在途，每批最多 32 个角色。队列繁忙时，待写记录留在分片，按角色合并。分片休眠前会继续轮询回执。
+- 每批写入一个独立数据文件，同步并回读验证各条记录，再向 `index` 日志提交每个角色的范围、校验和、身份、代次与时间基准。只有对应代次的提交确认能释放其内存镜像。旧文件的最后一条引用被新提交替换后才尝试删除。日志每满 512 次提交，在下一批写入前做检查点。
+- WebSocket、WebTransport 和 VPC 中继在进入模拟临界区前预读，单台宿主最多同时读取 8 条。每次只读取目标记录，单条上限 64 KiB。接入时重新核对分片、身份和代次，校验失败时拒绝本次接入。直接调用分片接入 API 可能同步读盘。重启后按退场时的模拟时刻换算剩余冷却，停机时间不抵扣冷却。
+- 数据文件存放于 `players`，部分替换的批次仍保留原文件。进程中断、删除失败可能留下无引用文件。备份和迁移时一并保存 `index` 和 `players`。数据含角色状态和账号标识，请限制目录访问。Unix 上会同步目录，Windows 按日志的进程崩溃恢复级别处理，断电耐久性取决于底层存储。
+
+### 监控与交接
+
+用 `offline_archive_stats()` 观察 `resident`（内存镜像）、`archived`（仅在磁盘等待恢复）、`pending`（含在途批次）、`confirmed` 和 `restored`（本次运行累计）。写入出错时查看 `last_error`，单条读取失败会计入 `read_errors`。临时文件写入或回读失败会保留镜像并按 1、2、4 秒逐步延长重试间隔，最长 60 秒。持续故障会使内存积压，应告警并限制新增负载。索引发布状态不明确或日志停止时，先隔离写入并核对恢复后的日志。
+
+计划停机或移动分片时，先停止接入、让玩家退场，等 `player_count()` 和 `pending_retirement_count()` 均为零。在管理路径调用阻塞式 `flush_offline_archive()?`，检查返回值与剩余待写数量，失败时保留分片并处理错误。它仅等待已退场镜像，不能替代对在线角色、宽限期角色与应用数据的保存。突发退出后只能恢复到最后确认的归档点。
+
+运行 `cargo test -p infinite-server --test shard_isolation archive:: -- --nocapture`，可对比相同 1,024 个模拟账号使用纯内存与启用归档时的分片内存估算，并验证回执迟到、批内局部损坏、暂时无法写盘、应用拒绝、重启与双节点中继重连。
+
 ## 共享日志的接收与关闭
 
 `SharedStoreClient::stage` 与 `GroupCommitCoordinator::stage_for_service` 会检查单条记录、事务记录数、编码大小和后台预留内存。遇到 `StageError::Oversize` 应调整数据或容量，遇到 `StageError::Closed` 应停止向该服务提交。队列暂满时可在消费回执后重试。直接调用独立协调器的 `stage` 不会检查尚未绑定的服务限制。

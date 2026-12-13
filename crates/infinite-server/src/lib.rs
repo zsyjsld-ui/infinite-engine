@@ -40,4 +40,4 @@ pub use edge_http::{
 pub use multi_room_daemon::{
     AdmissionStats, DirectMapSessionGrant, InboundRateLimitConfig, PackingStats, UnifiedEdgeConfig, UnifiedEdgeHost,
 };
-pub use world_worker_pool::WorldShardSpec;
+pub use world_worker_pool::{OfflineArchive, OfflineArchiveStats, WorldShardSpec};

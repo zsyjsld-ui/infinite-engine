@@ -19,3 +19,19 @@ fn failed_accept_does_not_publish_partial_cooldown_or_last_action(){
     assert_eq!(c.accept_authorized(33,CadenceTiming{cooldown:1,recovery:None},Tick(4)),Err(CadenceError::SkillCapacity));
     assert_eq!(c.last_skill(),Some(32));
 }
+
+#[test]
+fn restored_cadence_keeps_only_remaining_deadlines_on_a_new_clock() {
+    let mut c = ledger();
+    let timing = CadenceTiming { cooldown: 1000, recovery: Some((1, 400)) };
+    c.accept_authorized(7, timing, Tick(8000)).unwrap();
+    let restore = |slots| ActionCadence::from_snapshot(c.grace(), c.last_skill(), c.last_accepted(),
+        slots, c.recoveries().to_vec(), Tick(8250));
+    let r = restore(c.cooldowns().to_vec()).unwrap();
+    assert_eq!(r.cooldowns()[0].ready, Tick(750));
+    assert_eq!(r.recoveries()[0].ready, Tick(150));
+    assert_eq!(r.last_accepted(), Tick(0));
+    assert_eq!(r.readiness(7, timing, Tick(105)), c.readiness(7, timing, Tick(8355)));
+    assert!(restore(vec![c.cooldowns()[0]; 2]).is_none());
+    assert!(restore(vec![]).is_none());
+}

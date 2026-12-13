@@ -111,6 +111,9 @@ impl From<infinite_core::TreatmentError> for BattleError{fn from(e:infinite_core
 #[derive(Clone,Copy)]
 enum CommandDenial{Controlled,Dead,PolicyDenied}
 impl CommandDenial{fn error(self)->BattleError{match self{Self::Controlled=>BattleError::Controlled,Self::Dead=>BattleError::Dead,Self::PolicyDenied=>BattleError::PolicyDenied}}}
+#[path = "offline.rs"]
+mod offline;
+
 /// Room-local reconnect state after a player releases their live entity slot.
 pub struct OfflinePlayer {
     pub position: GridPosition,
@@ -935,9 +938,14 @@ impl BattleRuntime{
         clear_target(&mut self.fighters,&mut self.followers,token.id,BattlePhase::Cancelled);
         let f=self.fighters.get_mut(&token.id).unwrap();f.token=token;f.last=None;f.denial=None;f.cast_sequence=0;f.intent_sequence=0;f.cast_command=0;f.retired_sequence=0;Ok(cancelled)
     }
+    pub fn can_reserve_player_controller_id(&self, id: u64) -> bool {
+        !self.player_controller_ids.contains(&id) && !self.pending_appearances.contains_key(&id)
+            && self.movement.view(id).is_err()
+    }
+
     /// Reserve a stable session handle for this shard, including while its player is offline.
     pub fn reserve_player_controller_id(&mut self, id: u64) -> bool {
-        if self.movement.view(id).is_ok() || self.pending_appearances.contains_key(&id) { return false; }
+        if !self.can_reserve_player_controller_id(id) { return false; }
         self.player_controller_ids.insert(id)
     }
 

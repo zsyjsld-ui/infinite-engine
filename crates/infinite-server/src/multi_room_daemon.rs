@@ -75,6 +75,8 @@ use crate::{
 
 pub mod recovery;
 pub(crate) mod admission;
+mod archive;
+use crate::world_worker_pool::ArchiveImage;
 pub use admission::AdmissionStats;
 mod bandwidth;
 mod groups;
@@ -433,6 +435,8 @@ struct EdgeDaemonShared {
     http_max_body_bytes: usize,
     next_shard_id: AtomicU64,
     next_session_epoch: AtomicU64,
+    has_archives: AtomicBool,
+    archive_reads: Arc<tokio::sync::Semaphore>,
     last_redirect_expires_ms: AtomicU64,
     consumed_handshakes: Mutex<ConsumedHandshakeRegistry>,
     bytes_sent_total: AtomicU64,
@@ -575,6 +579,11 @@ impl EdgeDaemonShared {
         }
     }
 
+    fn allocate_session_order(&self) -> Result<u64, &'static str> {
+        self.next_session_epoch.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |value| value.checked_add(1)).map_err(|_| "session epoch exhausted")
+    }
+
     fn attach_to_shard(
         &self,
         shard_id: u64,
@@ -582,9 +591,10 @@ impl EdgeDaemonShared {
         guest: Option<infinite_cluster::NormalizedGuestStats>,
         pkt_tx: mpsc::Sender<Vec<u8>>,
         datagram_mode: bool,
+        image: Option<ArchiveImage>,
     ) -> Result<ShardJoinInfo, String> {
         if identity.home_realm().is_some() != guest.is_some() { return Err("guest profile required for guest attachment".into()); }
-        let epoch = self.next_session_epoch.fetch_add(1, Ordering::Relaxed);
+        let epoch = self.allocate_session_order()?;
 
         let mut pool = self.pool.lock().map_err(|_| "pool mutex poisoned".to_string())?;
         let joined = pool
@@ -595,7 +605,7 @@ impl EdgeDaemonShared {
                     .ok_or_else(|| "shard is not BattleWorldShard".to_string())?;
                 let internal_account_id = bs.account_handle(identity);
                 let token = ControlToken { id: internal_account_id, epoch };
-                bs.attach_default_player(internal_account_id, token, guest, pkt_tx)?;
+                bs.attach_prepared_player(token, guest, pkt_tx, image)?;
                 // Install the baseline policy while the shard is still locked. A tick
                 // between attachment and configuration could otherwise issue a stream delta.
                 if datagram_mode {
@@ -797,6 +807,8 @@ impl MultiRoomEdgeServer {
             http_max_body_bytes: config.http_max_body_bytes.max(1024),
             next_shard_id: AtomicU64::new(1),
             next_session_epoch: AtomicU64::new(1),
+            has_archives: AtomicBool::new(false),
+            archive_reads: Arc::new(tokio::sync::Semaphore::new(8)),
             last_redirect_expires_ms: AtomicU64::new(0),
             consumed_handshakes: Mutex::new(ConsumedHandshakeRegistry::default()),
             bytes_sent_total: AtomicU64::new(0),
@@ -1250,12 +1262,42 @@ impl MultiRoomEdgeServer {
         spec: crate::world_worker_pool::WorldShardSpec,
         application: Box<dyn crate::battle_application::BattleApplication>,
     ) -> Result<u64, String> {
+        self.mount_world_with_archive(shard_meta, spec, application, None)
+    }
+
+    /// Mount an application map with a separately opened, map-bound offline archive.
+    pub fn mount_archived_world_shard(
+        &self,
+        shard_meta: HostedWorldMapShard,
+        spec: crate::WorldShardSpec,
+        application: Box<dyn crate::battle_application::BattleApplication>,
+        archive: crate::OfflineArchive,
+    ) -> Result<u64, String> {
+        if (archive.map, archive.channel) != (shard_meta.map_id, shard_meta.channel_id) {
+            return Err("offline archive map or channel mismatch".into());
+        }
+        self.mount_world_with_archive(shard_meta, spec, application, Some(archive))
+    }
+
+    fn mount_world_with_archive(
+        &self,
+        shard_meta: HostedWorldMapShard,
+        spec: crate::WorldShardSpec,
+        application: Box<dyn crate::battle_application::BattleApplication>,
+        archive: Option<crate::OfflineArchive>,
+    ) -> Result<u64, String> {
         let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
         installs.check_mount((shard_meta.map_id, shard_meta.channel_id))?;
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
         let shard_id = self.shared.allocate_shard_id()?;
         let label = format!("app-map-{}-ch-{}", shard_meta.map_id.0, shard_meta.channel_id.0);
         let mut shard = BattleWorldShard::from_spec(shard_id, label, spec, application)?;
+        if let Some(archive) = archive {
+            let next = archive.next_epoch()?;
+            shard.enable_offline_archive(archive)?;
+            self.shared.next_session_epoch.fetch_max(next, Ordering::Relaxed);
+            self.shared.has_archives.store(true, Ordering::Release);
+        }
         shard.set_worker_coalesce(true);
         shard.set_guard_config(self.shared.guard_config.clone());
         let key = (shard_meta.map_id, shard_meta.channel_id);
@@ -2168,7 +2210,7 @@ async fn handle_edge_ws_connection(
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(128);
 
-    let ingress_order = shared.next_session_epoch.fetch_add(1, Ordering::Relaxed);
+    let ingress_order = shared.allocate_session_order()?;
     let (control_tx,mut control_rx)=tokio::sync::watch::channel(None);
     let mut gateway = GatewayConnection {shared: &shared, slot: None, seat: None, control:Some(control_tx)};
     let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), false).await {
@@ -2597,7 +2639,7 @@ async fn handle_edge_wt_connection(
         .fetch_add(hello_bytes.len() as u64, Ordering::Relaxed);
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(128);
-    let ingress_order = shared.next_session_epoch.fetch_add(1, Ordering::Relaxed);
+    let ingress_order = shared.allocate_session_order()?;
     let (control_tx, mut control_rx) = tokio::sync::watch::channel(None);
     let mut gateway = GatewayConnection {
         shared: &shared,
@@ -3077,8 +3119,9 @@ async fn admit_handshake(
     pkt_tx: mpsc::Sender<Vec<u8>>,
     datagram_mode: bool,
 ) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
+    let image = shared.prefetch_hello(hello).await?;
     shared.admission.run(shared, |now_ms| {
-        admit_ready(gateway, shared, hello, now_ms, pkt_tx, datagram_mode)
+        admit_ready(gateway, shared, hello, now_ms, pkt_tx, datagram_mode, image)
     }).await
 }
 
@@ -3089,6 +3132,7 @@ fn admit_ready(
     now_ms: u64,
     pkt_tx: mpsc::Sender<Vec<u8>>,
     datagram_mode: bool,
+    image: Option<ArchiveImage>,
 ) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
     // Branch 1: Cross-Operator Federation Passport (`NF01`)!
     if hello.starts_with(&FEDERATION_MAGIC) {
@@ -3131,6 +3175,7 @@ fn admit_ready(
                 Some(stats),
                 pkt_tx,
                 datagram_mode,
+                None,
             )
             .map_err(|_| EdgeAdmissionError::UnknownLease)?;
         if let Ok(mut reg) = shared.consumed_handshakes.lock() {
@@ -3197,7 +3242,7 @@ fn admit_ready(
                     .copied();
                 if let Some(shard_id) = opt_backing {
                     let join = shared
-                        .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx, datagram_mode)
+                        .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx, datagram_mode, None)
                         .map_err(|_| EdgeAdmissionError::UnknownLease)?;
                     consume_ticket();
                     return Ok(AdmittedEdgeSession::ShardPlayer {
@@ -3217,7 +3262,7 @@ fn admit_ready(
 
             let shard_id = shared.room_shard_id(ticket.lease_id)?;
             let join = shared
-                .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx, datagram_mode)
+                .attach_to_shard(shard_id, ShardAccount::Local(ticket.account_id), None, pkt_tx, datagram_mode, None)
                 .map_err(|_| EdgeAdmissionError::UnknownLease)?;
             consume_ticket();
             Ok(AdmittedEdgeSession::ShardPlayer {
@@ -3267,7 +3312,7 @@ fn admit_ready(
                         .copied()
                     {
                         let join = shared
-                            .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx, datagram_mode)
+                            .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx, datagram_mode, image)
                             .map_err(|_| EdgeAdmissionError::UnknownLease)?;
                         consume_resume();
                         return Ok(AdmittedEdgeSession::ShardPlayer {
@@ -3302,7 +3347,7 @@ fn admit_ready(
                 .copied()
             {
                 let join = shared
-                    .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx, datagram_mode)
+                    .attach_to_shard(shard_id, identity, rw.guest_stats, pkt_tx, datagram_mode, None)
                     .map_err(|_| EdgeAdmissionError::UnknownLease)?;
                 consume_resume();
                 return Ok(AdmittedEdgeSession::ShardPlayer {
@@ -3647,17 +3692,31 @@ async fn handle_authority_vpc_trunk(
             _ => None,
         };
         if let Some((tunnel_id, identity, guest_stats, map_id, channel_id, map_epoch)) = opening {
+            let image = match shared.prefetch_player(MapId(map_id), ChannelId(channel_id), map_epoch, identity).await {
+                Ok(image) => image,
+                Err(_) => {
+                    let _ = out_tx.send(VpcTrunkFrame::PlayerTunnelRejected { tunnel_id, reason: 1 }).await;
+                    continue;
+                }
+            };
             let account_id = identity.account_id();
             let (player_out_tx, mut player_out_rx) = mpsc::channel::<Vec<u8>>(128);
             let joined = {
                 let _turn = shared.simulation_turn.lock().await;
                 let _change = shared.topology.lock().expect("topology lock");
                 let key = (MapId(map_id), ChannelId(channel_id));
-                let valid = shared.edge.lock().expect("edge lock").world_map_shard(key.0, key.1)
+                let ticket_valid = match &frame {
+                    VpcTrunkFrame::OpenProfiledGuest { home_realm, resume, .. } =>
+                        ClusterPlacementTicket::verify_scoped_redirect_at(&shared.cluster_secret,
+                            NodeId(relay_node_id), resume, Some(*home_realm),
+                            shared.start_unix_ms.saturating_add(shared.now_ms())).is_ok(),
+                    _ => true,
+                };
+                let valid = ticket_valid && shared.edge.lock().expect("edge lock").world_map_shard(key.0, key.1)
                     .is_some_and(|shard| shard.map_epoch == map_epoch);
                 let backing = shared.world_map_backing_shards.lock().expect("map backing lock");
                 backing.get(&key).copied().filter(|_| valid).ok_or(1).and_then(|shard_id| {
-                    shared.attach_to_shard(shard_id, identity, guest_stats, player_out_tx.clone(), false)
+                    shared.attach_to_shard(shard_id, identity, guest_stats, player_out_tx.clone(), false, image)
                         .map(|join| (shard_id, join)).map_err(|_| 2)
                 })
             };

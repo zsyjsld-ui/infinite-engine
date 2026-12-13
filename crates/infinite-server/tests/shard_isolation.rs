@@ -24,6 +24,7 @@ use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
 #[derive(Default)]
 struct App {
+    deny: AtomicBool,
     restore_hp: u32,
     fail: AtomicBool,
     calls: AtomicUsize,
@@ -51,6 +52,14 @@ impl BattleApplication for LocalApp {
                 .map_err(|e| format!("restore actor {e:?}"))?;
         }
         Ok(())
+    }
+    fn admit_session(&mut self, runtime: &mut BattleRuntime, _: u64, token: infinite_runtime::ControlToken,
+        _: EntityId) -> Result<bool, String> {
+        if self.0.deny.load(Ordering::SeqCst) {
+            runtime.apply_trusted_damage(token, 20).unwrap();
+            return Ok(false);
+        }
+        Ok(true)
     }
     fn can_spawn(&self, _: usize) -> bool {
         true
@@ -364,6 +373,8 @@ fn repeated_reentry_releases_perception_history_and_preserves_offline_state() {
     }
 }
 
+#[path = "shard_isolation/archive.rs"]
+mod archive;
 #[path = "shard_isolation/retirement.rs"]
 mod retirement;
 
