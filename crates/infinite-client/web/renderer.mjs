@@ -411,6 +411,7 @@ void main() {
       uploadTexture: (bitmap, w, h) => this.upload(bitmap, w, h, 'rgba'),
       deleteTexture: tex => gl.deleteTexture(tex),
       fetchBitmap: cacheOptions.fetchBitmap ?? null,
+      readAsset: cacheOptions.readAsset,
       onUpload,
       maxBytes: cacheOptions.maxBytes ?? scene.maxTextureBytes ?? 192 * 1024 * 1024,
       targetBytes: cacheOptions.targetBytes ?? scene.targetTextureBytes ?? null,

@@ -25,6 +25,15 @@ impl BattleApplication for Arena {
 /// The optional uplink enables verbose console output. Return the decoded
 /// digest and the actual application payload in kbps over the skill phase.
 pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: RecordPacking, egress: Option<f64>) -> (u64, u64) {
+    let (digest, total) = measure(count, groups, varied, stalls, packed, egress, 0);
+    (digest, (total[1] as u64 * 8).div_ceil(80 * 50))
+}
+
+// Keep each player's attributes and action timing when replaying the
+// second half of a crowd on an independent shard.
+pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: RecordPacking,
+    egress: Option<f64>, first: usize) -> (u64, [usize; 2]) {
+    assert!(count > 0 && count % (2 * groups) == 0 && first % 2 == 0);
     let mut bytes = b"IPACKMAP-V1:arena\0".to_vec();
     for value in [1024u32, 128, 256, 0] { bytes.extend_from_slice(&value.to_le_bytes()); }
     let map = || MapAsset::decode(&bytes).unwrap();
@@ -45,10 +54,10 @@ pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: Reco
         let token = ControlToken { id: account, epoch: 1 };
         let (tx, rx) = mpsc::channel(32);
         let p = GridPosition {
-            x: 24000 + (i / (count / groups)) as i32 * 48000 + (i % 16) as i32 * 128,
-            y: 14000 + (i / 16) as i32 * 128,
+            x: 24000 + (i / (count / groups)) as i32 * 48000 + ((first + i) % 16) as i32 * 128,
+            y: 14000 + ((first + i) / 16) as i32 * 128,
         };
-        let variation = if varied { (i * 7919 % 997) as u32 } else { 0 };
+        let variation = if varied { ((first + i) * 7919 % 997) as u32 } else { 0 };
         attack.damage = NonZeroU32::new(10 + variation % 89).unwrap();
         attack.timing_ms.cooldown = 300 + variation % 140;
         attack.windup_ms = 100 + variation % 70;
@@ -84,7 +93,7 @@ pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: Reco
         let phase = usize::from(tick > 64);
         if (17..=144).contains(&tick) {
             for (i, (client, _, sequence)) in clients.iter_mut().enumerate() {
-                let slot = if varied { (i as u64 / 2 * 7) % 16 } else { 0 };
+                let slot = if varied { ((first + i) as u64 / 2 * 7) % 16 } else { 0 };
                 let offset = (tick - 17 + slot) % 16;
                 let move_input = || BattleInput::Move(Input::Direction {
                     x: if (tick - 17 + slot) % 32 < 16 { 32767 } else { -32767 }, y: 0,
@@ -146,8 +155,9 @@ pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: Reco
             shard.runtime().movement().view(i as u64 + 1).unwrap().position);
         assert!(delivered[i] > 0);
     }
-    let kbps = (total[1] as u64 * 8).div_ceil(times[1].len() as u64 * 50);
-    let Some(egress) = egress else { return (digest, kbps); };
+    assert!(delayed_acks.is_empty());
+    assert_eq!([times[0].len(), times[1].len()], [48, 80]);
+    let Some(egress) = egress else { return (digest, total); };
     for (phase, samples) in times.iter_mut().enumerate() {
         samples.sort_unstable();
         let p = |n| samples[(samples.len() * n + 99) / 100 - 1] as f64 / 1e6;
@@ -158,7 +168,6 @@ pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: Reco
             println!("WARNING payload exceeds {:.2} Mbps target at 12% reserve. Test smaller groups or more bandwidth.", 0.88 * egress);
         }
     }
-    assert!(delayed_acks.is_empty());
     println!("skill_inputs={controls} events={} digest={digest:016x}", delivered.iter().sum::<usize>());
-    (digest, kbps)
+    (digest, total)
 }

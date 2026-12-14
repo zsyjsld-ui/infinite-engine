@@ -1,0 +1,202 @@
+import { BOOT, BLOCK, MAX_MANIFEST, MAX_FILE, assetKey, blockPath, validateManifest } from './asset-format.mjs';
+import { AssetCache } from './asset-cache.mjs';
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function digest(bytes) {
+  const hash = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2,'0')).join('');
+}
+
+// Also limit decoded bytes for chunked responses and content encodings.
+async function download(fetcher, url, limit, signal) {
+  const response = await fetcher(url, {
+    signal, cache:'no-store', credentials:'omit', referrerPolicy:'no-referrer',
+  });
+  if (response.status !== 200 || !response.body) {
+    await response.body?.cancel();
+    throw Error('资源请求失败 HTTP ' + response.status);
+  }
+  const reader = response.body.getReader();
+  const parts = [];
+  let total = 0;
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      throw Error('资源超出预定长度');
+    }
+    parts.push(value);
+  }
+  const data = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) { data.set(part, at); at += part.byteLength; }
+  return data;
+}
+
+// The deployment page pins the manifest before any scene or WASM is read.
+// One page keeps the same verified catalog through reconnects and cutovers.
+export class AssetRelease {
+  static async open(pin, options = {}) {
+    const url = new URL(pin, globalThis.location?.href);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    const match = /^\/assets\/releases\/([0-9a-f]{64})\.json$/.exec(url.pathname);
+    if (!match || url.search || url.hash || url.username || url.password ||
+        !(url.protocol === 'https:' || local && url.protocol === 'http:')) {
+      throw Error('无效的资源版本入口');
+    }
+    if (!globalThis.crypto?.subtle) throw Error('资源校验需要安全上下文');
+    const release = new AssetRelease(url, match[1], options);
+    const raw = await release.#read(release.version, 0, url.href);
+    release.files = validateManifest(JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(raw)));
+    const boot = BOOT.map(key => release.files[key]);
+    release.cache.protect?.([release.version, ...boot.flatMap(f => f.blocks)],
+      boot.reduce((n, f) => n + f.size, raw.byteLength));
+    return release;
+  }
+
+  constructor(url, version, {
+    cache = new AssetCache(), fetcher = globalThis.fetch?.bind(globalThis),
+    concurrency = 4, maxRetries = 2, baseBackoffMs = 250, sleep = wait,
+  }) {
+    this.version = version;
+    this.base = new URL('../', url);
+    this.cache = cache;
+    this.fetcher = fetcher;
+    this.sleep = sleep;
+    this.retries = Math.min(4, Math.max(0, maxRetries | 0));
+    this.delay = Math.max(0, baseBackoffMs | 0);
+    this.limit = Math.min(8, Math.max(1, concurrency | 0));
+    this.counters = {networkBytes:0, cachedBytes:0, hits:0, coalesced:0, retries:0,
+      corrupt:0, repaired:0, preloaded:0, preloadFailures:0};
+    this.pending = new Map();
+    this.queue = [];
+    this.active = 0;
+    this.assembling = 0;
+    this.generation = 0;
+  }
+
+  snapshot() {
+    return {version:this.version, persistent:Boolean(this.cache.persistent),
+      ...this.counters, active:this.active, queued:this.queue.length};
+  }
+
+  async #read(id, size, url, job) {
+    const valid = async data => data instanceof Uint8Array &&
+      (size ? data.byteLength === size : data.byteLength <= MAX_MANIFEST) &&
+      await digest(data) === id;
+    const hit = await this.cache.get(id);
+    if (await valid(hit)) {
+      this.counters.cachedBytes += hit.byteLength;
+      this.counters.hits++;
+      return hit;
+    }
+    if (hit) this.counters.corrupt++;
+    for (let attempt = 0;;attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        const data = await download(this.fetcher, url, size || MAX_MANIFEST, controller.signal);
+        this.counters.networkBytes += data.byteLength;
+        if (!await valid(data)) {
+          this.counters.corrupt++;
+          throw Error('资源内容与发布版本不符');
+        }
+        await this.cache.put(id, data);
+        if (hit) this.counters.repaired++;
+        return data;
+      } catch (error) {
+        if (job?.background || attempt >= this.retries) throw error;
+      } finally { clearTimeout(timer); }
+      this.counters.retries++;
+      await this.sleep(this.delay * 2 ** attempt);
+    }
+  }
+
+  #pump() {
+    while (this.active < this.limit && this.queue.length) {
+      const index = this.queue.findIndex(item => !item.background);
+      const [job] = this.queue.splice(Math.max(0,index), 1);
+      this.active++;
+      const url = new URL(blockPath(job.id), this.base).href;
+      const finish = () => {
+        this.pending.delete(job.id);
+        this.active--;
+        this.#pump();
+      };
+      this.#read(job.id, job.size, url, job).finally(finish).then(job.resolve, job.reject);
+    }
+  }
+
+  #block(file, index, background) {
+    const id = file.blocks[index];
+    const size = Math.min(BLOCK, file.size - index * BLOCK);
+    let job = this.pending.get(id);
+    if (job) {
+      if (size !== job.size) throw Error('资源块长度冲突');
+      if (!background) job.background = false;
+      this.counters.coalesced++;
+    } else {
+      if (this.pending.size >= 256) throw Error('资源队列已满');
+      job = {id, size, background};
+      job.promise = new Promise((resolve,reject) => Object.assign(job,{resolve,reject}));
+      this.pending.set(id,job);
+      this.queue.push(job);
+      this.#pump();
+    }
+    return job.promise;
+  }
+
+  #file(path) {
+    const key = assetKey(path);
+    const file = this.files[key];
+    if (!file) throw Object.assign(Error('资源版本未收录 ' + key), {status:404});
+    return file;
+  }
+
+  async read(path, {signal} = {}) {
+    signal?.throwIfAborted();
+    const file = this.#file(path);
+    if (file.size + this.assembling > MAX_FILE) throw Error('资源组装内存不足');
+    const out = new Uint8Array(file.size);
+    this.assembling += file.size;
+    let cursor = 0, stopped = false, failure;
+    const worker = async () => {
+      try {
+        while (!stopped && cursor < file.blocks.length) {
+          const index = cursor++;
+          const bytes = await this.#block(file,index,false);
+          signal?.throwIfAborted();
+          out.set(bytes, index * BLOCK);
+        }
+      } catch (error) { stopped = true; failure ??= error; }
+    };
+    try {
+      await Promise.all(Array.from({length:Math.min(this.limit, file.blocks.length)}, worker));
+      if (stopped) throw failure;
+      return out.buffer;
+    } finally { this.assembling -= file.size; }
+  }
+
+  // Warm at most one block at a time. Never assemble an optional model.
+  // A new scene retires pending work after the current shared block.
+  async prefetch(paths = [], connection = globalThis.navigator?.connection) {
+    const generation = ++this.generation;
+    if (!Array.isArray(paths) || connection?.saveData || /2g/.test(connection?.effectiveType)) return;
+    let remaining = 8 * 1024 * 1024;
+    for (const path of new Set(paths.slice(0,32))) {
+      try {
+        const file = this.#file(path);
+        if (file.size > remaining) continue;
+        remaining -= file.size;
+        for (let i = 0; i < file.blocks.length; i++) {
+          if (generation !== this.generation || globalThis.document?.hidden) return;
+          await this.#block(file, i, true);
+        }
+        this.counters.preloaded++;
+      } catch { this.counters.preloadFailures++; }
+    }
+  }
+}

@@ -1,0 +1,250 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { publish, stagePage } from '../../examples/publish-assets.mjs';
+import { BoundedTextureCache } from '../texture-cache.mjs';
+import { SoundScheduler } from '../audio.mjs';
+import { AssetCache } from '../asset-cache.mjs';
+import { AssetRelease } from '../asset-release.mjs';
+import { BLOCK, blockPath, validateManifest } from '../asset-format.mjs';
+import { StagedResourceLoader } from '../resource-loader.mjs';
+
+function setup(t) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'asset-test-'));
+  t.after(() => fs.rmSync(temp,{recursive:true, force:true}));
+  const src = path.join(temp,'input'), dest = path.join(temp,'output');
+  const put = (name, bytes) => {
+    fs.mkdirSync(path.dirname(path.join(src,name)),{recursive:true});
+    fs.writeFileSync(path.join(src,name), bytes);
+  };
+  put('scene.json', '{"mapId":1}');
+  put('client.wasm', Buffer.from([0,97,115,109,1,0,0,0]));
+  put('map.bin','collision');
+  put('maps/2/scene.json','{"mapId":2}');
+  put('maps/2/map.bin','second');
+  const build = () => publish(src,dest,'https://assets.example.org');
+  const calls = [];
+  const fetcher = async (url,options) => {
+    assert.equal(options.credentials,'omit');
+    assert.equal(options.referrerPolicy,'no-referrer');
+    const u = new URL(url);
+    assert.equal(u.origin,'https://assets.example.org');
+    assert.match(u.pathname,/^\/assets\/(?:releases\/[a-f0-9]{64}\.json|blocks\/[a-f0-9]{2}\/[a-f0-9]{64}\.bin)$/);
+    assert.equal(u.search,'');
+    calls.push(u.pathname);
+    const file = path.join(dest,u.pathname.slice(8));
+    return fs.existsSync(file) ? new Response(fs.readFileSync(file)) : new Response(null,{status:404});
+  };
+  const cache = new AssetCache();
+  const options = {cache, fetcher, baseBackoffMs:0, maxRetries:0};
+  const open = (pin,opts={}) => AssetRelease.open(pin.url,{...options,...opts});
+  const loader = pin => new StagedResourceLoader({assetPin:pin.url,fetcher,assetCache:cache,maxRetries:0});
+  return {src,dest,put,build,calls,fetcher,cache,open,loader};
+}
+
+test('pinned boot, map cutover, no optional downloads, same release offline', async t => {
+  const {put,build,calls,loader} = setup(t);
+  put('mesh.glb','optional');
+  const pin = build(), a = loader(pin);
+  const boot = await a.loadBootBundle();
+  assert.equal(boot.scene.mapId,1);
+  await WebAssembly.compile(boot.wasmBuffer);
+  assert.equal(calls.length,4);
+  assert.equal((await a.loadMapBundle(2)).scene.mapId,2);
+  assert.equal(calls.length,6);
+  await assert.rejects(a.loadMapBundle(3,true),{status:404});
+  assert.equal(calls.length,6);
+  const b = loader(pin);
+  b.fetcher = async () => { throw Error('offline'); };
+  await b.loadBootBundle();
+  await b.loadMapBundle(2);
+  assert.equal(b.snapshot().assets.networkBytes,0);
+  assert.equal(b.snapshot().assets.hits,6);
+  assert.deepEqual(await b.preloadOptionalUrls(['mesh.glb']),[null]);
+  assert.equal(b.degradedOptional.length,1);
+});
+
+test('one edited byte transfers one block, renamed assets reuse bytes, old tabs stay pinned', async t => {
+  const {src,put,build,calls,open} = setup(t);
+  const a = Buffer.concat([Buffer.alloc(BLOCK,1),Buffer.alloc(BLOCK,2),Buffer.alloc(17,3)]);
+  put('tree.glb',a);
+  const first = build();
+  assert.equal(build().version,first.version);
+  assert.equal(build().written,0);
+  const old = await open(first);
+  assert.deepEqual(Buffer.from(await old.read('tree.glb')),a);
+  const b = Buffer.from(a);
+  b[BLOCK+7]++;
+  fs.renameSync(path.join(src,'tree.glb'),path.join(src,'树.glb'));
+  put('树.glb',b);
+  const second = build();
+  assert.notEqual(second.version,first.version);
+  assert.equal(second.written,BLOCK);
+  calls.length = 0;
+  const current = await open(second);
+  assert.deepEqual(Buffer.from(await current.read('./树.glb')),b);
+  assert.equal(calls.length,2);
+  assert.deepEqual(Buffer.from(await old.read('/tree.glb')),a);
+  assert.equal(calls.length,2);
+  await assert.rejects(current.read('tree.glb'),{status:404});
+});
+
+test('interrupted download resumes verified blocks after reopening the release', async t => {
+  const {put,build,open,fetcher,calls} = setup(t);
+  const model = Buffer.concat([Buffer.alloc(BLOCK,4),Buffer.alloc(BLOCK,5),Buffer.alloc(11,6)]);
+  put('bridge.glb',model);
+  const pin = build();
+  const a = await open(pin,{concurrency:1,fetcher:async (...args) => {
+    if (calls.length === 3) throw Error('disconnected');
+    return fetcher(...args);
+  }});
+  await assert.rejects(a.read('/bridge.glb'),/disconnected/);
+  calls.length = 0;
+  const b = await open(pin);
+  assert.deepEqual(Buffer.from(await b.read('bridge.glb')),model);
+  assert.equal(b.snapshot().networkBytes,11);
+  assert.equal(calls.length,1);
+});
+
+test('repair damaged cache, retry wrong server bytes and reject truncation or oversized data', async t => {
+  const {open,build,calls,cache,fetcher} = setup(t);
+  let corrupt = false;
+  const release = await open(build(),{maxRetries:1,fetcher:async (...args)=>{
+    if (corrupt) { corrupt=false; return new Response('bad-bytes'); }
+    return fetcher(...args);
+  }});
+  const id = release.files['/map.bin'].blocks[0];
+  await cache.put(id,new Uint8Array(9));
+  corrupt=true;
+  assert.equal(Buffer.from(await release.read('map.bin')).toString(),'collision');
+  assert.equal(calls.length,2);
+  const stats=release.snapshot();
+  assert.equal(stats.repaired,1);
+  assert.equal(stats.corrupt,2);
+  assert.equal(stats.retries,1);
+  for (const body of ['short','too many bytes']) {
+    const bad = await open(build(),{fetcher:async()=>new Response(body)});
+    await assert.rejects(bad.read('maps/2/map.bin'));
+    assert.equal(await cache.get(bad.files['/maps/2/map.bin'].blocks[0]),undefined);
+  }
+});
+
+test('textures and sound use the preloaded blocks when the asset link drops', async t => {
+  const {put,build,open,calls} = setup(t);
+  put('actor.webp','pixels');
+  put('walk.ogg','sound');
+  const pin = build();
+  await (await open(pin)).prefetch(['actor.webp','walk.ogg']);
+  assert.equal(calls.length,3);
+  const offline = await open(pin,{fetcher:async()=>{throw Error('offline')}});
+  const readAsset = offline.read.bind(offline);
+  const saved = Object.getOwnPropertyDescriptor(globalThis,'createImageBitmap');
+  t.after(()=>saved ? Object.defineProperty(globalThis,'createImageBitmap',saved) : delete globalThis.createImageBitmap);
+  globalThis.createImageBitmap = blob => blob.text();
+  const images = new BoundedTextureCache({readAsset, uploadTexture(){}, deleteTexture(){}});
+  assert.equal(await images.fetchBitmap('/actor.webp'),'pixels');
+  const sound = new SoundScheduler({soundManifest:{walk:'/walk.ogg'},fetchArrayBuffer:readAsset});
+  sound.ctx = {decodeAudioData:async data=>new TextDecoder().decode(data)};
+  assert.equal(await sound.preload(),1);
+  assert.equal(sound.buffers.get('walk'),'sound');
+  assert.equal(offline.snapshot().networkBytes,0);
+});
+
+test('same-hash demand shares an in-flight block but delivers independent buffers', async t => {
+  const {put,build,open,calls} = setup(t);
+  put('sound.ogg','same');
+  put('sprite.png','same');
+  const rel = await open(build());
+  const [a,b] = await Promise.all([rel.read('sound.ogg'),rel.read('sprite.png')]);
+  assert.notEqual(a,b);
+  assert.deepEqual(a,b);
+  assert.equal(rel.snapshot().coalesced,1);
+  assert.equal(calls.length,2);
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(rel.read('sound.ogg',{signal:stop.signal}),{name:'AbortError'});
+});
+
+test('background hints yield to foreground and retire when a scene changes', async t => {
+  const {put,build,open,calls,fetcher} = setup(t);
+  put('one.glb','first');
+  put('two.glb','second model');
+  const gate = Promise.withResolvers(), started = Promise.withResolvers();
+  const release = await open(build(),{concurrency:1,fetcher:async (...args)=>{
+    if (calls.length === 1) { started.resolve(); await gate.promise; }
+    return fetcher(...args);
+  }});
+  await release.prefetch(['one.glb'],{saveData:true});
+  await release.prefetch(['two.glb'],{effectiveType:'slow-2g'});
+  assert.equal(calls.length,1);
+  const warm = release.prefetch(['one.glb','two.glb']);
+  await started.promise;
+  const read = release.read('map.bin');
+  await release.prefetch([]);
+  gate.resolve();
+  await Promise.all([warm,read]);
+  assert.equal(calls.length,3);
+  assert.ok(calls.at(-1).endsWith(blockPath(release.files['/map.bin'].blocks[0])));
+  await release.read('one.glb');
+  assert.equal(calls.length,3);
+});
+
+test('generated page pins exactly one version and does not overwrite an existing page', t => {
+  const {src,build} = setup(t);
+  const pin = build();
+  const template = new URL('../index.html',import.meta.url);
+  const page = path.join(src,'..','new.html');
+  stagePage(template,page,pin);
+  const html = fs.readFileSync(page,'utf8');
+  assert.equal(html.split(pin.tag).length,2);
+  assert.throws(()=>stagePage(template,page,pin),{code:'EEXIST'});
+  assert.throws(()=>stagePage(page,page+'.next',pin),/one asset marker/);
+});
+
+test('speculative downloads cannot displace a small boot set under cache pressure', async t => {
+  const {put,build,fetcher} = setup(t);
+  for (let i=0;i<10;i++) put(i+'.glb',Buffer.alloc(1024,i));
+  const pin = build();
+  const cache = new AssetCache(4096);
+  const opts = {assetPin:pin.url,assetCache:cache,fetcher,maxRetries:0};
+  const a = new StagedResourceLoader(opts);
+  await a.loadBootBundle();
+  await a.release.prefetch(Array.from({length:10},(_,i)=>i+'.glb'));
+  assert.ok(cache.bytes <= 4096);
+  const b = new StagedResourceLoader({...opts,fetcher:async()=>{throw Error('offline')}});
+  await b.loadBootBundle();
+  assert.equal(b.snapshot().assets.networkBytes,0);
+  await assert.rejects(b.release.read('0.glb'),/offline/);
+});
+
+test('cache keeps most recently used data under its limit', async () => {
+  const cache = new AssetCache(8);
+  for (const key of ['a','b']) await cache.put(key,new Uint8Array(4));
+  await cache.get('a');
+  await cache.put('c',new Uint8Array(3));
+  assert.equal(await cache.get('b'),undefined);
+  assert.equal((await cache.get('a')).length,4);
+  await cache.put('c',new Uint8Array(2));
+  assert.equal(cache.bytes,6);
+});
+
+test('untrusted URLs, malformed catalogs, path escape and mismatched release fail closed', async t => {
+  const {src,build,dest,open,put,calls} = setup(t);
+  const pin = build();
+  await assert.rejects(open({url:pin.url.replace('https:','http:')}));
+  await assert.rejects(open({url:pin.url + '?key=omit'}));
+  await assert.rejects(open({url:'https://example.org/latest.json'}));
+  assert.equal(calls.length,0);
+  await assert.rejects(open(pin,{fetcher:async()=>new Response('{}')}));
+  const r = await open(pin);
+  for (const bad of ['../secret','https://a.invalid/model','x?token=1','//host/x','%2f']) {
+    await assert.rejects(r.read(bad));
+  }
+  assert.throws(()=>validateManifest({format:1,files:{...r.files,'/x':{size:44,blocks:[]}}}));
+  put('accounts.txt','not public');
+  assert.throws(build,/Unexpected public asset/);
+  assert.throws(()=>publish(src,src));
+  assert.throws(()=>publish(src,dest,'https://example.org/path'));
+});

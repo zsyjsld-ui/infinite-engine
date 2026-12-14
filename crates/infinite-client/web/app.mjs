@@ -1201,6 +1201,7 @@ async function activateScene(bundle, generation) {
     nextClient = new ClientType(wasmInstance, bundle.mapBuffer);
   }
 
+  const readAsset = loader.release?.read.bind(loader.release);
   if (view) {
     battlePanel?.dispose();
     battlePanel = null;
@@ -1212,11 +1213,17 @@ async function activateScene(bundle, generation) {
       $('world'),
       nextScene,
       nextScene.performanceCapture ? event => performanceCapture?.upload(event) : null,
+      {readAsset},
     );
-    sound = new SoundScheduler({ soundManifest: nextScene.sounds ?? null });
+    sound = new SoundScheduler({ soundManifest: nextScene.sounds ?? null, fetchArrayBuffer:readAsset });
   }
 
   scene = nextScene;
+  if (loader.release) {
+    // Reuse the same verified bytes for GPU textures, audio and custom views.
+    const hints = Array.isArray(scene.preloadAssets) ? scene.preloadAssets : [];
+    void loader.release.prefetch(hints);
+  }
   client = nextClient;
   worldInteraction.setView(view);
   lastSample = null;
@@ -1264,6 +1271,7 @@ async function activateScene(bundle, generation) {
           buildTower,
           navigate,
           sound,
+          readAsset,
         }),
       );
     }
@@ -1274,6 +1282,7 @@ async function activateScene(bundle, generation) {
 
 try {
   loader = new StagedResourceLoader({
+    assetPin: document.querySelector?.('meta[name="infinite-assets"]')?.content ?? null,
     onProgress: p => {
       if ($('loading').style.display !== 'none') {
         $('loading').textContent = `正在加载资源 (${p.completedItems}/${p.totalItems})…`;

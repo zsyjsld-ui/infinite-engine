@@ -1,0 +1,128 @@
+// Build into a dedicated resource origin. Announce the returned page tag
+// only after the immutable files are available on all serving nodes.
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { BOOT, BLOCK, MAX_FILE, MAX_MANIFEST, assetKey, blockPath, validateManifest } from '../web/asset-format.mjs';
+
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const supported = /\.(?:wasm|json|bin|glb|gltf|ktx2|png|jpe?g|webp|avif|ogg|m4a|aac|wav|mp3|opus|woff2)$/i;
+
+function directory(dir) {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, {recursive: true});
+  if (!fs.lstatSync(dir).isDirectory()) throw Error('Expected dedicated directory');
+  return fs.realpathSync(dir);
+}
+
+function collect(root, prefix, entries) {
+  for (const part of fs.readdirSync(path.join(root, prefix)).sort()) {
+    const name = prefix + part;
+    const stat = fs.lstatSync(path.join(root, name));
+    assetKey(name);
+    if (stat.isDirectory()) collect(root, name + '/', entries);
+    else {
+      if (!stat.isFile() || !supported.test(name) || stat.size > MAX_FILE) {
+        throw Error('Unexpected public asset ' + name);
+      }
+      if (entries.size >= 16384) throw Error('Too many assets');
+      entries.set(name, stat.size);
+    }
+  }
+}
+
+export function publish(input, output, origin = '') {
+  if (origin) {
+    const url = new URL(origin);
+    if (origin !== url.origin || !(url.protocol === 'https:' ||
+        (url.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname)))) {
+      throw Error('Expected an HTTPS origin');
+    }
+  }
+  const root = fs.realpathSync(input);
+  const dir = directory(output);
+  const inside = (a,b) => {
+    const rel = path.relative(a,b);
+    return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  };
+  if (inside(root,dir) || inside(dir,root) || path.dirname(root) === root || path.dirname(dir) === dir) {
+    throw Error('Input and output must be separate dedicated directories');
+  }
+  const entries = new Map();
+  collect(root, '', entries);
+  for (const name of BOOT) {
+    if (!entries.get(name.slice(1))) throw Error('Missing boot asset ' + name);
+  }
+  let minBytes = 0;
+  for (const [name,size] of entries) minBytes += Buffer.byteLength(name) + 66 * Math.ceil(size / BLOCK);
+  if (minBytes > MAX_MANIFEST) throw Error('Asset manifest exceeds 4 MiB');
+  const files = Object.create(null);
+  let written = 0, reused = 0, logical = 0;
+  const stored = new Set();
+  function put(relative, bytes, id) {
+    const dest = path.join(dir, relative);
+    let folder = dir;
+    for (const part of relative.split('/').slice(0,-1)) folder = directory(path.join(folder,part));
+    if (fs.existsSync(dest)) {
+      const stat = fs.lstatSync(dest);
+      if (!stat.isFile()) throw Error('Invalid output file');
+      if (stat.size === bytes.length && hash(fs.readFileSync(dest)) === id) return false;
+    }
+    const temp = path.join(folder, '.' + randomUUID());
+    fs.writeFileSync(temp, bytes, {flag:'wx'});
+    try { fs.renameSync(temp, dest); }
+    finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
+    return true;
+  }
+  const scratch = Buffer.alloc(BLOCK);
+  for (const [name, size] of entries) {
+    const blocks = [];
+    const fd = fs.openSync(path.join(root,name), 'r');
+    try {
+      for (let pos = 0; pos < size; pos += BLOCK) {
+        const bytes = scratch.subarray(0, Math.min(BLOCK, size - pos));
+        if (fs.readSync(fd, bytes, 0, bytes.length, pos) !== bytes.length) throw Error('Asset changed');
+        const id = hash(bytes);
+        blocks.push(id);
+        if (!stored.has(id) && put(blockPath(id), bytes, id)) written += bytes.length;
+        else reused += bytes.length;
+        stored.add(id);
+      }
+      if (fs.fstatSync(fd).size !== size) throw Error('Asset changed');
+    } finally { fs.closeSync(fd); }
+    logical += size;
+    files[assetKey(name)] = {size, blocks};
+  }
+  const manifest = {format:1, files};
+  validateManifest(manifest);
+  const bytes = Buffer.from(JSON.stringify(manifest));
+  if (bytes.length > MAX_MANIFEST) throw Error('Asset manifest exceeds 4 MiB');
+  const version = hash(bytes);
+  const file = 'releases/' + version + '.json';
+  put(file, bytes, version);
+  const url = origin + '/assets/' + file;
+  return {version, url, tag:'<meta name="infinite-assets" content="' + url + '">', logical, written, reused};
+}
+
+// Use a fresh staging file so publication cannot replace an active page.
+export function stagePage(template, output, release) {
+  const text = fs.readFileSync(template, 'utf8');
+  const marker = '<!-- infinite-assets -->';
+  if (text.split(marker).length !== 2 || /<meta\b[^>]*infinite-assets/i.test(text)) {
+    throw Error('Expected one asset marker in the page template');
+  }
+  fs.writeFileSync(output, text.replace(marker, release.tag), {flag:'wx'});
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = process.argv.slice(2);
+  const page = args.indexOf('--page');
+  const staging = page < 0 ? [] : args.splice(page);
+  if (args.length < 2 || args.length > 3 || (page >= 0 && staging.length !== 3)) {
+    throw Error('Usage: publish-assets.mjs PUBLIC_INPUT PUBLIC_OUTPUT [HTTPS_ORIGIN] [--page TEMPLATE NEW_HTML]');
+  }
+  const result = publish(...args);
+  if (page >= 0) stagePage(staging[1], staging[2], result);
+  console.error('Asset bytes written: %d, reused: %d', result.written, result.reused);
+  console.log(result.tag);
+}

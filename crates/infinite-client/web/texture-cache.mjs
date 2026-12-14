@@ -13,6 +13,7 @@ export class BoundedTextureCache {
     uploadTexture,
     deleteTexture,
     fetchBitmap = null,
+    readAsset = null,
     onUpload = null,
     maxBytes = DEFAULT_MAX_TEXTURE_BYTES,
     targetBytes = null,
@@ -33,9 +34,14 @@ export class BoundedTextureCache {
       fetchBitmap ??
       (async url => {
         const started = this.onUpload ? performance.now() : 0;
-        const response = await fetch(url);
-        if (!response.ok) throw new Error(`图片 HTTP ${response.status}`);
-        const blob = await response.blob();
+        let blob;
+        if (readAsset) {
+          blob = new Blob([await readAsset(url)]);
+        } else {
+          const response = await fetch(url);
+          if (!response.ok) throw new Error(`图片 HTTP ${response.status}`);
+          blob = await response.blob();
+        }
         const resourceBytes = blob.size;
         const bitmap = await createImageBitmap(blob);
         this.onUpload?.({

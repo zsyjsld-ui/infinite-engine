@@ -9,6 +9,8 @@ export class StagedResourceLoader {
     baseBackoffMs = 250,
     concurrency = 4,
     onProgress = null,
+    assetPin = null,
+    assetCache = undefined,
   } = {}) {
     if (typeof fetcher !== 'function') {
       throw Error('StagedResourceLoader requires a fetch implementation');
@@ -19,6 +21,8 @@ export class StagedResourceLoader {
     this.baseBackoffMs = Math.max(0, baseBackoffMs | 0);
     this.concurrency = Math.max(1, concurrency | 0);
     this.onProgress = onProgress;
+    this.assetPin = assetPin;
+    this.assetCache = assetCache;
 
     this.phase = 'idle';
     this.loadedBytes = 0;
@@ -40,10 +44,30 @@ export class StagedResourceLoader {
     });
   }
 
+  async #openRelease() {
+    if (this.assetPin === null) return;
+    this.opening ??= import('./asset-release.mjs').then(({AssetRelease}) =>
+      AssetRelease.open(this.assetPin, {
+        fetcher:this.fetcher, cache:this.assetCache, concurrency:this.concurrency,
+        maxRetries:this.maxRetries, baseBackoffMs:this.baseBackoffMs, sleep:this.sleep,
+      }));
+    try { this.release = await this.opening; }
+    catch (error) { this.opening = null; throw error; }
+  }
+
   async fetchWithRetry(url, responseKind = 'arrayBuffer', required = true, allowMissing = false) {
     let attempt = 0;
     while (true) {
       try {
+        if (this.assetPin !== null) {
+          // Retry the failed block only. A missing versioned map cannot
+          // silently fall back to the legacy boot scene or origin.
+          if (!this.release) await this.#openRelease();
+          const buffer = await this.release.read(url);
+          this.loadedBytes += buffer.byteLength;
+          return responseKind === 'json'
+            ? JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(buffer)) : buffer;
+        }
         const res = await this.fetcher(url, { cache: 'no-store' });
         if (!res.ok) throw Object.assign(Error(`${url} HTTP ${res.status}`), {status:res.status});
         if (responseKind === 'json') {
@@ -55,8 +79,8 @@ export class StagedResourceLoader {
         this.loadedBytes += buf.byteLength;
         return buf;
       } catch (err) {
-        if (allowMissing && err.status === 404) return null;
-        if (attempt < this.maxRetries) {
+        if (this.assetPin === null && allowMissing && err.status === 404) return null;
+        if (this.assetPin === null && attempt < this.maxRetries) {
           attempt++;
           this.retries++;
           this.#report({ retryingUrl: url, attempt });
@@ -151,6 +175,7 @@ export class StagedResourceLoader {
       loadedBytes: this.loadedBytes,
       retries: this.retries,
       degradedOptional: [...this.degradedOptional],
+      assets: this.release?.snapshot() ?? null,
     };
   }
 }
