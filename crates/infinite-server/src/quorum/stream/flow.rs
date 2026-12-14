@@ -2,7 +2,7 @@
 //! Carry only timer jitter. A stall or partition cannot build up credit.
 use super::*;
 use std::sync::atomic::AtomicU32;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 
 const MAX_KBPS: u32 = 512_000;
 const INITIAL_KBPS: u32 = 8_000;
@@ -12,7 +12,7 @@ pub(in crate::quorum) struct Flow {
     estimate: AtomicU32,
     last: AtomicU32,
     sample: Mutex<Option<(Instant, u32)>>,
-    next: Mutex<Instant>,
+    meter: crate::machine::Meter,
 }
 
 impl Default for Flow {
@@ -22,13 +22,14 @@ impl Default for Flow {
             estimate: AtomicU32::new(INITIAL_KBPS),
             last: AtomicU32::new(u32::MAX),
             sample: Mutex::new(None),
-            next: Mutex::new(Instant::now()),
+            meter: crate::machine::process().register(0, 0, false),
         }
     }
 }
 
 impl Flow {
     pub(in crate::quorum) fn configure(&self, safe_kbps: u32) {
+        self.meter.configure(safe_kbps);
         self.ceiling.store(safe_kbps.min(MAX_KBPS), Ordering::Relaxed);
     }
 
@@ -60,27 +61,16 @@ impl Flow {
     // Charge framing as well as data. At low rates reduce packet size to
     // keep individual writes short. Empty frames keep a paused reader alive.
     pub(super) async fn grant(&self, remaining: usize, repair: bool) -> (usize, u32) {
-        let rate = self.budget(repair);
+        let machine = &self.meter.machine;
+        let (bytes, rate) = machine.clock.grant(remaining.min(FRAME), 32,
+            || self.budget(repair).min(machine.status().bulk_kbps)).await;
         self.last.store(rate, Ordering::Relaxed);
-        if rate == 0 {
-            sleep(Duration::from_millis(500)).await;
-            return (0, 0);
-        }
-        let bytes = remaining.min(FRAME).min((rate as usize * 3).max(32));
-        let micros = ((bytes as u64 + 32) * 8_000).div_ceil(rate as u64);
-        let when = {
-            let mut next = self.next.lock().unwrap();
-            let now = Instant::now();
-            // Coarse timers can wake a whole tick late on Windows. Preserve
-            // the cadence across that tick, never across a long stall.
-            if now.saturating_duration_since(*next) > Duration::from_millis(20) {
-                *next = now;
-            }
-            *next += Duration::from_micros(micros);
-            *next
-        };
-        if when > Instant::now() { sleep_until(when).await; }
+        if rate == 0 { sleep(Duration::from_millis(500)).await; }
         (bytes, rate)
+    }
+
+    pub(in crate::quorum) fn repair(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.meter.machine.repair()
     }
 
     // Use authenticated delivery feedback, not local TCP buffer capacity.

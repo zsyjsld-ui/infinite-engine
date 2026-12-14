@@ -145,7 +145,7 @@ impl Console {
                     conn = listener.accept() => {
                         let Ok((socket,addr)) = conn else {break};
                         if jobs.len()>=48 { continue; }
-                        let work = crate::edge_http::serve_http_connection(socket,addr,handler.clone(),16384,signal.clone());
+                        let work = crate::edge_http::serve_http_connection(socket,addr,handler.clone(),16384,signal.clone(),crate::edge_http::Traffic::Direct);
                         jobs.spawn(async move { let _ = timeout(Duration::from_secs(35),work).await; });
                     }
                 }

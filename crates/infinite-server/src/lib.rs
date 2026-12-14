@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod asset;
+pub mod machine;
+pub mod resources;
 pub mod wire;
 pub mod service;
 pub mod battle_service;

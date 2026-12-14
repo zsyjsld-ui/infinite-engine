@@ -444,6 +444,7 @@ struct EdgeDaemonShared {
     last_redirect_expires_ms: AtomicU64,
     consumed_handshakes: Mutex<ConsumedHandshakeRegistry>,
     bytes_sent_total: AtomicU64,
+    machine: crate::machine::Meter,
     last_heartbeat_bytes: AtomicU64,
     egress_health: Mutex<crate::egress::EgressSnapshot>,
     admission: admission::Gate,
@@ -849,6 +850,7 @@ impl MultiRoomEdgeServer {
             last_redirect_expires_ms: AtomicU64::new(0),
             consumed_handshakes: Mutex::new(ConsumedHandshakeRegistry::default()),
             bytes_sent_total: AtomicU64::new(0),
+            machine: crate::machine::Meter::new(config.capacity),
             last_heartbeat_bytes: AtomicU64::new(0),
             egress_health: Mutex::new(egress.snapshot()),
             admission: admission::Gate::default(),
@@ -2207,16 +2209,16 @@ async fn handle_edge_tcp_connection(
         let mut stop = shared.stopping.subscribe();
         let is_ws = crate::edge_http::peek_is_websocket_upgrade(&stream, &mut stop).await?;
         if !is_ws {
-            let (rx, tx) = crate::edge_http::serve_http_connection(
+            let (rx, _) = crate::edge_http::serve_http_connection(
                 stream,
                 peer_addr,
                 handler,
                 shared.http_max_body_bytes,
                 stop,
+                crate::edge_http::Traffic::Game(&shared.machine, &shared.bytes_sent_total),
             )
             .await;
             shared.bytes_rcvd_delta.fetch_add(rx, Ordering::Relaxed);
-            shared.bytes_sent_total.fetch_add(tx, Ordering::Relaxed);
             return Ok(());
         }
     }

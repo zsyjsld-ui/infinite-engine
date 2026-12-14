@@ -181,6 +181,21 @@ function size(n) {
   const unit=n>=1048576?2:n>=1024?1:0;
   return num(Math.round(n*100/1024**unit)/100)+' '+['B','KiB','MiB'][unit];
 }
+function machineBudget(m) {
+  $('machine').hidden=!m;
+  if(!m) return;
+  const reasons=[m.waiting&&'协调超时',m.congested&&'带宽不足',m.cpu&&'CPU 忙',m.memory&&'存档内存紧张',m.disk&&'存储忙'].filter(Boolean);
+  $('machineState').textContent=reasons.join(' · ') || (m.bulk?'自动分配':'暂停后台传输');
+  $('machineState').className='pill '+(reasons.length || !m.bulk?'amber':'blue');
+  $('machineMetrics').innerHTML=[
+    ['参与进程',num(m.processes)+' 个'],['游戏宿主',num(m.hosts)+' 个'],
+    ['安全出口上限',mb(m.ceiling)+' Mbps'],['前台用量估计',mb(m.foreground)+' Mbps'],
+    ['本进程后台预算',mb(m.bulk)+' Mbps']
+  ].map(row=>detailPair(...row)).join('');
+  $('machineNote').textContent=m.waiting?'暂时无法取得同机负载，请检查本机协调目录。':
+    m.congested?'游戏服出口余量不足，大文件与快照正文已暂停。请检查玩家流量和带宽配置。':
+    '后台预算由快照和本机大文件共用。独立资源服使用自己的出口。';
+}
 function snapshotTransfers(t) {
   $('snapshotTransfers').hidden=!t;
   $('snapshotMetrics').innerHTML=t?[
@@ -209,6 +224,7 @@ function details() {
   const n=nodes[current], r=n?.live, valid=!!n;
   archiveRecovery(r?.recovery?.archives);
   snapshotTransfers(n?.transfers);
+  machineBudget(n?.machine);
   $('about').innerHTML=[['当前状态',role(n)],['地图代次',r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
     ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],['存档状态',phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>detailPair(...row)).join('');
   switches.forEach((box,i)=>{box.disabled=!r || saving || pair.readonly();box.checked=r?.switches[i]??false});

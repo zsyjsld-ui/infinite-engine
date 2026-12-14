@@ -16,6 +16,9 @@ webtransport = [
     "dep:p256", "dep:rand_core_06",
 ]
 
+[target.'cfg(unix)'.dependencies]
+fs2 = "=0.4.3"
+
 [dependencies]
 infinite-core = { path = "../infinite-core" }
 infinite-runtime = { path = "../infinite-runtime" }

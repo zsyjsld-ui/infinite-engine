@@ -17,6 +17,13 @@ const FRAME: usize = 32 * 1024;
 const WINDOW: usize = 128 * 1024;
 const IDLE: Duration = Duration::from_secs(10);
 const ATTEMPTS: u32 = 4;
+const NO_PROGRESS: Duration = Duration::from_secs(30);
+
+fn progress(last: &mut Instant, count: usize) -> Result<(),Error> {
+    if last.elapsed() >= NO_PROGRESS { return Err(Error::Transport); }
+    if count != 0 { *last = Instant::now(); }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Descriptor {
@@ -95,6 +102,7 @@ impl Channel {
     async fn transmit(&mut self, data: &[u8], mut pos: usize, flow: &Flow, repair: bool)
         -> Result<(), Error>
     {
+        let mut last = Instant::now();
         while pos < data.len() {
             let start = pos;
             let end = (start + WINDOW).min(data.len());
@@ -102,6 +110,7 @@ impl Channel {
             let mut rate = u32::MAX;
             while pos < end {
                 let (n, kbps) = flow.grant(end - pos, repair).await;
+                progress(&mut last, n)?;
                 rate = rate.min(kbps);
                 let at = Instant::now();
                 self.put(b'D', pos, &data[pos..pos+n]).await?;
@@ -116,11 +125,13 @@ impl Channel {
     }
 
     async fn receive(&mut self, rx: &mut Receiver, current: impl Fn() -> bool) -> Result<(), Error> {
+        let mut last = Instant::now();
         while rx.bytes.len() < rx.desc.size {
             let end = (rx.bytes.len() + WINDOW).min(rx.desc.size);
             while rx.bytes.len() < end {
                 let pos = rx.bytes.len();
                 let data = self.get(b'D', pos, FRAME.min(end - pos)).await?;
+                progress(&mut last, data.len())?;
                 if !current() { return Err(Error::NoMajority); }
                 rx.hash.update(&data);
                 rx.bytes.extend_from_slice(&data);
@@ -130,5 +141,24 @@ impl Channel {
         }
         if !rx.complete() { return Err(Error::Transport); }
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod deadlines {
+    use super::*;
+    #[test]
+    fn a_slow_link_can_finish_but_keepalives_do_not_extend_idle_time() {
+        let at_220_kbps = Duration::from_secs((replica::IMAGE_LIMIT as u64 * 8).div_ceil(220_000));
+        assert!(at_220_kbps > RECOVERY && at_220_kbps < BULK_LIMIT);
+        let mut last = Instant::now() - Duration::from_secs(20);
+        let before = last;
+        progress(&mut last,0).unwrap();
+        assert_eq!(last,before);
+        progress(&mut last,1024).unwrap();
+        assert!(last > before);
+        last -= NO_PROGRESS;
+        assert!(progress(&mut last,0).is_err());
     }
 }

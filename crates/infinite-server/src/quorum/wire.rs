@@ -105,6 +105,10 @@ pub(super) async fn begin(group:&Group,index:usize,q:&Request) -> Result<(TcpStr
 }
 
 pub(super) async fn call(group:&Group,index:usize,q:&Request) -> Result<Response,Error> {
+    timeout(RECOVERY, single(group,index,q)).await.map_err(|_|Error::Transport)?
+}
+
+async fn single(group:&Group,index:usize,q:&Request) -> Result<Response,Error> {
     let (mut socket,aad)=begin(group,index,q).await?;
     let max = match q.kind {
         FETCH | FETCH_BLOCKS => IMAGE_LIMIT,
@@ -135,7 +139,8 @@ pub(super) async fn handle(mut socket:TcpStream,id:Identity,key:[u8;32],voter:Sh
     let mut aad=id.group.to_vec();
     aad.push(id.member);
     aad.extend(challenge);
-    let (n,mut bytes)=read(&mut socket,&key,&aad,IMAGE_LIMIT+57,RPC).await?;
+    let (n,mut bytes)=timeout(RECOVERY,read(&mut socket,&key,&aad,IMAGE_LIMIT+57,RPC))
+        .await.map_err(|_|Error::Transport)??;
     aad.extend(n);
     if bytes.len()<57 { return Err(Error::Transport); }
     let kind=bytes[0];
@@ -146,6 +151,13 @@ pub(super) async fn handle(mut socket:TcpStream,id:Identity,key:[u8;32],voter:Sh
         let q=Request::new(kind,term,head).data(bytes);
         return stream::serve(socket,key,aad,voter,snapshots,q).await;
     }
+    timeout(RECOVERY, handle_single(socket,key,aad,voter,snapshots,Request::new(kind,term,head).data(bytes)))
+        .await.map_err(|_|Error::Transport)?
+}
+
+async fn handle_single(mut socket:TcpStream,key:[u8;32],aad:Vec<u8>,voter:Shared,
+    snapshots:Arc<stream::Station>,q:Request) -> Result<(),Error> {
+    let Request {kind,term,mark:head,body:bytes,..}=q;
     // Bound peak assembly memory when multiple candidates contact the same
     // voter. Heartbeats and promises never wait for this permit. Keep it
     // through blocking work even if the caller disconnects or times out.

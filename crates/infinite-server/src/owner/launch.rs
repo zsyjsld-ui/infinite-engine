@@ -200,6 +200,7 @@ impl Station {
             for _ in 0..2 {extra.push(TcpListener::bind("127.0.0.1:0").await.map_err(|_|503u16)?)}
         }
         let group=plan.group(self,&extra)?;
+        group.set_node_capacity(self.config.edge.capacity);
         let ready=self.state.lock().unwrap().socket.take().ok_or(409u16)?;
         let socket=ready.take().await?;
         if !reopen {

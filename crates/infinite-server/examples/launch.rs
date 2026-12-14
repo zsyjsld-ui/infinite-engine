@@ -27,7 +27,7 @@ fn key(path:&Path)->io::Result<Key> {
 }
 
 fn invalid()->io::Error {
-    io::Error::other("usage: launch [--setup | --portal] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N]")
+    io::Error::other("usage: launch [--setup | --portal] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N] [--game-mbps N] [--assets-origin HTTPS_ORIGIN] [--machine-dir DIR]")
 }
 
 // The interactive preset uses its own directory, separate from local demos.
@@ -82,6 +82,9 @@ async fn main()->io::Result<()> {
     let mut bind:SocketAddr="127.0.0.1:0".parse().unwrap();
     let mut count=0u64;
     let mut duration=None;
+    let mut assets=None;
+    let mut machine=None;
+    let mut game_mbps=None;
     let mut args=std::env::args().skip(1);
     while let Some(flag)=args.next() {
         if flag=="--portal" {portal=true;continue}
@@ -95,11 +98,15 @@ async fn main()->io::Result<()> {
             "--voter"=>bind=v.parse().map_err(|_|invalid())?,
             "--seconds"=>duration=Some(v.parse::<u64>().map_err(|_|invalid())?),
             "--bots"=>count=v.parse().map_err(|_|invalid())?,
+            "--game-mbps"=>game_mbps=Some(v.parse::<u32>().map_err(|_|invalid())?),
+            "--assets-origin"=>assets=Some(infinite_server::resources::offload(&v,None)?),
+            "--machine-dir"=>machine=Some(PathBuf::from(v)),
             _=>return Err(invalid()),
         }
     }
     if portal {
-        if setup || node.is_some() || pair_port.is_some() || count!=0 ||
+        if assets.is_some() || machine.is_some() || game_mbps.is_some() ||
+            setup || node.is_some() || pair_port.is_some() || count!=0 ||
             bind!="127.0.0.1:0".parse::<SocketAddr>().unwrap() {return Err(invalid())}
         let root=root.unwrap_or_else(||PathBuf::from(".infinite-portal"));
         fs::create_dir_all(&root)?;
@@ -121,6 +128,12 @@ async fn main()->io::Result<()> {
     }
     let root=root.unwrap_or_else(||PathBuf::from(if setup {".infinite-fleet"} else {".infinite-owner"}));
     let port=port.unwrap_or(if setup {8910} else {0});
+    let capacity=infinite_cluster::NodeCapacity::default()
+        .with_egress_mbps(game_mbps.unwrap_or(5)).ok_or_else(invalid)?;
+    let _coordination=if let Some(dir)=machine {
+        fs::create_dir_all(&dir)?;
+        Some(infinite_server::machine::coordinate(&dir)?)
+    } else {None};
     if node==Some(0) || (node.is_none() && (pair_port.is_some() || bind.port()!=0 || !bind.ip().is_loopback())) || count>24 {
         return Err(invalid())
     }
@@ -154,6 +167,8 @@ async fn main()->io::Result<()> {
     let cores=std::thread::available_parallelism().map_or(1,NonZeroUsize::get).min(8);
     for id in node.map_or(1..=3,|id|id..=id) {
         let mut edge=UnifiedEdgeConfig::loopback_2c_5m(NodeId(id),bytes);
+        edge.capacity=capacity;
+        edge.http_handler=assets.clone();
         edge.worker_threads=NonZeroUsize::new(cores.min(2)).unwrap();
         edge.capacity.total_cpu_millicores=cores as u32*1000;
         let maps=(1..=2).map(|slot|Map {

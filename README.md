@@ -92,6 +92,8 @@ cargo test --locked -p infinite-server --features webtransport --lib
 
 共享主机上，`UnifiedEdgeHost` 在配置的工作线程内自动划分[独立调度组](docs/CORE.md#模拟线程与网络任务)，让其他组的地图在慢图停顿时继续推进。各组根据调度延迟和每轮耗时限制补帧，持续受压时减少外围移动更新。集群可通过现有心跳避开受压节点。参考战斗客户端在宿主同时提供 WebTransport 和 WebSocket 时，支持从数据报转到可靠流，以及在 QUIC 失联后用新票据改走 TCP。接入条件与监控指标见[共享主机与多节点部署](docs/PROTOCOL.md#共享主机与多节点部署)。
 
+使用独立资源机时，可按[资源服与游戏服分离示例](docs/CORE.md#独立资源服与游戏服)让公开文件走资源域名。游戏机可在多个副本组和进程间协调后台传输。
+
 宿主默认启用[出口调速和带宽不足提示](docs/CORE.md#整机出口自适应)。单机可直接填写标称 Mbps。多台服务器确实共用同一条出口时，配置一次带宽和成员，在[心跳循环](docs/PERSISTENCE.md#共享出口配置)中自动分配在线额度。
 
 多人边缘服支持[按连接协商无损压缩](docs/PROTOCOL.md#可选的-itb2-记录压缩)。更新浏览器桥接代码和 WASM 后，宿主会根据出口压力、单连接积压与调度耗时自动切换。旧客户端可继续连接。战斗和组件支持 v2 无损记录压缩。使用 `host.packing_stats()` 查看协商和节省量，`host.packing_v2_sessions()` 查看 v2 累计协商次数。

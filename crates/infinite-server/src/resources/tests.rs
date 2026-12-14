@@ -1,0 +1,117 @@
+use super::*;
+use crate::{UnifiedEdgeConfig, UnifiedEdgeHost, sync_http_handler};
+use infinite_cluster::NodeId;
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::TcpStream,time::{timeout,sleep}};
+
+async fn request(addr: SocketAddr, method: &str, path: &str, header: &str) -> (String,Vec<u8>) {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{header}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut wire = Vec::new();
+    timeout(Duration::from_secs(10),socket.read_to_end(&mut wire)).await.unwrap().unwrap();
+    let at = wire.windows(4).position(|w|w==b"\r\n\r\n").unwrap()+4;
+    (String::from_utf8(wire[..at].to_vec()).unwrap(),wire[at..].to_vec())
+}
+
+#[tokio::test]
+async fn public_assets_take_a_separate_link_and_game_credentials_stay_local() {
+    let root = std::env::temp_dir().join(format!("assets-{:x}",getrandom::u64().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    let data = vec![37; 512 * 1024];
+    let file = root.join("scene 1.glb");
+    std::fs::write(&file,&data).unwrap();
+    let server = ResourceServer::start("127.0.0.1:0".parse().unwrap(), &root, 200).await.unwrap();
+    let addr = server.local_addr();
+    let origin = format!("http://{addr}");
+    let mut cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1),[9;32]);
+    cfg.capacity = cfg.capacity.with_egress_mbps(1).unwrap();
+    let fallback = sync_http_handler(|req| {
+        assert_eq!(req.path,"/session");
+        Response::text(200,"session")
+    });
+    cfg.http_handler = Some(offload(&origin,Some(fallback)).unwrap());
+    let host = UnifiedEdgeHost::start(cfg).await.unwrap();
+    let game = host.local_addr();
+    let path = "/assets/scene%201.glb";
+    let (redirect,empty) = request(game,"GET",&format!("{path}?private=omit"),"").await;
+    assert!(redirect.starts_with("HTTP/1.1 307") && empty.is_empty());
+    assert!(redirect.contains(&format!("Location: {origin}{path}\r\n")));
+    assert!(!redirect.contains("omit"));
+    assert!(request(game,"GET",path,"Authorization: Bearer test\r\n").await.0.starts_with("HTTP/1.1 400"));
+    assert!(request(game,"POST",path,"").await.0.starts_with("HTTP/1.1 405"));
+    assert!(request(addr,"GET","/session","").await.0.starts_with("HTTP/1.1 404"));
+    let (head,empty) = request(addr,"HEAD",path,"").await;
+    assert!(head.contains("Content-Length: 524288") && empty.is_empty());
+    let (head,slice) = request(addr,"GET",path,"Range: bytes=7-16\r\n").await;
+    assert_eq!(slice, data[7..17]);
+    assert!(head.contains("206 Partial Content") && head.contains("Access-Control-Allow-Origin: *"));
+    assert!(head.contains("Content-Type: model/gltf-binary"));
+    for bad in ["/assets/%2e%2e/config","/assets/.private","/assets/a%5Cb","/assets/a%0D%0A"] {
+        assert!(request(addr,"GET",bad,"").await.0.starts_with("HTTP/1.1 404"));
+    }
+    let before = Instant::now();
+    let (a,b,c) = tokio::join!(request(addr,"GET",path,""), request(addr,"GET",path,""), request(game,"GET","/session",""));
+    assert_eq!(a.1,data);
+    assert_eq!(b.1,data);
+    assert_eq!(c.1,b"session");
+    let elapsed = before.elapsed();
+    assert!(elapsed >= Duration::from_millis(26));
+    let stats = server.stats();
+    let budget = crate::machine::status();
+    eprintln!("independent origins {stats:?} {budget:?} elapsed {elapsed:?}");
+    assert_eq!((stats.target_kbps,budget.ceiling_kbps),(176_000,880));
+    assert!(stats.sent_bytes > 1_048_576);
+    server.shutdown().await;
+    assert_eq!(request(game,"GET","/session","").await.1,b"session");
+    assert!(request(game,"GET",path,"").await.0.starts_with("HTTP/1.1 307"));
+    host.shutdown().await;
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[tokio::test]
+async fn colocated_downloads_share_the_game_budget_and_count_before_close() {
+    let mut cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(17), [3;32]);
+    cfg.capacity = cfg.capacity.with_egress_mbps(1).unwrap();
+    let data: Arc<[u8]> = vec![14; 65_536].into();
+    cfg.http_handler = Some(sync_http_handler(move |req| {
+        if req.path == "/session" { Response::text(200,"ready") }
+        else { Response::shared_bytes(200,"application/octet-stream",data.clone()) }
+    }));
+    let host = UnifiedEdgeHost::start(cfg).await.unwrap();
+    let addr = host.local_addr();
+    let start = Instant::now();
+    let a = tokio::spawn(request(addr,"GET","/a",""));
+    let b = tokio::spawn(request(addr,"GET","/b",""));
+    sleep(Duration::from_millis(850)).await;
+    assert!(!a.is_finished() && !b.is_finished());
+    let health = host.egress_health();
+    assert!(health.payload_kbps > 0);
+    let at = Instant::now();
+    let (_, result) = request(addr,"GET","/session","").await;
+    assert_eq!(result,b"ready");
+    let control = at.elapsed();
+    assert!(control < Duration::from_secs(1));
+    assert_eq!(a.await.unwrap().1.len()+b.await.unwrap().1.len(),131_072);
+    eprintln!("game 1 Mbps simultaneous large replies {:?}, /session {control:?}, live {health:?}",start.elapsed());
+    assert!(start.elapsed() >= Duration::from_millis(2300));
+    host.shutdown().await;
+}
+
+#[test]
+fn shared_origin_backs_off_and_recovers_gradually() {
+    for invalid in ["http://assets.invalid", "https://user@assets.invalid", "https://assets.invalid/a", "https://assets.invalid/?x"] {
+        assert!(offload(invalid,None).is_err());
+    }
+    assert!(offload("https://assets.invalid", None).is_ok());
+    let link = Delivery::new(200).unwrap();
+    let stall = Duration::from_millis(90);
+    link.sent(1024,stall);
+    link.window.lock().unwrap().start -= Duration::from_secs(1);
+    link.sent(1024,stall);
+    assert_eq!(link.window.lock().unwrap().stats.target_kbps,132_000);
+    for _ in 0..3 {
+        link.window.lock().unwrap().start -= Duration::from_secs(1);
+        link.sent(2048,Duration::ZERO);
+    }
+    assert_eq!(link.window.lock().unwrap().stats.target_kbps,148_500);
+}

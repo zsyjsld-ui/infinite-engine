@@ -161,10 +161,14 @@ mod tests {
         }
         let mut events = a.subscribe_bandwidth();
         assert!(a.bandwidth_warning().is_none());
-        b.set_http_handler(Some(sync_http_handler(|_| EdgeHttpResponse::text(200, "x".repeat(480_000)))));
+        // Large downloads now yield to the shared clock. Exercise the same
+        // 480 kB burst using foreground replies on one keep-alive socket.
+        b.set_http_handler(Some(sync_http_handler(|_| EdgeHttpResponse::text(200, "x".repeat(30_000)))));
         let notice = timeout(Duration::from_secs(6), async {
             let mut stream = TcpStream::connect(b.local_addr()).await.unwrap();
-            stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut burst = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(15);
+            burst.push_str("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(burst.as_bytes()).await.unwrap();
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes).await.unwrap();
             assert!(bytes.len() >= 480_000);

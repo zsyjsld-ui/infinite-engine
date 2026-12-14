@@ -23,6 +23,9 @@ type Shared = Arc<Mutex<Voter>>;
 const BEAT: Duration = Duration::from_millis(650);
 const RPC: Duration = Duration::from_secs(2);
 const RECOVERY: Duration = Duration::from_secs(360);
+// Two processes sharing the background half of a 1 Mbps game uplink
+// can need over 25 minutes for an image at the 40 MiB limit.
+const BULK_LIMIT: Duration = Duration::from_secs(30 * 60);
 const RESTART: Duration = Duration::from_secs(45);
 
 #[derive(Debug)]
@@ -92,6 +95,12 @@ impl Group {
         Ok(Self { history,layout,members,tag:hash.finalize().into(),tail })
     }
 
+    /// Register the physical game uplink, including on a voter-only node.
+    /// World hosts automatically supply their configured capacity.
+    pub fn set_node_capacity(&self, capacity: infinite_cluster::NodeCapacity) {
+        self.tail.flow.configure(capacity.safe_egress_ceiling_kbps());
+    }
+
     /// Diagnostic samples, never a grant of authority. A missing answer
     /// can be due to transport, authentication or storage failure.
     pub async fn inspect(&self) -> [Option<State>;3] {
@@ -143,7 +152,7 @@ impl Group {
                 || left.body!=right.body { return Err(Error::NoMajority); }
             Ok((s,left.body))
         };
-        let (state,data)=timeout(RECOVERY,pair).await.map_err(|_|Error::Transport)??;
+        let (state,data)=timeout(BULK_LIMIT,pair).await.map_err(|_|Error::Transport)??;
         let path=dir.as_ref().to_owned();
         let voter=tokio::task::spawn_blocking(move ||Voter::rebuild(path,id,state,&data))
             .await.map_err(|_|Error::Stopped)??;
@@ -191,7 +200,7 @@ impl Replica {
                         let shared=shared.clone();
                         let snapshots=snapshots.clone();
                         jobs.spawn(async move {
-                            if let Ok(Err(Error::Replica(e)))=timeout(RECOVERY,wire::handle(socket,id,key,shared,snapshots)).await {
+                            if let Ok(Err(Error::Replica(e)))=timeout(BULK_LIMIT,wire::handle(socket,id,key,shared,snapshots)).await {
                                 eprintln!("存档副本 {} 拒绝处理，请核对磁盘和日志。{e:?}",id.member);
                             }
                         });
@@ -222,7 +231,8 @@ impl Group {
 
     async fn contact(&self,request:Request,send_body:[bool;3]) -> Result<Round,Error> {
         let mut work=JoinSet::new();
-        let limit=if request.kind==INSTALL { RECOVERY } else { RPC };
+        let limit=if request.kind!=INSTALL { RPC }
+            else if request.body.len() >= 128*1024 { BULK_LIMIT } else { RECOVERY };
         let data=matches!(request.kind,PULSE|APPEND);
         let mut may_detach=data;
         let request=Arc::new(request);
@@ -319,7 +329,7 @@ impl Group {
     async fn restore(&self,term:u128,source:usize,best:State,votes:Round) -> Result<Mirror,Error> {
         let mut send=[false;3];
         for &(i,s) in &votes.yes { send[i]=s.mark!=best.mark; }
-        let (rows,install)=timeout(RECOVERY,
+        let (rows,install)=timeout(BULK_LIMIT,
             snapshot::recover(self,source,best,&votes,send.contains(&true)))
             .await.map_err(|_|Error::Transport)??;
         if self.contact(install,send).await?.highest>term { return Err(Error::NoMajority); }
@@ -352,14 +362,22 @@ impl Mirror {
             slot.lock().unwrap().take().map(|s|(i,s))
         }) else { return };
         if peer.promise>self.term || (peer.accepted==self.term && peer.mark==self.mark) { return; }
-        self.repairing.store(true,Ordering::Release);
         let (group,flag,term,head)=(self.group.clone(),self.repairing.clone(),self.term,self.mark);
         // A short outage should cost just the missing transactions. Match
         // the complete predecessor digest, never a sequence number alone.
         let start=self.recent.iter().position(|q|peer.accepted==term && q.mark==peer.mark);
         let frames=start.map(|i|self.recent.range(i..).cloned().collect::<Vec<_>>());
+        let permit = if frames.is_none() {
+            let Some(slot) = group.tail.flow.repair() else {
+                self.group.tail.behind[index].lock().unwrap().get_or_insert(peer);
+                return;
+            };
+            Some(slot)
+        } else { None };
+        self.repairing.store(true,Ordering::Release);
         let rows=frames.is_none().then(||self.rows.clone());
         self.runtime.spawn(async move {
+            let _permit = permit;
             if let Some(frames)=frames {
                 for request in frames {
                     let result=timeout(RPC,call(&group,index,&request)).await;
@@ -370,7 +388,7 @@ impl Mirror {
                     let data=replica::image(head,&rows)?;
                     Ok::<_,Error>(snapshot::install(term,head,data,&rows))
                 }).await {
-                    let _=timeout(RECOVERY,snapshot::repair(&group,index,&request)).await;
+                    let _=timeout(BULK_LIMIT,snapshot::repair(&group,index,&request)).await;
                 }
             }
             flag.store(false,Ordering::Release);

@@ -129,7 +129,11 @@ impl Local {
                     t.local,t.delta_fetches,t.delta_installs,t.full,t.image_bytes,t.payload_bytes,
                     t.streams,t.resumed,t.resumed_bytes)
             }).unwrap_or_else(||"null".into());
-        Ok(format!(r#"{{"setup":{setup},"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"transfers":{transfers},"live":{}}}"#,
+        let m=crate::machine::status();
+        let machine=format!(r#"{{"processes":{},"hosts":{},"ceiling":{},"foreground":{},"bulk":{},"cpu":{},"memory":{},"disk":{},"congested":{},"waiting":{}}}"#,
+            m.processes,m.hosts,m.ceiling_kbps,m.foreground_kbps,m.bulk_kbps,
+            m.cpu_pressure,m.memory_pressure,m.disk_pressure,m.congested,m.waiting_for_peers);
+        Ok(format!(r#"{{"setup":{setup},"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"transfers":{transfers},"machine":{machine},"live":{}}}"#,
             self.id,self.world,replicas,settings,details))
     }
 

@@ -7,9 +7,8 @@
 //!   zero-copy streaming `/realm-assets/*` with HTTP `Range` support, and `/api/*` + `/session` JSON endpoints).
 
 use std::{
-    fs::File,
     future::Future,
-    io::{Read, Seek, SeekFrom},
+    io::SeekFrom,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     pin::Pin,
@@ -18,6 +17,8 @@ use std::{
 };
 
 use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt},
     net::TcpStream,
     sync::watch,
     time::timeout,
@@ -348,6 +349,9 @@ pub fn guess_mime_type(path: &Path) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("json" | "map") => "application/json; charset=utf-8",
         Some("wasm") => "application/wasm",
+        Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
+        Some("ktx2") => "image/ktx2",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("webp") => "image/webp",
@@ -365,7 +369,7 @@ pub fn guess_mime_type(path: &Path) -> &'static str {
     }
 }
 
-fn sanitize_relative_url_path(raw: &str) -> Option<PathBuf> {
+pub(crate) fn sanitize_relative_url_path(raw: &str) -> Option<PathBuf> {
     let decoded = percent_decode_utf8(raw, false)?;
     if decoded.contains('\0') || decoded.contains('\\') {
         return None;
@@ -603,17 +607,61 @@ async fn read_more(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Traffic<'a> {
+    Direct,
+    Game(&'a crate::machine::Meter, &'a std::sync::atomic::AtomicU64),
+    Assets(&'a crate::resources::Delivery),
+}
+
+impl Traffic<'_> {
+    async fn grant(self, limit: usize) -> usize {
+        match self {
+            Self::Direct => limit,
+            Self::Assets(link) => link.grant(limit).await,
+            Self::Game(meter, _) => loop {
+                let m = &meter.machine;
+                let (n, _) = m.clock.grant(limit, 0, || m.status().bulk_kbps).await;
+                if n != 0 { return n; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            },
+        }
+    }
+
+    fn sent(self, n: usize, bulk: bool, waited: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self {
+            Self::Direct => {}
+            Self::Assets(link) => link.sent(n, waited),
+            Self::Game(meter, total) => {
+                if bulk { meter.files.fetch_add(n as u64, Relaxed); }
+                total.fetch_add(n as u64, Relaxed);
+            }
+        }
+    }
+}
+
 async fn write_all_bytes(
     stream: &TcpStream,
     bytes: &[u8],
+    traffic: Traffic<'_>, bulk: bool,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
     let mut off = 0usize;
+    let mut through = if bulk { 0 } else { bytes.len() };
     while off < bytes.len() {
+        if off == through {
+            let grant = traffic.grant((bytes.len() - off).min(FILE_STREAM_CHUNK_BYTES));
+            through += tokio::select! {
+                _ = stop.wait_for(|s| *s) => return Err("shutting down"),
+                n = timeout(HTTP_IO_STEP_TIMEOUT, grant) => n.map_err(|_| "bulk link busy")?,
+            };
+        }
+        let at = std::time::Instant::now();
         let step = async {
             loop {
                 stream.writable().await.map_err(|_| "http write wait")?;
-                match stream.try_write(&bytes[off..]) {
+                match stream.try_write(&bytes[off..through]) {
                     Ok(0) => return Err("http write zero"),
                     Ok(n) => return Ok(n),
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -626,6 +674,7 @@ async fn write_all_bytes(
             _ = stop.wait_for(|s| *s) => return Err("shutting down"),
             res = timeout(HTTP_IO_STEP_TIMEOUT, step) => res.map_err(|_| "http write timeout")??,
         };
+        traffic.sent(n, bulk, at.elapsed());
         off += n;
     }
     Ok(())
@@ -833,6 +882,7 @@ fn status_reason(status: u16) -> &'static str {
         201 => "Created",
         204 => "No Content",
         206 => "Partial Content",
+        307 => "Temporary Redirect",
         304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -854,9 +904,23 @@ async fn write_http_response(
     stream: &TcpStream,
     is_head: bool,
     keep_alive: bool,
-    resp: EdgeHttpResponse,
+    mut resp: EdgeHttpResponse,
+    traffic: Traffic<'_>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<u64, &'static str> {
+    let mut bulk = !is_head && (matches!(resp.body, EdgeHttpBody::File { .. })
+        || resp.body.content_length() >= FILE_STREAM_CHUNK_BYTES as u64);
+    let mut _slot = None;
+    if let Traffic::Game(meter, _) = traffic {
+        if bulk {
+            _slot = meter.machine.files.clone().try_acquire_owned().ok();
+            if _slot.is_none() || meter.machine.status().bulk_kbps == 0 {
+                resp = EdgeHttpResponse::new(503).with_header("Retry-After", "2")
+                    .with_header("Cache-Control", "no-store");
+                bulk = false;
+            }
+        }
+    }
     let mut prepared_file: Option<(File, u64)> = None;
     let mut effective_status = resp.status;
     let mut effective_headers = resp.headers;
@@ -868,12 +932,12 @@ async fn write_http_response(
         len,
     } = body
     {
-        match File::open(path).and_then(|mut f| {
-            if offset > 0 {
-                f.seek(SeekFrom::Start(offset))?;
-            }
-            Ok(f)
-        }) {
+        let open = async {
+            let mut file = File::open(path).await?;
+            if offset > 0 { file.seek(SeekFrom::Start(offset)).await?; }
+            Ok::<_, std::io::Error>(file)
+        };
+        match open.await {
             Ok(file) => {
                 prepared_file = Some((file, len));
             }
@@ -922,7 +986,7 @@ async fn write_http_response(
     }
     head.push_str("\r\n");
 
-    write_all_bytes(stream, head.as_bytes(), stop).await?;
+    write_all_bytes(stream, head.as_bytes(), traffic, false, stop).await?;
     let mut total_written = head.len() as u64;
 
     if is_head || content_len == 0 {
@@ -932,11 +996,11 @@ async fn write_http_response(
     match body {
         EdgeHttpBody::Empty => {}
         EdgeHttpBody::Bytes(ref b) => {
-            write_all_bytes(stream, b, stop).await?;
+            write_all_bytes(stream, b, traffic, bulk, stop).await?;
             total_written += b.len() as u64;
         }
         EdgeHttpBody::SharedBytes(ref b) => {
-            write_all_bytes(stream, b, stop).await?;
+            write_all_bytes(stream, b, traffic, bulk, stop).await?;
             total_written += b.len() as u64;
         }
         EdgeHttpBody::File { .. } => {
@@ -945,12 +1009,12 @@ async fn write_http_response(
             while rem > 0 {
                 let to_read = chunk.len().min(rem as usize);
                 let n = file
-                    .read(&mut chunk[..to_read])
+                    .read(&mut chunk[..to_read]).await
                     .map_err(|_| "http file read io")?;
                 if n == 0 {
                     return Err("http file truncated");
                 }
-                write_all_bytes(stream, &chunk[..n], stop).await?;
+                write_all_bytes(stream, &chunk[..n], traffic, bulk, stop).await?;
                 rem -= n as u64;
                 total_written += n as u64;
             }
@@ -966,6 +1030,7 @@ pub(crate) async fn serve_http_connection(
     handler: Arc<dyn EdgeHttpHandler>,
     max_body_bytes: usize,
     mut stop: watch::Receiver<bool>,
+    traffic: Traffic<'_>,
 ) -> (u64, u64) {
     let _ = stream.set_nodelay(true);
     let mut buf = Vec::with_capacity(4096);
@@ -996,7 +1061,7 @@ pub(crate) async fn serve_http_connection(
                     .iter()
                     .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
                 let effective_keep_alive = keep_alive && !resp_forces_close;
-                match write_http_response(&stream, is_head, effective_keep_alive, resp, &mut stop)
+                match write_http_response(&stream, is_head, effective_keep_alive, resp, traffic, &mut stop)
                     .await
                 {
                     Ok(written) => {
@@ -1015,7 +1080,7 @@ pub(crate) async fn serve_http_connection(
                     false,
                     false,
                     EdgeHttpResponse::json(431, r#"{"error":"header_too_large"}"#),
-                    &mut stop,
+                    traffic, &mut stop,
                 )
                 .await;
                 break;
@@ -1026,7 +1091,7 @@ pub(crate) async fn serve_http_connection(
                     false,
                     false,
                     EdgeHttpResponse::json(413, r#"{"error":"payload_too_large"}"#),
-                    &mut stop,
+                    traffic, &mut stop,
                 )
                 .await;
                 break;
@@ -1037,7 +1102,7 @@ pub(crate) async fn serve_http_connection(
                     false,
                     false,
                     EdgeHttpResponse::bad_request("malformed_http_request"),
-                    &mut stop,
+                    traffic, &mut stop,
                 )
                 .await;
                 break;

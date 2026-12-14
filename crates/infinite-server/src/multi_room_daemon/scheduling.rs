@@ -131,6 +131,8 @@ impl Node {
             bytes: host.bytes_sent_total.load(Ordering::Relaxed),
             egress: self.egress.effective_health(), share: self.egress.current_share(),
         };
+        host.machine.observe(turn.bytes, turn.worker_us, turn.egress, tick.under_pressure,
+            || host.assessment.storage.health());
         if self.lanes.len() == 1 {
             self.monitor.observe(turn, &host.assessment);
         } else {
