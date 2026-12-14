@@ -36,12 +36,13 @@ impl Station {
             (g.clone(), format!("IEB1 {label} {} {} {}",plan::hex(&self.manifest),m.groups.len(),
                 plan::hex(&m.group.history_id())))
         };
+        let confirmed=if lane_group.relocated(1) {lane_group.inspect().await} else {[None;3]};
         let out=self.export.clone();
         tokio::task::spawn_blocking(move || {
             let _guard=guard;
             // Only one image in memory, no per-request accumulation.
             out.lock().unwrap().take();
-            let (s,mut image)=lane_group.capture().map_err(|_|503u16)?;
+            let (s,mut image)=lane_group.capture(confirmed).map_err(|_|503u16)?;
             let mut data=format!("{prefix} {lane} {} {} {} {}\n",plan::hex(&s.mark.history),s.mark.sequence,
                 s.accepted,plan::hex(&s.mark.digest)).into_bytes();
             data.append(&mut image);

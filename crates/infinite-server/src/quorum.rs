@@ -10,6 +10,7 @@ use tokio::{net::TcpListener,sync::{watch,Semaphore},task::{JoinHandle,JoinSet},
 mod wire;
 mod snapshot;
 mod backup;
+mod handoff;
 mod stream;
 pub use snapshot::SnapshotTransfers;
 pub(crate) use wire::{read as read_frame, write as write_frame};
@@ -63,6 +64,7 @@ struct Tail {
     defer:Mutex<std::time::Instant>,
     // Weak references only. A candidate cannot keep a stopped voter alive.
     local: [Mutex<std::sync::Weak<Mutex<Voter>>>; 3],
+    moved: [std::sync::OnceLock<SocketAddr>;3],
     transfers: Mutex<SnapshotTransfers>,
     flow: Arc<stream::Flow>,
     slots:[Arc<Semaphore>;3],
@@ -90,6 +92,7 @@ impl Group {
         }
         let tail=Arc::new(Tail {
             defer:Mutex::new(std::time::Instant::now()),
+            moved:Default::default(),
             local:std::array::from_fn(|_|Mutex::new(std::sync::Weak::new())),
             transfers:Mutex::default(),
             flow:Arc::default(),
@@ -229,7 +232,7 @@ impl Group {
 }
 
 /// Each replica owns its own local journal. No player-facing listener.
-pub struct Replica { task:JoinHandle<()> }
+pub struct Replica { task:JoinHandle<()>, pub(crate) index:usize }
 impl Replica {
     fn serve(listener:TcpListener,id:Identity,key:[u8;32],shared:Shared,flow:Arc<stream::Flow>) -> Result<Self,Error> {
         let task=tokio::spawn(async move {
@@ -251,7 +254,7 @@ impl Replica {
                 }
             }
         });
-        Ok(Self { task })
+        Ok(Self { task,index:id.member as usize })
     }
 
     pub async fn shutdown(mut self) {

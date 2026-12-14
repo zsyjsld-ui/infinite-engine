@@ -66,6 +66,10 @@ impl Sample {
 }
 
 impl Station {
+    pub(super) fn storage_ready(&self)->bool {
+        self.sample().is_some_and(|s|s.accepting && s.cost.is_some())
+    }
+
     fn sample(&self)->Option<Sample>{
         if !self.split {return None}
         let machine=crate::machine::status();
@@ -94,7 +98,7 @@ impl Station {
             }
             loads.push(l);
         }
-        let cost=if m.plan.starter() && !m.extra() {Some(0)}
+        let cost=if m.plan.starter() && !m.extra() && !self.spread.moved(1) {Some(0)}
             else {self.paths.lock().unwrap().placement(&m.plan.label)};
         Some(Sample{id:self.id(),cpu,net,accepting,cost,loads})
     }
@@ -201,7 +205,7 @@ impl Pairing {
         let mut last=None::<(Instant,Move)>;
         loop {
             tokio::time::sleep(Duration::from_secs(4)).await;
-            if !self.expandable() {streak=None;continue}
+            if !self.expandable() || self.site.spread.pending() {streak=None;continue}
             let Some(group)=self.site.state.lock().unwrap().mounted.as_ref().map(|m|m.plan.label.clone()) else {streak=None;continue};
             let peers:BTreeMap<_,_>={
                 let a=self.access.lock().unwrap();

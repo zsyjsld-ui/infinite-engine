@@ -19,7 +19,8 @@ export function hostAction(nodes,i,action) {
   const peers=nodes.filter(p=>p && p.id!==n.id && p.setup?.group===s.group && p.setup.phase==='running' && !p.stopped);
   const handoff=peers.length?'另有 '+peers.length+' 台运行中的宿主。接管需要存档多数派，玩家需要重连。':
     '当前看不到其他运行中的宿主。退出后整个区可能停服，直到重新加入。';
-  const storage=s.extra?'退出后可在原配对发起节点移除本机。':'本机仍提供存档副本，请保持进程在线。';
+  const storage=s.storage?.pending?'存档迁移中，请保持进程在线。':
+    s.extra && !s.storage?.hosts?.includes(n.id)?'退出后可在原配对发起节点移除本机。':'本机仍提供存档副本，请保持进程在线。';
   const messages={
     maintain:['开始维护？','暂停新登录和重连，已在线的 '+n.live?.players+' 名玩家可以继续游戏。','请通知玩家。可随时恢复接入，点击「保存并退出」才会断开连接。'],
     cancel:['结束维护？','恢复登录和重连，自动负载保护继续生效。'],

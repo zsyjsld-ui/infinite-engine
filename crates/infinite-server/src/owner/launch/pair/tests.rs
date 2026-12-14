@@ -492,3 +492,49 @@ async fn starter_expands_without_new_history_and_retains_the_old_voters() {
     assert_eq!(m.plan.ids,[1]);
     assert_eq!(m.groups.len(),4);
 }
+
+// Linux routes the entire 127/8 range locally. Distinct loopback addresses
+// exercise the same admission checks and signed transfers as the overlay.
+#[cfg(target_os="linux")]
+#[tokio::test]
+async fn starter_moves_one_vote_per_host_and_keeps_all_four_histories() {
+    let lab=Lab::new();
+    let first=partitioned(&lab,1).await;
+    let hub=&first.pair;
+    let rev=hub.local().saved.lock().await.revision;
+    deploy(&[hub.node.clone()],&format!("0/{rev}"),false).await.unwrap();
+    wait_for(||Launch(hub.site.clone()).active_worlds().len()==4).await;
+    let lanes=|a:&Agent|a.pair.site.state.lock().unwrap().mounted.as_ref().unwrap().groups.clone();
+    let initial=lanes(&first);
+    let mut agents=Vec::new();
+    for id in 2..=3 {
+        let addr=format!("127.0.0.{id}:0").parse().unwrap();
+        let (_,node)=lab.with_voter(id,id as u8+1,true,addr).await.unwrap();
+        let (pair,listener)=Pairing::open(Arc::new(node),0).await.unwrap();
+        let task=tokio::spawn(pair.clone().run(listener));
+        let pass=pair.change("issue-host","").await.unwrap();
+        hub.change("extend",pass.split_once('\n').unwrap().1).await.unwrap();
+        agents.push(Agent{pair,task});
+    }
+    tokio::time::timeout(Duration::from_secs(120),async {
+        while !hub.site.spread.moved(2) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(hub.change("unlink","2/receipt").await,Err(CONFLICT));
+    for (index,a) in std::iter::once(&first).chain(&agents).enumerate(){
+        let s=&a.pair.site;
+        assert!(s.spread.moved(2) && !s.spread.pending());
+        {
+            let state=s.state.lock().unwrap();
+            let voters=&state.mounted.as_ref().unwrap()._voters;
+            assert_eq!(voters.len(),4);
+            assert!(voters.iter().all(|v|v.index==index));
+        }
+        for (g,original) in lanes(a).iter().zip(&initial){
+            assert_eq!(g.history_id(),original.history_id());
+            assert!(g.relocated(1) && g.relocated(2));
+            assert!(g.inspect().await.iter().all(Option::is_some));
+        }
+    }
+}

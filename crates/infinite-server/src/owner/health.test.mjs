@@ -131,3 +131,18 @@ test('replica diagnostics preserve priority and never report a blocked optional 
   assert.match(report({state:'stale'}).result.title,/过期/);
   assert.match(report({state:'missing'},[1,null,null]).result.title,/不足两份/);
 });
+
+test('relocating a vote distinguishes an expected handoff from majority loss',()=>{
+  const storage={hosts:[1,2],pending:true};
+  const setup={phase:'running',members:[1],group:'a',storage};
+  const n={...host({}),id:1,setup,replicas:['2',null,'2']};
+  assert.equal(assess(n).result.title,'正在迁移存档副本');
+  assert.equal(assess({...n,replicas:['2',null,null]}).result.title,'存档副本响应不足两份');
+  storage.hosts.push(3);
+  storage.pending=false;
+  assert.equal(assess(n).result.title,'一份存档副本未响应');
+  n.replicas=['2','2','2'];
+  const other=id=>({...n,id,setup:{...setup,extra:true}});
+  assert.equal(fleet([n,other(2),other(4)],['a','b','c']).result.title,'部分节点不可见');
+  assert.equal(fleet([n,other(2),other(3)],['a','b','c']).result.color,'green');
+});

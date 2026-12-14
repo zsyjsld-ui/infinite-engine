@@ -16,6 +16,9 @@ impl Lab {
         self.with_partitions(id,secret,false).await
     }
     pub(super) async fn with_partitions(&self,id:u32,secret:u8,split:bool)->io::Result<(Launch,Node)> {
+        self.with_voter(id,secret,split,"127.0.0.1:0".parse().unwrap()).await
+    }
+    pub(super) async fn with_voter(&self,id:u32,secret:u8,split:bool,bind:SocketAddr)->io::Result<(Launch,Node)> {
         let edge=UnifiedEdgeConfig::loopback_2c_5m(NodeId(id),[secret;32]);
         let map=Map {
             archive:ArchiveSpec {slot:1,map:MapId(1),channel:ChannelId::PRIMARY,hash:[1;32]},
@@ -31,7 +34,7 @@ impl Lab {
             }
         }
         let cfg=Config::new(edge,self.0.join(id.to_string()),maps);
-        Launch::enroll_with_partitions("test",cfg,"127.0.0.1:0".parse().unwrap(),split, |_|{
+        Launch::enroll_with_partitions("test",cfg,bind,split, |_|{
             let n=|i|NonZeroU32::new(i).unwrap();
             let map=CollisionMap::new(GridPosition::default(),n(8),n(8),n(256)).unwrap();
             Ok((WorldShardSpec::new(MapAsset {map,hash:[1;32]}),Box::new(NoApplication)))

@@ -6,6 +6,7 @@ mod control;
 pub(in crate::owner) use control::portal::Portal;
 mod disk;
 mod workers;
+pub(super) mod spread;
 mod bootstrap;
 pub(in crate::owner) use bootstrap::seed;
 mod balance;
@@ -177,7 +178,7 @@ impl Pairing {
         let s=&self.site;
         if worker {
             let state=s.state.lock().unwrap();
-            if s.binding.get().is_some() || state.mounted.as_ref().is_some_and(|m|!m.extra() || m.phase!=Phase::Parked)
+            if s.spread.holds(s.id()) || s.binding.get().is_some() || state.mounted.as_ref().is_some_and(|m|!m.extra() || m.phase!=Phase::Parked)
                 || (state.socket.is_none() && state.mounted.is_none()) { return Err(CONFLICT) }
         } else if s.binding.get().map_or(!s.fresh(),|b|b.hub==s.id()) {return Err(CONFLICT)}
         let key=random()?;

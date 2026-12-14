@@ -57,6 +57,20 @@ class ReleaseTest(unittest.TestCase):
         b.refresh()
         return b
 
+    def test_storage_routes_report_missing_vote_and_block_upgrades_during_move(self):
+        storage=dict(hosts=[1,3,2],pending=False)
+        setup=dict(storage=storage,members=[1],group=GROUP,extra=True,workers=[],phase="running",
+                   hostError=0,partitions=[dict(epoch="0",slot=1),dict(epoch="0",slot=2)])
+        state=dict(setup=setup,replicas=[5,None,5],stopped=False,id=3,live=None)
+        with patch.object(agent,"running",return_value=True),patch.object(agent,"installed",return_value=NEW), \
+                patch.object(agent,"api",side_effect=lambda path: state if path=="0/state" else {}):
+            self.assertEqual(agent.status()["missing"],[3])
+            self.assertFalse(agent.status()["ready"])
+            state["replicas"]=[5,5,5]
+            self.assertTrue(agent.status()["ready"])
+            storage["pending"]=True
+            self.assertFalse(agent.status()["ready"])
+
     def test_one_host_requires_explicit_starter_and_all_lanes(self):
         cfg=dict(self.config,nodes={"1":"node1"})
         with self.assertRaises(agent.Refused):

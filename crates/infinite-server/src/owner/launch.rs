@@ -51,6 +51,7 @@ pub(super) struct Station {
     address: SocketAddr,
     start: Box<Start>,
     workers:Mutex<Vec<u32>>,
+    spread:pair::spread::Storage,
     paths:Mutex<paths::History>,
     changes: Arc<AsyncMutex<()>>,
     state: Mutex<State>,
@@ -159,7 +160,7 @@ impl Launch {
                 let (a,b)=(load.clone(),auth.clone());
                 group.worlds(config,move |m|a(m),move |r|b(r)).map_err(|_|422)
             }),
-            workers:Default::default(),paths:Default::default(),changes:Default::default(),
+            spread:Default::default(),workers:Default::default(),paths:Default::default(),changes:Default::default(),
             state:Mutex::new(State {error:0,detached:false,revision:getrandom::u64().map_err(|_|io::Error::other("random"))?,socket:Some(ready),reserved,mounted:None}),
         });
         pair::restore(&site)?;
@@ -167,6 +168,7 @@ impl Launch {
         let original=existing(&site.dir.join("plan"))?;
         let worker=pair::restore_worker(&site)?;
         let parked=pair::read_mark(&site)?;
+        site.spread.load(&site)?;
         if let Some(m)=worker {
             if original.is_some() || enabled.is_some() || site.binding.get().is_some()
                 || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
@@ -182,6 +184,7 @@ impl Launch {
                 state.reserved.clear();
                 state.mounted=Some(m);
             }
+            site.restore_spread().await.map_err(|_|io::Error::other("cannot resume voting worker"))?;
             if resume { site.activate(&mut prepared.saved,true).map_err(|_|io::Error::other("cannot resume candidate"))?; }
         } else if let Some(text)=original {
             let plan=Plan::check(&site,&text).map_err(|_|io::Error::other("invalid world membership"))?;
@@ -191,6 +194,7 @@ impl Launch {
                 return Err(io::Error::other("invalid host intent"))
             }
             site.mount(plan,true).await.map_err(|_|io::Error::other("cannot reopen original replica"))?;
+            site.restore_spread().await.map_err(|_|io::Error::other("cannot restore voting routes"))?;
             if pause {
                 site.state.lock().unwrap().mounted.as_mut().unwrap().phase=Phase::Parked;
             } else if enabled.is_some() {
@@ -200,7 +204,7 @@ impl Launch {
                     Ok::<_,io::Error>(prepared)
                 }).await??;
             }
-        } else if parked.is_some() || enabled.is_some() || site.dir.join("source-history").try_exists()? || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
+        } else if site.spread.record().is_some() || parked.is_some() || enabled.is_some() || site.dir.join("source-history").try_exists()? || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
             return Err(io::Error::other("missing membership, refusing to initialize"));
         }
         let observer=site.clone();
@@ -281,7 +285,8 @@ impl Station {
         let workers=self.workers.lock().unwrap().clone();
         let partitions=self.partition_json(&state);
         let paths=self.paths.lock().unwrap().json(group);
-        format!(r#"{{"phase":"{phase}","paths":{paths},"starter":{starter},"partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
+        let storage=self.spread.json(ids);
+        format!(r#"{{"phase":"{phase}","paths":{paths},"starter":{starter},"storage":{storage},"partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
             &self.manifest_tag()[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
     }
 
@@ -345,6 +350,7 @@ impl Station {
         }
         additional.extend(sockets.into_iter().enumerate().map(|(i,s)|(i+1,plan.index,s)));
         for (lane,idx,socket) in additional {
+            if plan.starter() && self.spread.moved(idx) { continue }
             let path=self.dir.join(if lane==0 {format!("voter-{idx}")} else {format!("partition-{lane}-voter-{idx}")});
             let group=groups[lane].clone();
             let voter=if reopen || seeded {

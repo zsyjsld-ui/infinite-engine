@@ -132,6 +132,7 @@ struct Target {
     label:String,
     peers:Vec<(usize,u32,SocketAddr)>,
     local:SocketAddr,
+    local_vote:Option<usize>,
     base:Group,
     cap:u32,
 }
@@ -144,11 +145,13 @@ impl Station {
     }
 
     fn target(&self,m:&Mounted)->Option<Target> {
-        if m.plan.ids.len()!=3 && !(m.extra() && m.plan.starter()) {return None}
-        let peers=m.plan.ids.iter().zip(&m.plan.addresses).enumerate()
+        if m.plan.ids.len()!=3 && !(m.plan.starter() && (m.extra() || self.spread.moved(1))) {return None}
+        let (ids,addresses)=self.spread.routes(&m.plan.ids,&m.plan.addresses);
+        let peers=ids.iter().zip(&addresses).enumerate()
             .filter_map(|(i,(&id,&addr))|(id!=self.config.edge.node_id.0).then_some((i,id,addr))).collect();
         let cap=m.service.as_ref().map_or(0,|s|s.net);
-        Some(Target{label:m.plan.label.clone(),peers,local:self.address,base:m.group.clone(),cap})
+        let local_vote=ids.iter().position(|&id|id==self.config.edge.node_id.0);
+        Some(Target{local_vote,label:m.plan.label.clone(),peers,local:self.address,base:m.group.clone(),cap})
     }
 }
 
@@ -210,7 +213,7 @@ async fn observe(site:&Station,target:&Target,times:[Option<Duration>;3],round:u
     }
     if results.len()!=target.peers.len(){return}
     let mut history=site.paths.lock().unwrap();
-    if history.group!=target.label {
+    if history.group!=target.label || history.hops.iter().map(|h|h.id).ne(target.peers.iter().map(|p|p.1)) {
         history.group=target.label.clone();
         history.hops=target.peers.iter().map(|&(_,id,_)|PathState{id,..Default::default()}).collect();
     }

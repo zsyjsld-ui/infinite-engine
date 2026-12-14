@@ -256,9 +256,11 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     $('pairHint').textContent=installed?'固定管理组 · 配对发起节点 '+hub:!enabled?'原组继续沿用已有管理方式。':member?
       '配对后仍保留本机管理权限。重新授权仅限原主控。':
       links.length===2?'已添加两台服务器，可在下方检查组网。':'仅在受保护的私网配对。每台服务器保留独立的管理密钥。';
+    const storage=nodes[0]?.setup?.storage;
+    const protectedHost=id=>storage?.pending || storage?.hosts?.includes(id);
     if(info.expandable && !hub) {
-      $('pairRole').innerHTML=pill('单机存档 · 可扩容','blue');
-      $('pairHint').textContent='新增宿主会接手空闲分线。三份投票副本仍在本机，请确认资源服的异地备份。';
+      $('pairRole').innerHTML=pill(storage?.pending?'正在迁移存档':storage?.hosts?.length===3?'三机存档 · 可扩容':'单机存档 · 可扩容',storage?.pending?'amber':'blue');
+      $('pairHint').textContent='新增宿主会接手空闲分线。三台游戏服就绪后自动分散副本，请保留异地备份。';
     }
     if(info.extra) {
       $('pairRole').innerHTML=pill('接管宿主','blue');
@@ -267,8 +269,13 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     if(info.expandable && !hub && info.ticketed) $('pairHint').textContent=info.starter?
       '请先在资源服登记新机入口并分发专用密钥，再粘贴加入码。配置核对后会自动分配空闲分线。':
       '请在资源服统一入口添加游戏服。新机须先登记登录配置。';
-    $('extendPeer').hidden=!info.expandable || info.ticketed && !hub && !info.starter;
-    $('issueHost').hidden=!fresh && !(info.extra && nodes[0]?.setup?.phase==='parked');
+    if(info.extra && protectedHost(id)) {
+      $('pairRole').innerHTML=pill(storage.pending?'迁移中':'存档节点','blue');
+      $('pairHint').textContent='退出游戏接管仍需保持进程在线，请保留本机和存档目录。';
+    }
+    if(storage?.pending) $('pairHint').textContent='请保持所有节点和组网端口在线。'+(storage.status||'等待迁移完成。');
+    $('extendPeer').hidden=!!storage?.pending || !info.expandable || info.ticketed && !hub && !info.starter;
+    $('issueHost').hidden=info.extra && protectedHost(id) || !fresh && !(info.extra && nodes[0]?.setup?.phase==='parked');
     $('issue').hidden=!!info.extra || !!info.starter;
     $('addPeer').hidden=info.starter || info.extra || !enabled || member || (installed?nodes.slice(1,3).every(Boolean):links.length>=2);
     $('addPeer').querySelector('label').textContent=installed?'恢复已有节点的配对授权':'在主控添加服务器';
@@ -287,7 +294,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
       b.onclick=()=>change('forget',String(id),'从主控移除节点 '+id+'？',['仅移除管理连接，保留部署、存档和组成员。重新连接需要新码。']);
       return b;
     });
-    for(const n of nodes.filter(n=>n?.setup?.extra && n.setup.phase==='parked' && info.workers?.includes(n.id))) {
+    for(const n of nodes.filter(n=>n?.setup?.extra && !protectedHost(n.id) && n.setup.phase==='parked' && info.workers?.includes(n.id))) {
       const b=document.createElement('button');
       b.className='btn'; b.textContent='移除已退出的宿主 '+n.id;
       b.onclick=()=>change('unlink',n.id+'/'+n.setup.revision,'从组中移除宿主 '+n.id+'？',
@@ -295,14 +302,14 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
       buttons.push(b);
     }
     for(const id of info.workers||[]) {
-      if(nodes.some(n=>n?.setup?.extra && n.id===id)) continue;
+      if(protectedHost(id) || nodes.some(n=>n?.setup?.extra && n.id===id)) continue;
       const b=document.createElement('button');
       b.className='btn'; b.textContent='核对宿主 '+id+' 的移除回执';
       b.onclick=()=>change('unlink',id+'/receipt','核对宿主 '+id+' 是否已经移除？',
         ['仅在目标机确认曾解除本次配对后清除记录。若只是离线，仍保留关联。']);
       buttons.push(b);
     }
-    if(info.extra && nodes[0]?.setup?.phase==='parked') {
+    if(info.extra && !protectedHost(id) && nodes[0]?.setup?.phase==='parked') {
       const b=document.createElement('button');
       b.className='btn'; b.textContent='解除本机与原组的关联';
       b.onclick=()=>change('detach',nodes[0].setup.revision,'本机退出原组？',
@@ -391,7 +398,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     const match=/^IEH1-(\d+)@([a-fA-F0-9.:\[\]]+)\/[A-Za-z0-9_-]{43}$/.exec(code);
     if(!match) return result('请使用完整的 IEH1 运行组加入码。',true);
     change('extend',code,'添加接管宿主 '+match[1]+'？',['请核对新机器私网地址 '+match[2],
-      '新机器将获得读写本组存档所需的凭据。只添加自己控制的可信服务器。','不改变三份投票副本，不会立即搬迁在线玩家。']);
+      '新机器将获得读写本组存档所需的凭据。只添加自己控制的可信服务器。','三台游戏服满足条件后自动分散副本，承担投票的机器需保留在线。不会立即搬迁在线玩家。']);
   };
   $('issue').onclick=()=>change('issue','');
   $('cancelCode').onclick=()=>change('cancel',current.generation);

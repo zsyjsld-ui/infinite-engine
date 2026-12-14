@@ -1,7 +1,7 @@
 //! Block reuse is a transport optimization only. PREPARE selects the exact
 //! head; neither manifests nor local rows authorize a vote or a publication.
 use super::*;
-mod blocks;
+pub(super) mod blocks;
 use blocks::{Base, MIN_IMAGE};
 pub(super) use blocks::MAX_MANIFEST;
 
@@ -188,6 +188,7 @@ pub(super) fn respond(voter: &Shared, kind: u8, term: u128, head: JournalMark, b
         if term == 0 || term < old.promise || head.history != old.mark.history {
             return Ok((0, old, Vec::new()));
         }
+        if v.retired_to().is_some() && kind!=FETCH_BLOCKS {return Err(Error::Stopped)}
         if kind == FETCH_BLOCKS {
             if term != old.promise || head != old.mark { return Ok((0, old, Vec::new())); }
             if body.len() > MAX_MANIFEST { return Err(Error::Transport); }

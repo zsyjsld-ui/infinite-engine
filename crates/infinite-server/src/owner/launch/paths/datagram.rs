@@ -30,9 +30,10 @@ pub(super) async fn sample(local:SocketAddr,addr:SocketAddr,key:[u8;32])->Option
 
 pub(in crate::owner::launch) async fn listen(site:Arc<Station>) {
     let (key,addr)=loop {
-        if let Some(target)=site.monitored_groups().1 {
-            if target.peers.len()!=2 {return}
-            let index=(0..3).find(|&i|!target.peers.iter().any(|p|p.0==i)).unwrap();
+        // A starter can acquire a vote later. Wait for the final three-host
+        // route, including when a worker sees two remote voters mid-move.
+        if let Some(target)=site.monitored_groups().1.filter(|t|t.peers.len()==2 && t.local_vote.is_some()) {
+            let index=target.local_vote.unwrap();
             // Never take an intended player port, even before activation.
             let game=site.config.edge.bind_addr.port();
             if game!=0 && (game..=game.saturating_add(7)).contains(&site.address.port()) {return}

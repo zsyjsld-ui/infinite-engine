@@ -180,6 +180,7 @@ impl Pairing {
             } else {
                 match action {
                     "survey" if matches!(input,""|"2")=>self.survey(input=="2"),
+                    "storage"=>self.storage_request(credential,input).await,
                     "unlink-host"=>self.detach_worker(credential,input).await,
                     "control-check"|"control-stage"|"control-probe"|"control-arm"=>
                         self.install(action,input,Some(credential)).await,
@@ -199,7 +200,10 @@ impl Pairing {
         work.spawn(self.clone().heartbeat());
         work.spawn(paths::monitor(self.node.clone()));
         work.spawn(paths::listen(self.site.clone()));
-        if self.site.split {work.spawn(self.clone().balance());}
+        if self.site.split {
+            work.spawn(self.clone().balance());
+            work.spawn(self.clone().distribute_votes());
+        }
         loop {
             tokio::select! {
                 _=work.join_next(), if !work.is_empty()=>{},

@@ -42,7 +42,7 @@ impl Ready {
     }
 }
 
-async fn fingerprint(addr:SocketAddr)->io::Result<[u8;32]> {
+pub(super) async fn fingerprint(addr:SocketAddr)->io::Result<[u8;32]> {
     let mut socket=TcpStream::connect(addr).await?;
     let mut data=[0;32];
     socket.read_exact(&mut data).await?;

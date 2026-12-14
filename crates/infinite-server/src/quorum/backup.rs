@@ -4,14 +4,14 @@ use super::*;
 impl Group {
     pub(crate) fn history_id(&self) -> [u8;16] { self.history }
 
-    pub(crate) fn capture(&self) -> Result<(State,Vec<u8>),Error> {
+    pub(crate) fn capture(&self,confirmed:[Option<State>;3]) -> Result<(State,Vec<u8>),Error> {
         if self.layout!=Layout::World {return Err(Error::Configuration)}
         let mut samples=Vec::with_capacity(2);
-        for link in &self.tail.local {
+        for (index,link) in self.tail.local.iter().enumerate() {
             let Some(v)=link.lock().unwrap().upgrade() else {continue};
             let Ok(guard)=v.try_lock() else {continue};
             let Ok(s)=guard.state() else {continue};
-            if s.accepted==0 || s.promise!=s.accepted {continue}
+            if guard.retired_to().is_some() || s.accepted==0 || s.promise!=s.accepted {continue}
             let rows=guard.snapshot(s.promise,s.mark)?;
             drop(guard);
             for (prior,data) in &samples {
@@ -19,6 +19,13 @@ impl Group {
                     let image=replica::image(s.mark,&rows)?;
                     return Ok((s,image))
                 }
+            }
+            // With only the first local voter left, require a second identity
+            // to report this exact accepted journal prefix over the signed RPC.
+            if index==0 && self.relocated(1) && confirmed[1..].contains(&Some(s)) {
+                let image=replica::image(s.mark,&rows)?;
+                replica::verify(&image,s.mark,self.layout.domain())?;
+                return Ok((s,image))
             }
             samples.push((s,rows));
         }

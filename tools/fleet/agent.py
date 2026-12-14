@@ -138,12 +138,14 @@ def status():
     sound_host = (not state["stopped"] and s["phase"] == "running" and not s["hostError"] and
              (not live or sound(live) and not live["maintenance"]) and
              all(sound(p["archive"]) and not p["maintenance"] for p in active))
-    missing = [n for n,v in zip(s["members"],copies) if v is None] if len(copies)==3 else s["members"]
+    storage=s.get("storage") or {}
+    hosts=storage.get("hosts") or s["members"]
+    missing = [n for n,v in zip(hosts,copies) if v is None] if len(hosts)==len(copies)==3 else (
+        [] if len(copies)==3 and None not in copies else hosts)
     starter=s.get("starter",False)
     if starter:
         require(s["members"]==[state["id"]] and not s["extra"] and len(parts)>=2,"异常的单机存档配置")
-        missing=[] if len(copies)==3 and None not in copies else [state["id"]]
-    ready = sound_host and not missing
+    ready = sound_host and not missing and not storage.get("pending")
     return dict(starter=starter,localReady=sound_host, missing=missing, id=state["id"], group=s["group"], members=s["members"], extra=s["extra"],
                 workers=s["workers"], armed=control.get("armed", False),
                 primary=control.get("primary", 0), version=installed(), ready=ready,

@@ -40,10 +40,12 @@ export function assess(n) {
   const limit = (...args) => issues.push({...finding(...args),capacityLimit:true});
   const live = n?.live, m = n?.machine;
   if(!n) add(86,'管理入口不可达','先检查管理进程、配对授权和隧道，再核实游戏服是否在线。');
+  const migrating=n?.setup?.storage?.pending;
+  if(migrating) add(53,'正在迁移存档副本','保持组内各机在线，在开服组网查看进度。长时间未推进时检查磁盘和分线端口。');
   if(n?.replicas) {
     const copies = n.replicas.filter(x=>x!=null).length;
     if(copies<2) add(100,'存档副本响应不足两份','优先恢复至少两台副本的连接和磁盘服务，暂缓开新服。');
-    else if(copies<3) add(69,'一份存档副本未响应','检查离线副本的磁盘和连接，确认恢复到三份响应。');
+    else if(copies<3 && !migrating) add(69,'一份存档副本未响应','检查离线副本的磁盘和连接，确认恢复到三份响应。');
   }
   for(const {issue} of pathsOf(n)) if(issue) issues.push(issue);
   if(n?.setup?.hostError && n.setup.phase!=='retry') {
@@ -110,8 +112,9 @@ export function fleet(nodes,names,{member=false,readOnly=false}={}) {
   const groups = new Set(nodes.filter(n=>n?.setup?.phase==='running').map(n=>n.setup.group));
   for(const group of groups) {
     const members=nodes.filter(n=>n?.setup?.group===group), scope='组 '+group;
-    if(!member && (members.length<members[0].setup.members.length ||
-       (members.some(n=>n.setup.extra) && members[0].setup.members.some(id=>!members.some(n=>n.id===id)))))
+    const voters=members[0].setup.storage?.hosts??members[0].setup.members;
+    if(!member && (members.length<voters.length ||
+       (members.some(n=>n.setup.extra) && voters.some(id=>!members.some(n=>n.id===id)))))
       issues.push(finding(67,'部分节点不可见','检查配对连接和管理隧道。',scope));
     if(!member && members[0].setup.partitions?.length) {
       for(const p of members[0].setup.partitions) {

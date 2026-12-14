@@ -1,4 +1,4 @@
-//! Optional game supervisors. Never add a storage vote or a management vote.
+//! Optional game supervisors. Promotion only relocates existing storage votes.
 //! Only a trusted machine may receive the three per-replica client keys.
 //! A dedicated one-use invitation is separate from initial group pairing.
 use super::*;
@@ -40,6 +40,7 @@ pub(super) fn proof(data:&str,challenge:&str)->Result<String,u16> {
 }
 
 fn parse(site:&Station,data:&str)->io::Result<Mounted> {
+    let data=data.split_once('#').map_or(data,|s|s.0);
     let fields=data.split('/').collect::<Vec<_>>();
     let [label,history,roster]=fields[..] else {return Err(invalid())};
     if label.len()!=12 || !label.bytes().all(|b|b.is_ascii_hexdigit()) {return Err(invalid())}
@@ -76,7 +77,12 @@ pub(in crate::owner::launch) fn restore_worker(site:&Station)->io::Result<Option
     if let Some(value)=raw.strip_prefix("off/") {decode(value)?;return Ok(None)}
     let (key,data)=raw.split_once('/').ok_or_else(invalid)?;
     decode(key)?;
-    parse(site,data).map(Some)
+    let m=parse(site,data)?;
+    if let Some(r)=spread::Storage::joining(site,&m,data).map_err(|_|invalid())? {
+        site.spread.load(site)?;
+        site.spread.save(site,&r).map_err(|_|invalid())?;
+    }
+    Ok(Some(m))
 }
 
 pub(super) fn load(site:&Station)->io::Result<Vec<Peer>> {
@@ -115,7 +121,7 @@ impl Pairing {
             let id=plan.ids[i%plan.ids.len()];
             format!("{id}@{addr},{}",encode(&plan::derive(s.authority(),&[i as u8],&plan.text)))
         }).collect::<Vec<_>>().join(";");
-        Ok(format!("{}/{}/{members}",plan.label,encode(&history[..16])))
+        Ok(format!("{}/{}/{members}{}",plan.label,encode(&history[..16]),s.spread.suffix()))
     }
 
     fn store_workers(&self,list:Vec<Peer>)->Result<(),u16> {
@@ -129,6 +135,7 @@ impl Pairing {
     pub(super) async fn extend(self:&Arc<Self>,input:&str)->Result<String,u16> {
         let _edit=self.edit.clone().try_lock_owned().map_err(|_|CONFLICT)?;
         let (proof,input)=input.split_once('\n').unwrap_or(("",input));
+        if self.site.spread.pending() {return Err(CONFLICT)}
         let code=input.trim().strip_prefix("IEH1-").ok_or(400u16)?;
         let invitation=invite(&format!("IE1-{code}"))?;
         let material=self.material()?;
@@ -171,6 +178,7 @@ impl Pairing {
             return Err(CONFLICT)
         }
         let m=parse(s,material).map_err(|_|422u16)?;
+        let distributed=spread::Storage::joining(s,&m,material)?;
         let mut config=s.config.clone();
         saved.launch(&mut config.edge,false)?;
         config.check().map_err(|_|422u16)?;
@@ -184,6 +192,7 @@ impl Pairing {
         // A worker without an explicit run marker always starts parked.
         write_mark(s,"off").map_err(|_|500u16)?;
         disk::save(s,"game-host",input).map_err(|_|500u16)?;
+        if let Some(r)=distributed {s.spread.save(s,&r)?;}
         state.error=0;
         state.socket.take();
         state.reserved.clear();
@@ -201,6 +210,7 @@ impl Pairing {
         let (id,rev)=input.split_once('/').ok_or(400u16)?;
         let id=id.parse::<u32>().map_err(|_|400u16)?;
         let mut workers=self.access.lock().unwrap().workers.clone();
+        if self.site.spread.holds(id) || self.site.spread.pending() {return Err(CONFLICT)}
         let index=workers.iter().position(|p|p.id==id).ok_or(CONFLICT)?;
         if rev=="receipt" {
             let mut peer=workers[index].clone();
@@ -219,11 +229,13 @@ impl Pairing {
         let _change=self.site.changes.clone().try_lock_owned().map_err(|_|CONFLICT)?;
         let _saved=self.local().saved.clone().try_lock_owned().map_err(|_|CONFLICT)?;
         if self.credential(0)?!=credential {return Err(403)}
+        if self.site.spread.holds(self.site.id()) || self.site.spread.pending() {return Err(CONFLICT)}
         {
             let mut state=self.site.state.lock().unwrap();
             if input!=state.revision.to_string() || !state.mounted.as_ref().is_some_and(|m|m.extra() && m.phase==Phase::Parked) {
                 return Err(CONFLICT)
             }
+            self.site.spread.clear(&self.site)?;
             write_mark(&self.site,"off").map_err(|_|500u16)?;
             disk::save(&self.site,"game-host",&format!("off/{}",encode(&receipt(&credential)))).map_err(|_|500u16)?;
             state.error=0;

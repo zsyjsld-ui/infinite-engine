@@ -16,6 +16,7 @@ pub(super) const HOLD: u8 = 6;
 pub(super) const FETCH_BLOCKS: u8 = 7;
 pub(super) const INVENTORY: u8 = 8;
 pub(super) const INSTALL_BLOCKS: u8 = 9;
+pub(super) const SEALED: u8 = 12;
 pub(super) const PATCH: u8 = 3;
 pub(super) const NEED_FULL: u8 = 4;
 pub(super) const YES: u8 = 1;
@@ -91,7 +92,7 @@ pub(super) async fn begin(group:&Group,index:usize,q:&Request) -> Result<(TcpStr
 
 async fn timed_begin(group:&Group,index:usize,q:&Request) -> Result<(TcpStream,Vec<u8>,std::time::Instant),Error> {
     let member=&group.members[index];
-    let mut socket=TcpStream::connect(member.address).await?;
+    let mut socket=TcpStream::connect(group.address(index)).await?;
     socket.set_nodelay(true)?;
     let mut challenge=[0;12];
     socket.read_exact(&mut challenge).await?;
@@ -209,6 +210,8 @@ pub(super) fn respond(voter: &Shared, kind: u8, term: u128, head: JournalMark, b
     let mut v=voter.lock().map_err(|_|Error::Stopped)?;
     let mut body=Vec::new();
     let result=match kind {
+        SEALED if bytes.len()==32 && v.retired_to().is_some_and(|tag|tag==bytes) => Ok(()),
+        STATUS if v.retired_to().is_some() => return Err(Error::Stopped),
         STATUS => if v.available() { Ok(()) } else { Err(replica::Error::Fenced) },
         PREPARE => v.prepare(term),
         HOLD => v.hold(term),

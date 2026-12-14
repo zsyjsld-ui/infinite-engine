@@ -18,7 +18,10 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
       draining:pill('正在退出','amber'),joining:pill('正在加入','blue'),retry:pill('退出待确认','red'),running:pill('候选','grey'),blocked:pill('检查存档','red')
     })[nodes[i].setup.phase];
   function diagram(list,preview=false) {
-    const single=preview?list.length===1:nodes[list[0]].setup.members.length===1;
+    const first=nodes[list[0]].setup;
+    const storage=preview?null:first.storage;
+    const voters=storage?.hosts??first.members;
+    const single=preview?list.length===1:voters.length===1;
     const primary=list.find(active);
     const ok=primary!==undefined;
     const staged=list.some(i=>nodes[i].setup.phase==='staged');
@@ -30,21 +33,27 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     const local=list.every(i=>/^(127\.|\[::1\])/.test(nodes[i].setup.address));
     let tip=single?'三份副本保存在同一节点，无法防护整机故障。':
       local?'这些副本使用回环地址，适合本机演练。整机容灾需要三个独立故障域。':'需要三个独立故障域和互通的副本端口。请确认节点不共用同一主机或磁盘。';
-    const expected=nodes[list[0]].setup.members.length;
-    const visible=list.filter(i=>!nodes[i].setup.extra).length;
+    const expected=voters.length;
+    const visible=list.filter(i=>voters.includes(nodes[i].id)).length;
     if(pair.member()) tip='请到主控管理台查看全部成员和当前游戏入口。';
     else if(!preview && expected>visible) tip='当前只能观测 '+visible+' / '+expected+' 个副本节点，请检查配对连接或管理隧道。';
+    if(storage?.pending) tip='正在迁移存档，已切换至 '+expected+' / 3 台。请保持所有节点在线。';
+    if(storage?.hosts?.length===3 && !nodes[list[0]].replicas?.every(x=>x!=null)) {
+      tip='副本响应尚未全部确认，请先检查存档和连接。'+tip;
+    } else if(storage?.status) tip=esc(storage.status)+'。'+tip;
     if(!preview && split) tip+=' 各分线独立接管。维护将影响本机承载的全部分线。';
     if(!preview && !single) tip+=' 计划整组停服时，先退出所有候选，再维护并保存退出主用。退出接管仍保留存档副本。';
     return `<article class="panel diagram"><div class="head"><h2>${title}</h2>${preview?pill('待确认','blue'):pill('组 '+nodes[list[0]].setup.group,ok?'green':'amber')}</div>
       <div class="body"><div class="hub">${icon('network')}${root}</div>
       <div class="branches ${list.length===1?'solo':''}">${list.map((i,k)=>{
         const s=nodes[i].setup;
-        const position=preview?k:s.members.indexOf(nodes[i].id);
+        const position=preview?k:voters.indexOf(nodes[i].id);
+        const disk=position<0?'接管宿主 · 无投票副本':single?'本机三副本':
+          !preview && expected===2 && position===0?'本机两副本':'副本 0'+(position+1);
         return `<div class="branch"><div class="machine"><div class="stat"><strong>${label(i)}</strong>${status(i)}</div>
           <small>${preview?'计划挂载':'配置'} ${+s.maps} 张地图 · 节点 ${+nodes[i].id}</small>
           ${preview?'':(s.partitions||[]).filter(l=>l.epoch!=='0').map(l=>'<div class="lane"><b>地图 '+(+l.map)+' · 线 '+(+l.channel)+'</b>　'+(+l.players)+' 人 · '+(+l.out)+' kbps<small>'+esc(l.socket)+' · 代次 '+esc(l.epoch)+'</small></div>').join('')}
-          <div class="disk">${icon('disk')}${s.extra?'接管宿主 · 无投票副本':single?'本机三副本':'副本 0'+(position+1)}<span>${s.extra?(active(i)?esc(active(i).socket):s.port?'游戏端口 '+(+s.port):'接管时分配端口'):esc(s.address)}</span></div>
+          <div class="disk">${icon('disk')}${disk}<span>${position<0?(active(i)?esc(active(i).socket):s.port?'游戏端口 '+(+s.port):'接管时分配端口'):esc(s.address)}</span></div>
           ${preview || pair.readonly()?'':'<div class="row hostControls">'+hostButtons(nodes[i],i)+'</div>'}</div></div>`;
       }).join('')}</div><p class="note">${tip}</p>${preview?'':'<div class="row end"><button type="button" class="link" data-page="home">查看运行总览 ›</button></div>'}</div></article>`;
   }
@@ -99,7 +108,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
         try {
           if(!await confirmChange('在 '+names[i]+' 单机开区？',[
             n.next[1]/1000+' 核 · '+n.next[2]/1000+' Mbps · '+n.setup.maps+' 张地图',
-            '将自动检查端口和配置。三份存档固定在本机，无法抵御整机故障。'])) return;
+            '将自动检查端口和配置。开服时三份存档在本机，无法抵御整机故障。'])) return;
           if(!idle(i) || nodes[i].id!==n.id || revision([i])!==expected) throw Error('节点已变化，请刷新核对。');
           await api('check',expected);
           await api('deploy',expected);

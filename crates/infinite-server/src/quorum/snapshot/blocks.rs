@@ -9,7 +9,7 @@ pub(crate) const MAX_MANIFEST: usize = MAX_BLOCKS * 32;
 const LITERAL: u16 = u16::MAX;
 const HEADER: usize = 4 + 4 + 32;
 
-pub(super) struct Base {
+pub(in crate::quorum) struct Base {
     pub bytes: Vec<u8>,
     ranges: Vec<Range<usize>>,
 }

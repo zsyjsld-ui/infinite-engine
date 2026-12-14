@@ -54,6 +54,7 @@ pub struct Voter {
     disk: Journal,
     state: State,
     contact: Option<Instant>,
+    retired: Option<[u8;32]>,
 }
 
 pub fn image(mark:JournalMark, records:&Records) -> Result<Vec<u8>,Error> {
@@ -105,7 +106,7 @@ impl Voter {
         let mark = JournalMark::initial(id.history).map_err(|_|Error::Invalid)?;
         let state = State { promise:0, accepted:0, mark };
         let disk = Journal::create_with_records(dir,id.history,Records::from([(META,metadata(id,state))]),options())?;
-        Ok(Self { id,disk,state,contact:None })
+        Ok(Self { id,disk,state,retired:None,contact:None })
     }
 
     /// Seed a permanently replaced member from a common accepted image.
@@ -117,24 +118,29 @@ impl Voter {
         let mut rows=verify(bytes,state.mark,id.domain)?;
         rows.insert(META,metadata(id,state));
         let disk=Journal::create_with_records(dir,id.history,rows,options())?;
-        Ok(Self { id,disk,state,contact:Some(Instant::now()) })
+        Ok(Self { id,disk,state,retired:None,contact:Some(Instant::now()) })
     }
 
     pub fn open(dir:impl AsRef<Path>,id:Identity) -> Result<Self,Error> {
         let disk = Journal::open_with_lease_recovery(dir,options(),Duration::from_secs(30))?;
         let raw = disk.records().get(&META).ok_or(Error::Invalid)?;
-        if disk.mark().history != id.history || raw.len()!=109 { return Err(Error::Invalid); }
+        if disk.mark().history != id.history || !matches!(raw.len(),109|141) { return Err(Error::Invalid); }
         let state = State {
             promise:u128::from_le_bytes(raw[37..53].try_into().unwrap()),
             accepted:u128::from_le_bytes(raw[53..69].try_into().unwrap()),
             mark:JournalMark { history:id.history,sequence:u64::from_le_bytes(raw[69..77].try_into().unwrap()),
-                digest:raw[77..].try_into().unwrap() },
+                digest:raw[77..109].try_into().unwrap() },
         };
-        if state.accepted > state.promise || metadata(id,state) != *raw { return Err(Error::Invalid); }
+        if state.accepted > state.promise || metadata(id,state).as_ref() != &raw[..109] { return Err(Error::Invalid); }
         // A reboot must not shorten the exclusion period for a world
         // that may still be serving from its previous quorum proof.
         let contact=(state.promise!=0 && id.domain==b"world-v1").then(Instant::now);
-        let voter = Self { id,disk,state,contact };
+        let retired=if raw.len()==141 {
+            let tag:[u8;32]=raw[109..].try_into().unwrap();
+            if tag==[0;32] || state.promise==0 || state.promise!=state.accepted {return Err(Error::Invalid)}
+            Some(tag)
+        } else {None};
+        let voter = Self { id,disk,state,contact,retired };
         critical::validate(&voter.rows(),state.mark.sequence,id.domain).map_err(|_|Error::Invalid)?;
         Ok(voter)
     }
@@ -144,8 +150,26 @@ impl Voter {
         Ok(self.state)
     }
 
+    /// One-way handoff of a logical vote to a named destination. The seal
+    /// shares the voter's durable journal and survives loss of controller
+    /// progress. The old disk can still supply the exact immutable image.
+    pub fn retire_to(&mut self, tag:[u8;32]) -> Result<(),Error> {
+        let s=self.state()?;
+        if tag==[0;32] || s.promise==0 || s.promise!=s.accepted {return Err(Error::Fenced)}
+        if let Some(old)=self.retired {
+            return if old==tag {Ok(())} else {Err(Error::Fenced)}
+        }
+        let mut raw=metadata(self.id,s).to_vec();
+        raw.extend(tag);
+        self.disk.commit(self.disk.mark(),&[Change {key:META,value:Some(raw.into())}])?;
+        self.retired=Some(tag);
+        Ok(())
+    }
+
+    pub fn retired_to(&self)->Option<[u8;32]> {self.retired}
+
     pub fn available(&self) -> bool {
-        self.contact.is_none_or(|t| t.elapsed() >= QUIET)
+        self.retired.is_none() && self.contact.is_none_or(|t| t.elapsed() >= QUIET)
     }
 
     fn rows(&self) -> Records {
@@ -174,7 +198,7 @@ impl Voter {
 
     /// Suppress needless elections during the current recovery only.
     pub fn hold(&mut self,term:u128) -> Result<(),Error> {
-        if term==0 || self.state()?.promise!=term { return Err(Error::Fenced); }
+        if self.retired.is_some() || term==0 || self.state()?.promise!=term { return Err(Error::Fenced); }
         self.contact=Some(Instant::now());
         Ok(())
     }
@@ -203,6 +227,7 @@ impl Voter {
     }
 
     fn publish_image(&mut self,term:u128,mark:JournalMark,bytes:impl AsRef<[u8]>) -> Result<(),Error> {
+        if self.retired.is_some() {return Err(Error::Fenced)}
         let old = self.state()?;
         if term == 0 || term < old.promise || mark.history != self.id.history { return Err(Error::Fenced); }
         if old.accepted == term && mark != old.mark && mark.sequence <= old.mark.sequence {
@@ -225,13 +250,14 @@ impl Voter {
 
     pub fn pulse(&mut self,term:u128,mark:JournalMark) -> Result<(),Error> {
         let s = self.state()?;
-        if s.promise > term || term == 0 { return Err(Error::Fenced); }
+        if self.retired.is_some() || s.promise > term || term == 0 { return Err(Error::Fenced); }
         if s.promise != term || s.accepted != term || s.mark != mark { return Err(Error::Stale); }
         self.contact = Some(Instant::now());
         Ok(())
     }
 
     pub fn append(&mut self,term:u128,bytes:&[u8]) -> Result<(),Error> {
+        if self.retired.is_some() {return Err(Error::Fenced)}
         let old = self.state()?;
         if term == 0 || old.promise > term { return Err(Error::Fenced); }
         if old.accepted != term { return Err(Error::Stale); }
@@ -248,6 +274,37 @@ mod tests {
     use super::*;
     use crate::{IoStage,critical::{CriticalJournal,Transaction,Update,Operation}};
     use std::fs;
+
+    #[test]
+    fn interrupted_seal_cannot_authorize_two_destinations() {
+        let root=std::env::temp_dir().join(format!("replica-seal-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let id=Identity {history:[3;16],group:[6;32],member:1,domain:b""};
+        for stage in [IoStage::BeforePublish,IoStage::AfterPublish,IoStage::BeforeDirectorySync] {
+            let dir=root.join(format!("{stage:?}"));
+            let mut v=Voter::create(&dir,id).unwrap();
+            let mark=v.state().unwrap().mark;
+            let bytes=v.fetch(0,mark).unwrap();
+            v.prepare(1).unwrap();
+            assert!(v.retire_to([9;32]).is_err());
+            v.install(1,mark,&bytes).unwrap();
+            v.disk.set_fault_hook(Some(Arc::new(move |p| {
+                if p.stage==stage {return Err(std::io::Error::other("seal interrupted"))}
+                Ok(())
+            })));
+            assert!(matches!(v.retire_to([9;32]),Err(Error::Disk(_))));
+            assert!(v.state().is_err());
+            drop(v);
+            let mut v=Voter::open(&dir,id).unwrap();
+            assert_eq!(v.retired_to(),(stage!=IoStage::BeforePublish).then_some([9;32]));
+            v.retire_to([9;32]).unwrap();
+            assert!(v.retire_to([8;32]).is_err());
+            assert!(v.prepare(2).is_err());
+            assert!(v.install(1,mark,&bytes).is_err());
+            assert_eq!(v.fetch(1,mark).unwrap(),bytes);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn replacement_checkpoint_is_atomic_and_preserves_the_fence() {

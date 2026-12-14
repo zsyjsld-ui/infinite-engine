@@ -398,3 +398,45 @@ async fn simultaneous_candidates_cannot_both_confirm_writes() {
     standby.shutdown().await;
     lab.stop().await;
 }
+
+
+// The learner has no listener. A failed coordinator may retry both sides,
+// but the original member must never be able to vote again after a reboot.
+#[tokio::test]
+async fn sealed_vote_survives_restart_and_only_its_target_can_finish() {
+    let mut lab=Lab::new(Layout::World).await;
+    let g=lab.group.clone();
+    let next=Group::new(g.history,g.layout,g.members.clone()).unwrap();
+    let learner=lab.dir.join("learner");
+    let tag=[74;32];
+    assert!(g.seal(0,tag).is_err());
+    assert!(g.seal(1,tag).is_err());
+    let old=g.acquire().await.unwrap();
+    next.learn_vote(1,learner.clone(),None).await.unwrap();
+    assert!(next.learn_vote(1,learner.clone(),Some(tag)).await.is_err());
+    g.seal(1,tag).unwrap();
+    assert!(g.seal(1,[75;32]).is_err());
+    lab.down(1).await;
+    lab.up(1).await;
+    assert_eq!(g.seal_state(1),Some(tag));
+    g.seal(1,tag).unwrap();
+    assert!(next.learn_vote(1,learner.clone(),Some([75;32])).await.is_err());
+    assert!(g.inspect().await[1].is_none());
+    for op in [PULSE,APPEND,PREPARE,HOLD,INSTALL] {
+        let request=Request::new(op,old.term,old.mark);
+        assert!(!matches!(call(&g,1,&request).await,Ok(r) if r.code==YES));
+    }
+    next.learn_vote(1,learner.clone(),Some(tag)).await.unwrap();
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address=listener.local_addr().unwrap();
+    let replacement=next.open_replica(1,learner,listener).await.unwrap();
+    next.route_vote(1,address).unwrap();
+    assert!(next.route_vote(1,g.members[1].address).is_err());
+    assert_eq!(next.inspect().await[1].unwrap().mark,old.mark);
+    lab.down(2).await;
+    let heartbeat=Request::new(PULSE,old.term,old.mark);
+    assert!(g.round(heartbeat).await.is_err());
+    next.round(Request::new(PULSE,old.term,old.mark)).await.unwrap();
+    replacement.shutdown().await;
+    lab.stop().await;
+}

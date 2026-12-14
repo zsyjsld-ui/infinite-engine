@@ -158,7 +158,7 @@ def healthy(rows, group, expected, starter=None):
     if starter is not None:
         require(voters=={starter} and starter in rows and rows[starter].get("starter") and
                 not any(r["armed"] for r in rows.values()),"请确认原单机存档组")
-        require(not workers and not rows[starter]["workers"],"已有扩容宿主，升级存档机前须先安全退出并移除扩容宿主")
+        require(not workers and not rows[starter]["workers"],"已有扩容宿主，暂不支持自动切换首机版本。请保留投票节点")
     require(len(voters) == (1 if starter else 3) and voters <= set(rows) and
             all(set(r["members"]) == voters and r["extra"] == (i in workers) for i, r in rows.items())
             and set().union(*(set(r["workers"]) for r in rows.values())) == workers,

@@ -1,6 +1,6 @@
 // The portal may only request reviewed files from the private staging area.
 export function releases({$,api,confirmChange}) {
-  let view, starter=false, pending=false, revision=0;
+  let view, storage, starter=false, pending=false, revision=0;
   const span=(text,style='')=>{
     const el=document.createElement('span');
     el.textContent=text;
@@ -26,8 +26,12 @@ export function releases({$,api,confirmChange}) {
       $('backupBadge').replaceChildren(span(status,'pill '+(healthy?'green':backup?.active?'blue':'amber')));
       $('backupDetail').textContent=backup?.at?'上次完整备份 · '+new Date(backup.at*1000).toLocaleString()+
         ' · '+backup.lanes+' 条分线':'尚未确认完整备份';
-      $('backupTip').textContent='三份投票副本都在首台游戏服。'+(healthy?
-        '整机故障时，须先隔离原机，再用资源服备份恢复。':backup?.active?
+      const distributed=storage?.hosts?.length===3;
+      const layout=!storage?'暂时无法确认副本位置。':storage.pending?
+        '正在迁移存档，保持各机在线。':distributed?'投票副本分布在三台游戏服。':'三份投票副本都在首台游戏服。';
+      $('backupTip').textContent=layout+(healthy?
+        (distributed?'单机离线时先检查剩余两票和分线接管状态。':storage && !storage.pending?
+          '首机故障时，须先隔离原机，再用资源服备份恢复。':'请在开服组网查看副本状态。'):backup?.active?
         '正在从游戏服增量拉取，请等待整批校验完成。':'请检查资源服备份进程、SSH 隧道和可用磁盘。');
     }
     $('rollout').textContent=starter?'停服升级':'全组滚动升级';
@@ -74,6 +78,7 @@ export function releases({$,api,confirmChange}) {
   }
   async function refresh(info,nodes) {
     const seq=++revision;
+    storage=info?.offline?null:nodes[0]?.setup?.storage;
     starter=!!(info?.starter && (info.offline || nodes[0]?.setup?.starter));
     if(!(info?.portal && info.configured || starter)) {render(null);return}
     try {
