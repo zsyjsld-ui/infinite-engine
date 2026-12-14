@@ -105,17 +105,21 @@ export class StagedResourceLoader {
     sceneUrl = '/scene.json',
     mapUrl = '/map.bin',
     wasmUrl = '/client.wasm',
+    onScene,
   } = {}) {
     this.phase = 'boot';
     this.completedItems = 0;
     this.totalItems = 3;
     this.#report();
 
-    const scene = await this.fetchWithRetry(sceneUrl, 'json', true);
-    this.completedItems++;
-    this.#report({ step: 'scene' });
-
-    const [mapBuffer, wasmBuffer] = await Promise.all([
+    // Start independent required reads together. As soon as the scene
+    // arrives, build its index while the other artifacts are in flight.
+    const [{scene,geometry}, mapBuffer, wasmBuffer] = await Promise.all([
+      this.fetchWithRetry(sceneUrl, 'json', true).then(async scene => {
+        this.completedItems++;
+        this.#report({ step: 'scene' });
+        return {scene,geometry:await onScene?.(scene)};
+      }),
       this.fetchWithRetry(mapUrl, 'arrayBuffer', true).then(v => {
         this.completedItems++;
         this.#report({ step: 'map' });
@@ -130,17 +134,45 @@ export class StagedResourceLoader {
 
     this.phase = 'ready';
     this.#report();
-    return { scene, mapBuffer, wasmBuffer };
+    return onScene ? {scene,mapBuffer,wasmBuffer,geometry} : {scene,mapBuffer,wasmBuffer};
   }
 
-  async loadMapBundle(mapId, allowLegacyScene = false) {
+  // Only immutable, pinned resources may be reused without revalidation.
+  // Keep preview failures out of boot progress and retry counters.
+  async previewMapBundle(mapId, {signal,compact=false,onScene,cacheOnly} = {}) {
+    const release=this.release;
+    if (!release || !Number.isInteger(mapId) || mapId<0 || mapId>0xffffffff) return null;
+    const base='/maps/'+mapId;
+    const json=base+'/scene.json', map=base+'/map.bin';
+    const sceneBytes=release.sizeOf(json), mapBytes=release.sizeOf(map);
+    const budget=(compact?1:4)*1024*1024;
+    if (sceneBytes>(compact?128:512)*1024 || sceneBytes+mapBytes>budget) {
+      // Avoid speculative multi-megabyte JSON parsing on the render thread.
+      cacheOnly?.();
+      const used=await release.warmPrefix(json,budget,{signal});
+      if (used===sceneBytes) await release.warmPrefix(map,budget-used,{signal});
+      return null;
+    }
+    const options={signal,background:true};
+    const data=await release.read(json,options);
+    signal?.throwIfAborted();
+    const scene=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));
+    if (!scene || scene.mapId!=null && scene.mapId!==mapId) return null;
+    const [mapBuffer,geometry]=await Promise.all([release.read(map,options),onScene?.(scene)]);
+    signal?.throwIfAborted();
+    return {scene,mapBuffer,geometry};
+  }
+
+  async loadMapBundle(mapId, allowLegacyScene = false, onScene) {
     if (!Number.isInteger(mapId) || mapId < 0 || mapId > 0xffffffff) throw Error('无效的地图编号');
     const base = '/maps/' + mapId;
     const scene = await this.fetchWithRetry(base + '/scene.json', 'json', true, allowLegacyScene);
     if (scene === null && allowLegacyScene) return null;
     if (scene.mapId != null && scene.mapId !== mapId) throw Error('目标场景地图编号不符');
-    const mapBuffer = await this.fetchWithRetry(base + '/map.bin');
-    return {scene, mapBuffer};
+    const [mapBuffer,geometry] = await Promise.all([
+      this.fetchWithRetry(base + '/map.bin'), onScene?.(scene),
+    ]);
+    return onScene ? {scene,mapBuffer,geometry} : {scene,mapBuffer};
   }
 
   async preloadOptionalUrls(urls = []) {

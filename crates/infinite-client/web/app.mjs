@@ -5,6 +5,7 @@ import { attachHealth } from './health-panel.mjs';
 import { inputPoint, viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
 import { SoundScheduler } from './audio.mjs';
+import { SceneTravel, canPredict, primeArrival } from './scene-travel.mjs';
 import { StagedResourceLoader } from './resource-loader.mjs';
 import {
   PointerGestureController,
@@ -33,6 +34,26 @@ let hidden = document.hidden, pendingStop = false, continuousFrame = false, hudC
 let lastStatusText = '';
 let packetWorkMs = 0, refreshHealth = null;
 let decodeRingIdx = 0, frameMsRingIdx = 0, sampleRingIdx = 0;
+
+async function stageDestination(target,signal,landing,budgetMs) {
+  const geometry = await prepareScene(target,{signal,budgetMs});
+  primeArrival(view,geometry,{signal,landing,release:loader.release});
+  return geometry;
+}
+
+const travel = new SceneTravel(async (mapId,{signal,landing,cacheOnly})=>{
+  const compact = view.cache.maxBytes <= 64*1024*1024;
+  const onScene = target => stageDestination(target,signal,landing,3);
+  return mapId === boot.scene.mapId
+    ? {scene:boot.scene,mapBuffer:boot.mapBuffer,geometry:await onScene(boot.scene)}
+    : loader.previewMapBundle(mapId,{signal,compact,onScene,cacheOnly});
+});
+
+function hintScene(mapId,landing) {
+  if (mapId===activeMapId || scene.prefetchAhead===false || !canPredict(view) ||
+      (!loader.release && mapId!==boot.scene.mapId)) return false;
+  return travel.hint(mapId,landing);
+}
 
 const metrics = {
   receivedBytes: 0,
@@ -231,6 +252,7 @@ function destinations() {
       sound?.play('ui');
       stop();
       ++connection;
+      travel.reset();
       scenePreparation?.abort();
       sessions.cancel();
       socketWatch?.stop();
@@ -348,6 +370,7 @@ async function connect(handover = null) {
   lifecycle('connect');
 
   if (!handover) {
+    travel.reset();
     let fresh;
     try {
       fresh = await sessions.fresh(location.search);
@@ -376,18 +399,19 @@ async function connect(handover = null) {
     $('loading').style.display = '';
     $('loading').textContent = '正在加载目标地图…';
     try {
-      const bundle =
-        targetMap === boot.scene.mapId
-          ? boot
-          : await loader.loadMapBundle(
-              targetMap,
-              scene === boot.scene && boot.scene.mapId == null,
-            );
+      const request = scenePreparation = new AbortController();
+      const signal = request.signal;
+      const preview = await travel.take(targetMap,{signal,waitMs:32});
+      signal.throwIfAborted();
+      const bundle = preview ?? (targetMap === boot.scene.mapId ? boot :
+        await loader.loadMapBundle(targetMap, scene === boot.scene && boot.scene.mapId == null,
+          target => stageDestination(target,signal)));
       if (generation !== connection) return;
-      if (bundle) await activateScene(bundle, generation);
+      if (bundle) await activateScene(bundle, generation, undefined, request);
     } catch (e) {
       if (generation !== connection) return;
       error(e);
+      scenePreparation?.abort();
       $('loading').textContent = '地图加载失败，正在重新获取会话…';
       reconnectTimer = setTimeout(() => {
         if (generation === connection) connect().catch(error);
@@ -396,7 +420,7 @@ async function connect(handover = null) {
     }
     if (generation !== connection) return;
     activeMapId = targetMap;
-  }
+  } else travel.reset();
 
   if (session.wireBootstrap) {
     client.configureSecurity(
@@ -667,6 +691,13 @@ function draw(now) {
         serverNowMs,
         authority: diagnostics ? { x: s.authority.x / 16, y: s.authority.y / 16 } : null,
       });
+      if (travel.job || scene.portals?.length || scene.streamingEdges?.length) {
+        travel.update(scene, position, now, {
+          epoch:s.epoch, selected:battlePanel?.pendingApproach?.target?.portal,
+          onlyMap:loader.release ? null : boot.scene.mapId,
+          enabled:!hidden && canPredict(view) && (loader.release!=null || boot.scene.mapId!=null),
+        });
+      }
       const renderEnd = performance.now();
       refreshHealth?.();
       frameMsRingIdx = pushRing(metrics.frameMs, renderEnd - begin, 2048, frameMsRingIdx);
@@ -1091,7 +1122,7 @@ document.addEventListener('visibilitychange', () => {
   packetWorkMs = 0;
   view?.pauseMeasurements?.();
   continuousFrame = false;
-  if (hidden) suspendHeld();
+  if (hidden) { travel.reset(); suspendHeld(); }
   else if (socket?.readyState === 1) send(3);
   lifecycle('visibility');
 });
@@ -1171,6 +1202,7 @@ globalThis.infiniteDiagnostics = () => ({
   metrics,
   timing: timing(),
   loader: loader?.snapshot() ?? null,
+  sceneTravel: {...travel.stats},
   audio: sound?.snapshot() ?? null,
   controls: {
     wasdEnabled: keyboard?.wasdEnabled ?? false,
@@ -1234,9 +1266,8 @@ $('export').onclick = () => {
   $('trace').hidden = false;
 };
 
-async function activateScene(bundle, generation, prepared) {
-  scenePreparation?.abort();
-  const request = scenePreparation = new AbortController();
+async function activateScene(bundle, generation, prepared, request = new AbortController()) {
+  scenePreparation = request;
   const nextScene = bundle.scene;
   nextScene.targetRadius = targetRadius(nextScene.targetRadius);
   const battle = nextScene.mode === 'battle';
@@ -1246,7 +1277,7 @@ async function activateScene(bundle, generation, prepared) {
     battle ? import('./battle-panel.mjs') : {},
     battle && nextScene.applicationModule ? import(nextScene.applicationModule) : null,
     wasmInstance ? Promise.resolve(wasmInstance) : WebAssembly.instantiate(wasmModule, {}),
-    prepareScene(nextScene, {signal:request.signal}),
+    bundle.geometry ?? prepareScene(nextScene, {signal:request.signal}),
   ]);
   if (generation !== connection) return;
   if (view && Array.isArray(nextScene.preloadLabels)) {
@@ -1270,7 +1301,7 @@ async function activateScene(bundle, generation, prepared) {
     battlePanel?.dispose();
     battlePanel = null;
     $('destinations').replaceChildren();
-    view.switchScene(nextScene, {geometry});
+    view.switchScene(nextScene, {geometry,keepWorldRenderer:view.worldRenderer?.reuseAcrossMaps===true});
     sound.setManifest(nextScene.sounds);
   } else {
     const initialView = new SpriteView(
@@ -1340,6 +1371,7 @@ async function activateScene(bundle, generation, prepared) {
           requestApplication,
           requestVariableApplication,
           buildTower,
+          hintScene: (mapId,landing) => scene===nextScene && hintScene(mapId,landing),
           navigate,
           sound,
           readAsset,
@@ -1361,7 +1393,7 @@ try {
     },
   });
   const [module, prepared] = await Promise.all([
-    loader.loadBootBundle().then(bundle => {
+    loader.loadBootBundle({onScene:scene=>prepareScene(scene)}).then(bundle => {
       boot = bundle;
       return WebAssembly.compile(bundle.wasmBuffer);
     }),
@@ -1369,6 +1401,8 @@ try {
   ]);
   wasmModule = module;
   await activateScene(boot, connection, prepared);
+  // Boot placements can be edited by live updates. Rebuild them on a return.
+  delete boot.geometry;
   activeMapId = boot.scene.mapId;
   refreshHealth = attachHealth($('health-check'),view,suspendHeld);
   if (scene.performanceCapture) {

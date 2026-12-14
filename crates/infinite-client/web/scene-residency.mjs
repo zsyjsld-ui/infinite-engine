@@ -1,7 +1,7 @@
 // Bounded demand queue for immutable visual chunks. Identifiers must include
 // their content version. Only the current visible set is pinned.
 export class SceneResidency {
-  constructor({load, release, concurrency = 3, capacity = 72, retries = 0, onError = () => {}}) {
+  constructor({load, release = () => {}, concurrency = 3, capacity = 72, retries = 0, onError = () => {}}) {
     if (!Number.isInteger(concurrency) || concurrency < 1 ||
         !Number.isInteger(capacity) || capacity < 1) throw new RangeError('Invalid chunk budget');
     Object.assign(this,{load,release,concurrency,capacity,onError});
@@ -14,13 +14,21 @@ export class SceneResidency {
     this.now = 0;
     this.closed = false;
   }
-  update(keys, now = performance.now()) {
+  update(keys, now = performance.now(), order) {
     if (this.closed) return;
     this.now = now;
     for (const [key, retry] of this.backoff) {
       if (now >= retry.due) this.failed.delete(key);
     }
+    const previous=this.wanted;
     this.wanted = new Set(keys);
+    // Preserve painter order in wanted. Keep a separate center-first load
+    // order only while the very same visible set is being filled.
+    if (order) this.priority = new Set([...order.filter(key=>this.wanted.has(key)),...this.wanted]);
+    else if (this.priority) {
+      if (previous.size!==this.wanted.size || !this.jobs.size) this.priority=null;
+      else for (const key of this.wanted) if (!previous.has(key)) { this.priority=null; break; }
+    }
     for (const [key,job] of this.jobs) {
       if (!this.wanted.has(key)) job.abort();
     }
@@ -46,7 +54,7 @@ export class SceneResidency {
   }
   #pump() {
     if (this.closed) return;
-    for (const key of this.wanted) {
+    for (const key of this.priority ?? this.wanted) {
       if (this.jobs.size >= this.concurrency) break;
       if (this.jobs.has(key) || this.cache.has(key) || this.failed.has(key)) continue;
       const job = new AbortController();
@@ -80,6 +88,7 @@ export class SceneResidency {
     this.closed = true;
     for (const job of this.jobs.values()) job.abort();
     for (const value of this.cache.values()) this.release(value);
+    this.priority = null;
     this.wanted.clear();
     this.cache.clear();
     this.failed.clear();

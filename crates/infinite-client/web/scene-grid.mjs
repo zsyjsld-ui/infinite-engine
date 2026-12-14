@@ -19,33 +19,47 @@ export class SceneGrid {
     if (items.length < 48) return;
     for (let i = 0; i < items.length; i++) {
       if ((i & 127) === 127) yield;
-      const box = bounds(items[i]);
-      if (!box || box.dynamic) {
-        this.shared.push(i);
-        continue;
-      }
-      const x0 = cell(box.x), x1 = cell(box.x + box.w);
-      const y0 = cell(box.y), y1 = cell(box.y + box.h);
-      if (![x0,x1,y0,y1].every(Number.isSafeInteger) || x1 < x0 || y1 < y0 ||
-          (x1-x0+1)*(y1-y0+1) > 64) {
-        this.shared.push(i);
-        continue;
-      }
-      for (let y = y0; y <= y1; y++) {
-        let row = this.rows.get(y);
-        if (!row) this.rows.set(y, row = new Map());
-        for (let x = x0; x <= x1; x++) {
-          let bucket = row.get(x);
-          if (!bucket) row.set(x, bucket = []);
-          bucket.push(i);
-        }
+      this.add(i,bounds(items[i]));
+    }
+  }
+
+  // Index conservative bounds without retaining a box for every object.
+  add(i,box) {
+    if (!box || box.dynamic) {
+      this.shared.push(i);
+      return;
+    }
+    const x0 = cell(box.x), x1 = cell(box.x + box.w);
+    const y0 = cell(box.y), y1 = cell(box.y + box.h);
+    if (!Number.isSafeInteger(x0) || !Number.isSafeInteger(x1) ||
+        !Number.isSafeInteger(y0) || !Number.isSafeInteger(y1) || x1 < x0 || y1 < y0 ||
+        (x1-x0+1)*(y1-y0+1) > 64) {
+      this.shared.push(i);
+      return;
+    }
+    for (let y = y0; y <= y1; y++) {
+      let row = this.rows.get(y);
+      if (!row) this.rows.set(y, row = new Map());
+      for (let x = x0; x <= x1; x++) {
+        let bucket = row.get(x);
+        if (!bucket) row.set(x, bucket = []);
+        bucket.push(i);
       }
     }
   }
 
+  at(i) {
+    return this.resolve ? this.resolve(this.items[i]) : this.items[i];
+  }
+
+  all() {
+    if (!this.resolve) return this.items;
+    return this.expanded ??= this.items.map(this.resolve);
+  }
+
   // Broad phase only. Callers still test the exact bounds of the current frame.
   query(left, top, right, bottom, ahead = false) {
-    if (!this.rows.size) return this.items;
+    if (!this.rows.size) return this.all();
     const x0 = cell(left), x1 = cell(right), y0 = cell(top), y1 = cell(bottom);
     const channel = ahead ? 1 : 0;
     const last = this.last[channel];
@@ -53,7 +67,7 @@ export class SceneGrid {
       return last.items;
     }
     if (![x0,x1,y0,y1].every(Number.isSafeInteger) || x1 < x0 || y1 < y0 ||
-        (x1-x0+1)*(y1-y0+1) > 4096) return this.items;
+        (x1-x0+1)*(y1-y0+1) > 4096) return this.all();
     const ids = new Set(this.shared);
     for (let y = y0; y <= y1; y++) {
       const row = this.rows.get(y);
@@ -63,7 +77,7 @@ export class SceneGrid {
         if (bucket) for (const id of bucket) ids.add(id);
       }
     }
-    const items = [...ids].sort((a,b) => a-b).map(i => this.items[i]);
+    const items = [...ids].sort((a,b) => a-b).map(i => this.at(i));
     this.last[channel] = {x0,x1,y0,y1,items};
     return items;
   }

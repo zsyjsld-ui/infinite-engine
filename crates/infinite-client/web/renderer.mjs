@@ -319,10 +319,32 @@ void main() {
 }`);
 }
 
-function* prepareDecor(scene, preparedDecor) {
+function* prepareDecor(scene, grid) {
+  // Resolve frame metadata and allocate persistent draw records only when
+  // a cell is queried. The index still covers every pose and dynamic item.
+  const lazy = scene.spatialIndex !== false && scene.decor?.length >= 1024;
+  const scratch = {};
+  const resolved = new WeakMap();
+  function entry(decor, frames, first, isStatic, extent) {
+    return {
+      box:{x:decor.x+extent.x,y:decor.y+extent.y,w:extent.w,h:extent.h,dynamic:decor.dynamic},
+      decor, frames, isStatic, staticFrame:isStatic ? first : null,
+      staticW:isStatic ? drawWidth(first) : 0, staticH:isStatic ? drawHeight(first) : 0,
+    };
+  }
   const assets = scene?.decorAssets;
   if (!assets) return;
   const envelopes = new WeakMap();
+  if (lazy) grid.resolve = decor => {
+    let item = resolved.get(decor);
+    if (item) return item;
+    const frames = assets[decor.asset];
+    const first = frames[decor.frameIndex ?? 0];
+    const fixed = decor.frameIndex != null || !(decor.frameMs > 0 && frames.length > 1);
+    item = entry(decor,frames,first,fixed,envelopes.get(fixed ? first : frames));
+    resolved.set(decor,item);
+    return item;
+  };
   let n = 0;
   for (const decor of scene.decor ?? []) {
     if (++n % 128 === 0) yield;
@@ -348,16 +370,17 @@ function* prepareDecor(scene, preparedDecor) {
       extent = {x,y,w:right-x,h:bottom-y};
       envelopes.set(key,extent);
     }
-    preparedDecor.push({
-      box:{x:decor.x+extent.x,y:decor.y+extent.y,w:extent.w,h:extent.h,dynamic:decor.dynamic},
-      decor,
-      frames,
-      isStatic,
-      staticFrame: isStatic ? first : null,
-      staticW: isStatic ? drawWidth(first) : 0,
-      staticH: isStatic ? drawHeight(first) : 0,
-    });
+    if (lazy) {
+      scratch.x = decor.x+extent.x;
+      scratch.y = decor.y+extent.y;
+      scratch.w = extent.w;
+      scratch.h = extent.h;
+      scratch.dynamic = decor.dynamic;
+      grid.add(grid.items.length,scratch);
+      grid.items.push(decor);
+    } else grid.items.push(entry(decor,frames,first,isStatic,extent));
   }
+  if (!lazy && scene.spatialIndex !== false) yield* grid.build(e => e.box);
 }
 
 function* prepareBounds(scene) {
@@ -381,23 +404,71 @@ function* prepareBounds(scene) {
 }
 
 function* sceneSteps(scene) {
-  const preparedDecor = [];
-  yield* prepareDecor(scene, preparedDecor);
   const cameraBounds = yield* prepareBounds(scene);
-  const decorGrid = new SceneGrid(preparedDecor, null, false);
+  const decorGrid = new SceneGrid([], null, false);
   const groundGrid = new SceneGrid(scene.groundImages ?? [], null, false);
   const chunkGrid = new SceneGrid(scene.visualChunks ?? [], null, false);
   if (scene.spatialIndex !== false) {
-    yield* decorGrid.build(e => e.box);
     yield* groundGrid.build(s => s);
     yield* chunkGrid.build(s => s);
   }
-  return {scene, cameraBounds, preparedDecor, decorGrid, groundGrid, chunkGrid};
+  yield* prepareDecor(scene, decorGrid);
+  return {scene, cameraBounds, get preparedDecor(){ return decorGrid.all(); }, decorGrid, groundGrid, chunkGrid};
 }
 
 // The host must keep static placements unchanged until the handoff.
 export function prepareScene(scene, options) {
   return stage(sceneSteps(scene), options);
+}
+
+// A bounded first wave, independent of painter order. Select sheets near
+// the landing point before less useful pinned catalogs and optional hints.
+export function arrivalPlan(geometry, {width,height,zoom=1.25,camera,landing} = {}) {
+  const {scene,cameraBounds,groundGrid,decorGrid,chunkGrid} = geometry;
+  const point = landing ?? scene.spawn;
+  const paths = new Set(), keys = [];
+  const add = path => {
+    if (paths.size<8 && typeof path==='string' && path) paths.add(path);
+  };
+  const result = {paths,keys};
+  if (!(width>0 && height>0 && zoom>0) || !Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return result;
+  const bounded = cameraBounds ? boundedCamera(point,cameraBounds,width,height,zoom,
+    scene.cameraBottomInsetPx ?? scene.bottomInset ?? 0) : {point,scale:zoom};
+  const {x,y}=bounded.point, z=bounded.scale;
+  const box=camera ? new GroundView({...camera,width,height,x,y,zoom:z,ownerX:point.x,ownerY:point.y}).bounds :
+    {left:x-width/(2*z),top:y-height/(2*z),right:x+width/(2*z),bottom:y+height/(2*z)};
+  const query = grid => grid.query(box.left,box.top,box.right,box.bottom);
+  const distance = b => (b.x+b.w/2-point.x)**2+(b.y+b.h/2-point.y)**2;
+  if (camera) {
+    const parts=query(chunkGrid).filter(p=>p?.key && overlaps(p,box));
+    parts.sort((a,b)=>distance(a)-distance(b));
+    for (const part of parts.slice(0,8)) {
+      keys.push(part.key);
+      for (const path of part.assets?.slice(0,8) ?? []) add(path);
+    }
+  } else {
+    add(scene.player?.idle?.texture);
+    const ground=query(groundGrid).filter(p=>p?.texture && overlaps(p,box));
+    ground.sort((a,b)=>distance(a)-distance(b));
+    for (const sheet of ground) {
+      add(sheet.texture);
+      if (paths.size>=6) break;
+    }
+    if (!groundGrid.items.length && scene.tileIds?.length) {
+      const cw=scene.navigation?.columnWidth ?? 48, rh=scene.navigation?.rowHeight ?? 12;
+      const col=Math.floor(x/cw), row=Math.floor(y/rh);
+      for (let j=-1;j<=1;j++) for (let i=-1;i<=1;i++) {
+        const gx=col+i, gy=row+j;
+        if (gx<0 || gx>=scene.gridWidth || gy<0 || gy>=scene.gridHeight) continue;
+        add(scene.tiles?.[scene.tileIds[gy*scene.gridWidth+gx]]?.texture);
+      }
+    }
+    for (const item of query(decorGrid)) {
+      if (!item.decor.dynamic && overlaps(item.box,box)) add((item.staticFrame ?? item.frames[0]).texture);
+      if (paths.size>=8) break;
+    }
+  }
+  return result;
 }
 
 export class SpriteView {
@@ -530,7 +601,6 @@ export class SpriteView {
 
     this.drawPool = [];
     this.groundCache = null;
-    this.preparedDecor = [];
     this.stream = new ViewStream(cacheOptions.warmAsset);
     this.actorSurfaceTextures = new Map();
     this.labelSurface = createCanvas2D(512, 512);
@@ -547,8 +617,8 @@ export class SpriteView {
       this.flush();
       this.drawCalls = 0;
     }
-    this.#ingestSceneCatalogs(scene);
     this.refreshSceneGeometry(geometry);
+    this.#ingestSceneCatalogs(scene, null, geometry);
 
     if (scene.mode === 'battle' && scene.player) {
       for (const url of new Set(Object.values(scene.player).map(c => c?.texture).filter(Boolean))) {
@@ -601,23 +671,72 @@ export class SpriteView {
 
   // Keep the host's input surface and the 3D depth buffer independent.
   setWorldRenderer(renderer) {
-    if (renderer !== this.worldRenderer) this.#resetRenderer(renderer);
+    if (renderer !== this.worldRenderer) {
+      this.#retireArrival();
+      this.#resetRenderer(renderer);
+    }
   }
 
-  #resetRenderer(renderer) {
+  // A candidate owns separate chunk jobs. Only a matching scene and
+  // adapter can adopt them, even when the next map reuses the same keys.
+  primeScene(geometry,{landing,signal,keepWorldRenderer=false,compact=false}={}) {
+    signal?.throwIfAborted();
+    this.#retireArrival();
+    const renderer=keepWorldRenderer ? this.worldRenderer : null;
+    const plan=arrivalPlan(geometry,{width:this.canvas.clientWidth,height:this.canvas.clientHeight,
+      zoom:this.zoom,camera:renderer ? renderer.camera ?? {} : null,landing});
+    const incoming=this.incoming={geometry,renderer,plan,signal};
+    incoming.abort=()=>{ if (this.incoming===incoming) this.#retireArrival(); };
+    signal?.addEventListener('abort',incoming.abort,{once:true});
+    incoming.timer=setTimeout(incoming.abort,10000);
+    incoming.timer.unref?.();
+    if (renderer?.previewChunk && renderer.loadChunk && plan.keys.length) {
+      const cache=incoming.cache=new SceneResidency({
+        load:(key,job)=>renderer.previewChunk(geometry.scene,key,job),
+        release:value=>renderer.releaseChunk?.(value),
+        capacity:renderer.chunkCapacity ?? 32,concurrency:1,
+      });
+      const limit=compact ? 1 : Math.max(1,Math.min(8,renderer.previewCapacity ?? 4));
+      cache.update(plan.keys.slice(0,Math.min(cache.capacity,limit)));
+    }
+    return plan;
+  }
+
+  #retireArrival(geometry,renderer) {
+    const item=this.incoming;
+    if (!item) return;
+    this.incoming=null;
+    clearTimeout(item.timer);
+    item.signal?.removeEventListener('abort',item.abort);
+    if (geometry && item.geometry===geometry && item.renderer===renderer) return item;
+    item.cache?.dispose();
+  }
+
+  #resetRenderer(renderer, staged) {
     if (renderer && (!renderer.canvas || renderer.canvas === this.canvas ||
         typeof renderer.render !== 'function')) throw new TypeError('Expected a separate world canvas and render()');
-    const nextChunks = renderer?.loadChunk ? new SceneResidency({
+    const settings = renderer?.loadChunk ? {
       load: (key,signal) => renderer.loadChunk(key,signal),
       release: value => renderer.releaseChunk?.(value),
       onError: (key,error) => renderer.onChunkError?.(key,error),
       capacity: renderer.chunkCapacity ?? 32,
       retries: renderer.chunkRetries ?? 3,
       concurrency: Math.min(this.cache.maxConcurrent,2),
-    }) : null;
+    } : null;
+    const nextChunks = staged ?? (settings && new SceneResidency(settings));
+    if (staged) {
+      // A failed speculative read is retried immediately as real demand.
+      staged.failed.clear();
+      staged.backoff.clear();
+      staged.retries=Math.min(3,Math.max(0,settings.retries|0));
+      staged.load=settings.load;
+      staged.onError=settings.onError;
+      staged.concurrency=settings.concurrency;
+    }
     this.stream.reset();
     this.chunkCache?.dispose();
     this.chunkCache = nextChunks;
+    this.firstChunks = true;
     const previous = this.worldRenderer;
     this.worldRenderer = renderer;
     this.pauseMeasurements();
@@ -682,7 +801,8 @@ export class SpriteView {
 
   switchScene(scene, {geometry, keepWorldRenderer = false} = {}) {
     if (geometry && geometry.scene !== scene) throw Error('Different prepared scene');
-    if (keepWorldRenderer && this.worldRenderer) this.#resetRenderer(this.worldRenderer);
+    const incoming=this.#retireArrival(geometry,keepWorldRenderer ? this.worldRenderer : null);
+    if (keepWorldRenderer && this.worldRenderer) this.#resetRenderer(this.worldRenderer,incoming?.cache);
     else this.setWorldRenderer(null);
     this.pauseMeasurements();
     this.cache.retirePending();
@@ -714,8 +834,8 @@ export class SpriteView {
     this.#clearActorSurfaceTextures();
     this.#configureBudget();
     this.cache.beginFrame(this.frame, scene.player);
-    this.#ingestSceneCatalogs(scene, previousRaw);
     this.refreshSceneGeometry(geometry);
+    this.#ingestSceneCatalogs(scene, previousRaw, geometry, incoming?.plan);
     if (!this.worldRenderer) {
       for (const clip of Object.values(scene.player ?? {})) {
         if (clip?.texture) this.texture(clip.texture, true);
@@ -727,7 +847,7 @@ export class SpriteView {
     return this.hitFlashes.trigger(actorId, nowMs, baseOpacity);
   }
 
-  #ingestSceneCatalogs(scene, previousRaw) {
+  #ingestSceneCatalogs(scene, previousRaw, geometry, plan) {
     if (scene?.palettes && typeof scene.palettes === 'object') {
       for (const [id, spec] of Object.entries(scene.palettes)) {
         const bytes = spec instanceof Uint8Array ? spec : spec?.bytes;
@@ -739,7 +859,17 @@ export class SpriteView {
     if (scene?.rawTextures && typeof scene.rawTextures === 'object') {
       for (const [key, spec] of Object.entries(scene.rawTextures)) {
         if (!spec?.immutable || spec !== previousRaw?.[key]) this.cache.discard(key);
-        if (!this.worldRenderer && spec?.pinned && spec.bytes instanceof Uint8Array && spec.width > 0 && spec.height > 0) {
+      }
+    }
+    if (this.worldRenderer) return;
+    if (geometry) {
+      const arrival = plan ?? arrivalPlan(geometry, {width:this.canvas.clientWidth,
+        height:this.canvas.clientHeight,zoom:this.zoom});
+      for (const path of arrival.paths) this.texture(path,true,true);
+    }
+    if (scene?.rawTextures && typeof scene.rawTextures === 'object') {
+      for (const [key,spec] of Object.entries(scene.rawTextures)) {
+        if (spec?.pinned && spec.bytes instanceof Uint8Array && spec.width > 0 && spec.height > 0) {
           this.texture(key, true);
         }
       }
@@ -751,22 +881,26 @@ export class SpriteView {
     if (geometry.scene !== this.scene) throw Error('Different prepared scene');
     this.stream.reset();
     this.groundCache = null;
-    this.preparedDecor = geometry.preparedDecor;
     this.cameraBounds = geometry.cameraBounds;
     this.decorGrid = geometry.decorGrid;
     this.groundGrid = geometry.groundGrid;
     this.chunkGrid = geometry.chunkGrid;
+    this.firstChunks = true;
   }
 
   #visibleChunks(box,now) {
     const cache = this.chunkCache;
     if (!cache) return null;
     cache.concurrency = Math.min(this.cache.maxConcurrent,2);
-    const keys = [];
+    const keys = [], order = this.firstChunks ? [] : null;
     for (const part of this.chunkGrid.query(box.left,box.top,box.right,box.bottom)) {
-      if (part?.key && overlaps(part,box)) keys.push(part.key);
+      if (!part?.key || !overlaps(part,box)) continue;
+      keys.push(part.key);
+      if (order) order.push({key:part.key,distance:(part.x+part.w/2-this.camera.x)**2+
+        (part.y+part.h/2-this.camera.y)**2});
     }
-    cache.update(keys,now);
+    this.firstChunks = false;
+    cache.update(keys,now,order?.sort((a,b)=>a.distance-b.distance).map(item=>item.key));
     return cache;
   }
 
@@ -820,6 +954,8 @@ export class SpriteView {
     }
     this.stream.start(ahead,path,now);
   }
+
+  get preparedDecor() { return this.decorGrid.all(); }
 
   get textures() {
     return this.cache.textures;
@@ -2052,7 +2188,7 @@ export class SpriteView {
 
     const nearby = this.decorGrid.query(this.left,this.top,right,bottom);
     this.decorCandidates = nearby.length;
-    this.culledCount += this.preparedDecor.length - nearby.length;
+    this.culledCount += this.decorGrid.items.length - nearby.length;
     for (const entry of nearby) {
       const decor = entry.decor;
       const f = entry.isStatic

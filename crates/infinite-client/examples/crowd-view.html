@@ -30,7 +30,8 @@
     <label>缩放 <input id="zoom" type="range" min="1" max="6" step=".05" value="1.25"></label>
   </nav>
   <nav>
-    <label><input id="map" type="checkbox"> 大地图</label>
+    <label id="destination"><input id="map" type="checkbox"> 大地图</label>
+    <output id="preview" aria-live="polite"></output>
     <label>横向移动 <input id="travel" type="range" min="1024" max="15360" value="8192" disabled></label>
     <button id="health-check">一键体检</button>
     <select id="tier" aria-label="负载档位">
@@ -61,6 +62,7 @@
 </main>
 <script type="module">
   import {attachHealth} from '../web/health-panel.mjs';
+  import {SceneTravel,canPredict} from '../web/scene-travel.mjs';
   import {SpriteView,prepareScene} from '../web/renderer.mjs';
   import {crowdScene,prepareLandscape,battleFrame} from './crowd-view.mjs';
   import {loadSkin} from '../web/skin-loader.mjs';
@@ -151,6 +153,29 @@
     get('flat').setAttribute('aria-pressed',String(!active));
     get('orbit').setAttribute('aria-pressed',String(active));
   }
+  async function buildMap(signal,budgetMs) {
+    const next=await prepareLandscape(true,true,{signal,budgetMs});
+    next.geometry=await prepareScene(next.scene,{signal,budgetMs});
+    signal.throwIfAborted();
+    return next;
+  }
+
+  const previews=new SceneTravel(async (_id,{signal})=>{
+    const next=await buildMap(signal,3);
+    view.primeScene(next.geometry,{signal,keepWorldRenderer:true});
+    get('preview').value='落点已准备';
+    return next;
+  });
+  function predict() {
+    if (large || get('map').checked || !canPredict(view) || previews.job) return;
+    get('preview').value='预加载中…';
+    previews.hint(1);
+    previews.job.controller.signal.addEventListener('abort',()=>{get('preview').value='';},{once:true});
+  }
+  get('destination').onpointerenter=predict;
+  get('map').onfocus=predict;
+  get('destination').onpointerdown=predict;
+  document.addEventListener('visibilitychange',()=>{if (document.hidden) previews.reset();});
   get('map').onchange=async()=>{
     travel?.abort();
     const request=travel=new AbortController(), signal=request.signal;
@@ -159,12 +184,14 @@
     get('point').value='准备场景中…';
     try {
       if (active && !large) {
-        const next=await prepareLandscape(true,true,{signal});
-        next.geometry=await prepareScene(next.scene,{signal});
+        const next=await previews.take(1,{signal,waitMs:1500}) ?? await buildMap(signal,5);
         signal.throwIfAborted();
         large=next;
+        get('preview').value=previews.stats.hits ? '预加载命中' :
+          previews.stats.joined ? '已接续准备' : '按需加载';
       }
       const target=active ? large : small;
+      if (!active) get('preview').value='';
       if (target.scene!==scene) {
         view.switchScene(target.scene,{geometry:target.geometry,keepWorldRenderer:true});
         ({scene,options}=target);

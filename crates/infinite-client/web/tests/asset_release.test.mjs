@@ -275,3 +275,51 @@ test('camera warmup uses only the first verified block and shares it with foregr
   assert.equal(calls.length,3);
   assert.equal(await (await open(pin,{concurrency:1})).warm('east.webp'),0);
 });
+
+test('map prediction only consumes bounded pinned content without affecting foreground progress',async t=>{
+  const {put,build,calls,loader}=setup(t);
+  put('maps/3/scene.json','{"mapId":4}');
+  put('maps/3/map.bin','mismatched');
+  put('maps/4/scene.json','{"mapId":4,"large":"'+ 'x'.repeat(BLOCK+17)+'"}');
+  put('maps/4/map.bin',Buffer.alloc(2*BLOCK,7));
+  const target=loader(build());
+  await target.loadBootBundle();
+  const before=target.snapshot();
+  const a=await target.previewMapBundle(2,{onScene:async scene=>({scene})});
+  assert.equal(a.geometry.scene,a.scene);
+  assert.equal(Buffer.from(a.mapBuffer).toString(),'second');
+  assert.equal(target.snapshot().loadedBytes,before.loadedBytes);
+  assert.equal(target.snapshot().phase,'ready');
+  const at=calls.length;
+  await target.loadMapBundle(2);
+  assert.equal(calls.length,at);
+  assert.equal(await target.previewMapBundle(3),null);
+  assert.equal(calls.length,at+1);
+  const start=target.release.snapshot().networkBytes;
+  assert.equal(await target.previewMapBundle(4,{compact:true,onScene:()=>assert.fail('large parse')}),null);
+  const bytes=target.release.snapshot().networkBytes-start;
+  assert.ok(bytes>=BLOCK && bytes<=2*BLOCK);
+});
+
+test('background reads reserve the final slot and stop requesting new blocks after cancellation',async t=>{
+  const {put,build,open,calls,fetcher}=setup(t);
+  put('map2.bin',Buffer.concat([Buffer.alloc(BLOCK,8),Buffer.alloc(BLOCK,9)]));
+  const pin=build();
+  const single=await open(pin,{concurrency:1});
+  const count=calls.length;
+  await assert.rejects(single.read('map2.bin',{background:true}),/slot/);
+  assert.equal(calls.length,count);
+  assert.equal(single.assembling,0);
+  const request=new AbortController();
+  const reader=await open(pin,{concurrency:2,fetcher:async(...args)=>{
+    const v=await fetcher(...args);
+    if(args[0].includes('/blocks/'))request.abort();
+    return v;
+  }});
+  const first=calls.length;
+  await assert.rejects(reader.read('map2.bin',{background:true,signal:request.signal}),{name:'AbortError'});
+  assert.equal(calls.length,first+1);
+  assert.equal(reader.assembling,0);
+  assert.equal((await reader.read('map2.bin')).byteLength,2*BLOCK);
+  assert.equal(calls.length,first+2);
+});

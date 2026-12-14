@@ -156,7 +156,9 @@ export class AssetRelease {
     return file;
   }
 
-  async read(path, {signal} = {}) {
+  sizeOf(path) { return this.#file(path).size; }
+
+  async read(path, {signal, background=false} = {}) {
     signal?.throwIfAborted();
     const file = this.#file(path);
     if (file.size + this.assembling > MAX_FILE) throw Error('资源组装内存不足');
@@ -167,14 +169,17 @@ export class AssetRelease {
       try {
         while (!stopped && cursor < file.blocks.length) {
           const index = cursor++;
-          const bytes = await this.#block(file,index,false);
+          signal?.throwIfAborted();
+          if (background && (this.active>=this.limit-1 || this.queue.length || globalThis.document?.hidden))
+            throw Error('Background asset slot unavailable');
+          const bytes = await this.#block(file,index,background);
           signal?.throwIfAborted();
           out.set(bytes, index * BLOCK);
         }
       } catch (error) { stopped = true; failure ??= error; }
     };
     try {
-      await Promise.all(Array.from({length:Math.min(this.limit, file.blocks.length)}, worker));
+      await Promise.all(Array.from({length:Math.min(background ? 1 : this.limit, file.blocks.length)}, worker));
       if (stopped) throw failure;
       return out.buffer;
     } finally { this.assembling -= file.size; }
@@ -189,6 +194,23 @@ export class AssetRelease {
     const bytes = await this.#block(file,0,true);
     signal?.throwIfAborted();
     return bytes.byteLength;
+  }
+
+  // Warm a bounded prefix of a large map without allocating its decoded
+  // representation. Never queue behind current demand or consume its last slot.
+  async warmPrefix(path, budget, {signal} = {}) {
+    const file = this.#file(path);
+    let loaded = 0;
+    for (let i=0;i<file.blocks.length;i++) {
+      signal?.throwIfAborted();
+      if (this.active>=this.limit-1 || this.queue.length || globalThis.document?.hidden) break;
+      const size = Math.min(BLOCK,file.size-i*BLOCK);
+      if (loaded+size>budget) break;
+      await this.#block(file,i,true);
+      loaded += size;
+    }
+    signal?.throwIfAborted();
+    return loaded;
   }
 
   // Warm at most one block at a time. Never assemble an optional model.

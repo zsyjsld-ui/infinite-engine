@@ -1,0 +1,182 @@
+// A hint can only prepare presentation data. Only the authoritative redirect
+// consumes it. Never open an application module, connection or WASM map here.
+const valid = id => Number.isInteger(id) && id >= 0 && id <= 0xffffffff;
+
+export function canPredict(view, connection = globalThis.navigator?.connection) {
+  return !globalThis.document?.hidden && !connection?.saveData && !/2g/.test(connection?.effectiveType) &&
+    !view?.health?.networkBusy && view?.tuning !== 'assets' && view?.tuning !== 'memory' &&
+    !(view?.qualityLevel >= 2) && !view?.cache?.loading && !view?.cache?.queuedCount &&
+    !view?.chunkCache?.jobs?.size;
+}
+
+// Travel towards a portal trigger or the closest point on a map seam.
+// Coordinates are logical pixels in both projections.
+function distance(target, point) {
+  const area = target.trigger ?? target;
+  const {x,y,w=0,h=0} = area;
+  if (![x,y,w,h].every(Number.isFinite) || w < 0 || h < 0) return Infinity;
+  return Math.hypot(Math.max(x-point.x,0,point.x-x-w),Math.max(y-point.y,0,point.y-y-h));
+}
+
+// Begin visible block reads while the required map payload is still in
+// flight. The target scene cannot displace the current view's GPU textures.
+export function primeArrival(view,geometry,{signal,landing,release}={}) {
+  signal?.throwIfAborted();
+  const keepWorldRenderer=view.worldRenderer?.reuseAcrossMaps===true;
+  if ((!release && !keepWorldRenderer) || geometry.scene.prefetchAhead===false || !canPredict(view)) return;
+  const compact=view.cache.maxBytes<=64*1024*1024;
+  const plan=view.primeScene(geometry,{signal,landing,compact,keepWorldRenderer});
+  if (!release) return;
+  void (async()=>{
+    let left=compact ? 1 : 3;
+    for (const path of plan.paths) {
+      if (signal?.aborted || view.incoming?.geometry!==geometry || !canPredict(view)) break;
+      if (geometry.scene.rawTextures?.[path]) continue;
+      try { await release.warm(path,{signal}); } catch { /* optional */ }
+      if (!--left) break;
+    }
+  })();
+}
+
+export class SceneTravel {
+  constructor(prepare) {
+    this.prepare = prepare;
+    this.next = this.retry = 0;
+    this.stats = {started:0, hits:0, joined:0, cancelled:0, failed:0, skipped:0};
+  }
+
+  cancel() {
+    const job = this.job;
+    if (!job) return;
+    this.job = null;
+    clearTimeout(job.timer);
+    job.controller.abort();
+    this.stats.cancelled++;
+  }
+
+  reset() {
+    this.cancel();
+    this.previous = null;
+    this.next = this.retry = 0;
+  }
+
+  hint(mapId, landing, {source, explicit=true, now=performance.now()} = {}) {
+    if (!valid(mapId)) return false;
+    if (this.job?.mapId === mapId) {
+      if (explicit) {
+        this.job.explicit = true;
+        this.job.source = source;
+      }
+      return true;
+    }
+    if (!explicit && (this.job?.explicit || now < this.retry)) return false;
+    this.cancel();
+    const controller = new AbortController();
+    const job = this.job = {mapId,controller,source,explicit};
+    job.timer = setTimeout(()=>{ if (this.job===job) this.cancel(); },10000);
+    job.timer.unref?.();
+    this.stats.started++;
+    this.retry = now+1500;
+    job.result = Promise.resolve().then(()=>{
+      controller.signal.throwIfAborted();
+      return this.prepare(mapId, {signal:controller.signal, landing,
+        cacheOnly:()=>{ job.cacheOnly=true; }});
+    }).then(value=>{
+      controller.signal.throwIfAborted();
+      if (!value) {
+        this.stats.skipped++;
+        if (this.job===job) this.cancel();
+        return null;
+      }
+      job.ready = true;
+      return value;
+    }).catch(()=>{
+      if (!controller.signal.aborted) {
+        this.stats.failed++;
+        if (this.job===job) this.cancel();
+      }
+      return null;
+    });
+    return true;
+  }
+
+  update(scene, position, now, {epoch,selected,enabled=true,onlyMap} = {}) {
+    if (!enabled || scene.prefetchAhead===false || (this.previous && this.previous.epoch!==epoch)) {
+      this.cancel();
+      this.previous=null;
+      return;
+    }
+    if (now<this.next) return;
+    this.next=now+100;
+    const prev=this.previous;
+    this.previous={x:position.x,y:position.y,now,epoch};
+    const portals=scene.portals ?? [], edges=scene.streamingEdges ?? [];
+    const current=this.job?.source;
+    if (current && (current.policyClosed || current.targetMapId!==this.job.mapId ||
+        !portals.includes(current) && !edges.includes(current))) this.cancel();
+    if (selected && !selected.policyClosed && portals.includes(selected) &&
+        selected.targetMapId!==scene.mapId && valid(selected.targetMapId) &&
+        (onlyMap==null || selected.targetMapId===onlyMap)) {
+      if (now>=this.retry || (this.job && this.job.source!==selected))
+        this.hint(selected.targetMapId,selected.landing,{source:selected,now});
+      return;
+    }
+    if (!prev || now-prev.now>500 || now<=prev.now) return;
+    const step=Math.hypot(position.x-prev.x,position.y-prev.y);
+    if (step>256) {this.cancel();return;}
+    if (step<1) return;
+    if (current && distance(current,position)>distance(current,prev)+1) this.cancel();
+    if (this.job?.explicit || now<this.retry) return;
+    let best, nearest=Infinity;
+    for (const list of [portals,edges]) {
+      for (let i=0;i<Math.min(list.length,128);i++) {
+        const item=list[i];
+        if (!item || item.policyClosed || !valid(item.targetMapId) || item.targetMapId===scene.mapId) continue;
+        if (onlyMap!=null && item.targetMapId!==onlyMap) continue;
+        const d=distance(item,position);
+        if (d>Math.min(640,128+step*1600/(now-prev.now)) || d>=nearest) continue;
+        if (distance(item,prev)-d < step*.55) continue;
+        best=item;
+        nearest=d;
+      }
+    }
+    if (best) this.hint(best.targetMapId,best.landing,{source:best,explicit:false,now});
+  }
+
+  // Join a matching load for a bounded period. A slow speculative transfer
+  // must not delay a foreground retry, or survive a superseding connection.
+  async take(mapId, {signal, waitMs=120} = {}) {
+    const job=this.job;
+    this.previous=null;
+    if (!job || job.mapId!==mapId || job.source?.policyClosed) { this.cancel(); return null; }
+    // A prefix-only job has no scene to return. Foreground fetches pick
+    // up its verified blocks and promote any in-flight shared request.
+    if (job.cacheOnly) { this.cancel(); return null; }
+    clearTimeout(job.timer);
+    this.job=null;
+    const ready=job.ready;
+    if (ready && !signal?.aborted) {
+      this.stats.hits++;
+      return job.result;
+    }
+    let timer, abort;
+    try {
+      signal?.throwIfAborted();
+      const value=await Promise.race([job.result,new Promise(resolve=>{
+        abort=()=>resolve(null);
+        signal?.addEventListener('abort',abort,{once:true});
+        timer=setTimeout(abort,waitMs);
+      })]);
+      signal?.throwIfAborted();
+      if (value) {
+        this.stats.joined++;
+        return value;
+      }
+      return null;
+    } finally {
+      clearTimeout(timer);
+      if (abort) signal?.removeEventListener('abort',abort);
+      if (!job.ready || signal?.aborted) job.controller.abort();
+    }
+  }
+}

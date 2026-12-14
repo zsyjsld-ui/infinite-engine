@@ -100,7 +100,7 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}, {program,batch}={}
   }
   let hud, skin, loading, currentAsset, currentDirect;
   return {
-    canvas,camera,timingContext:gl,chunkCapacity:12,
+    canvas,camera,timingContext:gl,chunkCapacity:12,previewCapacity:8,
     actorBounds:{radius:9,maxY:31},
     async setSkin(asset,direct=false) {
       loading?.abort();
@@ -127,6 +127,9 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}, {program,batch}={}
     },
     // The offline demo builds local floor instances. A host can instead
     // read its own versioned mesh data in this callback.
+    previewChunk(scene,key,signal) {
+      return this.loadChunk(key,signal);
+    },
     async loadChunk(key,signal) {
       await new Promise(resolve=>setTimeout(resolve,0));
       signal.throwIfAborted();

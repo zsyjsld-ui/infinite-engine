@@ -1114,6 +1114,32 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 - 换图默认释放三维适配器。确认适配器能跨图使用时，给 `switchScene` 的第二个参数加 `keepWorldRenderer: true`，可保留着色器、已上传的模型和字形。分区请求、可见范围、角色和镜头历史仍会重置。宿主负责取消自己的旧地图业务请求。
 - 场景原始图集即使标记 `pinned` 也遵守上传队列。只有同名且复用同一个明确标记 `immutable: true` 的原始纹理描述对象时才跨图保留已上传纹理。不得改写其字节、尺寸或格式。显式 `registerRawTexture` 仍为同步接口。二维上传预算独立于模型上传，均按数据传输量计，不能限制驱动一次分配的耗时。
 
+### 传送预测和落点资源
+
+首次进入时，网页客户端同时请求场景、地图和 WASM。场景描述一到即可开始构建空间索引。换图时，客户端把地图二进制下载与索引构建重叠起来。开启空间索引且物件数达到 1024 的场景先记录物件经过的格子和动画范围，只为查询到的物件创建绘制记录。读取完整的 `view.preparedDecor` 会展开全表，逐帧统计宜使用 `view.decorCandidates`。
+
+预测方式参考 [Unreal Engine World Partition 在传送目的地设置流送源的做法](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine)。传送点或地图边界可提供下列可选提示，坐标使用地图逻辑像素。
+
+```json
+{
+  "portals": [
+    {"id":"east","x":820,"y":410,"targetMapId":2,"landing":{"x":96,"y":240}}
+  ],
+  "streamingEdges": [
+    {"x":0,"y":100,"w":24,"h":640,"targetMapId":3}
+  ]
+}
+```
+
+- `targetMapId` 是要准备的地图。触发位置优先使用 `portal.trigger`。不填 `landing` 时使用目标的 `spawn`。边界矩形只提供加载提示，实际跨图仍由服务器确认。没有目标编号时不猜测地图关联。应用扩展还可以在玩家选择目的地时调用 `hintScene(mapId, landing)`。
+- 每 100 ms 最多检查前 128 个传送点和前 128 个边界。优先采用选中的传送点，其次选择正在接近的最近目标。预判范围随速度变化，最多 640 像素。一次只保留一个候选，最多 10 秒，自动预测至少间隔 1.5 秒。切换目标、反向离开、关闭传送点、切换后台和资源拥塞都会放弃过时工作。关闭 `scene.prefetchAhead` 可停用预测。浏览器提供 [省流量偏好](https://developer.mozilla.org/en-US/docs/Web/API/NetworkInformation/saveData) 时尊重该选项。
+- 内置网页客户端只跨图复用当前页面锁定版本的校验资源及本次已加载的初始地图。没有版本清单时，其他地图沿用正式请求。预测不执行目标应用代码，不修改 WASM 地图，也不发起登录。目标不符或准备失败时正常按需加载。匹配且仍在准备的任务最多等 32 ms 后改走正式加载，已经在途的同一资源块可以合并。
+- 普通设备每个候选最多准备 4 MiB 的场景和地图数据，其中 JSON 上限为 512 KiB。纹理缓存预算不超过 64 MiB 时分别收紧到 1 MiB 和 128 KiB。超限只预取预算内的完整校验块，不在预测阶段解析大 JSON。每次只取一块并保留前景并发。可见贴图等另取至多 3 个首块，紧凑配置下最多 1 个，每块上限 512 KiB。正式加载仍校验内容。
+- 经典视角先请求主角待机图、落点附近地表和可见装饰，再处理其他固定图集。三维视角按镜头投影确定可见范围，优先加载中心分区，保留原绘制顺序。适配器只有能跨图复用资源时才设置 `reuseAcrossMaps: true`。实现 `previewChunk(targetScene, key, signal)` 可在隔离的分区缓存中预先加载，键须含内容版本，`releaseChunk` 负责清理。默认最多 4 个，`previewCapacity` 可调整到 1 至 8 个，紧凑配置最多 1 个。仅相同适配器和相同准备结果可以接手。
+- 自定义客户端可用 `SceneTravel` 管理单个候选，调用 `view.primeScene(geometry, {signal, landing, keepWorldRenderer:true})` 准备落点，确认后传入同一份 `geometry` 调用 `switchScene`。部署需同时提供 `scene-travel.mjs`。内置网页客户端的 `infiniteDiagnostics().sceneTravel` 记录启动、命中、接续、取消、跳过和失败次数。
+
+在[百人同屏示例](../crates/infinite-client/examples/crowd-view.html)中，将鼠标移到“大地图”或用键盘聚焦，看到“落点已准备”后再切换。触屏可直接点选并接续准备。示例由本地生成地图，不要求网络资源清单。比较命中和未命中时，同时记录接近入口期间与切换后的帧间隔，并记录可见地表加载完成的时间。
+
 ### 接入三维世界
 
 `createApplicationExtension` 可获取 `view`。用 `view.setWorldRenderer(adapter)` 切换，传入 `null` 返回经典模式。参见 [crowd-world.mjs](../crates/infinite-client/examples/crowd-world.mjs) 和 [示例页面](../crates/infinite-client/examples/crowd-view.html)。
