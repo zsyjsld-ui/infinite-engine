@@ -35,6 +35,15 @@ impl EgressController {
         (u64::from(self.health.target_kbps) * interval, full)
     }
 
+    // A large number of small sealed writes can exhaust the uplink
+    // before the payload meter alone reaches its target. Only reduce
+    // optional detail if the measured excess cost is material and there
+    // is little room above the per-player update allowance.
+    fn costly_writes(&self, available: u64, full: u64) -> bool {
+        self.overhead_kbps >= u64::from(self.health.target_kbps).div_ceil(12)
+            && available < full.saturating_add(full / 4)
+    }
+
     /// Protect owner/feedback traffic first. The short queue brake can close
     /// opponent slots without switching an entire shard's detail policy.
     pub(crate) fn motion_headroom(&self) -> bool {
@@ -44,7 +53,9 @@ impl EgressController {
         if self.join_burst || self.delay.busy || self.health.saturated { return false; }
         if target == 0 { return true; }
         let (available, full) = self.optional_budget();
-        if available < full.div_ceil(2) { return false; }
+        if available < full.div_ceil(2)
+            || (self.motion_quality() == MotionQuality::Economy && self.costly_writes(available, full))
+        { return false; }
         if available < full {
             return !self.queue.high && u64::from(self.health.payload_kbps) <= target;
         }
@@ -56,14 +67,19 @@ impl EgressController {
         let target = u64::from(self.health.target_kbps);
         let rate = u64::from(self.health.payload_kbps);
         let (available, full) = self.optional_budget();
+        let costly = self.costly_writes(available, full);
         let q = &mut self.quality;
         if self.active_players == 0 || target == 0 {
             q.mode = Balanced;
             q.stable = 0;
             return;
         }
+        // Hysteresis for the expensive small-write path. Don't toggle back
+        // to a full crowd every time the cheaper sample brings the rate down.
+        let threshold = if q.mode == Economy { 4 } else { 7 };
         let scarce = self.join_burst || self.delay.busy || self.health.saturated
-            || available < full.div_ceil(2) || rate > target;
+            || available < full.div_ceil(2) || rate > target
+            || (costly && rate * 10 >= target * threshold);
         let busy = q.cpu_busy || self.queue.active() || self.health.coordinate_stride > 1;
         // Separate entry and exit thresholds, both for utilization and for
         // per-player capacity. Losing a borrowed share takes effect this turn.
@@ -118,6 +134,27 @@ mod tests {
     fn window(c: &mut EgressController, players: usize, rate: u64) {
         c.record_motion(players, 0);
         c.sample(c.last_ms + WINDOW_MS, c.last_bytes + rate * WINDOW_MS / 8);
+    }
+
+    #[test]
+    fn measured_small_write_cost_only_changes_policy_under_shared_pressure() {
+        let mut c=EgressController::new(4400);
+        window(&mut c,104,3200);
+        assert_eq!(c.motion_quality(),Balanced);
+        c.excess+=500*WINDOW_MS/8;
+        window(&mut c,104,3200);
+        assert_eq!(c.motion_quality(),Economy);
+        assert!(!c.motion_headroom());
+        assert!(!c.effective_health().saturated);
+        c.excess+=500*WINDOW_MS/8;
+        window(&mut c,104,2500);
+        assert_eq!(c.motion_quality(),Economy);
+        for _ in 0..2 {window(&mut c,104,1500);}
+        assert_eq!(c.motion_quality(),Balanced);
+        assert!(c.motion_headroom());
+        c.excess+=500*WINDOW_MS/8;
+        window(&mut c,30,3200);
+        assert_ne!(c.motion_quality(),Economy);
     }
 
     #[test]

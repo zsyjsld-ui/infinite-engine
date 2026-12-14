@@ -229,6 +229,7 @@ impl CombatConnections {
         }
         if let Some(c)=&mut p.components {
             c.sender.group_buffs=group_buffs;
+            c.sender.conserve_buffs=limited && dense.is_some() && pins.is_some_and(|p|p.len()<=17);
             let hot=&mut c.sender.priorities;
             hot.clear();
             if let (Some(id),Some(extra))=(dense,pins.filter(|ids|ids.len()<=17)) {

@@ -816,7 +816,11 @@ impl SyncSender {
         // and stops must not reset the interval for moving entities.
         // Avoid paying for both an 8/10-turn queue schedule and a separate
         // 12-turn refresh. Keep the existing upper bound on the sample gap.
-        let conserve = self.pacing_datagrams() && self.conserve_crowd;
+        // A reliable window can also interleave old movement with the
+        // fallback slot. Suppress only unissued crowd samples, never ACKs,
+        // retransmissions, a full snapshot or a positional discontinuity.
+        let paced = pipelined && self.crowd.is_some() && self.pace_crowd;
+        let conserve = paced && self.conserve_crowd && self.coordinate_stride >= 6;
         let stride = if conserve {
             self.coordinate_stride.max(12)
         } else if datagram && congested {
@@ -830,7 +834,6 @@ impl SyncSender {
         // almost every turn. Datagrams repeat changes since the last ACK,
         // while a reliable stream accumulates non-replaceable old snapshots.
         // Pace before issuing a sequence. Never postpone AOI or relocations.
-        let paced = pipelined && self.crowd.is_some() && self.pace_crowd;
         let priority = paced && has_baseline && self.opponents.enabled() && (!congested || datagram);
         let mut priority_only = false;
         if defer_inner && paced {
@@ -1423,6 +1426,34 @@ mod crowd_motion {
         v.sender.acknowledge_packet(&ack).unwrap();
         assert_eq!(v.sender.in_flight_count(), 0);
         assert_eq!(client.states()[1].position.x, 7);
+    }
+
+    #[test]
+    fn ordered_pressure_keeps_inflight_and_immediately_restores_normal_pacing() {
+        let mut v=View::new();
+        v.sender=SyncSender::new_compact_v3(12,None);
+        v.sender.set_window_capacity(4);
+        v.sender.set_coordinate_stride(6);
+        v.sender.pace_crowd=true;
+        v.sender.conserve_crowd=true;
+        v.sender.crowd_focus(Some(v.actor),None);
+        let mut client=Replica::new_windowed(12);
+        let first=v.step().unwrap();
+        v.move_to(4,MovementStatus::Moving);
+        for _ in 3..=6 {assert!(v.step().is_none());}
+        v.world.relocate(v.actor,GridPosition{x:6,y:0}).unwrap();
+        let reset=v.step().unwrap();
+        assert_eq!(v.sender.pending_packet().unwrap(),first);
+        v.sender.conserve_crowd=false;
+        v.sender.set_coordinate_stride(1);
+        v.move_to(7,MovementStatus::Stopped);
+        let latest=v.step().unwrap();
+        for packet in [first,reset,latest] {
+            let ack=client.apply(&packet).unwrap().acknowledgement();
+            v.sender.acknowledge_packet(&ack).unwrap();
+        }
+        assert_eq!(client.states()[1].position.x,7);
+        assert_eq!(v.sender.in_flight_count(),0);
     }
 
     #[test]

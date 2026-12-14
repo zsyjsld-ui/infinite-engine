@@ -166,7 +166,7 @@ async fn execute(mode: Mode) -> Result<(), String> {
     let mut text = report::render(&trials, capacity, mbps, players, seconds, network.as_ref())?;
     if network.is_ok() {
         eprintln!("正在比较分散和集中同屏的战斗带宽");
-        battle::append(&mut text, players, capacity.safe_egress_ceiling_kbps());
+        battle::append(&mut text, players, capacity.safe_egress_ceiling_kbps(), capacity.total_egress_kbps);
     }
     print!("{text}");
     if let Err(error) = network {

@@ -387,6 +387,20 @@ pub fn compare(count:usize,egress:f64,interest:bool) {
     }
 }
 
+/// Replay the live controller with the same movement, attacks and buff timing.
+/// The witness is a sealed WebSocket estimate, not a link speed measurement.
+#[allow(dead_code)]
+pub fn budgeted(count: usize, budget_kbps: u32, uplink_kbps: u32, boss: bool) -> (u64,u64,u64) {
+    let mut t=Trace {
+        boss, interest:true, charge:true, crowd:Some(true),
+        rate:boss.then_some(BossDamageRate::TwicePerSecond),
+        budget_kbps, uplink:u64::from(uplink_kbps.max(1)), ..Default::default()
+    };
+    let (_,bytes)=replay(count,1,true,false,RecordPacking::V2,None,0,&mut t);
+    t.queue.sort_unstable();
+    ((bytes[1] as u64*8).div_ceil(4000),t.wire.div_ceil(4000),t.queue[75])
+}
+
 /// Compare sealed payload and WSS-aware control with the same game inputs.
 /// Queue samples are outstanding service time just before each tick.
 #[allow(dead_code)]

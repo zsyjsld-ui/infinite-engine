@@ -317,6 +317,7 @@ pub struct ComponentFrame {
     map_rows: Vec<VisibleComponent>, dirty: Vec<EntityId>, count: usize,
     definitions:BTreeMap<u32,crate::StaticDefinition>,catalog_revision:u64,
     captured_tick: Option<Tick>,
+    pub(crate) effect_units: u32,
     spatial_projections: Vec<(EntityId, crate::GridPosition, ComponentRecord)>,
     spatial_position_revision: u64,
     // Exact-view public projections belong to this capture, never to an owner
@@ -327,7 +328,7 @@ impl ComponentFrame {
     pub fn new(cell_size: NonZeroU32) -> Self {
         Self { spatial: SpatialFrame::new(cell_size), source: None, revision: 0,
             entries: Vec::new(), incremental_base: None, map_rows: Vec::new(), dirty: Vec::new(), count: 0,definitions:BTreeMap::new(),catalog_revision:0,
-            captured_tick: None,
+            captured_tick: None, effect_units: 1,
             spatial_projections: Vec::new(),
             spatial_position_revision: 0,
             public_views: Mutex::new(Vec::new()) }
@@ -432,6 +433,7 @@ impl ComponentFrame {
                 }
             }
         }
+        self.effect_units = world.effects.units_per_step(world.tick_ms().get());
         self.count = store.count; self.revision = store.revision; self.captured_tick = Some(world.tick()); self.source = Some(store.source.clone());
         Ok(ComponentCaptureReport { rebuilt, changed_entities: self.dirty.len(), records: self.count })
     }

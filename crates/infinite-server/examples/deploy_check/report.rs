@@ -165,7 +165,7 @@ mod tests {
         let mut capacity = NodeCapacity::default();
         capacity.total_egress_kbps = 8000;
         let mut report = render(&[trial(2, 80_000)], capacity, Some(8), 64, 8, Ok(&link)).unwrap();
-        crate::battle::append(&mut report, 16, capacity.safe_egress_ceiling_kbps());
+        crate::battle::append(&mut report, 16, capacity.safe_egress_ceiling_kbps(), capacity.total_egress_kbps);
         assert!(report.contains("短时上传低于模拟预算"));
         report.parse::<DeploymentProfile>().unwrap().apply(&mut cfg);
         assert_eq!(cfg.capacity.total_egress_kbps, 8000);

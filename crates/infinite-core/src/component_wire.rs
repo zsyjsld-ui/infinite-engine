@@ -25,6 +25,7 @@ pub struct ComponentSender {
     version:u8,baseline_definitions:BTreeMap<u32,u32>,staged_definitions:BTreeMap<u32,u32>,
     selection_valid: bool, catalog_revision: u64,
     pub(crate) group_buffs: bool,
+    pub(crate) conserve_buffs: bool,
     pub(crate) priorities: Vec<EntityId>,
     buff_deadline: Option<u64>,
 }
@@ -32,7 +33,7 @@ impl ComponentSender {
     pub fn new(stream: u64, owner: Option<EntityId>) -> Self {
         Self { stream, issued: 0, confirmed: 0, tick: Tick(0), observed_tick: Tick(0), source: None, selector: ComponentSelector::new(owner),
             baseline: Vec::new(), staged: Vec::new(), packet: Vec::new(), pending: None, full: true,
-            version:1,baseline_definitions:BTreeMap::new(),staged_definitions:BTreeMap::new(), selection_valid: false, catalog_revision: 0, group_buffs:false, priorities:Vec::new(), buff_deadline:None }
+            version:1,baseline_definitions:BTreeMap::new(),staged_definitions:BTreeMap::new(), selection_valid: false, catalog_revision: 0, group_buffs:false, conserve_buffs:false, priorities:Vec::new(), buff_deadline:None }
     }
     pub fn new_with_definitions(stream:u64,owner:Option<EntityId>)->Self{let mut sender=Self::new(stream,owner);sender.version=2;sender}
     pub fn retained_payload_capacity_bytes(&self)->usize{self.priorities.capacity()*std::mem::size_of::<EntityId>()+self.selector.retained_payload_capacity_bytes()+(self.baseline.capacity()+self.staged.capacity())*std::mem::size_of::<VisibleComponent>()+self.packet.capacity()}
@@ -70,7 +71,9 @@ impl ComponentSender {
         let detailed=!self.priorities.is_empty();
         // A fixed modulo gate alone can miss every turn when an ACK
         // repeatedly arrives one step past the slot. Keep a deadline.
-        let period=if detailed {8} else {4};
+        let limited=detailed && self.conserve_buffs && self.group_buffs && !self.full
+            && self.catalog_revision==frame.catalog_revision();
+        let period=if limited {12} else if detailed {8} else {4};
         let offset=if detailed {self.stream%period} else {0};
         let phase=(tick.0%period+offset)%period;
         let due=phase==0 || self.buff_deadline.is_some_and(|at|tick.0>=at);
@@ -85,6 +88,8 @@ impl ComponentSender {
                 || r.scope!=ComponentScope::Nearby || r.fields.mask()!=127
                 || r.fields.get(6)!=Some(0) || r.fields.reference_mask()!=0
                 || self.priorities.contains(&v.entity)
+                || (limited && self.priorities.iter().any(|id|
+                    id.index==r.fields.words[2] && id.generation==r.fields.words[3]))
         };
         if defer {
             // Only presentation snapshots of ordinary nearby enhancements
@@ -111,11 +116,21 @@ impl ComponentSender {
         // An owner change must not pull every unrelated buff into this
         // packet. Only omit additions. Never synthesize stale records or
         // retain removed scopes, definitions or keys on a forced update.
-        if detailed && defer {
+        if detailed && (defer || limited) {
+            // The public effect schema stores expiry in the world's effect
+            // clock. A millisecond effect must not be compared to a step number.
+            let horizon=tick.0.saturating_add(period).saturating_mul(u64::from(frame.effect_units));
             let mut cursor=0;
             for value in selected {
                 while cursor<old.len() && old[cursor].order()<value.order() {cursor+=1;}
-                if essential(value) || old.get(cursor).is_some_and(|v|v.order()==value.order()) {
+                let publish=essential(value) || old.get(cursor).is_some_and(|v|v.order()==value.order());
+                // Only suppress new, unrelated enhancements too short to last
+                // one observer interval. A longer effect keeps its deadline.
+                if publish || (!defer && {
+                    let fields=value.record.fields;
+                    let expires=u64::from(fields.words[4]) | (u64::from(fields.words[5])<<32);
+                    expires>horizon
+                }) {
                     self.staged.push(*value);
                 }
             }
@@ -293,6 +308,48 @@ impl ComponentReplica {
 #[cfg(test)]
 mod interest_tests {
     use super::*;
+
+    #[test]
+    fn limited_buffs_use_the_effect_clock_and_recover_without_a_world_change() {
+        for milliseconds in [false,true] {
+            let mut world=World::default();
+            if milliseconds {world.use_millisecond_effects().unwrap();}
+            let ids=(0..6).map(|x|world.spawn(GridPosition{x,y:0}).unwrap()).collect::<Vec<_>>();
+            let view=ViewRect{min:GridPosition::default(),max:GridPosition{x:7,y:1}};
+            let mut frame=ComponentFrame::new(std::num::NonZeroU32::new(8).unwrap());
+            let mut s=ComponentSender::new_with_definitions(10,Some(ids[0]));
+            let mut r=ComponentReplica::new_with_definitions(10);
+            s.group_buffs=true;
+            s.conserve_buffs=true;
+            s.priorities.extend([ids[0],ids[1]]);
+            world.advance_tick().unwrap();
+            frame.capture(&world).unwrap();
+            r.apply(s.prepare(&frame,view).unwrap().unwrap()).unwrap();
+            s.acknowledge(10,r.sequence()).unwrap();
+            let units=if milliseconds {world.tick_ms().get()} else {1};
+            for (i,&id) in ids.iter().enumerate() {
+                let expires=if i==4 {15*units} else {9*units};
+                let src=if i==2 {ids[0]} else {id};
+                world.set_component(id,ComponentRecord{
+                    key:ComponentKey{kind:ComponentKind::Effect,instance:1},
+                    scope:ComponentScope::Nearby,
+                    fields:ComponentFields::from_words(&[1,0,src.index,src.generation,expires,0,if i==3 {6} else {0}]).unwrap(),
+                }).unwrap();
+            }
+            world.advance_tick().unwrap();
+            frame.capture(&world).unwrap();
+            // Step 2 is the release slot. Only the short unrelated effect waits.
+            r.apply(s.prepare(&frame,view).unwrap().unwrap()).unwrap();
+            assert_eq!(r.states().iter().map(|v|v.entity).collect::<Vec<_>>(),ids[..5]);
+            s.acknowledge(10,r.sequence()).unwrap();
+            s.conserve_buffs=false;
+            s.group_buffs=false;
+            world.advance_tick().unwrap();
+            frame.capture(&world).unwrap();
+            r.apply(s.prepare(&frame,view).unwrap().unwrap()).unwrap();
+            assert_eq!(r.states().len(),6);
+        }
+    }
 
     #[test]
     fn mixed_owner_and_remote_additions_respect_scope_priority_and_missed_deadlines() {

@@ -64,6 +64,7 @@ pub(crate) struct EffectColumns { queue:TickQueue<Effect>,controls:Vec<[Option<T
 impl Default for EffectColumns{fn default()->Self{Self{queue:TickQueue::new(MAX_ACTIVE_EFFECTS).unwrap(),controls:Vec::new(),targets:Vec::new(),debuff_duration_bps:Vec::new(),batch:Vec::new(),edits:Vec::new(),batching:false,milliseconds:false,attribute_changes:Vec::new(),work:None}}}
 impl EffectColumns {
     pub(crate) fn next_due(&self)->Option<Tick>{self.queue.peek().map(|t|t.due)}
+    pub(crate) fn units_per_step(&self,tick_ms:u32)->u32 {if self.milliseconds {tick_ms} else {1}}
     pub(crate) fn simulation_due(&self,tick_ms:u64)->Option<Tick>{self.next_due().map(|due|if self.milliseconds{Tick(due.0/tick_ms)}else{due})}
     pub(crate) fn spawn(&mut self){self.targets.push(Vec::new());self.controls.push([None;2]);if !self.debuff_duration_bps.is_empty(){self.debuff_duration_bps.push(10_000);}}
     pub(crate) fn has_target_effects(&self,row:usize)->bool{!self.targets[row].is_empty()}

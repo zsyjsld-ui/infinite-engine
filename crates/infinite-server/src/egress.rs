@@ -87,6 +87,7 @@ pub(crate) struct EgressController {
     last_bytes: u64,
     pub(super) excess: u64,
     last_excess: u64,
+    overhead_kbps: u64,
     hot: u8,
     cool: u8,
     delay: SharedDelay,
@@ -112,6 +113,7 @@ impl EgressController {
             last_bytes: 0,
             excess: 0,
             last_excess: 0,
+            overhead_kbps: 0,
             hot: 0,
             cool: 0,
             delay: SharedDelay::default(),
@@ -188,6 +190,7 @@ impl EgressController {
         self.last_bytes = total_bytes;
         let excess = self.excess.wrapping_sub(self.last_excess);
         self.last_excess = self.excess;
+        self.overhead_kbps = excess.saturating_mul(8) / elapsed;
         let rate = (bytes.saturating_add(excess).saturating_mul(8) / elapsed).min(u64::from(u32::MAX));
         let h = &mut self.health;
         h.payload_kbps = (bytes.saturating_mul(8)/elapsed).min(u64::from(u32::MAX)) as u32;
