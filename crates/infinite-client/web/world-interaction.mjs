@@ -2,6 +2,7 @@
 // Stall Signboard Hit-Mask, and Zero-Intrusion `ClientExtension` / `WorldInteraction` API.
 // Pure open-source client framework primitives — zero closed-source business rules.
 
+import { finish } from './staging.mjs';
 import { actorDistanceSquared, inputPoint } from './ground-view.mjs';
 import { drawWidth, drawHeight, pickGroundDrop } from './sprite-geometry.mjs';
 
@@ -48,6 +49,10 @@ export function visibleMapViewport(width, height, bottomInset = 0) {
 // Compute inscribed opaque ground rectangle stripping diamond tile sawtooth black borders,
 // while preserving full bounds for `wholemap` background scenes.
 export function mapCameraBounds(scene) {
+  return finish(cameraBoundsSteps(scene));
+}
+
+export function* cameraBoundsSteps(scene) {
   if (scene?.cameraBounds) {
     const b = scene.cameraBounds;
     if (
@@ -73,6 +78,7 @@ export function mapCameraBounds(scene) {
   const gridWidth = scene?.gridWidth | 0;
   if (tiles && gridWidth > 0 && tileIds.length > 0) {
     for (let i = 0; i < tileIds.length; i++) {
+      if ((i & 255) === 255) yield;
       const id = tileIds[i];
       const f = tiles[id] ?? tiles[String(id)];
       if (!f) continue;
@@ -94,7 +100,9 @@ export function mapCameraBounds(scene) {
   }
 
   if (!Number.isFinite(left) && Array.isArray(scene?.decor)) {
+    let n = 0;
     for (const d of scene.decor) {
+      if (++n % 256 === 0) yield;
       if (d.tag !== 'wholemap') continue;
       const f = scene.decorAssets?.[d.asset]?.[d.frameIndex ?? 0];
       if (!f) continue;

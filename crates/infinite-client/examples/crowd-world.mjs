@@ -1,3 +1,4 @@
+import { link, linked, prepareProgram } from '../web/staging.mjs';
 import { createSkinBatch } from '../web/skin-batch.mjs';
 import { WorldHud } from '../web/world-hud.mjs';
 
@@ -15,20 +16,14 @@ function mesh(sides) {
   return new Float32Array(data);
 }
 
-function compile(gl,program,type,source) {
-  const shader=gl.createShader(type);
-  gl.shaderSource(shader,source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
-  gl.attachShader(program,shader);
-  gl.deleteShader(shader);
-}
-
-export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
+function worldContext(canvas) {
   const gl=canvas.getContext('webgl2',{alpha:false,depth:true,antialias:false});
   if (!gl) throw Error('WebGL2 unavailable');
-  const program=gl.createProgram();
-  compile(gl,program,gl.VERTEX_SHADER,`#version 300 es
+  return gl;
+}
+
+function worldProgram(gl) {
+  return link(gl,`#version 300 es
   layout(location=0) in vec4 vertex;
   layout(location=1) in vec3 instance;
   uniform vec4 basis;
@@ -47,14 +42,36 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
     vec3 base=instance.z>1.5?vec3(1.,.72,.27):instance.z>.5?vec3(1.,.4,.37):vec3(.26,.83,.78);
     if (instance.z<0.) base=instance.z < -1.5 ? vec3(.08,.19,.19) : vec3(.09,.23,.22);
     tint=vertex.w*base;
-  }`);
-  compile(gl,program,gl.FRAGMENT_SHADER,`#version 300 es
+  }`,`#version 300 es
   precision mediump float;
   in vec3 tint;
   out vec4 color;
   void main(){ color=vec4(tint,1.); }`);
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+}
+
+// The hidden world canvas is dedicated to this adapter. Keep the classic
+// view running until both shaders and the first overlay are ready.
+export async function prepareCrowdWorld(canvas,camera,{labels,signal}={}) {
+  const gl=worldContext(canvas);
+  const [base,hud]=await Promise.allSettled([
+    prepareProgram(gl,()=>worldProgram(gl),signal),
+    WorldHud.prepare(gl,canvas.ownerDocument,{labels,signal}),
+  ]);
+  try {
+    signal?.throwIfAborted();
+    if (base.status==='rejected') throw base.reason;
+    if (hud.status==='rejected') throw hud.reason;
+    return crowdWorld(canvas,camera,{program:base.value,batch:hud.value});
+  } catch (error) {
+    if (base.status==='fulfilled') gl.deleteProgram(base.value);
+    if (hud.status==='fulfilled') hud.value.dispose();
+    throw error;
+  }
+}
+
+export function crowdWorld(canvas, camera = {yaw:0,pitch:30}, {program,batch}={}) {
+  const gl=worldContext(canvas);
+  program ??= linked(gl,worldProgram(gl));
   gl.useProgram(program);
   const location=name=>gl.getUniformLocation(program,name);
   const basis=location('basis'), viewport=location('viewport'), eye=location('eye'), units=location('units');
@@ -74,19 +91,27 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
   gl.vertexAttribDivisor(1,1);
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.045,0.105,0.145,1);
-  let hud, batch, skin, loading;
+  if (batch) {
+    gl.uniform4f(viewport,1000,1000,1,1);
+    gl.uniform4f(basis,1,0,0,1);
+    gl.uniform3f(units,1,1,1);
+    gl.bufferData(gl.ARRAY_BUFFER,groups[0].data,gl.DYNAMIC_DRAW,0,3);
+    gl.drawArraysInstanced(gl.TRIANGLES,0,3,1);
+  }
+  let hud, skin, loading, currentAsset, currentDirect;
   return {
     canvas,camera,timingContext:gl,chunkCapacity:12,
     actorBounds:{radius:9,maxY:31},
     async setSkin(asset,direct=false) {
       loading?.abort();
       const request=loading=new AbortController();
+      if (asset===currentAsset && direct===currentDirect) return;
       // Coalesce same-turn changes before allocating driver resources.
       if (asset) {
         await Promise.resolve();
         request.signal.throwIfAborted();
       }
-      const next=asset ? await createSkinBatch(gl,asset,{direct,signal:request.signal}) : null;
+      const next=asset ? await createSkinBatch(gl,asset,{direct,signal:request.signal,shareGeometry:true}) : null;
       if (request.signal.aborted) {
         next?.dispose();
         request.signal.throwIfAborted();
@@ -94,6 +119,8 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
       gl.bindBuffer(gl.ARRAY_BUFFER,instances);
       skin?.dispose();
       skin=next;
+      currentAsset=asset;
+      currentDirect=direct;
       this.actorBounds=skin?.bounds ?? {radius:9,maxY:31};
       this.poseBudget=skin ? 18 : undefined;
       this.skinStats=skin?.stats;
@@ -137,6 +164,8 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
           group.data[group.used++]=p.id===options.worldOverlay?.selectedTargetId?1:0;
         }
       }
+      // An in-progress model upload may have changed ARRAY_BUFFER.
+      gl.bindBuffer(gl.ARRAY_BUFFER,instances);
       gl.viewport(0,0,canvas.width,canvas.height);
       gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
       gl.uniform4f(basis,m.a,m.b,m.c,m.d);
@@ -169,7 +198,7 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
         if (!hud) {
           hud=canvas.ownerDocument.createElement('canvas');
           hud.style.pointerEvents='none';
-          batch=new WorldHud(gl,canvas.ownerDocument);
+          batch ??= new WorldHud(gl,canvas.ownerDocument);
           canvas.parentElement.append(hud);
         }
         drawCalls+=paintBattle(hud,ground,actorDetails,options,now,batch);

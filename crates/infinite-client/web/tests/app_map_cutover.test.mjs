@@ -75,7 +75,7 @@ test('page accepts different destination geometry and restores the ticket issuer
     t.after(()=>saved?Object.defineProperty(globalThis,k,saved):delete globalThis[k]);
   }
   const mocks={
-    './renderer.mjs':'export class SpriteView{switchScene(s){this.scene=s}}',
+    './renderer.mjs':'export const prepareScene=async scene=>({scene}); export class SpriteView{static prepare(){} switchScene(s,{geometry}){if(geometry.scene!==s)throw Error("wrong scene");this.scene=s}}',
     './battle-panel.mjs':'export class BattlePanel{dispose(){} receive(){}}',
   };
   const hooks=registerHooks({resolve(specifier,ctx,next){

@@ -59,7 +59,7 @@ test('session retries recover without a page reload or another render loop', asy
   const modules = {
     './client.mjs': `export { AdaptiveTransport, targetRadius } from '${new URL('../client.mjs', import.meta.url)}';` +
       'export class NativeClient {setDatagramMode(){} disconnect(){} resetMap(){} configureSecurity(){} ready=false; receive(){this.ready=true;return globalThis.nextDecodedPacket()} remotes(){return []} sample(){return globalThis.onSample()}}',
-    './renderer.mjs': 'export class SpriteView {queue=[];animation={angle:0};switchScene(){} worldPoint(x,y){return {x,y}} screenPoint(x,y){return {x,y}} draw(_p,_n,opts){globalThis.onDraw(opts)}}',
+    './renderer.mjs': 'export function prepareScene() {} export class SpriteView {static prepare() {} queue=[];animation={angle:0};switchScene(){} worldPoint(x,y){return {x,y}} screenPoint(x,y){return {x,y}} draw(_p,_n,opts){globalThis.onDraw(opts)}}',
     './audio.mjs': 'export class SoundScheduler {unlock(){} play(){} setHidden(){}}',
     './resource-loader.mjs': 'export class StagedResourceLoader {async loadBootBundle(){return {scene:{},wasmBuffer:new Uint8Array([0,97,115,109,1,0,0,0])}}}',
   };
@@ -227,7 +227,7 @@ test('battle WT failure obtains a fresh grant before the WS hello', async t => {
       configureSecurity() {} disconnect() {} hello(token) { return token }
     }`,
     './battle-panel.mjs': 'export class BattlePanel {}',
-    './renderer.mjs': 'export class SpriteView {}',
+    './renderer.mjs': 'export function prepareScene() {} export class SpriteView {static prepare() {} }',
     './audio.mjs': 'export class SoundScheduler {}',
     './resource-loader.mjs': `export class StagedResourceLoader {
       async loadBootBundle() {

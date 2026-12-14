@@ -1,3 +1,5 @@
+import { stage, link, linked, prepareProgram } from './staging.mjs';
+
 // Final orthographic WebGL2 pass. All positions are CSS pixels. A single
 // instance buffer preserves the order of rings, particles, bars and text.
 const columns=16, slots=256, width=112, height=40;
@@ -51,23 +53,53 @@ void main() {
 
 
 export class WorldHud {
-  constructor(gl,document) {
+  // Prepare on a dedicated world context before showing the first battle.
+  static async prepare(gl,document,{labels=[],signal}={}) {
+    const program=await prepareProgram(gl,()=>link(gl,vertex,fragment),signal);
+    const hud=new WorldHud(gl,document,program);
+    try {
+      await stage(hud.prime(labels),{signal});
+      signal?.throwIfAborted();
+      return hud;
+    } catch (error) {
+      hud.dispose();
+      throw error;
+    }
+  }
+
+  *prime(labels) {
+    // Limit speculative work. Resolve reusable digits before names.
+    const sizes=new Set();
+    const names=new Map();
+    for (let i=0;i<Math.min(256,labels.length);i++) {
+      const {text,scale=1}=labels[i];
+      const size=Math.round(scale*12);
+      if (typeof text!=='string' || !text || text.length>32 || !(size>=1 && size<=26)) continue;
+      if (numberRun.test(text)) {
+        if (sizes.size<2) sizes.add(size);
+      } else if (names.size<24) names.set(size+'/'+text,{text,size});
+    }
+    this.remaining=64;
+    for (const size of sizes) {
+      for (const ch of '+−-0123456789') {
+        this.bake(ch,size,size*65536+ch.charCodeAt(0));
+        yield;
+      }
+    }
+    for (const [key,{text,size}] of names) {
+      this.bake(text,size,key);
+      yield;
+    }
+    // Exercise the actual VAO and blending path outside the visible clip.
+    this.begin({matrix:{a:1,b:0,c:0,d:1},det:1,width:1,height:1});
+    this.rect(-8,-8,1,1,0);
+    this.flush();
+  }
+
+  constructor(gl,document,program) {
     this.gl=gl;
     this.data=new Float32Array(12*512);
-    this.program=gl.createProgram();
-    for (const [type,code] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]]) {
-      const shader=gl.createShader(type);
-      gl.shaderSource(shader,code);
-      gl.compileShader(shader);
-      gl.attachShader(this.program,shader);
-      gl.deleteShader(shader);
-    }
-    gl.linkProgram(this.program);
-    if (!gl.getProgramParameter(this.program,gl.LINK_STATUS)) {
-      const error=gl.getProgramInfoLog(this.program);
-      gl.deleteProgram(this.program);
-      throw Error(error);
-    }
+    this.program=program ?? linked(gl,link(gl,vertex,fragment));
     this.viewport=gl.getUniformLocation(this.program,'viewport');
     this.inverseBasis=gl.getUniformLocation(this.program,'inverseBasis');
     this.vao=gl.createVertexArray();

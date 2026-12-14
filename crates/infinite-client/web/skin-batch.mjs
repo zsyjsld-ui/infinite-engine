@@ -1,9 +1,9 @@
+import { link, prepareProgram, yieldTask } from './staging.mjs';
 import { sampleSkin } from './skin-clip.mjs';
 
 // Indexed 4-weight linear blend skinning. The same three affine rows per
 // joint feed the direct comparison path and the shared GPU palette.
 function programFor(gl,joints,direct) {
-  const program=gl.createProgram();
   const vertex=`#version 300 es
     precision highp float;
     layout(location=0) in vec3 position;
@@ -51,63 +51,78 @@ function programFor(gl,joints,direct) {
     in vec3 tint;
     out vec4 color;
     void main() {color=vec4(tint,1.);}`;
-  for(const [kind,code] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]]) {
-    const shader=gl.createShader(kind);
-    gl.shaderSource(shader,code);
-    gl.compileShader(shader);
-    gl.attachShader(program,shader);
-    gl.deleteShader(shader);
-  }
-  gl.linkProgram(program);
-  return program;
+  return link(gl,vertex,fragment);
 }
 
 const type=(gl,array)=>array instanceof Float32Array ? gl.FLOAT :
   array instanceof Uint8Array ? gl.UNSIGNED_BYTE : array instanceof Uint16Array ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
 
 // Keep the previous scene live while the driver links a new variant.
-export async function createSkinBatch(gl,asset,{direct=false,height=34,signal}={}) {
+export async function createSkinBatch(gl,asset,{
+  direct=false,height=34,signal,uploadBytes=512*1024,pause=nextFrame,shareGeometry=false,
+}={}) {
   signal?.throwIfAborted();
   if (!(height>0 && Number.isFinite(height))) throw RangeError('model height');
   if (direct && asset.clip.count*3+8>gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS))
     throw RangeError('direct pose exceeds vertex uniform limit');
-  const ext=gl.getExtension('KHR_parallel_shader_compile');
-  const program=programFor(gl,asset.clip.count,direct);
+  if (!Number.isSafeInteger(uploadBytes) || uploadBytes<4096) throw RangeError('skin upload budget');
+  const program=await prepareProgram(gl,()=>programFor(gl,asset.clip.count,direct),signal);
+  const batch=new SkinBatch(gl,asset,program,direct);
   try {
-    // A cancelled program still has an outstanding driver query. Retire
-    // it only after completion, even if another variant starts meanwhile.
-    while (ext && !gl.getProgramParameter(program,ext.COMPLETION_STATUS_KHR)) {
-      if (gl.isContextLost()) throw Error('3D context lost');
-      await new Promise(resolve=>setTimeout(resolve,4));
-    }
     signal?.throwIfAborted();
-    if (!gl.getProgramParameter(program,gl.LINK_STATUS))
-      throw Error('Skin shader: '+gl.getProgramInfoLog(program));
-    return new SkinBatch(gl,asset,program,direct,height);
+    batch.setup(height,shareGeometry);
+    await batch.upload(uploadBytes,pause,signal);
+    signal?.throwIfAborted();
+    return batch;
   } catch (error) {
-    gl.deleteProgram(program);
+    gl.bindVertexArray(null);
+    batch.dispose();
     throw error;
   }
 }
 
+function nextFrame() {
+  if (!globalThis.requestAnimationFrame || globalThis.document?.hidden) return yieldTask();
+  return new Promise(resolve=>{
+    // A tab can become hidden after scheduling. Do not strand a cancelled upload.
+    const timer=setTimeout(()=>{ cancelAnimationFrame(id); resolve(); },100);
+    const id=requestAnimationFrame(()=>{ clearTimeout(timer); resolve(); });
+  });
+}
+
+// Only completed immutable buffers are shared. The last live VAO releases
+// its references, even when a replacement is cancelled midway.
+const meshes=new WeakMap();
+
 class SkinBatch {
-  constructor(gl,asset,program,direct,height) {
-    const {clip,rows,frames,box}=asset;
+  constructor(gl,asset,program,direct) {
     this.gl=gl;
     this.asset=asset;
     this.direct=direct;
     this.buffers=[];
+    this.pending=[];
     this.previous=new WeakMap();
     this.instances=new Float32Array(6*128);
     this.program=program;
+  }
+
+  setup(height,share) {
+    const {gl,asset,direct}=this;
+    const {clip,rows,frames,box}=asset;
+    if (share && !meshes.has(gl)) meshes.set(gl,new WeakMap());
+    this.shared=share ? meshes.get(gl) : null;
     this.vao=gl.createVertexArray();
     gl.bindVertexArray(this.vao);
     const buffer=(target,data)=>{
-      const handle=gl.createBuffer();
-      this.buffers.push(handle);
-      gl.bindBuffer(target,handle);
-      if (data) gl.bufferData(target,data,gl.STATIC_DRAW);
-      return handle;
+      let entry=data && this.shared?.get(data);
+      if (!entry || entry.target!==target) {
+        entry={handle:gl.createBuffer(),target,data,refs:0};
+        if (data) this.pending.push(entry);
+      }
+      entry.refs++;
+      this.buffers.push(entry);
+      gl.bindBuffer(target,entry.handle);
+      return entry.handle;
     };
     const vertex=(slot,array,n)=>{
       buffer(gl.ARRAY_BUFFER,array);
@@ -145,11 +160,47 @@ class SkinBatch {
       gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,clip.count*3,frames);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
-      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,clip.count*3,frames,gl.RGBA,gl.FLOAT,rows);
+      this.pending.push({data:rows,stride:clip.count*48});
     }
     gl.bindVertexArray(null);
     this.stats={joints:clip.count,frames,textureBytes:direct?0:rows.byteLength,
       samples:0,uploadBytes:0,drawCalls:0,rendered:0,triangles:0};
+  }
+
+  async upload(budget,pause,signal) {
+    const {gl}=this;
+    let left=budget;
+    for (const entry of this.pending) {
+      const {target,handle,data,stride}=entry;
+      const unit=stride ?? data.BYTES_PER_ELEMENT;
+      for (let offset=0;offset<data.byteLength;) {
+        if (left<unit) {
+          await pause();
+          signal?.throwIfAborted();
+          left=budget;
+        }
+        const size=Math.min(data.byteLength-offset,Math.max(1,Math.floor(left/unit))*unit);
+        if (stride) {
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D,this.texture);
+          gl.texSubImage2D(gl.TEXTURE_2D,0,0,offset/stride,stride/16,size/stride,gl.RGBA,gl.FLOAT,
+            data.subarray(offset/4,(offset+size)/4));
+        } else {
+          gl.bindVertexArray(this.vao);
+          gl.bindBuffer(target,handle);
+          if (size===data.byteLength) gl.bufferData(target,data,gl.STATIC_DRAW);
+          else {
+            if (!offset) gl.bufferData(target,data.byteLength,gl.STATIC_DRAW);
+            gl.bufferSubData(target,offset,data,offset/unit,size/unit);
+          }
+          gl.bindVertexArray(null);
+        }
+        offset+=size;
+        left-=size;
+      }
+      if (handle && this.shared && !this.shared.has(data)) this.shared.set(data,entry);
+    }
+    this.pending.length=0;
   }
 
   // Per-instance clocks are normalized cycles. The owner, action changes
@@ -219,7 +270,12 @@ class SkinBatch {
   dispose() {
     const gl=this.gl;
     gl.deleteVertexArray(this.vao);
-    for(const handle of this.buffers) gl.deleteBuffer(handle);
+    for (const entry of this.buffers) {
+      if (--entry.refs) continue;
+      if (this.shared?.get(entry.data)===entry) this.shared.delete(entry.data);
+      gl.deleteBuffer(entry.handle);
+    }
+    this.buffers.length=0;
     if (this.texture) gl.deleteTexture(this.texture);
     gl.deleteProgram(this.program);
   }

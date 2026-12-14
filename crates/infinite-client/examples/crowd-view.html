@@ -61,27 +61,32 @@
 </main>
 <script type="module">
   import {attachHealth} from '../web/health-panel.mjs';
-  import {SpriteView} from '../web/renderer.mjs';
-  import {crowdScene,landscape,battleFrame} from './crowd-view.mjs';
+  import {SpriteView,prepareScene} from '../web/renderer.mjs';
+  import {crowdScene,prepareLandscape,battleFrame} from './crowd-view.mjs';
   import {loadSkin} from '../web/skin-loader.mjs';
-  import {crowdWorld} from './crowd-world.mjs';
+  import {prepareCrowdWorld} from './crowd-world.mjs';
   const get=id=>document.getElementById(id);
   const small=crowdScene(100,true);
   let large, {scene,options}=small;
-  const view=new SpriteView(get('base'),scene);
+  const prepared=await SpriteView.prepare(get('base'));
+  const view=new SpriteView(get('base'),scene,null,{}, {prepared});
+  await view.prepareLabels(battleFrame(options,scene.spawn,0).worldOverlay.labels);
   const refreshHealth=attachHealth(get('health-check'),view);
   document.addEventListener('visibilitychange',()=>view.pauseMeasurements());
   const camera={yaw:0,pitch:30};
   let message='',asset,reading;
   const selector=get('skin');
-  async function applySkin() {
-    const world=view.worldRenderer;
-    if (!world || !asset) return;
-    const off=selector.value==='off';
+  function setPhases() {
     for (let i=0;i<options.remotes.length;i++) {
       options.remotes[i].skinPhase=(.137*i)%1;
       options.remotes[i].skinHeading=.8+.5*Math.sin(i);
     }
+  }
+  async function applySkin() {
+    const world=view.worldRenderer;
+    if (!world || !asset) return;
+    setPhases();
+    const off=selector.value==='off';
     get('asset').textContent=off?'切换中…':'准备绘制，原场景保持运行…';
     try {
       await world.setSkin(off?null:asset,selector.value==='direct');
@@ -117,28 +122,62 @@
     if (view.worldRenderer) applySkin();
     else mode(true);
   };
-  function mode(active) {
+  let preparing, travel;
+  async function mode(active) {
+    if (active && preparing) return;
+    preparing?.abort();
+    preparing=null;
     if (Boolean(view.worldRenderer)!==active) {
+      const request=preparing=new AbortController();
       try {
         message='';
-        const renderer=active ? crowdWorld(get('world'),camera) : null;
+        if (active) get('point').value='正在准备自由视角…';
+        const labels=active ? battleFrame(options,scene.spawn,0).worldOverlay.labels : [];
+        const renderer=active ? await prepareCrowdWorld(get('world'),camera,{labels,signal:request.signal}) : null;
+        if (request.signal.aborted) { renderer?.dispose(); return; }
         if (renderer) renderer.onError=e=>{ message=e.message; mode(false); };
         view.setWorldRenderer(renderer);
         if (renderer) applySkin();
         else if (asset) get('asset').textContent='模型已保留，切换到自由视角可查看';
-      } catch (e) { message=e.message; active=false; }
+      } catch (e) {
+        if (request.signal.aborted) return;
+        message=e.message;
+        active=false;
+      } finally {
+        if (preparing===request) preparing=null;
+      }
     }
     get('point').value=message;
     get('flat').setAttribute('aria-pressed',String(!active));
     get('orbit').setAttribute('aria-pressed',String(active));
   }
-  get('map').onchange=()=>{
-    const orbit=!!view.worldRenderer;
+  get('map').onchange=async()=>{
+    travel?.abort();
+    const request=travel=new AbortController(), signal=request.signal;
     const active=get('map').checked;
-    get('travel').disabled=!active;
-    ({scene,options}=active ? (large ??= landscape(true,true)) : small);
-    view.switchScene(scene);
-    mode(orbit);
+    get('travel').disabled=true;
+    get('point').value='准备场景中…';
+    try {
+      if (active && !large) {
+        const next=await prepareLandscape(true,true,{signal});
+        next.geometry=await prepareScene(next.scene,{signal});
+        signal.throwIfAborted();
+        large=next;
+      }
+      const target=active ? large : small;
+      if (target.scene!==scene) {
+        view.switchScene(target.scene,{geometry:target.geometry,keepWorldRenderer:true});
+        ({scene,options}=target);
+        if (asset) setPhases();
+      }
+      get('travel').disabled=!active;
+      get('point').value='';
+    } catch (e) {
+      if (signal.aborted) return;
+      get('map').checked=scene!==small.scene;
+      get('travel').disabled=scene===small.scene;
+      get('point').value=e.message;
+    }
   };
   get('travel').oninput=e=>large.move(Number(e.target.value),8192);
   get('zoom').oninput=e=>{view.zoom=Number(e.target.value);};

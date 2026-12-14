@@ -7,6 +7,7 @@
 // - Static ground tile geometry cache & pre-indexed decor descriptors
 // - World-space zero-DOM glyph/label & bar overlay layer (eliminating browser Layout thrash)
 
+import { stage, finish, link, linked, prepareProgram } from './staging.mjs';
 import { combatDisplay } from './combat-display.mjs';
 import { combatFrame } from './battle-presentation.mjs';
 import {
@@ -21,7 +22,7 @@ import {
   CameraFollow,
   HitFlashTracker,
   boundedCamera,
-  mapCameraBounds,
+  cameraBoundsSteps,
   normalizeStallDirection,
   skillFxFrame,
   DEFAULT_STALL_FRAME_GEOMETRY,
@@ -239,52 +240,14 @@ function createCanvas2D(width, height) {
   return null;
 }
 
-export class SpriteView {
-  constructor(canvas, scene, onUpload = null, cacheOptions = {}) {
-    this.onUpload = onUpload;
-    this.canvas = canvas;
-    this.scene = scene;
-    this.zoom = 1.25;
-    this.effectiveZoom = 1.25;
-    this.camera = { ...(scene.spawn ?? { x: 0, y: 0 }) };
-    this.cameraFollow = new CameraFollow();
-    this.cameraBounds = null;
-    this.lastDrawNow = null;
-    this.hitFlashes = new HitFlashTracker();
-    this.frame = 0;
-    this.drawCalls = 0;
-    this.drawnSprites = 0;
-    this.drawnLabels = 0;
-    this.drawnVfx = 0;
-    this.combatStats = null;
-    this.culledCount = 0;
-    this.direction = 0;
-    this.distance = 0;
-    this.remoteAnimation = new Map();
-    this.animation = new MotionAnimation();
+function spriteContext(canvas) {
+  const gl = canvas.getContext('webgl2', {alpha:false,antialias:false,preserveDrawingBuffer:false});
+  if (!gl) throw new Error('浏览器未提供 WebGL2');
+  return gl;
+}
 
-    const gl = (this.gl = canvas.getContext('webgl2', {
-      alpha: false,
-      antialias: false,
-      preserveDrawingBuffer: false,
-    }));
-    if (!gl) throw new Error('浏览器未提供 WebGL2');
-
-    const shader = (type, text) => {
-      const s = gl.createShader(type);
-      gl.shaderSource(s, text);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-        throw new Error(gl.getShaderInfoLog(s));
-      }
-      return s;
-    };
-    const program = (this.program = gl.createProgram());
-    gl.attachShader(
-      program,
-      shader(
-        gl.VERTEX_SHADER,
-        `#version 300 es
+function spriteProgram(gl) {
+  return link(gl, `#version 300 es
 in vec2 aPosition;
 in vec2 aUv;
 in vec4 aColor;
@@ -302,14 +265,7 @@ void main() {
   vImage = int(max(0.0, floor(aPalette * 0.25)));
   vPalette = aPalette - 4.0 * float(vImage);
   if (vPalette >= 3.0) vPalette = -1.0;
-}`,
-      ),
-    );
-    gl.attachShader(
-      program,
-      shader(
-        gl.FRAGMENT_SHADER,
-        `#version 300 es
+}`, `#version 300 es
 precision mediump float;
 in vec2 vUv;
 in vec4 vColor;
@@ -360,13 +316,122 @@ void main() {
     float ring = smoothstep(1.0, 0.86, d) * smoothstep(0.58, 0.72, d);
     color = vec4(vColor.rgb, vColor.a * ring);
   }
-}`,
-      ),
-    );
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(program));
+}`);
+}
+
+function* prepareDecor(scene, preparedDecor) {
+  const assets = scene?.decorAssets;
+  if (!assets) return;
+  const envelopes = new WeakMap();
+  let n = 0;
+  for (const decor of scene.decor ?? []) {
+    if (++n % 128 === 0) yield;
+    const frames = assets[decor.asset];
+    if (!frames?.length) continue;
+    const isStatic = decor.frameIndex != null || !(decor.frameMs > 0 && frames.length > 1);
+    const first = frames[decor.frameIndex ?? 0];
+    if (!first) continue;
+    // An animated object can reach across a cell even if its idle frame cannot.
+    const key = isStatic ? first : frames;
+    let extent = envelopes.get(key);
+    if (!extent) {
+      let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
+      let count = 0;
+      for (const f of isStatic ? [first] : frames) {
+        if (++count % 128 === 0) yield;
+        const fx = f.offX ?? 0, fy = f.offY ?? 0;
+        x = Math.min(x,fx);
+        y = Math.min(y,fy);
+        right = Math.max(right,fx+drawWidth(f));
+        bottom = Math.max(bottom,fy+drawHeight(f));
+      }
+      extent = {x,y,w:right-x,h:bottom-y};
+      envelopes.set(key,extent);
     }
+    preparedDecor.push({
+      box:{x:decor.x+extent.x,y:decor.y+extent.y,w:extent.w,h:extent.h,dynamic:decor.dynamic},
+      decor,
+      frames,
+      isStatic,
+      staticFrame: isStatic ? first : null,
+      staticW: isStatic ? drawWidth(first) : 0,
+      staticH: isStatic ? drawHeight(first) : 0,
+    });
+  }
+}
+
+function* prepareBounds(scene) {
+  if (scene?.clampCameraBounds === false) {
+    return null;
+  }
+  const hasExplicit = Boolean(scene?.cameraBounds || scene?.clampCamera);
+  const hasTiles = scene?.tiles && Object.keys(scene.tiles).length > 0 && (scene?.tileIds?.length ?? 0) > 0;
+  const hasGroundImages = Array.isArray(scene?.groundImages) && scene.groundImages.length > 0;
+  let hasWholeMap = false;
+  if (!hasExplicit && !hasTiles && !hasGroundImages && Array.isArray(scene?.decor)) {
+    let n = 0;
+    for (const d of scene.decor) {
+      if (++n % 256 === 0) yield;
+      if (d.tag === 'wholemap') { hasWholeMap = true; break; }
+    }
+  }
+  return hasExplicit || hasWholeMap || hasGroundImages || (hasTiles && scene?.clampCamera !== false)
+    ? yield* cameraBoundsSteps(scene)
+    : null;
+}
+
+function* sceneSteps(scene) {
+  const preparedDecor = [];
+  yield* prepareDecor(scene, preparedDecor);
+  const cameraBounds = yield* prepareBounds(scene);
+  const decorGrid = new SceneGrid(preparedDecor, null, false);
+  const groundGrid = new SceneGrid(scene.groundImages ?? [], null, false);
+  const chunkGrid = new SceneGrid(scene.visualChunks ?? [], null, false);
+  if (scene.spatialIndex !== false) {
+    yield* decorGrid.build(e => e.box);
+    yield* groundGrid.build(s => s);
+    yield* chunkGrid.build(s => s);
+  }
+  return {scene, cameraBounds, preparedDecor, decorGrid, groundGrid, chunkGrid};
+}
+
+// The host must keep static placements unchanged until the handoff.
+export function prepareScene(scene, options) {
+  return stage(sceneSteps(scene), options);
+}
+
+export class SpriteView {
+  static async prepare(canvas, signal) {
+    const gl = spriteContext(canvas);
+    return {gl,program:await prepareProgram(gl, () => spriteProgram(gl), signal)};
+  }
+
+  constructor(canvas, scene, onUpload = null, cacheOptions = {}, {prepared, geometry} = {}) {
+    this.onUpload = onUpload;
+    this.canvas = canvas;
+    this.scene = scene;
+    this.zoom = 1.25;
+    this.effectiveZoom = 1.25;
+    this.camera = { ...(scene.spawn ?? { x: 0, y: 0 }) };
+    this.cameraFollow = new CameraFollow();
+    this.cameraBounds = null;
+    this.lastDrawNow = null;
+    this.hitFlashes = new HitFlashTracker();
+    this.frame = 0;
+    this.drawCalls = 0;
+    this.drawnSprites = 0;
+    this.drawnLabels = 0;
+    this.drawnVfx = 0;
+    this.combatStats = null;
+    this.culledCount = 0;
+    this.direction = 0;
+    this.distance = 0;
+    this.remoteAnimation = new Map();
+    this.animation = new MotionAnimation();
+
+    const gl = this.gl = spriteContext(canvas);
+    if (prepared && prepared.gl !== gl) throw Error('Different WebGL context');
+    const program = this.program = prepared?.program ?? linked(gl,spriteProgram(gl));
     gl.useProgram(program);
     this.viewUniform = gl.getUniformLocation(program, 'uView');
     this.images = [];
@@ -450,6 +515,8 @@ void main() {
       uploadTexture: (bitmap, w, h, raw) => raw
         ? this.upload(bitmap.bytes, w, h, bitmap.format ?? 'actor-rgba')
         : this.upload(bitmap, w, h, 'rgba'),
+      uploadRows: gl.texStorage2D && gl.texSubImage2D
+        ? (entry, y, rows) => this.#uploadRows(entry, y, rows) : null,
       deleteTexture: tex => gl.deleteTexture(tex),
       fetchBitmap: cacheOptions.fetchBitmap ?? null,
       readAsset: cacheOptions.readAsset,
@@ -473,8 +540,15 @@ void main() {
     this.labelShelfH = 0;
     this.labelTexture = this.labelSurface ? this.upload(new Uint8Array(512 * 512 * 4), 512, 512, 'rgba') : null;
 
+    if (prepared) {
+      // A clipped quad primes the actual blend, layout and sampler bindings.
+      gl.uniform4f(this.viewUniform, 0,0,1,1);
+      this.quadSolid(-8,-8,1,1,0,0,0,0);
+      this.flush();
+      this.drawCalls = 0;
+    }
     this.#ingestSceneCatalogs(scene);
-    this.refreshSceneGeometry();
+    this.refreshSceneGeometry(geometry);
 
     if (scene.mode === 'battle' && scene.player) {
       for (const url of new Set(Object.values(scene.player).map(c => c?.texture).filter(Boolean))) {
@@ -527,7 +601,10 @@ void main() {
 
   // Keep the host's input surface and the 3D depth buffer independent.
   setWorldRenderer(renderer) {
-    if (renderer === this.worldRenderer) return;
+    if (renderer !== this.worldRenderer) this.#resetRenderer(renderer);
+  }
+
+  #resetRenderer(renderer) {
     if (renderer && (!renderer.canvas || renderer.canvas === this.canvas ||
         typeof renderer.render !== 'function')) throw new TypeError('Expected a separate world canvas and render()');
     const nextChunks = renderer?.loadChunk ? new SceneResidency({
@@ -549,7 +626,7 @@ void main() {
     this.groundDirection = undefined;
     this.#applyLevel(this.qualityLevel);
     this.lastDrawNow = null;
-    if (previous) {
+    if (previous && previous !== renderer) {
       previous.canvas.hidden = true;
       if (previous.canvas.style) previous.canvas.style.visibility = 'hidden';
       try { previous.dispose?.(); }
@@ -603,11 +680,16 @@ void main() {
     }
   }
 
-  switchScene(scene) {
-    this.setWorldRenderer(null);
+  switchScene(scene, {geometry, keepWorldRenderer = false} = {}) {
+    if (geometry && geometry.scene !== scene) throw Error('Different prepared scene');
+    if (keepWorldRenderer && this.worldRenderer) this.#resetRenderer(this.worldRenderer);
+    else this.setWorldRenderer(null);
     this.pauseMeasurements();
     this.cache.retirePending();
-    for (const key of Object.keys(this.scene.rawTextures ?? {})) this.cache.discard(key);
+    const previousRaw = this.scene.rawTextures;
+    for (const key of Object.keys(previousRaw ?? {})) {
+      if (!Object.hasOwn(scene.rawTextures ?? {}, key)) this.cache.discard(key);
+    }
     for (const key of Object.keys(this.scene.palettes ?? {})) {
       const palette = this.palettes.get(key);
       if (palette && palette !== this.defaultPalette) {
@@ -632,32 +714,20 @@ void main() {
     this.#clearActorSurfaceTextures();
     this.#configureBudget();
     this.cache.beginFrame(this.frame, scene.player);
-    this.#ingestSceneCatalogs(scene);
-    this.refreshSceneGeometry();
-    for (const clip of Object.values(scene.player ?? {})) {
-      if (clip?.texture) this.texture(clip.texture, true);
+    this.#ingestSceneCatalogs(scene, previousRaw);
+    this.refreshSceneGeometry(geometry);
+    if (!this.worldRenderer) {
+      for (const clip of Object.values(scene.player ?? {})) {
+        if (clip?.texture) this.texture(clip.texture, true);
+      }
     }
-  }
-
-  #refreshCameraBounds(scene) {
-    if (scene?.clampCameraBounds === false) {
-      this.cameraBounds = null;
-      return;
-    }
-    const hasExplicit = Boolean(scene?.cameraBounds || scene?.clampCamera);
-    const hasTiles = scene?.tiles && Object.keys(scene.tiles).length > 0 && (scene?.tileIds?.length ?? 0) > 0;
-    const hasGroundImages = Array.isArray(scene?.groundImages) && scene.groundImages.length > 0;
-    const hasWholeMap = Array.isArray(scene?.decor) && scene.decor.some(d => d.tag === 'wholemap');
-    this.cameraBounds = hasExplicit || hasWholeMap || hasGroundImages || (hasTiles && scene?.clampCamera !== false)
-      ? mapCameraBounds(scene)
-      : null;
   }
 
   triggerHitFlash(actorId, nowMs = performance.now(), baseOpacity = 1) {
     return this.hitFlashes.trigger(actorId, nowMs, baseOpacity);
   }
 
-  #ingestSceneCatalogs(scene) {
+  #ingestSceneCatalogs(scene, previousRaw) {
     if (scene?.palettes && typeof scene.palettes === 'object') {
       for (const [id, spec] of Object.entries(scene.palettes)) {
         const bytes = spec instanceof Uint8Array ? spec : spec?.bytes;
@@ -668,32 +738,24 @@ void main() {
     }
     if (scene?.rawTextures && typeof scene.rawTextures === 'object') {
       for (const [key, spec] of Object.entries(scene.rawTextures)) {
-        this.cache.discard(key);
-        if (spec?.pinned && spec.bytes instanceof Uint8Array && spec.width > 0 && spec.height > 0) {
-          this.registerRawTexture(
-            key,
-            spec.bytes,
-            spec.width,
-            spec.height,
-            spec.format ?? 'actor-rgba',
-            Boolean(spec.pinned),
-          );
+        if (!spec?.immutable || spec !== previousRaw?.[key]) this.cache.discard(key);
+        if (!this.worldRenderer && spec?.pinned && spec.bytes instanceof Uint8Array && spec.width > 0 && spec.height > 0) {
+          this.texture(key, true);
         }
       }
     }
   }
 
   // Rebuild after replacing static placements in a live scene.
-  refreshSceneGeometry() {
-    const scene = this.scene;
+  refreshSceneGeometry(geometry = finish(sceneSteps(this.scene))) {
+    if (geometry.scene !== this.scene) throw Error('Different prepared scene');
     this.stream.reset();
     this.groundCache = null;
-    this.#prepareSceneDecor(scene);
-    this.#refreshCameraBounds(scene);
-    const enabled = scene.spatialIndex !== false;
-    this.decorGrid = new SceneGrid(this.preparedDecor, e => e.box, enabled);
-    this.groundGrid = new SceneGrid(scene.groundImages ?? [], s => s, enabled);
-    this.chunkGrid = new SceneGrid(scene.visualChunks ?? [], s => s, enabled);
+    this.preparedDecor = geometry.preparedDecor;
+    this.cameraBounds = geometry.cameraBounds;
+    this.decorGrid = geometry.decorGrid;
+    this.groundGrid = geometry.groundGrid;
+    this.chunkGrid = geometry.chunkGrid;
   }
 
   #visibleChunks(box,now) {
@@ -759,44 +821,6 @@ void main() {
     this.stream.start(ahead,path,now);
   }
 
-  #prepareSceneDecor(scene) {
-    this.preparedDecor.length = 0;
-    const assets = scene?.decorAssets;
-    if (!assets) return;
-    const envelopes = new WeakMap();
-    for (const decor of scene.decor ?? []) {
-      const frames = assets[decor.asset];
-      if (!frames?.length) continue;
-      const isStatic = decor.frameIndex != null || !(decor.frameMs > 0 && frames.length > 1);
-      const first = frames[decor.frameIndex ?? 0];
-      if (!first) continue;
-      // An animated object can reach across a cell even if its idle frame cannot.
-      const key = isStatic ? first : frames;
-      let extent = envelopes.get(key);
-      if (!extent) {
-        let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
-        for (const f of isStatic ? [first] : frames) {
-          const fx = f.offX ?? 0, fy = f.offY ?? 0;
-          x = Math.min(x,fx);
-          y = Math.min(y,fy);
-          right = Math.max(right,fx+drawWidth(f));
-          bottom = Math.max(bottom,fy+drawHeight(f));
-        }
-        extent = {x,y,w:right-x,h:bottom-y};
-        envelopes.set(key,extent);
-      }
-      this.preparedDecor.push({
-        box:{x:decor.x+extent.x,y:decor.y+extent.y,w:extent.w,h:extent.h,dynamic:decor.dynamic},
-        decor,
-        frames,
-        isStatic,
-        staticFrame: isStatic ? first : null,
-        staticW: isStatic ? drawWidth(first) : 0,
-        staticH: isStatic ? drawHeight(first) : 0,
-      });
-    }
-  }
-
   get textures() {
     return this.cache.textures;
   }
@@ -830,13 +854,8 @@ void main() {
     this.cache.evictIfNeeded();
   }
 
-  // Upload RGBA, `actor-rgba` raw pixel buffer, `indexed-v1` semantic RGBA8 (`R=idx,G=alpha,B=kind`), or 1B `indexed8` (`GL_R8`).
-  upload(image, width, height, format = 'rgba') {
-    const started = performance.now();
+  #newTexture(format) {
     const gl = this.gl;
-    const indexedR8 = format === 'indexed8';
-    const indexedSemantic = format === 'indexed-v1' || format === 'indexed-rgba';
-    const indexed = indexedR8 || indexedSemantic;
     const texture = gl.createTexture();
     gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -845,7 +864,50 @@ void main() {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return texture;
+  }
 
+  // An incomplete immutable allocation belongs only to the queue entry.
+  // Restore pixel-store state before drawing or switching priority.
+  #uploadRows(entry, y, rows) {
+    const started = performance.now();
+    const gl = this.gl, {bitmap, raw, estimatedBytes:bytes} = entry;
+    const {width, height} = bitmap;
+    const format = raw ? bitmap.format : 'rgba';
+    const red = format === 'indexed8';
+    const indexedSemantic = format === 'indexed-v1' || format === 'indexed-rgba';
+    if (!entry.partial) {
+      if (raw && (!(bitmap.bytes instanceof Uint8Array) || bitmap.bytes.byteLength < bytes)) {
+        throw Error('Invalid raw texture length');
+      }
+      entry.partial = this.#newTexture(format);
+      gl.texStorage2D(gl.TEXTURE_2D,1,red ? gl.R8 : gl.RGBA8,width,height);
+    } else {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D,entry.partial);
+    }
+    const stride = bytes / height;
+    try {
+      if (red) gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+      if (!raw) gl.pixelStorei(gl.UNPACK_SKIP_ROWS,y);
+      gl.texSubImage2D(gl.TEXTURE_2D,0,0,y,width,rows,red ? gl.RED : gl.RGBA,gl.UNSIGNED_BYTE,
+        raw ? bitmap.bytes.subarray(y*stride,(y+rows)*stride) : bitmap);
+    } finally {
+      if (red) gl.pixelStorei(gl.UNPACK_ALIGNMENT,4);
+      if (!raw) gl.pixelStorei(gl.UNPACK_SKIP_ROWS,0);
+    }
+    this.#recordUpload(started,rows*stride);
+    return {texture:entry.partial,width,height,bytes,indexed:red || indexedSemantic,indexedSemantic};
+  }
+
+  // Upload RGBA, actor-rgba, semantic RGBA8 or single channel R8 in one call.
+  upload(image, width, height, format = 'rgba') {
+    const started = performance.now();
+    const gl = this.gl;
+    const indexedR8 = format === 'indexed8';
+    const indexedSemantic = format === 'indexed-v1' || format === 'indexed-rgba';
+    const indexed = indexedR8 || indexedSemantic;
+    const texture = this.#newTexture(format);
     let bytes;
     if (indexedR8) {
       if (!(image instanceof Uint8Array) || image.byteLength < width * height) {
@@ -889,6 +951,11 @@ void main() {
       bytes = width * height * 4;
     }
 
+    this.#recordUpload(started, bytes);
+    return { texture, width, height, bytes, indexed, indexedSemantic };
+  }
+
+  #recordUpload(started, bytes) {
     const durationMs = performance.now() - started;
     this.uploadMs += durationMs;
     this.uploaded += bytes;
@@ -897,7 +964,6 @@ void main() {
       durationMs,
       bytes,
     });
-    return { texture, width, height, bytes, indexed, indexedSemantic };
   }
 
   // Register raw `actor-rgba` or `indexed8` sprite sheet directly without ImageBitmap decode overhead.
@@ -1429,6 +1495,27 @@ void main() {
     } else {
       this.groundCache = null;
     }
+  }
+
+  // Hosts can provide likely player and party names while loading. Keep the
+  // hints bounded and leave the baked ASCII and numeric fast path alone.
+  async prepareLabels(labels, options) {
+    if (!this.labelTexture || !this.gl.texSubImage2D) return;
+    const view = this;
+    function* prime() {
+      let count = 0;
+      for (let i = 0; i < Math.min(256, labels.length) && count < 24; i++) {
+        const text = labels[i]?.text;
+        if (typeof text !== 'string' || text.length > 64) continue;
+        for (const line of text.split('\n')) {
+          if (!line || view.labelEntries.has(line) || !/[^\x20-\x7e−]/.test(line)) continue;
+          view.#getOrRasterizeCjkLabel(line);
+          yield;
+          if (++count >= 24) return;
+        }
+      }
+    }
+    await stage(prime(), options);
   }
 
   #getOrRasterizeCjkLabel(text) {

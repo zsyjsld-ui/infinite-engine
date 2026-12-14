@@ -1,0 +1,66 @@
+// Run the same small steps synchronously for existing hosts, or yield to
+// browser input and presentation between batches during scene preparation.
+export function finish(steps) {
+  let next;
+  do next=steps.next(); while (!next.done);
+  return next.value;
+}
+
+export function yieldTask() {
+  // A boosted continuation can run again before the next render opportunity.
+  return new Promise(resolve=>setTimeout(resolve,0));
+}
+
+export async function stage(steps,{signal,budgetMs=5,pause=yieldTask}={}) {
+  signal?.throwIfAborted();
+  let start=performance.now();
+  for (;;) {
+    const next=steps.next();
+    if (next.done) return next.value;
+    if (performance.now()-start>=budgetMs) {
+      await pause();
+      signal?.throwIfAborted();
+      start=performance.now();
+    }
+  }
+}
+
+// Submit both stages before asking for status. This also avoids two
+// synchronous compiler round trips on drivers without parallel linking.
+export function link(gl,vertex,fragment) {
+  const program=gl.createProgram();
+  for (const [type,source] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]]) {
+    const shader=gl.createShader(type);
+    gl.shaderSource(shader,source);
+    gl.compileShader(shader);
+    gl.attachShader(program,shader);
+    gl.deleteShader?.(shader);
+  }
+  gl.linkProgram(program);
+  return program;
+}
+
+export function linked(gl,program) {
+  if (gl.getProgramParameter(program,gl.LINK_STATUS)) return program;
+  const error=gl.getProgramInfoLog(program);
+  gl.deleteProgram(program);
+  throw Error(error || 'Shader link failed');
+}
+
+export async function prepareProgram(gl,start,signal) {
+  signal?.throwIfAborted();
+  const ext=gl.getExtension?.('KHR_parallel_shader_compile');
+  const program=start();
+  try {
+    // Retire even cancelled links only after the outstanding query completes.
+    while (ext && !gl.getProgramParameter(program,ext.COMPLETION_STATUS_KHR)) {
+      if (gl.isContextLost()) throw Error('WebGL context lost');
+      await new Promise(resolve=>setTimeout(resolve,4));
+    }
+    signal?.throwIfAborted();
+  } catch (error) {
+    gl.deleteProgram(program);
+    throw error;
+  }
+  return linked(gl,program);
+}

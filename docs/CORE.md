@@ -1084,14 +1084,42 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 浏览器报告 `deviceMemory` 大于零且不超过 4 时，纹理缓存默认从 192 MiB 降到 64 MiB。未知设备先使用普通配置。表中数值是本引擎的初始策略。场景可设置 `adaptiveQuality: false` 固定原始画质。场景的 `maxTextureBytes`、`targetTextureBytes`、`maxUploadBytesPerFrame` 可覆盖默认值，构造参数 `cacheOptions` 中的 `maxBytes`、`targetBytes`、`maxUploadBytesPerFrame`、`maxConcurrent` 优先，换图后继续生效。诊断导出中的 `renderer` 包含档位、渲染比例、待上传字节和预算。
 
-未标记 `pinned` 的场景原始图集首次使用时上传，被淘汰后按原格式从场景字节恢复。主角和选中对象优先。等待上传的图像达到两帧预算、缓存上限四分之一或 32 张时，暂停普通解码。正在解码的图片仍可能完成，前景资源保留插队机会。单张超大图集允许独占一帧，避免永久等待。预算不包括场景源字节、应用自己的模型、独立画布和浏览器驱动开销。切图取消旧队列，已经在途的共享资源块可完成，迟到的旧位图立即关闭。
+未标记 `pinned` 的场景原始图集首次使用时上传，被淘汰后按原格式从场景字节恢复。主角和选中对象优先。等待上传的图像达到两帧预算、缓存上限四分之一或 32 张时，暂停普通解码。正在解码的图片仍可能完成，前景资源保留插队机会。对于 WebGL2 大图集，按整行分段写入，每次最多 1 MiB，单行超过预算时允许推进一行。每帧累计最多 24 次传输，累计提交耗时达到 3 ms 后推迟剩余任务。完整上传后才允许采样。仅支持整图上传的自定义缓存仍允许超大图集独占一帧。预算不包括场景源字节、应用自己的模型、独立画布和浏览器驱动开销。切图取消旧队列，已经在途的共享资源块可完成，迟到的旧位图立即关闭。
+
+### 首次进入与场景切换
+
+内置网页客户端在获取启动资源和编译 WASM 时并行准备二维着色器。加载目标地图时，先分批整理物件边界、镜头范围和空间索引，在连接代次仍有效时才重置地图。部署时请同步更新 `web` 下的模块，包括 `staging.mjs`。
+
+自定义客户端可以在获取地图的同时调用 `SpriteView.prepare`。着色器准备参考 [Three.js 的异步预编译](https://threejs.org/docs/pages/WebGLRenderer.html#compileAsync) 和 [MDN 的 WebGL 实践](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices)。支持并行编译的浏览器会轮询完成状态，其他浏览器在链接时同步检查。准备结果限同一画布的一次初始化使用。同步构造及直接换图接口仍可用。
+
+```js
+import {SpriteView, prepareScene} from './renderer.mjs';
+
+const [prepared, scene] = await Promise.all([
+  SpriteView.prepare(canvas, signal),
+  fetchScene(signal), // 由宿主提供
+]);
+const geometry = await prepareScene(scene, {signal});
+signal.throwIfAborted();
+const view = new SpriteView(canvas, scene, null, {}, {prepared, geometry});
+
+// 换图时保持当前视图绘制，取消旧请求后使用新的 AbortSignal
+const nextGeometry = await prepareScene(nextScene, {signal:nextSignal});
+nextSignal.throwIfAborted();
+view.switchScene(nextScene, {geometry:nextGeometry});
+```
+
+- `prepareScene` 默认在批次间约每 5 ms 让出主线程。准备期保持静态物件不变。索引只适用于原场景对象。若宿主确定静态布局未变，可以像百人示例一样保留最近一张地图的索引，返回时直接使用。编辑静态物件后丢弃旧索引并调用 `refreshSceneGeometry()`。缓存索引会保留场景引用。
+- 场景可选填 `preloadLabels`，例如 `[{"text":"传送点"}]`。自定义视图可调用 `await view.prepareLabels(labels, {signal})`，最多预写 24 行常用文字。三维示例通过 `prepareCrowdWorld(canvas, camera, {labels, signal})` 在独立隐藏画布准备模型占位和战斗信息着色器、数字与名字。预热和分批提交会占用时间，建议与资源请求并行。评测时分别记录最长帧间隔和从请求到目标场景首帧的总时间。
+- 换图默认释放三维适配器。确认适配器能跨图使用时，给 `switchScene` 的第二个参数加 `keepWorldRenderer: true`，可保留着色器、已上传的模型和字形。分区请求、可见范围、角色和镜头历史仍会重置。宿主负责取消自己的旧地图业务请求。
+- 场景原始图集即使标记 `pinned` 也遵守上传队列。只有同名且复用同一个明确标记 `immutable: true` 的原始纹理描述对象时才跨图保留已上传纹理。不得改写其字节、尺寸或格式。显式 `registerRawTexture` 仍为同步接口。二维上传预算独立于模型上传，均按数据传输量计，不能限制驱动一次分配的耗时。
 
 ### 接入三维世界
 
 `createApplicationExtension` 可获取 `view`。用 `view.setWorldRenderer(adapter)` 切换，传入 `null` 返回经典模式。参见 [crowd-world.mjs](../crates/infinite-client/examples/crowd-world.mjs) 和 [示例页面](../crates/infinite-client/examples/crowd-view.html)。
 
 - 应用把独立的 `adapter.canvas` 对齐覆盖在原输入画布上。引擎管理绘制尺寸和指针穿透。适配器在 `camera` 中指定角度、比例和订阅半径。
-- `render({ground, scene, position, now, options, qualityLevel, renderScale})` 负责绘制整个三维世界，包括应用所需的角色、掉落、战斗反馈与 `options.worldOverlay`。可返回 `{drawCalls, culledCount}`。切换、换图或渲染失败会调用 `dispose()` 释放资源。渲染异常回退到经典视角，可用 `onError(error)` 接收原因。
+- `render({ground, scene, position, now, options, qualityLevel, renderScale})` 负责绘制整个三维世界，包括应用所需的角色、掉落、战斗反馈与 `options.worldOverlay`。可返回 `{drawCalls, culledCount}`。切换、默认换图或渲染失败会调用 `dispose()` 释放资源。渲染异常回退到经典视角，可用 `onError(error)` 接收原因。
 - 平地可直接使用 `worldPoint`。多层场景需提供当前 `surface` 和同步 `intersect(ray)`，返回包括墙体在内的全部候选交点。可用 `canInteract(id)` 进一步缩小允许交互的范围。输入流程通过 `view.pickPoint` 选择最近的有效表面。被遮挡、错误楼层、未同步目标或射线未命中时返回空值。精确命中的实体优先于重叠的二维热区，服务端继续验证权限和距离。
 
 ### 大地图、角色细节与异步资源
@@ -1139,9 +1167,9 @@ const stats = batch.draw(ground, position, options, actorDetails, now);
 // 适配器卸载后调用 batch.dispose()
 ```
 
-- `loadSkin` 把输入 ArrayBuffer 的所有权转交给 Worker。若还需使用原始资源，请传入副本。GLB 解析、姿势计算和索引排序在后台完成，取消请求会终止对应的 Worker。部署时需同时提供 `skin-loader.mjs`、`skin-worker.mjs`、`skin-clip.mjs` 与 `skin-batch.mjs`。浏览器支持 [KHR_parallel_shader_compile](https://developer.mozilla.org/en-US/docs/Web/API/KHR_parallel_shader_compile) 时，着色器准备期间可继续绘制旧场景。模型缓冲和纹理仍由主线程上传。
+- `loadSkin` 把输入 ArrayBuffer 的所有权转交给 Worker。若还需使用原始资源，请传入副本。GLB 解析、姿势计算和索引排序在后台完成，取消请求会终止对应的 Worker。部署时需同时提供 `skin-loader.mjs`、`skin-worker.mjs`、`skin-clip.mjs`、`skin-batch.mjs` 与 `staging.mjs`。浏览器支持 [KHR_parallel_shader_compile](https://developer.mozilla.org/en-US/docs/Web/API/KHR_parallel_shader_compile) 时，着色器准备期间可继续绘制旧场景。模型缓冲和纹理仍由主线程上传。
 - 一个批次绑定同一网格、骨架和动作。每个实例可传 `skinPhase` 指定起始相位，单位为周期，`skinHeading` 指定绕竖轴的水平转角，单位为弧度。传入毫秒时钟。镜头移动、脚点和朝向每帧更新。角色位于屏幕外时不提交，降低画质时按 `actorDetails` 的信号复用旧姿势。示例不改变骨骼网格的三角形数量。
-- `createSkinBatch` 默认创建共享矩阵纹理。每个关节每帧占三个 RGBA32F 像素，即 48 字节，单段动作最多 2048 帧和 8 MiB。以 19 个关节、2 秒、60 Hz 为例，矩阵纹理为 109440 字节。每帧只需提交每人 24 字节的实例数据，每 128 人拆一批。纹理、顶点和索引在创建批次时一次性上传。姿势时间取所在采样帧，两条路径都使用同样的时间量化。传入 `direct: true` 可逐人计算、上传矩阵并使用原始索引，需足够的顶点 uniform 空间。
+- `createSkinBatch` 默认创建共享矩阵纹理。每个关节每帧占三个 RGBA32F 像素，即 48 字节，单段动作最多 2048 帧和 8 MiB。以 19 个关节、2 秒、60 Hz 为例，矩阵纹理为 109440 字节。每帧只需提交每人 24 字节的实例数据，每 128 人拆一批。创建批次时，顶点、索引和矩阵纹理按 `uploadBytes` 分批上传，默认每批 512 KiB，至少 4096 字节，纹理至少传输一行。下一批在下一次动画帧或后台定时器继续。适配器每次绘制前重新绑定自己的缓冲和纹理。显式开启 `shareGeometry: true` 后，同一上下文内使用相同不可变类型数组对象的多个存活批次可复用已上传的几何缓冲，最后一个引用释放时回收。姿势时间取所在采样帧，两条路径都使用同样的时间量化。传入 `direct: true` 可逐人计算、上传矩阵并使用原始索引，需足够的顶点 uniform 空间。
 - 共享路径只调整不透明三角形的顺序。保持每个三角形的绕序和所有权重，按相邻三角形优先遍历，用 24 项 FIFO 估算复用收益，估算无收益时保留原序。统计对象由批次复用，`uploadBytes` 是矩阵及实例参数的逻辑字节数，不含驱动对齐和静态资源。绘制结束时顶点数组解绑，后续通道需重新绑定自己的程序、数组缓冲和纹理。上下文丢失或模型切换时释放旧批次，恢复后可复用准备好的 CPU 数据。
 
 蒙皮变换参考 [Khronos glTF 蒙皮说明](https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_020_Skins.html)。共享动画矩阵与实例化参考 [GPU Gems 3 的人群渲染](https://developer.nvidia.com/gpugems/gpugems3/part-i-geometry/chapter-2-animated-crowd-rendering)，索引局部性参考 [meshoptimizer 的顶点缓存优化](https://github.com/zeux/meshoptimizer#vertex-cache-optimization)。

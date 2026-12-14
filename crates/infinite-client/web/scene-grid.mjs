@@ -1,3 +1,5 @@
+import { finish } from './staging.mjs';
+
 // Spatial index for stable scene placements. Preserve source order so equal
 // depths and overlapping translucent ground sheets compose exactly as before.
 const CELL = 512;
@@ -9,8 +11,14 @@ export class SceneGrid {
     this.rows = new Map();
     this.shared = [];
     this.last = [];
-    if (!enabled || items.length < 48) return;
+    if (enabled) finish(this.build(bounds));
+  }
+
+  *build(bounds) {
+    const items = this.items;
+    if (items.length < 48) return;
     for (let i = 0; i < items.length; i++) {
+      if ((i & 127) === 127) yield;
       const box = bounds(items[i]);
       if (!box || box.dynamic) {
         this.shared.push(i);

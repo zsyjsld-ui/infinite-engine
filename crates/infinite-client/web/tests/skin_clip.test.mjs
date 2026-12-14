@@ -220,3 +220,55 @@ test('cancelling shader preparation cannot publish a partial model',async()=>{
   assert.deepEqual(stats.uploads,[]);
   assert.deepEqual(stats.draws,[]);
 });
+
+test('shared model variants reuse live vertex buffers and retire only the last reference',async()=>{
+  const {gl,stats}=device();
+  const asset=await prepareSkin(readSkinClip(fixture()));
+  // Tiny fixtures otherwise reuse the exact source index view.
+  asset.ordered=asset.ordered.slice();
+  const buffers=[],deleted=[];
+  gl.createBuffer=()=>{const b={};buffers.push(b);return b;};
+  gl.deleteBuffer=b=>deleted.push(b);
+  const first=await createSkinBatch(gl,asset,{shareGeometry:true});
+  const second=await createSkinBatch(gl,asset,{direct:true,shareGeometry:true});
+  assert.equal(buffers.length,7);
+  first.dispose();
+  assert.equal(deleted.length,2);
+  second.draw(ground,{x:0,y:0},{owner:0},new Map(),27);
+  assert.deepEqual(stats.draws,[1]);
+  second.dispose();
+  assert.deepEqual(new Set(deleted),new Set(buffers));
+  assert.equal(deleted.length,7);
+});
+
+test('large buffers and pose rows respect slice boundaries and clean up cancelled uploads',async()=>{
+  const {gl,stats}=device();
+  const asset=await prepareSkin(readSkinClip(fixture()));
+  asset.clip.positions=new Float32Array(3001);
+  const charges=[0],offsets=[];
+  const charge=n=>{charges[charges.length-1]+=n;};
+  gl.bufferData=(_,data)=>{if (typeof data!=='number') charge(data.byteLength);};
+  gl.bufferSubData=(_,offset,data,first,n)=>{
+    assert.equal(first*data.BYTES_PER_ELEMENT,offset);
+    charge(n*data.BYTES_PER_ELEMENT);
+    if (data===asset.clip.positions) offsets.push(offset);
+  };
+  gl.texSubImage2D=(_,level,x,y,w,h,format,type,rows)=>{
+    assert.equal(rows.byteOffset,y*96);
+    assert.equal(rows.byteLength,h*96);
+    charge(rows.byteLength);
+  };
+  const opts={uploadBytes:4096,pause:()=>charges.push(0)};
+  const first=await createSkinBatch(gl,asset,opts);
+  assert.deepEqual(offsets,[0,4096,8192]);
+  assert.ok(charges.every(n=>n<=4096));
+  const expected=[asset.clip.positions,asset.clip.joints,asset.clip.normals,asset.clip.weights,
+    asset.ordered,asset.rows].reduce((n,a)=>n+a.byteLength,0);
+  assert.equal(charges.reduce((a,b)=>a+b),expected);
+  const request=new AbortController();
+  await assert.rejects(createSkinBatch(gl,asset,{...opts,signal:request.signal,pause:()=>request.abort()}),
+    {name:'AbortError'});
+  assert.equal(stats.deleted,9);
+  first.dispose();
+  assert.equal(stats.deleted,18);
+});

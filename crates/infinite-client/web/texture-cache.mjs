@@ -11,6 +11,7 @@ const MAX_RETRY_FRAMES = 3600;
 export class BoundedTextureCache {
   constructor({
     uploadTexture,
+    uploadRows = null,
     deleteTexture,
     fetchBitmap = null,
     readAsset = null,
@@ -24,6 +25,7 @@ export class BoundedTextureCache {
       throw Error('Texture cache requires uploadTexture and deleteTexture callbacks');
     }
     this.uploadTexture = uploadTexture;
+    this.uploadRows = uploadRows;
     this.deleteTexture = deleteTexture;
     this.onUpload = onUpload;
     this.maxConcurrent = Math.max(1, maxConcurrent | 0);
@@ -60,7 +62,7 @@ export class BoundedTextureCache {
     this.normalReadyUploads = [];
     this.pinned = new Set();
     this.frame = 0;
-    this.frameUploadedBytes = 0;
+    this.frameUploadedBytes = this.frameUploadMs = this.frameTransfers = 0;
     this.readyRevision = 0;
     this.loading = 0;
     this.inFlight = new Set();
@@ -106,7 +108,7 @@ export class BoundedTextureCache {
 
   beginFrame(frame, ownerClips) {
     this.frame = frame;
-    this.frameUploadedBytes = 0;
+    this.frameUploadedBytes = this.frameUploadMs = this.frameTransfers = 0;
     this.pinned.clear();
     if (ownerClips) for (const clip of Object.values(ownerClips)) this.pin(clip?.texture);
     this.flushUploads();
@@ -133,8 +135,7 @@ export class BoundedTextureCache {
       for (const entry of queue) {
         if (!stale(entry.item ?? entry)) queue[used++] = entry;
         else if (entry.item) {
-          entry.bitmap.close?.();
-          this.readyBytes -= entry.estimatedBytes;
+          this.#release(entry);
         }
       }
       queue.length = used;
@@ -152,7 +153,7 @@ export class BoundedTextureCache {
       }
     }
     for (const queue of [this.highReadyUploads,this.normalReadyUploads]) {
-      for (const entry of queue) entry.bitmap.close?.();
+      for (const entry of queue) this.#release(entry);
       queue.length = 0;
     }
     this.readyBytes = 0;
@@ -169,6 +170,7 @@ export class BoundedTextureCache {
     if (!url || !uploaded?.texture) return null;
     const prev = this.textures.get(url);
     prev?.controller?.abort();
+    if (prev?.uploading) this.#cancelUpload(prev);
     if (prev?.texture) {
       this.deleteTexture(prev.texture);
       this.textureBytes = Math.max(0, this.textureBytes - prev.bytes);
@@ -203,6 +205,7 @@ export class BoundedTextureCache {
     if (!item) return;
     this.textures.delete(url);
     item.controller?.abort();
+    if (item.uploading) this.#cancelUpload(item);
     if (item.texture) {
       this.deleteTexture(item.texture);
       this.textureBytes -= item.bytes;
@@ -272,33 +275,56 @@ export class BoundedTextureCache {
     this.flushUploads(false);
   }
 
+  #release(entry) {
+    this.readyBytes -= entry.estimatedBytes;
+    if (entry.partial) this.deleteTexture(entry.partial);
+    entry.bitmap.close?.();
+  }
+
+  #cancelUpload(item) {
+    for (const queue of [this.highReadyUploads,this.normalReadyUploads]) {
+      const i = queue.findIndex(e => e.item === item);
+      if (i >= 0) this.#release(queue.splice(i,1)[0]);
+    }
+  }
+
   flushUploads(evict = true) {
     while (this.highReadyUploads.length > 0 || this.normalReadyUploads.length > 0) {
       const nextQueue = this.highReadyUploads.length > 0 ? this.highReadyUploads : this.normalReadyUploads;
       const candidate = nextQueue[0];
-      const estimatedBytes = candidate.estimatedBytes;
-      if (this.textures.get(candidate.item.url) !== candidate.item) {
-        nextQueue.shift();
-        this.readyBytes -= estimatedBytes;
-        candidate.bitmap.close?.();
+      const {item, bitmap, estimatedBytes} = candidate;
+      if (this.textures.get(item.url) !== item) {
+        this.#release(nextQueue.shift());
         continue;
       }
-      // Always allow at least one upload when frameUploadedBytes === 0 so a large atlas never deadlocks;
-      // otherwise defer remaining uploads to the next frame once budget is reached.
-      if (
-        this.frameUploadedBytes > 0 &&
-        this.frameUploadedBytes + estimatedBytes > this.maxUploadBytesPerFrame
-      ) {
+      // Budget the aggregate of all flushes, including async decode arrivals.
+      // A row (or one indivisible legacy upload) always makes progress.
+      const limit = this.maxUploadBytesPerFrame;
+      const split = this.uploadRows && (candidate.partial || estimatedBytes > Math.min(limit, 1024*1024));
+      const stride = estimatedBytes / bitmap.height;
+      const left = limit - this.frameUploadedBytes;
+      if (this.frameTransfers >= 24 || this.frameUploadMs >= 3 ||
+          (this.frameUploadedBytes && (split ? stride : estimatedBytes) > left)) {
         this.deferredUploads++;
         break;
       }
-      nextQueue.shift();
-      this.readyBytes -= estimatedBytes;
-      const { item, bitmap } = candidate;
-      item.uploading = false;
+      const start = performance.now();
+      this.frameTransfers++;
       try {
-        const uploaded = this.uploadTexture(bitmap, bitmap.width, bitmap.height, candidate.raw);
-        bitmap.close?.();
+        let uploaded;
+        if (split) {
+          const y = candidate.y ?? 0;
+          const rows = Math.min(bitmap.height-y, Math.max(1, Math.floor(Math.min(left,1024*1024)/stride)));
+          uploaded = this.uploadRows(candidate, y, rows);
+          candidate.y = y+rows;
+          this.frameUploadedBytes += rows*stride;
+          if (candidate.y < bitmap.height) continue;
+          candidate.partial = null;
+        } else {
+          uploaded = this.uploadTexture(bitmap, bitmap.width, bitmap.height, candidate.raw);
+          this.frameUploadedBytes += uploaded.bytes;
+        }
+        item.uploading = false;
         item.texture = uploaded.texture;
         item.width = uploaded.width;
         item.height = uploaded.height;
@@ -307,16 +333,17 @@ export class BoundedTextureCache {
         item.indexedSemantic = Boolean(uploaded.indexedSemantic);
         item.failCount = 0;
         item.last = this.frame;
-        this.frameUploadedBytes += uploaded.bytes;
         this.textureBytes += uploaded.bytes;
         this.readyRevision++;
         if (evict && this.textureBytes > this.maxBytes) {
           this.evictIfNeeded();
         }
       } catch (error) {
-        bitmap.close?.();
         this.#recordFailure(item, error);
+      } finally {
+        this.frameUploadMs += performance.now() - start;
       }
+      this.#release(nextQueue.shift());
     }
   }
 

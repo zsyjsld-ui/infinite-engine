@@ -1,6 +1,6 @@
 import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
 import { SessionPool, watchSocket } from './session.mjs';
-import { SpriteView } from './renderer.mjs';
+import { SpriteView, prepareScene } from './renderer.mjs';
 import { attachHealth } from './health-panel.mjs';
 import { inputPoint, viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
@@ -25,6 +25,7 @@ let client, view, scene, socket, session, heartbeat, ping, reconnectTimer;
 const transport = new AdaptiveTransport();
 const sessions = SessionPool.fromPage();
 let socketWatch, stopMaintenance, maintenance = false;
+let scenePreparation;
 let capacityRetries = 0, sessionRetries = 0, connection = 0;
 let showBlocked = false, diagnostics = false, goal = null, lastSample;
 let dragGoal = null, pendingRoute = null, lastTime = performance.now();
@@ -230,6 +231,7 @@ function destinations() {
       sound?.play('ui');
       stop();
       ++connection;
+      scenePreparation?.abort();
       sessions.cancel();
       socketWatch?.stop();
       clearInterval(heartbeat);
@@ -321,6 +323,7 @@ function navigate(point, radiusUnits, trigger = point) {
 
 async function connect(handover = null) {
   const generation = ++connection;
+  scenePreparation?.abort();
   sessions.cancel();
   stopMaintenance?.();
   maintenance = false;
@@ -1231,20 +1234,27 @@ $('export').onclick = () => {
   $('trace').hidden = false;
 };
 
-async function activateScene(bundle, generation) {
+async function activateScene(bundle, generation, prepared) {
+  scenePreparation?.abort();
+  const request = scenePreparation = new AbortController();
   const nextScene = bundle.scene;
   nextScene.targetRadius = targetRadius(nextScene.targetRadius);
   const battle = nextScene.mode === 'battle';
   // Instantiate WASM linear memory ONCE and reuse across all map cutovers via init_battle_map / init_map!
-  const [battleMod, { BattlePanel }, extension, instance] = await Promise.all([
+  const [battleMod, { BattlePanel }, extension, instance, geometry] = await Promise.all([
     battle ? import('./battle-client.mjs') : {},
     battle ? import('./battle-panel.mjs') : {},
     battle && nextScene.applicationModule ? import(nextScene.applicationModule) : null,
     wasmInstance ? Promise.resolve(wasmInstance) : WebAssembly.instantiate(wasmModule, {}),
+    prepareScene(nextScene, {signal:request.signal}),
   ]);
+  if (generation !== connection) return;
+  if (view && Array.isArray(nextScene.preloadLabels)) {
+    await view.prepareLabels(nextScene.preloadLabels, {signal:request.signal});
+    if (generation !== connection) return;
+  }
   if (!wasmInstance) wasmInstance = instance;
   if (battleMod?.applyMapDeltaToScene) applyMapDeltaFn = battleMod.applyMapDeltaToScene;
-  if (generation !== connection) return;
 
   const ClientType = battle ? battleMod.NativeBattleClient : NativeClient;
   let nextClient;
@@ -1260,15 +1270,21 @@ async function activateScene(bundle, generation) {
     battlePanel?.dispose();
     battlePanel = null;
     $('destinations').replaceChildren();
-    view.switchScene(nextScene);
+    view.switchScene(nextScene, {geometry});
     sound.setManifest(nextScene.sounds);
   } else {
-    view = new SpriteView(
+    const initialView = new SpriteView(
       $('world'),
       nextScene,
       nextScene.performanceCapture ? event => performanceCapture?.upload(event) : null,
       {readAsset, warmAsset:loader.release?.warm?.bind(loader.release)},
+      {prepared, geometry},
     );
+    if (Array.isArray(nextScene.preloadLabels)) {
+      await initialView.prepareLabels(nextScene.preloadLabels, {signal:request.signal});
+      if (generation !== connection) return;
+    }
+    view = initialView;
     sound = new SoundScheduler({ soundManifest: nextScene.sounds ?? null, fetchArrayBuffer:readAsset });
   }
 
@@ -1344,9 +1360,15 @@ try {
       }
     },
   });
-  boot = await loader.loadBootBundle();
-  wasmModule = await WebAssembly.compile(boot.wasmBuffer);
-  await activateScene(boot, connection);
+  const [module, prepared] = await Promise.all([
+    loader.loadBootBundle().then(bundle => {
+      boot = bundle;
+      return WebAssembly.compile(bundle.wasmBuffer);
+    }),
+    SpriteView.prepare($('world')),
+  ]);
+  wasmModule = module;
+  await activateScene(boot, connection, prepared);
   activeMapId = boot.scene.mapId;
   refreshHealth = attachHealth($('health-check'),view,suspendHeld);
   if (scene.performanceCapture) {

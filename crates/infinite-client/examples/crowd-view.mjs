@@ -1,4 +1,6 @@
 // Reproducible mixed-atlas WebGL2 workload. No external images or game data.
+import { finish, stage } from '../web/staging.mjs';
+
 export function crowdScene(count = 100, markers = false) {
   const rawTextures = {};
   const sets = [];
@@ -59,6 +61,14 @@ export function benchmark(SpriteView,canvas,count=100) {
 // A deterministic 16,384 x 16,384 world. The same route can be run with
 // spatialIndex=false to compare against a complete traversal.
 export function landscape(spatialIndex = true, markers = false) {
+  return finish(landscapeSteps(spatialIndex, markers));
+}
+
+export function prepareLandscape(spatialIndex = true, markers = false, options) {
+  return stage(landscapeSteps(spatialIndex, markers), options);
+}
+
+function* landscapeSteps(spatialIndex, markers) {
   const {scene,options} = crowdScene(100,markers);
   scene.spatialIndex = spatialIndex;
   scene.clampCameraBounds = false;
@@ -79,6 +89,7 @@ export function landscape(spatialIndex = true, markers = false) {
     scene.rawTextures[name]={width:8,height:8,bytes};
   }
   for (let y=0;y<256;y++) for (let x=0;x<256;x++) {
+    if (x===0) yield;
     const px=x*64+(y*7)%37, py=y*64+(x*13)%35;
     scene.decor.push({asset:(x+y)%5?'boulder':'light',x:px,y:py,depth:py,frameMs:160});
     if (x%4===0 && y%4===0) scene.groundImages.push({x:x*64,y:y*64,w:256,h:256,
