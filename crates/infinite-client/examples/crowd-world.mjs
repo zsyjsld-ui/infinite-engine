@@ -72,7 +72,7 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.045,0.105,0.145,1);
   return {
-    canvas,camera,chunkCapacity:12,
+    canvas,camera,timingContext:gl,chunkCapacity:12,
     // The offline demo builds local floor instances. A host can instead
     // read its own versioned mesh data in this callback.
     async loadChunk(key,signal) {

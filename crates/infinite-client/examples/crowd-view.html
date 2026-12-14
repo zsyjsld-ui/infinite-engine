@@ -31,6 +31,7 @@
   <nav>
     <label><input id="map" type="checkbox"> 大地图</label>
     <label>横向移动 <input id="travel" type="range" min="1024" max="15360" value="8192" disabled></label>
+    <button id="health-check">一键体检</button>
     <select id="tier" aria-label="负载档位">
       <option value="">自动适配</option><option value="0">原始画质</option>
       <option value="1">模拟中等压力</option><option value="2">模拟高压力</option>
@@ -42,6 +43,7 @@
   <small>大地图由本机生成，三维分区异步就绪。模拟档位只改变绘制预算。帧率受屏幕刷新率、浏览器限速和窗口可见性影响。示例不加载游戏素材。</small>
 </main>
 <script type="module">
+  import {attachHealth} from '../web/health-panel.mjs';
   import {SpriteView} from '../web/renderer.mjs';
   import {crowdScene,landscape} from './crowd-view.mjs';
   import {crowdWorld} from './crowd-world.mjs';
@@ -49,6 +51,8 @@
   const small=crowdScene();
   let large, {scene,options}=small;
   const view=new SpriteView(get('base'),scene);
+  const refreshHealth=attachHealth(get('health-check'),view);
+  document.addEventListener('visibilitychange',()=>view.pauseMeasurements());
   const camera={yaw:0,pitch:30};
   let message='';
   function mode(active) {
@@ -88,9 +92,10 @@
   let start=0,frames=0;
   function frame(now) {
     const tier=get('tier').value;
-    options.continuous=tier==='';
+    options.continuous=!document.hidden;
     if (tier!=='') view.frameBudget.level=Number(tier);
     view.draw(scene.spawn,now,options);
+    refreshHealth();
     frames++;
     if (!start || now-start>=1000) {
       const fps=start ? Math.round(frames*1000/(now-start))+' FPS' : '采样中';

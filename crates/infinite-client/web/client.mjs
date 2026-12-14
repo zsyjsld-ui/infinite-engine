@@ -314,6 +314,10 @@ export class AdaptiveTransport {
     const now = performance.now();
     return {
       clockMs: now - path.clockAt <= 3000 ? Math.round(path.mean) : null,
+      jitterMs: now - path.clockAt <= 3000 && path.samples >= 3 ? Math.round(path.jitter) : null,
+      samples: now - path.clockAt <= 3000 ? path.samples : 0,
+      echo: path.echo,
+      buffered: socket.bufferedAmount ?? 0,
       input: !socket.isWebTransport ? 'websocket' :
         now < (socket.preferStreamUntil ?? 0) ? 'stream' : path.pause ? 'probing' : 'datagram',
       inputFallbacks: path.count,

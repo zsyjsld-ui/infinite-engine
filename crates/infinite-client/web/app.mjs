@@ -1,6 +1,7 @@
 import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
 import { SessionPool, watchSocket } from './session.mjs';
 import { SpriteView } from './renderer.mjs';
+import { attachHealth } from './health-panel.mjs';
 import { inputPoint, viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
 import { SoundScheduler } from './audio.mjs';
@@ -29,6 +30,7 @@ let showBlocked = false, diagnostics = false, goal = null, lastSample;
 let dragGoal = null, pendingRoute = null, lastTime = performance.now();
 let hidden = document.hidden, pendingStop = false, continuousFrame = false, hudCollapsed = false;
 let lastStatusText = '';
+let packetWorkMs = 0, refreshHealth = null;
 let decodeRingIdx = 0, frameMsRingIdx = 0, sampleRingIdx = 0;
 
 const metrics = {
@@ -338,6 +340,8 @@ async function connect(handover = null) {
   socket?.close();
   $('status').textContent = lastStatusText = '正在连接…';
   continuousFrame = false;
+  packetWorkMs = 0;
+  view?.pauseMeasurements?.();
   lifecycle('connect');
 
   if (!handover) {
@@ -488,6 +492,7 @@ async function connect(handover = null) {
       if (flushedBytes > 0) metrics.sentBytes += flushedBytes;
 
       const decodeMs = performance.now() - begin;
+      if (!hidden) packetWorkMs += decodeMs;
       performanceCapture?.record('decodeMs', decodeMs);
       decodeRingIdx = pushRing(metrics.decodeMs, decodeMs, 2048, decodeRingIdx);
       backgroundProgress(updates);
@@ -636,8 +641,15 @@ function draw(now) {
         if (extOverlay.labels.length) battlePanel.worldOverlay.labels.push(...extOverlay.labels);
         if (extOverlay.bars.length) battlePanel.worldOverlay.bars.push(...extOverlay.bars);
       }
+      const link = transport.diagnostics?.(socket) ??
+        (socket?.bufferedAmount ? {buffered:socket.bufferedAmount} : null);
+      const decodeMs = packetWorkMs;
+      packetWorkMs = 0;
       view.draw(position, now, {
         continuous: continuousFrame,
+        workMs: performance.now() - begin,
+        decodeMs,
+        link,
         motion: s.motion,
         epoch: s.epoch,
         blocked: showBlocked,
@@ -653,6 +665,7 @@ function draw(now) {
         authority: diagnostics ? { x: s.authority.x / 16, y: s.authority.y / 16 } : null,
       });
       const renderEnd = performance.now();
+      refreshHealth?.();
       frameMsRingIdx = pushRing(metrics.frameMs, renderEnd - begin, 2048, frameMsRingIdx);
 
       if (diagnostics) {
@@ -1072,6 +1085,8 @@ document.addEventListener('visibilitychange', () => {
   hidden = document.hidden;
   sound?.setHidden(hidden);
   performanceCapture?.visibilityChanged(hidden);
+  packetWorkMs = 0;
+  view?.pauseMeasurements?.();
   continuousFrame = false;
   if (hidden) suspendHeld();
   else if (socket?.readyState === 1) send(3);
@@ -1149,6 +1164,7 @@ globalThis.infiniteDiagnostics = () => ({
   transport: socket ? (socket.isWebTransport ? 'webtransport' : 'websocket') : null,
   motionPath: transport.diagnostics?.(socket) ?? null,
   performanceWindow: performanceCapture?.snapshot() ?? null,
+  clientHealth: view?.health?.snapshot() ?? null,
   metrics,
   timing: timing(),
   loader: loader?.snapshot() ?? null,
@@ -1329,6 +1345,7 @@ try {
   wasmModule = await WebAssembly.compile(boot.wasmBuffer);
   await activateScene(boot, connection);
   activeMapId = boot.scene.mapId;
+  refreshHealth = attachHealth($('health-check'),view,suspendHeld);
   if (scene.performanceCapture) {
     const { PerformanceWindow } = await import('./performance-window.mjs');
     performanceCapture = new PerformanceWindow({ ...scene.performanceCapture, hidden });

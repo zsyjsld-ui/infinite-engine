@@ -26,6 +26,8 @@ import {
   DEFAULT_STALL_FRAME_GEOMETRY,
 } from './world-interaction.mjs';
 import { SceneGrid, ViewStream, overlaps } from './scene-grid.mjs';
+import { ClientHealth } from './client-health.mjs';
+import { GpuTime } from './gpu-time.mjs';
 import { ActorBudget, FrameBudget, SceneResidency } from './scene-residency.mjs';
 import { GroundView } from './ground-view.mjs';
 import { BoundedTextureCache } from './texture-cache.mjs';
@@ -432,6 +434,9 @@ void main() {
     }
 
     this.cacheOptions = cacheOptions;
+    this.health = new ClientHealth();
+    this.gpuTime = new GpuTime();
+    this.uploadMs = this.uploaded = 0;
     this.frameBudget = new FrameBudget();
     this.actorBudget = new ActorBudget();
     this.worldRenderer = null;
@@ -488,9 +493,15 @@ void main() {
 
   #applyLevel(level) {
     this.qualityLevel = level;
-    this.renderScale = [1, 0.85, 0.7][level];
-    this.cache.setUploadBudget(this.baseUpload / (1 << level));
-    this.cache.maxConcurrent = Math.max(1, Math.floor(this.baseConcurrency / (1 << level)));
+    const mode = this.tuning = this.adaptiveQuality ? this.health.strategy : 'fixed';
+    // Preserve pixel density if work on the main thread or asset uploads
+    // dominate. Reduce actor work independently of the backing surface.
+    const pixels = ['cpu','assets','memory'].includes(mode) ? 0 : level;
+    const loading = mode === 'memory' ? Math.max(level,1) :
+      mode === 'gpu' ? Math.min(1,level) : level;
+    this.renderScale = [1, 0.85, 0.7][pixels];
+    this.cache.setUploadBudget(this.baseUpload / (1 << loading));
+    this.cache.maxConcurrent = Math.max(1, Math.floor(this.baseConcurrency / (1 << loading)));
   }
 
   #resize(target) {
@@ -527,6 +538,7 @@ void main() {
     this.chunkCache = nextChunks;
     const previous = this.worldRenderer;
     this.worldRenderer = renderer;
+    this.pauseMeasurements();
     this.actorBudget.actors.clear();
     this.ground = null;
     this.groundDirection = undefined;
@@ -587,6 +599,7 @@ void main() {
 
   switchScene(scene) {
     this.setWorldRenderer(null);
+    this.pauseMeasurements();
     this.cache.retirePending();
     for (const key of Object.keys(this.scene.rawTextures ?? {})) this.cache.discard(key);
     for (const key of Object.keys(this.scene.palettes ?? {})) {
@@ -688,7 +701,9 @@ void main() {
 
   #streamAhead(position, now, options, box) {
     if (!this.stream.warm) return;
-    const enabled = !this.chunkCache?.jobs.size && this.scene.prefetchAhead !== false && options.continuous !== false &&
+    const pause = this.adaptiveQuality && (this.health.networkBusy ||
+      this.tuning === 'memory' || this.tuning === 'assets');
+    const enabled = !pause && !this.chunkCache?.jobs.size && this.scene.prefetchAhead !== false && options.continuous !== false &&
       this.qualityLevel < 2 && !this.cache.queuedCount && !this.cache.loading;
     const ahead = this.stream.predict(position,now,box,options.epoch,enabled);
     if (!ahead) return;
@@ -808,7 +823,7 @@ void main() {
 
   // Upload RGBA, `actor-rgba` raw pixel buffer, `indexed-v1` semantic RGBA8 (`R=idx,G=alpha,B=kind`), or 1B `indexed8` (`GL_R8`).
   upload(image, width, height, format = 'rgba') {
-    const started = this.onUpload ? performance.now() : 0;
+    const started = performance.now();
     const gl = this.gl;
     const indexedR8 = format === 'indexed8';
     const indexedSemantic = format === 'indexed-v1' || format === 'indexed-rgba';
@@ -865,9 +880,12 @@ void main() {
       bytes = width * height * 4;
     }
 
+    const durationMs = performance.now() - started;
+    this.uploadMs += durationMs;
+    this.uploaded += bytes;
     this.onUpload?.({
       type: 'texture',
-      durationMs: performance.now() - started,
+      durationMs,
       bytes,
     });
     return { texture, width, height, bytes, indexed, indexedSemantic };
@@ -1239,6 +1257,7 @@ void main() {
     const h = Math.max(1, surface.height ?? surface.canvas?.height ?? 1);
     let entry = this.actorSurfaceTextures.get(key);
     if (!entry) {
+      const started = performance.now();
       const texture = gl.createTexture();
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -1257,11 +1276,14 @@ void main() {
         revision: rev,
         lastFrame: this.frame,
       };
+      this.uploadMs += performance.now()-started;
+      this.uploaded += entry.bytes;
       this.actorSurfaceTextures.set(key, entry);
       return entry;
     }
     entry.lastFrame = this.frame;
     if ((update && entry.revision !== rev) || entry.width !== w || entry.height !== h) {
+      const started = performance.now();
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, entry.texture);
       if (gl.texSubImage2D && entry.width === w && entry.height === h &&
@@ -1273,6 +1295,8 @@ void main() {
       entry.width = w;
       entry.height = h;
       entry.bytes = w * h * 4;
+      this.uploadMs += performance.now()-started;
+      this.uploaded += entry.bytes;
       entry.revision = rev;
     }
     return entry;
@@ -1282,7 +1306,7 @@ void main() {
     if (!this.actorSurfaceTextures?.size) return;
     const gl = this.gl;
     for (const [key, entry] of this.actorSurfaceTextures.entries()) {
-      if (this.frame - entry.lastFrame > 90) {
+      if (this.frame - entry.lastFrame > (this.tuning === 'memory' ? 12 : 90)) {
         if (entry.texture && typeof gl.deleteTexture === 'function') {
           gl.deleteTexture(entry.texture);
         }
@@ -1737,7 +1761,40 @@ void main() {
     }
   }
 
+  pauseMeasurements() {
+    this.gpuTime.reset();
+    this.health.reset();
+    this.uploadMs = this.uploaded = 0;
+    this.lastDrawNow = null;
+  }
+
   draw(position, now, options = {}) {
+    const start = performance.now();
+    const gap = this.lastDrawNow === null ? 0 : now-this.lastDrawNow;
+    const continuous = options.continuous !== false && !globalThis.document?.hidden;
+    const context = this.worldRenderer ? this.worldRenderer.timingContext : this.gl;
+    const gpu = this.gpuTime.begin(context,now);
+    try {
+      this.#draw(position,now,options);
+    } finally {
+      this.gpuTime.end();
+    }
+    const cache = this.cache;
+    this.health.sample({
+      continuous: continuous && this.width > 0 && this.height > 0,
+      gap, gpu, cpu:Math.max(0,performance.now()-start) + (options.workMs ?? 0),
+      decode:options.decodeMs ?? 0, link:options.link,
+      world:!!this.ground, scale:this.renderScale, level:this.qualityLevel, tuning:this.tuning,
+      queued:cache.queuedCount, ready:cache.readyBytes, uploadLimit:cache.maxUploadBytesPerFrame,
+      textureBytes:cache.textureBytes, textureLimit:cache.maxBytes,
+      evicted:cache.evictions-(this.lastEvictions ?? cache.evictions),
+      uploaded:this.uploaded, uploadMs:this.uploadMs,
+    });
+    this.lastEvictions = cache.evictions;
+    this.uploadMs = this.uploaded = 0;
+  }
+
+  #draw(position, now, options) {
     const scene = this.scene;
     const gl = this.gl;
     this.frame++;
@@ -1763,7 +1820,7 @@ void main() {
     if (this.adaptiveQuality) {
       const continuous = options.continuous !== false && !globalThis.document?.hidden;
       const level = this.frameBudget.sample(continuous ? dtSeconds * 1000 : 0);
-      if (level !== this.qualityLevel) this.#applyLevel(level);
+      if (level !== this.qualityLevel || this.tuning !== this.health.strategy) this.#applyLevel(level);
     }
     if (options.epoch !== undefined && this.lastCameraEpoch !== options.epoch) {
       this.lastCameraEpoch = options.epoch;
