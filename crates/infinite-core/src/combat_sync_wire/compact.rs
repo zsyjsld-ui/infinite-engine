@@ -52,9 +52,16 @@ fn encode_format<const BATCHED:bool,const SCALE:u64,const MILLISECONDS:bool,cons
     if MILLISECONDS{out[2]=if TREATMENTS{9}else if CONTROLS{8}else if REACTIONS{7}else{6};if SCALE==50{out[3]|=2;}}
     for n in [h.stream,h.sequence,h.base,h.tick.0]{out.extend_from_slice(&n.to_le_bytes());}
     out.extend_from_slice(&(changes.len()as u16).to_le_bytes());out.extend_from_slice(&(events.len()as u16).to_le_bytes());
-    // Stop at the first available health component; searching for a changed
-    // maximum would rescan every HP/windup delta in the common steady case.
-    let common=changes.iter().find_map(|c|c.resolve(baseline,latest).2.and_then(|s|s.health).map(|h|h.maximum.get())).unwrap_or(0);
+    // IC v9 keeps maxima in the receiver's prior snapshot. A steady-state
+    // HP or windup delta does not need to repeat an unused packet maximum.
+    let common=changes.iter().find_map(|c|{
+        let (_,before,after)=c.resolve(baseline,latest);
+        let maximum=after?.health?.maximum;
+        if TREATMENTS && before.and_then(|v|v.health).is_some_and(|h|h.maximum==maximum) {
+            return None;
+        }
+        Some(maximum.get())
+    }).unwrap_or(0);
     let mut buffer=Buffer{bytes:[0;2048],len:0};buffer.var(u64::from(common));let mut previous=0;
     for c in changes{
         buffer.room(out);

@@ -226,6 +226,8 @@ struct BattleWriterSlot {
  writer: Writer,
  view: ViewRect,
  owner: Option<infinite_core::EntityId>,
+ priorities: Vec<infinite_core::EntityId>,
+ full_detail: bool,
 }
 
 mod raid;
@@ -236,7 +238,9 @@ pub use raid::BossDamageRate;
 pub struct BattleVisibility{
  raid:raid::Samples,
  crowd:Option<bool>,
+ sample_observers:bool,
  recent_combat:u8,
+ pressure_combat:bool,
  link_busy:bool,
  fanout:(usize,usize),
  frame:Option<infinite_core::CombatFrame>,net:CombatConnections,
@@ -257,7 +261,7 @@ impl BattleVisibility{
  fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
   let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
   Ok(Self{
-   raid:raid::Samples::default(),crowd:None,recent_combat:0,link_busy:false,
+   raid:raid::Samples::default(),crowd:None,sample_observers:true,recent_combat:0,pressure_combat:false,link_busy:false,
    fanout:(0,0),
    frame:None,
    net,
@@ -301,8 +305,21 @@ impl BattleVisibility{
  /// None enables crowd presentation in combat under pressure or with a visible sampled boss.
  /// The density threshold always applies to reduced motion detail.
  pub fn set_crowd_mode(&mut self, enabled:Option<bool>) {self.crowd=enabled;}
+ /// Disable for clients requiring every ordinary bystander hit and start.
+ /// Explicit boss damage settings remain independent.
+ pub fn set_observer_sampling(&mut self, enabled:bool) {self.sample_observers=enabled;}
+ pub(crate) fn priorities(&mut self,id:ConnectionId,target:Option<infinite_core::EntityId>,pins:&[infinite_core::EntityId]) {
+  if let Some(s)=self.slot_mut(id) {
+   s.priorities.clear();
+   s.full_detail=pins.len()>16;
+   if !s.full_detail {
+    s.priorities.extend(target);
+    s.priorities.extend_from_slice(pins);
+   }
+  }
+ }
  pub(crate) fn full_combat_tour(&self)->bool {
-  self.crowd==Some(true) || (self.recent_combat>0 && (self.under_pressure || self.link_busy || !self.raid.is_empty()))
+  self.crowd==Some(true) || self.pressure_combat || (self.recent_combat>0 && !self.raid.is_empty())
  }
  pub(crate) fn set_tick_pressure(&mut self, pressured:bool) {
   if self.under_pressure != pressured {
@@ -383,7 +400,7 @@ impl BattleVisibility{
   let stream=self.net.status(id)?.stream;
   let idx=id.index as usize;
   if idx>=self.slots.len(){self.slots.resize_with(idx+1,||None);}
-  self.slots[idx]=Some(BattleWriterSlot{id,writer:Writer::new(tx,self.worker_coalesce),view,owner:None});
+  self.slots[idx]=Some(BattleWriterSlot{id,writer:Writer::new(tx,self.worker_coalesce),view,owner:None,priorities:Vec::new(),full_detail:false});
   if !self.active_indices.contains(&id.index){self.active_indices.push(id.index);}
   Ok((id,stream))
  }
@@ -423,6 +440,8 @@ impl BattleVisibility{
   self.frame = None;
   self.components = None;
   self.fanout = (0, 0);
+  self.recent_combat=0;
+  self.pressure_combat=false;
   self.notices = Vec::new();
   self.faults = Vec::new();
   self.dirty_staged = Vec::new();
@@ -444,14 +463,19 @@ impl BattleVisibility{
     | infinite_core::CombatFeedbackKind::ReflectedHit{..})) {
    20
   } else {self.recent_combat.saturating_sub(1)};
-  let busy=self.under_pressure || self.link_busy;
+  // Restoring the coordinate cadence must not interrupt the combat
+  // channel mid-fight. Release after the last attack cycle goes quiet.
+  self.pressure_combat=self.recent_combat>0 &&
+   (self.under_pressure || self.link_busy || self.pressure_combat);
+  let busy=self.pressure_combat;
   let samples=self.raid.advance(battle,rates);
   if let Some(frame)=&mut self.components{battle.publish_components().map_err(|_|NetworkError::InvalidConfig)?;frame.capture_components_only(battle.movement().world())?;}
   for &idx in &self.active_indices{
    if let Some(s)=self.slots[idx as usize].as_ref(){
     let crowd=self.crowd.unwrap_or_else(||self.recent_combat>0 && (busy ||
      samples.iter().any(|&(id,_)|battle.movement().world().position(id).is_ok_and(|p|s.view.contains(p)))));
-    match self.net.observe_battle(s.id,combat_frame,s.view,s.owner,samples,crowd){
+    let pins=(self.sample_observers && !s.full_detail).then_some(s.priorities.as_slice());
+    match self.net.observe_prioritized(s.id,combat_frame,s.view,s.owner,samples,crowd,pins){
      Ok((visible,events))=>{
       self.fanout.0=self.fanout.0.saturating_add(visible);
       self.fanout.1=self.fanout.1.saturating_add(events);

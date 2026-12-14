@@ -25,15 +25,17 @@ pub struct ComponentSender {
     version:u8,baseline_definitions:BTreeMap<u32,u32>,staged_definitions:BTreeMap<u32,u32>,
     selection_valid: bool, catalog_revision: u64,
     pub(crate) group_buffs: bool,
+    pub(crate) priorities: Vec<EntityId>,
+    buff_deadline: Option<u64>,
 }
 impl ComponentSender {
     pub fn new(stream: u64, owner: Option<EntityId>) -> Self {
         Self { stream, issued: 0, confirmed: 0, tick: Tick(0), observed_tick: Tick(0), source: None, selector: ComponentSelector::new(owner),
             baseline: Vec::new(), staged: Vec::new(), packet: Vec::new(), pending: None, full: true,
-            version:1,baseline_definitions:BTreeMap::new(),staged_definitions:BTreeMap::new(), selection_valid: false, catalog_revision: 0, group_buffs:false }
+            version:1,baseline_definitions:BTreeMap::new(),staged_definitions:BTreeMap::new(), selection_valid: false, catalog_revision: 0, group_buffs:false, priorities:Vec::new(), buff_deadline:None }
     }
     pub fn new_with_definitions(stream:u64,owner:Option<EntityId>)->Self{let mut sender=Self::new(stream,owner);sender.version=2;sender}
-    pub fn retained_payload_capacity_bytes(&self)->usize{self.selector.retained_payload_capacity_bytes()+(self.baseline.capacity()+self.staged.capacity())*std::mem::size_of::<VisibleComponent>()+self.packet.capacity()}
+    pub fn retained_payload_capacity_bytes(&self)->usize{self.priorities.capacity()*std::mem::size_of::<EntityId>()+self.selector.retained_payload_capacity_bytes()+(self.baseline.capacity()+self.staged.capacity())*std::mem::size_of::<VisibleComponent>()+self.packet.capacity()}
     pub fn wire_version(&self)->u8{self.version}
     pub fn pending_packet(&self) -> Option<&[u8]> { self.pending.map(|_| self.packet.as_slice()) }
     pub fn pending_header(&self) -> Option<SyncHeader> { self.pending }
@@ -65,16 +67,29 @@ impl ComponentSender {
         if valid && reused && !self.full && self.catalog_revision == frame.catalog_revision() {
             self.selection_valid = true; self.observed_tick = tick; return Ok(None);
         }
-        if self.group_buffs && !self.full && tick.0%4!=0 && self.catalog_revision==frame.catalog_revision() {
+        let detailed=!self.priorities.is_empty();
+        // A fixed modulo gate alone can miss every turn when an ACK
+        // repeatedly arrives one step past the slot. Keep a deadline.
+        let period=if detailed {8} else {4};
+        let offset=if detailed {self.stream%period} else {0};
+        let phase=(tick.0%period+offset)%period;
+        let due=phase==0 || self.buff_deadline.is_some_and(|at|tick.0>=at);
+        let defer=self.group_buffs && !self.full && !due && self.catalog_revision==frame.catalog_revision();
+        if defer {
+            let next=tick.0.saturating_add(period-phase);
+            self.buff_deadline=Some(next.min(self.buff_deadline.unwrap_or(next)));
+        } else {self.buff_deadline=None;}
+        let essential=|v:&VisibleComponent| {
+            let r=v.record;
+            Some(v.entity)==owner || r.key.kind!=ComponentKind::Effect
+                || r.scope!=ComponentScope::Nearby || r.fields.mask()!=127
+                || r.fields.get(6)!=Some(0) || r.fields.reference_mask()!=0
+                || self.priorities.contains(&v.entity)
+        };
+        if defer {
             // Only presentation snapshots of ordinary nearby enhancements
             // may wait. Always publish owner data, controls and definitions.
-            let essential=|v:&&VisibleComponent| {
-                let r=v.record;
-                Some(v.entity)==owner || r.key.kind!=ComponentKind::Effect
-                    || r.scope!=ComponentScope::Nearby || r.fields.mask()!=127
-                    || r.fields.get(6)!=Some(0) || r.fields.reference_mask()!=0
-            };
-            if selected.iter().filter(essential).eq(self.baseline.iter().filter(essential)) {
+            if selected.iter().filter(|v|essential(v)).eq(self.baseline.iter().filter(|v|essential(v))) {
                 // Leave selection_valid false. The selector can reuse these
                 // rows next time even though we have yet to publish them.
                 self.observed_tick=tick;
@@ -91,8 +106,20 @@ impl ComponentSender {
             }
         }}
         let sequence = self.issued.checked_add(1).ok_or(error(SyncError::LimitExceeded))?;
-        self.staged.clear(); self.staged.extend_from_slice(selected);
+        self.staged.clear();
         let old = if self.full { &[][..] } else { self.baseline.as_slice() };
+        // An owner change must not pull every unrelated buff into this
+        // packet. Only omit additions. Never synthesize stale records or
+        // retain removed scopes, definitions or keys on a forced update.
+        if detailed && defer {
+            let mut cursor=0;
+            for value in selected {
+                while cursor<old.len() && old[cursor].order()<value.order() {cursor+=1;}
+                if essential(value) || old.get(cursor).is_some_and(|v|v.order()==value.order()) {
+                    self.staged.push(*value);
+                }
+            }
+        } else {self.staged.extend_from_slice(selected);}
         self.packet.clear(); self.packet.resize(HEADER, 0);
         let mut definition_count=0u16;
         for (&id,&revision) in &self.staged_definitions{
@@ -121,7 +148,7 @@ impl ComponentSender {
         }
         self.source = Some(source.clone());
         self.observed_tick = tick;
-        self.selection_valid = true; self.catalog_revision = frame.catalog_revision();
+        self.selection_valid = self.staged.len()==selected.len(); self.catalog_revision = frame.catalog_revision();
         if count == 0 && definition_count==0 && !self.full { self.packet.clear(); return Ok(None); }
         let h = SyncHeader { stream: self.stream, sequence, base: if self.full { 0 } else { self.confirmed }, tick, reset: self.full };
         self.packet[..4].copy_from_slice(&[b'I', b'P', self.version, u8::from(h.reset)]);
@@ -260,5 +287,49 @@ impl ComponentReplica {
         self.definitions=definitions;
         self.sequence = sequence; self.tick = tick; self.last_packet.clear(); self.last_packet.extend_from_slice(bytes);
         Ok(ComponentApplyReport { stream, sequence, tick, duplicate: false,version:self.version })
+    }
+}
+
+#[cfg(test)]
+mod interest_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_owner_and_remote_additions_respect_scope_priority_and_missed_deadlines() {
+        let mut world=World::default();
+        let ids=(0..4).map(|x|world.spawn(GridPosition{x,y:0}).unwrap()).collect::<Vec<_>>();
+        let mut view=ViewRect{min:GridPosition::default(),max:GridPosition{x:4,y:1}};
+        let mut frame=ComponentFrame::new(std::num::NonZeroU32::new(8).unwrap());
+        let mut s=ComponentSender::new_with_definitions(8,Some(ids[0]));
+        let mut r=ComponentReplica::new_with_definitions(8);
+        s.group_buffs=true;
+        s.priorities.push(ids[1]);
+        world.advance_tick().unwrap();
+        frame.capture(&world).unwrap();
+        r.apply(s.prepare(&frame,view).unwrap().unwrap()).unwrap();
+        s.acknowledge(8,r.sequence()).unwrap();
+        for (i,&id) in ids.iter().enumerate() {
+            world.set_component(id,ComponentRecord{
+                key:ComponentKey{kind:ComponentKind::Effect,instance:1},
+                scope:ComponentScope::Nearby,
+                fields:ComponentFields::from_words(&[1,0,0,0,100,0,if i==2 {6} else {0}]).unwrap(),
+            }).unwrap();
+        }
+        world.advance_tick().unwrap();
+        frame.capture(&world).unwrap();
+        r.apply(s.prepare(&frame,view).unwrap().unwrap()).unwrap();
+        assert_eq!(r.states().iter().map(|v|v.entity).collect::<Vec<_>>(),ids[..3]);
+        for _ in 0..7 { world.advance_tick().unwrap(); }
+        s.acknowledge(8,r.sequence()).unwrap();
+        frame.capture(&world).unwrap();
+        r.apply(s.prepare(&frame,view).unwrap().unwrap()).unwrap();
+        assert_eq!(r.states().len(),4);
+        s.acknowledge(8,r.sequence()).unwrap();
+        world.advance_tick().unwrap();
+        frame.capture(&world).unwrap();
+        view.max.x=2;
+        s.group_buffs=false;
+        r.apply(s.prepare(&frame,view).unwrap().unwrap()).unwrap();
+        assert_eq!(r.states().len(),3);
     }
 }

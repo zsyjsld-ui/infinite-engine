@@ -58,7 +58,7 @@ pub struct CombatFrame {
     states:Vec<CapturedVital>,events:Vec<CapturedFeedback>,event_blocks:Vec<Option<ViewRect>>,
 }
 #[derive(Clone,Copy)]
-struct CapturedVital { state:VitalState,windup_target:Option<GridPosition> }
+struct CapturedVital { state:VitalState,windup_target:Option<GridPosition>, basic:bool }
 #[derive(Clone)]
 struct CapturedFeedback { feedback:CombatFeedback,bounds:Option<ViewRect>,control_source:Option<GridPosition> }
 // Preserve capture order. Blocks only reject spatially unrelated work; they
@@ -75,6 +75,13 @@ impl CombatFrame {
     pub fn timebase(&self)->CombatTimebase{if self.milliseconds{CombatTimebase::Milliseconds}else{CombatTimebase::SimulationTicks}}
     /// Retained element capacities, not allocator metadata or process RSS.
     pub fn retained_payload_capacity_bytes(&self)->usize{self.spatial.retained_payload_capacity_bytes()+self.states.capacity()*std::mem::size_of::<CapturedVital>()+self.events.capacity()*std::mem::size_of::<CapturedFeedback>()+self.event_blocks.capacity()*std::mem::size_of::<Option<ViewRect>>()}
+    /// Classify only the current pending cast, once per world capture.
+    /// Unclassified windups remain visible at full detail.
+    pub fn classify_basic_windups(&mut self, mut basic:impl FnMut(EntityId)->bool) {
+        for row in &mut self.states {
+            row.basic=row.state.windup.is_some() && basic(row.state.entity);
+        }
+    }
     pub fn motion_frame(&self)->&SpatialFrame{&self.spatial}
     pub fn capture(&mut self,world:&World,events:&[CombatEvent])->Result<(),SyncError>{
         if self.milliseconds{return Err(SyncError::Malformed);}
@@ -126,7 +133,7 @@ impl CombatFrame {
             };
             let windup_target = windup.and_then(|w| world.position(w.target).ok());
             let state = VitalState { entity, health: world.health.read(row).ok(), windup };
-            self.states.push(CapturedVital { state, windup_target });
+            self.states.push(CapturedVital { state, windup_target, basic:false });
         }
         self.events.clear();
         for event in events{
@@ -179,9 +186,12 @@ impl VitalChange {
         (before.or(after).unwrap().entity,before,after)
     }
 }
+mod interest;
+
 /// One recipient. observe MUST run on every captured frame, including while an
 /// older packet awaits ACK. prepare may drain feedback over several packets.
 pub struct CombatSyncSender {
+    contacts:interest::Contacts,
     milliseconds:bool,reactions:bool,controls:bool,treatments:bool,
     compact:bool,batched:bool,shielded:bool,
     stream:u64,config:CombatSyncConfig,observed:u64,tick:Tick,last_observed:Option<Tick>,
@@ -200,7 +210,7 @@ impl CombatSyncSender {
     pub fn new(stream:u64,config:CombatSyncConfig)->Result<Self,CombatSyncError>{
         if config.pending_events==0||config.pending_events>MAX_PENDING_COMBAT_EVENTS||config.events_per_packet==0
             ||config.events_per_packet>MAX_COMBAT_EVENTS_PER_PACKET||config.events_per_packet>config.pending_events{return Err(CombatSyncError::InvalidConfig);}
-        Ok(Self{milliseconds:false,reactions:false,controls:false,treatments:false,compact:false,batched:false,shielded:false,stream,config,observed:0,tick:Tick(0),last_observed:None,issued:0,confirmed:0,initialized:false,
+        Ok(Self{contacts:interest::Contacts::default(),milliseconds:false,reactions:false,controls:false,treatments:false,compact:false,batched:false,shielded:false,stream,config,observed:0,tick:Tick(0),last_observed:None,issued:0,confirmed:0,initialized:false,
             baseline:Vec::new(),latest:Vec::new(),staged:Vec::new(),visible:VisibleRows::default(),candidate:Vec::new(),feedback:Vec::new(),
             queued:VecDeque::new(),changes:Vec::new(),packet:Vec::new(),baseline_observed:0,pending:None})
     }
@@ -246,6 +256,11 @@ impl CombatSyncSender {
     // the actual frame immutable for spectators and independent recipients.
     pub(crate) fn observe_view(&mut self,frame:&CombatFrame,view:ViewRect,inflight:usize,
         owner:Option<EntityId>, samples:&[(EntityId,bool)])->Result<CombatObserveReport,CombatSyncError>{
+        self.observe_interested(frame,view,inflight,owner,samples,None)
+    }
+    pub(crate) fn observe_interested(&mut self,frame:&CombatFrame,view:ViewRect,inflight:usize,
+        owner:Option<EntityId>,samples:&[(EntityId,bool)], priorities:Option<&[EntityId]>)
+        ->Result<CombatObserveReport,CombatSyncError>{
         if self.milliseconds!=frame.milliseconds{return Err(CombatSyncError::UnsupportedFeedback);}
         let tick=frame.tick.ok_or(SyncError::NoFrame)?;
         if self.observed!=0&&self.observed.checked_add(1)!=Some(frame.serial){return Err(CombatSyncError::FrameGap);}
@@ -279,7 +294,6 @@ impl CombatSyncSender {
                 }
             }
         }
-        if self.queued.len()+self.feedback.len()+inflight>self.config.pending_events{return Err(CombatSyncError::EventBackpressure);}
         self.candidate.clear();
         for &(entity,row) in &self.visible.rows{
             let captured=frame.states[row];let mut state=captured.state;
@@ -298,6 +312,9 @@ impl CombatSyncSender {
             }
             self.candidate.push(state);
         }
+        let contacts=self.project(frame,owner,priorities,samples);
+        if self.queued.len()+self.feedback.len()+inflight>self.config.pending_events{return Err(CombatSyncError::EventBackpressure);}
+        self.contacts=contacts;
         // Commit only after view validation and event-capacity preflight.
         self.queued.extend(self.feedback.iter().copied());
         std::mem::swap(&mut self.latest,&mut self.candidate);
@@ -309,7 +326,7 @@ impl CombatSyncSender {
     pub(crate) fn crowd_priority(&self,owner:EntityId,samples:&[(EntityId,bool)])->(bool,Option<EntityId>,bool){
         let mut focus=None;
         let mut changed_view=self.latest.len()!=self.candidate.len();
-        let mut urgent=!self.initialized || changed_view
+        let mut urgent=self.contacts.urgent || !self.initialized || changed_view
             || self.queued.len() >= self.config.events_per_packet/2;
         for e in &self.feedback {
             if e.attacker==owner || e.target==owner {

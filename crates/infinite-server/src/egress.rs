@@ -30,6 +30,20 @@ pub(crate) struct EgressSnapshot {
     pub effective: EgressHealth,
 }
 
+/// Run the same rate controller as a host against recorded or synthetic
+/// outgoing application bytes. This does not change a live host.
+pub struct EgressReplay(EgressController);
+
+impl EgressReplay {
+    pub fn new(target_kbps: u32) -> Self { Self(EgressController::new(target_kbps)) }
+
+    /// Both inputs are cumulative since the start of this replay.
+    pub fn sample(&mut self, elapsed_ms: u64, total_bytes: u64) -> EgressHealth {
+        self.0.sample(elapsed_ms, total_bytes);
+        self.0.effective_health()
+    }
+}
+
 pub(crate) struct EgressController {
     pub health: EgressHealth,
     last_ms: u64,

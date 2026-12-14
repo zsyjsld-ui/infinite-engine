@@ -7,9 +7,10 @@ fn main() {
     let count = std::env::args().nth(1).map_or(128, |s| s.parse().unwrap());
     let egress: f64 = std::env::args().nth(2).map_or(5.0, |s| s.parse().unwrap());
     assert!(egress.is_finite() && egress > 0.0, "positive uplink in Mbps");
-    if std::env::args().nth(3).as_deref() == Some("raid") {
+    let mode = std::env::args().nth(3);
+    if matches!(mode.as_deref(),Some("raid"|"interest")) {
         assert!((8..=128).contains(&count) && count % 2 == 0);
-        crowd::compare(count,egress);
+        crowd::compare(count,egress,mode.as_deref()==Some("interest"));
         return;
     }
     if std::env::args().nth(3).as_deref() == Some("split") {

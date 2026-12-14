@@ -31,7 +31,7 @@ pub use capacity::{
     ArchiveMemory, ShardPeaks, ShardSample, StorageHealth, StoragePhase,
 };
 mod egress;
-pub use egress::{BandwidthNotice, BandwidthState, EgressHealth};
+pub use egress::{BandwidthNotice, BandwidthState, EgressHealth, EgressReplay};
 mod edge_outbox;
 #[cfg(feature = "webtransport")]
 mod datagram_health;

@@ -31,6 +31,10 @@ pub trait BattleApplication:Send{
     /// Opt in by current entity generation. List only non-player targets
     /// whose public damage numbers may be replaced by periodic HP loss.
     fn boss_damage_rates(&self) -> &[(EntityId, crate::visibility::BossDamageRate)] { &[] }
+    /// Visible party members, protection objectives or other high-priority
+    /// actors for this player. The current target is included automatically.
+    /// More than 16 IDs disables bystander sampling for this viewer.
+    fn combat_priorities(&self, _account:u64) -> &[EntityId] { &[] }
     /// Return true only when this session's client and relays can read
     /// packed ITB2 records. Legacy deployments keep the original format.
     fn supports_packed_records(&self, _account: u64, _token: infinite_runtime::ControlToken) -> bool {

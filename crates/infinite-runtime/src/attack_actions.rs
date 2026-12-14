@@ -238,6 +238,17 @@ impl AttackActions{
         let CastAim::Entity(target)=task.value.aim else{return None;};
         Some((target,task.value.receipt))
     }
+    // An unknown cast must keep its public telegraph. Only a direct
+    // basic attack without secondary effects is safe to summarize.
+    pub(crate) fn basic_windup(&self, token:ControlToken)->bool {
+        let Some(actor)=self.actors.get(&token.id) else {return false;};
+        if actor.token!=token {return false;}
+        actor.pending.and_then(|p|self.queue.get(p)).is_some_and(|task| {
+            let p=&task.value;
+            p.auto_attack && p.skill==0 && matches!(p.aim,CastAim::Entity(_))
+                && p.area.is_none() && p.flight.is_none() && p.status.is_none() && p.control.is_none()
+        })
+    }
     pub(crate) fn pending_is_auto_attack(&self,token:ControlToken)->bool{
         let Some(actor)=self.actors.get(&token.id)else{return false;};
         if actor.token!=token{return false;}

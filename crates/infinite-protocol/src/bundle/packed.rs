@@ -124,7 +124,7 @@ fn strides(out: &mut Vec<u8>, body: &[u8]) -> usize {
     literal
 }
 
-// Cache only the last small v2 combat body on this encoding thread. A
+// Cache a bounded set of small v2 combat bodies on this encoding thread. A
 // stream's ID, sequence, tick, reset flag and ACK history are encoded by
 // the caller every time. No hash matches, private deltas or cross-frame
 // dictionary references are used on the wire.
@@ -134,8 +134,25 @@ struct CombatBody {
     source: Vec<u8>,
     encoded: Vec<u8>,
 }
+// Independent cohorts interleave on a worker. Check the actual layout
+// and every byte even when two cohorts have the same counts and length.
+#[derive(Default)]
+struct CombatBodies {
+    slots: [CombatBody; 8],
+    next: usize,
+}
+impl CombatBodies {
+    fn lookup(&mut self, counts:(usize,usize), body:&[u8])->(&mut CombatBody,bool) {
+        if let Some(i)=self.slots.iter().position(|m|m.counts==counts && m.source==body) {
+            return (&mut self.slots[i],true);
+        }
+        let i=self.next;
+        self.next=(self.next+1)%self.slots.len();
+        (&mut self.slots[i],false)
+    }
+}
 thread_local! {
-    static COMBAT: std::cell::RefCell<CombatBody> = std::cell::RefCell::default();
+    static COMBAT: std::cell::RefCell<CombatBodies> = std::cell::RefCell::default();
 }
 
 pub(super) fn append(
@@ -143,8 +160,9 @@ pub(super) fn append(
 ) -> usize {
     if let (RecordPacking::V2,Some(dense::Layout::Combat(a,b)))=(packing,layout) {
         if (DENSE_MIN..=4096).contains(&body.len()) {
-            return COMBAT.with_borrow_mut(|memo| {
-                if memo.counts==(a,b) && memo.source==body {
+            return COMBAT.with_borrow_mut(|cache| {
+                let (memo,matched)=cache.lookup((a,b),body);
+                if matched {
                     if memo.encoded.is_empty() {
                         out.extend_from_slice(body);
                         return 0;
@@ -419,4 +437,24 @@ mod shared_body_tests {
         }
         assert!(hit);
     }
+}
+
+#[test]
+fn interleaved_combat_views_require_exact_keys_and_evict_old_rows() {
+    let mut cache=CombatBodies::default();
+    for n in 0..8 {
+        let bytes=[n;128];
+        let (slot,found)=cache.lookup((1,2),&bytes);
+        assert!(!found);
+        slot.counts=(1,2);
+        slot.source.extend_from_slice(&bytes);
+    }
+    for n in (0..8).rev() {assert!(cache.lookup((1,2),&[n;128]).1);}
+    let mut changed=[7;128];
+    changed[50]=0;
+    let (slot,found)=cache.lookup((1,2),&changed);
+    assert!(!found);
+    slot.source.copy_from_slice(&changed);
+    assert!(!cache.lookup((1,2),&[0;128]).1);
+    assert!(!cache.lookup((2,1),&[7;128]).1);
 }

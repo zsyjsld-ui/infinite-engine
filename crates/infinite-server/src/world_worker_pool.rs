@@ -1821,6 +1821,7 @@ impl ManagedWorldShard for BattleWorldShard {
                 }
 
                 let owner_meta: Owner = b_view.into();
+                self.visibility.priorities(peer.conn_id,owner_meta.target,self.application.combat_priorities(acc_id));
                 let delayed = self.visibility.motion_delayed(peer.conn_id, now_ms);
                 // A high but steady RTT can be enough to thin an individual
                 // player's samples. Require extra age before counting that

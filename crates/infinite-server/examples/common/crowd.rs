@@ -48,6 +48,12 @@ pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: 
 struct Trace {
     boss: bool,
     stationary:bool,
+    interest:bool,
+    hp_lag:u64,
+    ic_frames:usize,
+    budget_kbps:u32,
+    controlled_steps:usize,
+    second_half:usize,
     crowd: Option<bool>,
     rate: Option<BossDamageRate>,
     stride: u8,
@@ -73,10 +79,13 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
     let mut shard = BattleWorldShard::from_spec(1, "arena", spec, Box::new(Arena(packed,rates.clone()))).unwrap();
     // Exercise the automatic path when the egress controller has
     // requested a slower cadence. Otherwise isolate the policy switch.
-    if trace.stride <= 1 && !(trace.rate.is_some() && trace.crowd==Some(false)) {
+    if trace.stride == 1 && !(trace.rate.is_some() && trace.crowd==Some(false)) {
         shard.visibility_mut().set_crowd_mode(trace.crowd);
     }
-    if trace.crowd.is_some() { trace.events.resize_with(count,Vec::new); }
+    if trace.crowd.is_some() {
+        shard.visibility_mut().set_observer_sampling(trace.interest);
+        trace.events.resize_with(count,Vec::new);
+    }
     if trace.stride>1 { shard.set_coordinate_stride(trace.stride); }
     if trace.boss {
         let boss=shard.runtime_mut().attach(ControlToken{id:10001,epoch:1},GridPosition{x:25000,y:14400},
@@ -121,6 +130,10 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
     let mut digest = 0u64;
     let mut delayed_acks: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut controls = 0;
+    let mut link=infinite_server::EgressReplay::new(trace.budget_kbps);
+    let mut emitted=0u64;
+    let mut interval=1;
+    let mut stale=if trace.interest {vec![vec![0u64;count];count]} else { Vec::new() };
     for tick in 1..=160u64 {
         // Advance the wall clock without inventing extra simulation steps.
         now += if stalls && matches!(tick, 42 | 85 | 125) { 250 } else { 50 };
@@ -153,22 +166,35 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
         // Finish with one identical full-rate drain step even when actors
         // continue their autoattacks after the measured interval.
         if tick==160 && trace.crowd.is_some() {shard.visibility_mut().set_crowd_mode(Some(false));}
+        if trace.budget_kbps>0 && tick>=17 {
+            interval=link.sample((tick-17)*50,emitted).coordinate_stride;
+            if (65..=144).contains(&tick) && interval>1 {trace.controlled_steps+=1;}
+            shard.set_coordinate_stride(interval);
+        }
         let start = Instant::now();
         let stats = shard.step_tick(tick, now, 65536).unwrap();
-        if tick==160 && trace.crowd.is_some() {
-            let visibility=shard.visibility_mut();
-            let mut budget=infinite_core::NetworkBudget{work:count*8,bytes:512*1024};
-            for _ in 0..6 {visibility.poll(now,&mut budget).unwrap();}
-            visibility.flush_coalesced();
-        }
         let elapsed = start.elapsed().as_nanos();
         assert_eq!(stats.active_players, count, "tick {tick}");
         assert_eq!(shard.combat_fanout().0, count * (count / groups + usize::from(trace.boss)), "visibility at tick {tick}");
         let measured = (17..=144).contains(&tick);
         if measured { times[phase].push(elapsed); }
+        // A partial frame from the previous step can still be awaiting
+        // the current ACK. Drain after delivery, without advancing the world.
+        let drains=if tick==160 && trace.crowd.is_some() {2} else {0};
+        for pass in 0..=drains {
+        if pass>0 {
+            let visibility=shard.visibility_mut();
+            let mut budget=infinite_core::NetworkBudget{work:count*8,bytes:512*1024};
+            for _ in 0..6 {visibility.poll(now,&mut budget).unwrap();}
+            visibility.flush_coalesced();
+        }
         for (i, (client, rx, _)) in clients.iter_mut().enumerate() {
             while let Ok(packet) = rx.try_recv() {
                 if measured { total[phase] += packet.len(); }
+                if measured {
+                    emitted+=packet.len() as u64;
+                    if tick>=105 {trace.second_half+=packet.len();}
+                }
                 use infinite_protocol::bundle::{visit_coalesced_subframes, BundleError};
                 visit_coalesced_subframes::<BundleError, _>(&packet, |frame| {
                     digest = digest.rotate_left(9) ^ frame.len() as u64;
@@ -185,6 +211,7 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
                 for update in updates {
                     match update {
                         Update::Combat(c) => {
+                            if measured && phase==1 {trace.ic_frames+=1;}
                             delivered[i] += c.events.len();
                             if !trace.events.is_empty() {
                                 trace.events[i].extend(c.events.into_iter().map(|e|(tick,e)));
@@ -200,10 +227,27 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
                     else { shard.process_client_packet(account, &ack, now).unwrap(); }
                 }
             }
+            if pass<drains {continue;}
+            if trace.interest && tick>64 {
+                for (j,v) in client.vitals().iter().filter(|v|Some(v.entity)!=trace.target).enumerate() {
+                    let actual=shard.runtime().movement().world().health(v.entity).unwrap();
+                    let row=&mut stale[i][j];
+                    if v.health==Some(actual) {*row=0;} else {
+                        *row+=1;
+                        trace.hp_lag=trace.hp_lag.max(*row);
+                        if (trace.boss || count>=48) && (trace.budget_kbps==0 || interval>1 || trace.rate.is_some()) {
+                            assert!(v.entity!=ids[i] && (trace.boss || v.entity!=ids[i^1]),
+                                "outdated personal HP at step {tick}");
+                        }
+                        assert!(*row<=4 && tick!=160, "stale HP at tick {tick} client {i} entity {j}, stale steps {row}, interval {interval}, actual {actual:?}, got {:?}",v.health);
+                    }
+                }
+            }
             if let Some(target)=trace.target.filter(|_|i==0) {
                 let hp=client.vitals().iter().find(|v|v.entity==target).unwrap().health.unwrap().current;
                 if trace.hp.last().is_none_or(|v|v.1!=hp) {trace.hp.push((tick,hp));}
             }
+        }
         }
     }
     trace.owners=ids;
@@ -238,14 +282,16 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
 // Compare actual ordered feedback (including identity and simulation time)
 // rather than packet bytes, since intentional grouping changes the frames.
 #[allow(dead_code)]
-pub fn compare(count:usize,egress:f64) {
+pub fn compare(count:usize,egress:f64,interest:bool) {
     use BossDamageRate::*;
     for (boss,stationary) in [(false,false),(true,false),(true,true)] {
-        let play=|enabled,rate,stride| {
-            let mut trace=Trace{boss,stationary,crowd:Some(enabled),rate,stride,..Default::default()};
+        let play=|enabled,rate:Option<BossDamageRate>,stride| {
+            let budget_kbps=if stride==0 {(egress*880.0).round().max(1.0) as u32} else {0};
+            let mut trace=Trace{boss,stationary,interest:interest && (enabled || rate.is_some()),
+                budget_kbps,crowd:Some(enabled),rate,stride,..Default::default()};
             let (_,bytes)=replay(count,1,true,false,RecordPacking::V2,None,0,&mut trace);
             let changes=trace.hp.iter().filter(|(t,_)|(65..=144).contains(t)).count();
-            let mode=if stride>1 || (!enabled && rate.is_some()) {"auto"} else if enabled {"on"} else {"off"};
+            let mode=if stride==0 {"feedback"} else if stride>1 || (!enabled && rate.is_some()) {"auto"} else if enabled {"on"} else {"off"};
             println!("players={count} boss={boss} stationary={stationary} crowd={mode} rate={rate:?} stride={stride} movement={:.3} skills={:.3} Mbps hp_updates={changes} last={:?}",
                 bytes[0] as f64/300_000.0,bytes[1] as f64/500_000.0,trace.hp.last());
             if bytes[1] as f64/500_000.0 > egress*0.88 {
@@ -254,9 +300,11 @@ pub fn compare(count:usize,egress:f64) {
             trace
         };
         let original=play(false,None,1);
-        for (enabled,stride) in [(false,1),(true,1),(true,6)] {
+        for (enabled,stride) in [(false,1),(true,1),(true,6),(true,0)] {
+            if stride==0 && !interest {continue;}
             if stationary && stride>1 {continue;}
             for rate in [None,Some(TwicePerSecond),Some(OncePerSecond)] {
+                if stride==0 && boss && rate!=Some(TwicePerSecond) {continue;}
                 if (!enabled && rate.is_none()) || (!boss && rate.is_some()) {continue;}
                 let next=play(enabled,rate,stride);
                 let mut urgent=0;
@@ -269,6 +317,13 @@ pub fn compare(count:usize,egress:f64) {
                     for &(tick,e) in events {
                         if rate.is_some() && Some(e.target)==original.target && e.attacker!=owner &&
                             matches!(e.kind,CombatFeedbackKind::Hit{damage:1..,remaining:1..}) {continue;}
+                        // These inputs use only ordinary single-target autoattacks.
+                        // Only unrelated public hits and starts may be summarized.
+                        if next.interest && count+usize::from(boss)>=48
+                            && e.attacker!=owner && e.target!=owner
+                            && (boss || (e.attacker!=original.owners[i^1] && e.target!=original.owners[i^1]))
+                            && matches!(e.kind,CombatFeedbackKind::Hit{damage:1..,remaining:1..}|CombatFeedbackKind::WindupStarted{..})
+                            && delivered.as_slice().first().is_none_or(|(_,got)|*got!=e) {continue;}
                         let &(at,got)=delivered.next().expect("missing event");
                         assert_eq!(got,e);
                         retained+=1;
@@ -283,6 +338,8 @@ pub fn compare(count:usize,egress:f64) {
                     assert!(delivered.next().is_none());
                 }
                 assert!(urgent>0);
+                if interest {println!("health_lag_ms={} combat_frames={} controlled_steps={} last_two_seconds={:.3}",
+                    next.hp_lag*50,next.ic_frames,next.controlled_steps,next.second_half as f64/250_000.0);}
                 if boss {assert!(next.hp.last().unwrap().1<1_000_000);}
                 assert_eq!(original.hp.last().map(|row|row.1),next.hp.last().map(|row|row.1));
                 if let Some(rate)=rate {

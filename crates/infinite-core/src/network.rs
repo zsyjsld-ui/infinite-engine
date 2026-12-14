@@ -164,16 +164,24 @@ impl CombatConnections {
     pub fn observe_counts(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect)->Result<(usize,usize),NetworkError>{
         self.observe_battle(id,frame,view,None,&[],false)
     }
-    const CROWD_THRESHOLD:usize=48;
+    pub(crate) const CROWD_THRESHOLD:usize=48;
 
     /// An application can sample damage to explicitly selected non-player
     /// entities. The flag on each target releases its current HP this step.
     /// Existing observe callers retain the full ordinary event stream.
     pub fn observe_battle(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect,
         owner:Option<crate::EntityId>,samples:&[(crate::EntityId,bool)],crowd:bool)->Result<(usize,usize),NetworkError>{
+        self.observe_prioritized(id,frame,view,owner,samples,crowd,None)
+    }
+    /// Some(pins) enables per-view sampling in dense combat. IDs are
+    /// additional priorities, never visibility grants. None keeps full events.
+    pub fn observe_prioritized(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect,
+        owner:Option<crate::EntityId>,samples:&[(crate::EntityId,bool)],crowd:bool,
+        pins:Option<&[crate::EntityId]>)->Result<(usize,usize),NetworkError>{
         let p=self.peer_mut(id)?;
         let waiting=p.observed && p.dirty && p.sender.has_unpublished_changes();
-        let report=p.sender.observe_view(frame,view,p.window.as_ref().map_or(0,SendWindow::events),owner,samples)?;
+        let report=p.sender.observe_interested(frame,view,p.window.as_ref().map_or(0,SendWindow::events),
+            owner,samples,pins.filter(|ids|crowd && ids.len()<=17))?;
         // Small parties attacking an explicitly sampled boss can batch
         // public feedback without sacrificing nearby motion detail.
         let dense=owner.filter(|_|crowd && p.sender.observed_entities()>=Self::CROWD_THRESHOLD);
@@ -190,7 +198,16 @@ impl CombatConnections {
             p.observed=urgent || waiting || frame.serial()%3==0;
         }
         if let Some(m)=&mut p.motion {m.sender.crowd_focus(dense,focus);}
-        if let Some(c)=&mut p.components {c.sender.group_buffs=group_buffs;}
+        if let Some(c)=&mut p.components {
+            c.sender.group_buffs=group_buffs;
+            let hot=&mut c.sender.priorities;
+            hot.clear();
+            if let (Some(id),Some(extra))=(dense,pins.filter(|ids|ids.len()<=17)) {
+                hot.push(id);
+                hot.extend_from_slice(extra);
+                p.sender.copy_priorities(hot);
+            }
+        }
         p.dirty=true;
         Ok((p.sender.observed_entities(),report.queued_events))
     }

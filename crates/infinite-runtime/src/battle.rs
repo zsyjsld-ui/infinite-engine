@@ -402,7 +402,13 @@ impl BattleRuntime{
                 }
             }
         }
-        self.windups.sort_unstable_by_key(|&(entity,_)|key(entity));frame.capture_milliseconds(self.movement.world(),&self.windups,&self.timeline)
+        self.windups.sort_unstable_by_key(|&(entity,_)|key(entity));
+        frame.capture_milliseconds(self.movement.world(),&self.windups,&self.timeline)?;
+        if !self.windups.is_empty() {
+            frame.classify_basic_windups(|id| self.movement.control_for(id)
+                .is_some_and(|token|self.actions.basic_windup(token)));
+        }
+        Ok(())
     }
     fn timeline_room(&self,count:usize)->Result<(),BattleError>{if self.timeline.len()+count>self.timeline_capacity{Err(BattleError::TimelineFull)}else{Ok(())}}
     /// Trusted application configuration; pending casts retain their admitted rule.
