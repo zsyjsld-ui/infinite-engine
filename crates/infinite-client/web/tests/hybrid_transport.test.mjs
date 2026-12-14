@@ -147,3 +147,53 @@ test('timely motion acknowledgements prevent extra stream traffic', t => {
   assert.equal(client.unackedMove, null);
   client.disconnect();
 });
+
+test('repeated lost tails back off until a real movement receipt arrives', t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, socket, writes } = createPair();
+  const expire = () => {
+    for (const dt of [95, 90, 90, 90]) {
+      now += dt;
+      t.mock.timers.tick(dt);
+    }
+    client.lastAckedServerSeq = client.seq;
+  };
+  client.send(socket, 1, 1, 0, 0);
+  expire();
+  assert.equal(socket.preferStreamUntil, undefined);
+  client.send(socket, 1, 1, 0, now*1000);
+  expire();
+  assert.equal(socket.preferStreamUntil, now + 8000);
+  client.send(socket, 1, 1, 0, now*1000);
+  assert.deepEqual(writes.at(-1), ['stream', 3, 1]);
+  client.lastAckedServerSeq = 3n;
+  now = socket.preferStreamUntil;
+  client.send(socket, 1, 1, 0, now*1000);
+  assert.deepEqual(writes.at(-1), ['udp', 4, 1]);
+  expire();
+  assert.equal(socket.preferStreamUntil, now + 16000);
+  now = socket.preferStreamUntil;
+  client.send(socket, 1, 1, 0, now*1000);
+  client.e.received_sequence = () => 4n;
+  client._observeInputAck();
+  assert.equal(client.unackedMove.seq, 5n);
+  client.e.received_sequence = () => 5n;
+  client._observeInputAck();
+  assert.equal(client.unackedMove, null);
+  client.attack(socket, {index: 1, generation: 1}, now*1000);
+  assert.deepEqual(writes.slice(-2), [['udp', 6, 5], ['stream', 6, 5]]);
+  client.disconnect();
+});
+
+test('a refused initial movement uses the stream and prevents unconfirmed overtakes', t => {
+  t.mock.method(performance, 'now', () => 20);
+  const { client, socket, writes } = createPair();
+  socket.sendUnreliable = () => false;
+  client.send(socket, 1, 1, 0, 20000);
+  assert.equal(socket.preferStreamUntil, 8020);
+  client.send(socket, 0, 0, 0, 21000);
+  assert.deepEqual(writes, [['stream', 1, 1], ['stream', 2, 0]]);
+  client.disconnect();
+});

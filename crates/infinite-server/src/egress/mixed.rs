@@ -298,7 +298,7 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
                 let account = i as u64 + 1;
                 while p.acks.front().is_some_and(|a| a.0 <= now) {
                     let (_, ack, lossy) = p.acks.pop_front().unwrap();
-                    if lossy { p.path.observe(&ack); }
+                    p.path.observe(&ack, lossy, now / 1000);
                     z.shard.process_client_packet(account, &ack, now / 1000).unwrap();
                 }
                 if let Some(action) = input(t, i, &ids) {

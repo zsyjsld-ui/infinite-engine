@@ -167,3 +167,25 @@ test('guest handovers retain the full realm, account and signed profile', async 
     client.disconnect();
   }
 });
+
+test('browser timing uses the echoed client timestamp only after WASM accepts its ping', async () => {
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMinimalMapBin();
+  const client = new NativeBattleClient(instance, map);
+  const welcome = Buffer.alloc(96);
+  welcome.write('NB01'); welcome[4] = 128;
+  for (const at of [8, 16, 24, 72]) welcome.writeBigUInt64LE(1n, at);
+  welcome.writeUInt32LE(50, 32); welcome.writeUInt32LE(16, 36);
+  createHash('sha256').update(map).digest().copy(welcome, 40);
+  welcome.writeUInt32LE(1, 84);
+  assert.equal(client.receive(welcome, 1000).result, 1);
+  const ping = client.ping(1200500);
+  const pong = Buffer.alloc(24);
+  pong.write('NM04'); pong[4] = 130;
+  pong.set(ping.subarray(8,16), 8);
+  pong.writeBigUInt64LE(97_000_000n, 16);
+  const packet = client.receive(pong, 2500500);
+  assert.equal(packet.result, 5);
+  assert.equal(packet.echoMs, 1200.5);
+  assert.throws(() => client.receive(pong, 2600500));
+});

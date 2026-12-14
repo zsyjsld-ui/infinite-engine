@@ -1127,6 +1127,7 @@ $('reconnect').onclick = () => {
 
 globalThis.infiniteDiagnostics = () => ({
   transport: socket ? (socket.isWebTransport ? 'webtransport' : 'websocket') : null,
+  motionPath: transport.diagnostics?.(socket) ?? null,
   performanceWindow: performanceCapture?.snapshot() ?? null,
   metrics,
   timing: timing(),

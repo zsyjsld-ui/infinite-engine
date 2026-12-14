@@ -190,6 +190,7 @@ export class NativeBattleClient extends NativeClient {
         updates.push(this.decorate({ result, ack: null, ackUnreliable: isDatagram }, batch.slice(at, at + size), isDatagram));
         at += size;
       }
+      if (this.ready) this._observeInputAck();
       return { ...updates.at(-1), updates, ack, ackUnreliable: isDatagram };
     }
     try {

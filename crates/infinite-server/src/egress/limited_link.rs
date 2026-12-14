@@ -379,8 +379,8 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
                 let (_, ack, _lossy) = p.acks.pop_front().unwrap();
                 if auto && p.packing.consume(&ack, &counters[i % HOSTS]) { continue; }
                 #[cfg(feature = "webtransport")]
-                if mixed && _lossy {
-                    p.path.observe(&ack);
+                if mixed {
+                    p.path.observe(&ack, _lossy, now / 1000);
                 }
                 p.inbound.try_send(ack).unwrap();
             }

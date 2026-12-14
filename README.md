@@ -90,7 +90,7 @@ cargo run --release --locked -p infinite-server --example deploy_check
 cargo test --locked -p infinite-server --features webtransport --lib
 ~~~
 
-共享主机上，`UnifiedEdgeHost` 在配置的工作线程内自动划分[独立调度组](docs/CORE.md#模拟线程与网络任务)，让其他组的地图在慢图停顿时继续推进。各组根据调度延迟和每轮耗时限制补帧，持续受压时减少外围移动更新。集群可通过现有心跳避开受压节点。参考战斗客户端在宿主同时提供 WebTransport 和 WebSocket 时，支持从数据报转到可靠流，以及在 QUIC 失联后用新票据改走 TCP。接入条件与监控指标见[共享主机与多节点部署](docs/PROTOCOL.md#共享主机与多节点部署)。
+共享主机上，`UnifiedEdgeHost` 在配置的工作线程内自动划分[独立调度组](docs/CORE.md#模拟线程与网络任务)，让其他组的地图在慢图停顿时继续推进。各组根据调度延迟和每轮耗时限制补帧，持续受压时减少外围移动更新。集群可通过现有心跳避开受压节点。参考战斗客户端在宿主同时提供 WebTransport 和 WebSocket 时，支持[按会话自动选择移动通道](docs/PROTOCOL.md#弱网自动回退)。服务器比较移动确认耗时和丢失情况，在数据报与可靠流间切换。整条 QUIC 链路失联，或持续迟缓且有近期更快的备用线路记录时，客户端会用新票据改走 TCP。接入条件与监控指标见[共享主机与多节点部署](docs/PROTOCOL.md#共享主机与多节点部署)。
 
 使用独立资源机时，可按[资源服与游戏服分离示例](docs/CORE.md#独立资源服与游戏服)让公开文件走资源域名。同机区服可[自动分配游戏出口并协调后台传输](docs/CORE.md#同机游戏进程协调)。可直接[比较同屏与分区带宽](docs/CORE.md#比较同屏与分区带宽)。
 

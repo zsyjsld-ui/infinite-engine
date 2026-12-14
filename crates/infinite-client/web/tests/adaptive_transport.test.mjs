@@ -154,3 +154,110 @@ test('oversized WT length closes the stream before processing further frames', a
   assert.equal(result.code, 1002);
   assert.deepEqual(result.frames, []);
 });
+
+test('persistent slow reliable WT echoes require a proven faster TCP route and a new grant', async t => {
+  const { policy, advance } = setup(t);
+  const slow = async () => {
+    const wt = policy.open(session);
+    await new Promise(resolve => { wt.onopen = resolve; });
+    policy.observe(wt, { result: 2 }, true);
+    return wt;
+  };
+  const echo = (socket, delay) => {
+    advance(500);
+    policy.observe(socket, { result: 5, echoMs: performance.now() - delay }, true);
+  };
+  const first = await slow();
+  for (let i = 0; i < 12; i++) echo(first, 1400);
+  assert.equal(first.readyState, 1); // No measured alternative.
+  first.close();
+  const ws = policy.open({ ws: session.ws });
+  for (let i = 0; i < 5; i++) echo(ws, 80);
+  const wt = await slow();
+  for (let i = 0; i < 5; i++) echo(wt, 1400);
+  echo(wt, 80); // Break the streak.
+  advance(1000); // A slower reply must still echo a newer ping.
+  for (let i = 0; i < 6; i++) echo(wt, 1400);
+  assert.equal(wt.readyState, 1);
+  echo(wt, 1400);
+  assert.equal(wt.retryViaWebSocket, true);
+  assert.equal(policy.open(session).url, session.ws);
+  advance(60_000);
+  const recovered = await slow();
+  assert.equal(recovered.readyState, 1);
+  recovered.close();
+});
+
+test('a stable high RTT avoids premature retries without deferring the stream deadline', async t => {
+  const { policy, advance } = setup(t);
+  const socket = policy.open(session);
+  await new Promise(resolve => { socket.onopen = resolve; });
+  for (let i = 0; i < 4; i++) {
+    advance(500);
+    policy.observe(socket, { result: 5, echoMs: performance.now() - 180 }, true);
+  }
+  assert.equal(policy.diagnostics(socket).clockMs, 180);
+  policy.observe(socket, { result: 5, echoMs: performance.now() - 5 }, true, true);
+  assert.equal(policy.diagnostics(socket).clockMs, 180);
+  const { NativeClient } = await import('../client.mjs');
+  const client = Object.create(NativeClient.prototype);
+  Object.assign(client, { ready: true, seq: 1n, lastAckedServerSeq: 0n, _unackedMoveTimer: null });
+  const writes = [];
+  socket.sendUnreliable = () => { writes.push('udp'); return true; };
+  socket.send = () => writes.push('stream');
+  const timers = [];
+  t.mock.method(globalThis, 'setTimeout', (cb, delay) => { timers.push([cb, delay]); return 1; });
+  client._scheduleUnackedMoveHeartbeat(1n, 1, new Uint8Array([1]), socket);
+  const [retry, delay] = timers.shift();
+  assert.equal(delay, 205);
+  advance(250);
+  retry();
+  assert.equal(timers[0][1], 90);
+  advance(250);
+  timers.shift()[0]();
+  assert.deepEqual(writes, ['udp', 'stream']);
+  socket.close();
+});
+
+test('recent timely movement blocks a latency-driven reconnect and stale TCP evidence expires', async t => {
+  const { policy, advance } = setup(t);
+  const tcp = policy.open({ ws: session.ws });
+  for (let i = 0; i < 5; i++) {
+    advance(500);
+    policy.observe(tcp, { result: 5, echoMs: performance.now() - 60 }, true);
+  }
+  const { NativeClient } = await import('../client.mjs');
+  const native = Object.create(NativeClient.prototype);
+  const bytes = new Uint8Array(27).subarray(3);
+  bytes.set([78,77,48,52,130]);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const socket = policy.open(session);
+  await new Promise(resolve => { socket.onopen = resolve; });
+  Object.assign(native, { ready: true, seq: 0n, lastAckedServerSeq: 0n, _unackedMoveTimer: null,
+    load() {}, e: { receive_frame: () => 5, received_sequence: () => native.seq } });
+  const slow = () => {
+    advance(500);
+    view.setBigUint64(8, BigInt((performance.now() - 1300) * 1000), true);
+    const receipt = native.receivePlain(bytes, performance.now() * 1000);
+    policy.observe(socket, receipt, true);
+  };
+  for (let i = 0; i < 12; i++) {
+    if (i % 4 === 0) {
+      native.unackedMove = { socket, seq: ++native.seq, sent: performance.now() - 100 };
+      native._observeInputAck();
+    }
+    slow();
+  }
+  assert.equal(policy.diagnostics(socket).clockMs, 1300);
+  assert.equal(socket.readyState, 1);
+  socket.close();
+  advance(301_000);
+  const next = policy.open(session);
+  await new Promise(resolve => { next.onopen = resolve; });
+  for (let i = 0; i < 12; i++) {
+    advance(500);
+    policy.observe(next, { result: 5, echoMs: performance.now() - 1300 }, true);
+  }
+  assert.equal(next.readyState, 1);
+  next.close();
+});

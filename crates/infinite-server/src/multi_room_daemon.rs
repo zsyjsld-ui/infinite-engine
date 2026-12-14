@@ -456,6 +456,10 @@ struct EdgeDaemonShared {
     tick_health: Mutex<crate::TickHealth>,
     #[cfg(feature = "webtransport")]
     motion_stream_fallbacks: AtomicU64,
+    #[cfg(feature = "webtransport")]
+    motion_slow_switches: AtomicU64,
+    #[cfg(feature = "webtransport")]
+    motion_recoveries: AtomicU64,
     vpc_bytes_sent: AtomicU64,
     vpc_bytes_rcvd: AtomicU64,
     active_relayed_sessions: AtomicU64,
@@ -864,6 +868,10 @@ impl MultiRoomEdgeServer {
             tick_health: Mutex::new(crate::TickHealth::default()),
             #[cfg(feature = "webtransport")]
             motion_stream_fallbacks: AtomicU64::new(0),
+            #[cfg(feature = "webtransport")]
+            motion_slow_switches: AtomicU64::new(0),
+            #[cfg(feature = "webtransport")]
+            motion_recoveries: AtomicU64::new(0),
             vpc_bytes_sent: AtomicU64::new(0),
             vpc_bytes_rcvd: AtomicU64::new(0),
             active_relayed_sessions: AtomicU64::new(0),
@@ -2062,7 +2070,15 @@ impl MultiRoomEdgeServer {
         self.shared.edge.lock().is_ok_and(|mut edge| edge.acknowledge_local_settlement(lease_id, epoch))
     }
 
-    /// Number of motion batches moved to a QUIC stream due to missing datagram feedback.
+    /// Switches due to sustained excess datagram latency, and successful
+    /// returns after any fallback. Counters are cumulative across sessions.
+    #[cfg(feature = "webtransport")]
+    pub fn motion_path_changes(&self) -> (u64, u64) {
+        (self.shared.motion_slow_switches.load(Ordering::Relaxed),
+         self.shared.motion_recoveries.load(Ordering::Relaxed))
+    }
+
+    /// Number of motion batches moved to a QUIC stream due to datagram feedback.
     #[cfg(feature = "webtransport")]
     pub fn motion_stream_fallbacks(&self) -> u64 {
         self.shared.motion_stream_fallbacks.load(Ordering::Relaxed)
@@ -3037,6 +3053,7 @@ async fn handle_edge_wt_connection(
                 match session_guard.open_inbound(&bin, shared.now_ms()) {
                     Ok(InboundFrameOutcome::Forward(plain)) => {
                         if packing.consume(&plain, &shared.packing) { continue; }
+                        datagram_health.observe(&plain, false, shared.now_ms());
                         if plain.starts_with(b"NM04") {
                             if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =
                                 infinite_protocol::wire::decode(&plain)
@@ -3102,7 +3119,12 @@ async fn handle_edge_wt_connection(
                     Ok(InboundFrameOutcome::Forward(plain)) => {
                         consecutive_dgram_bad_mac = 0;
                         if plain.starts_with(infinite_protocol::bundle::PACKED_ACK_PREFIX) { continue; }
-                        datagram_health.observe(&plain);
+                        use crate::datagram_health::Transition;
+                        match datagram_health.observe(&plain, true, shared.now_ms()) {
+                            Transition::Slower => { shared.motion_slow_switches.fetch_add(1, Ordering::Relaxed); }
+                            Transition::Recovered => { shared.motion_recoveries.fetch_add(1, Ordering::Relaxed); }
+                            Transition::None => {}
+                        }
                         if plain.starts_with(b"NM04") {
                             if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =
                                 infinite_protocol::wire::decode(&plain)

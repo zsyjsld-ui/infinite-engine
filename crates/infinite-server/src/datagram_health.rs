@@ -1,5 +1,10 @@
 //! A path belongs to one authenticated session. No extra probe packets are generated.
-use infinite_protocol::{battle, bundle::{self, CombinedAck}};
+use infinite_protocol::bundle;
+mod timing;
+use timing::{Keys, Timing};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Transition { None, Slower, Recovered }
 
 const ACK_GRACE_MS: u64 = 1200;
 // A further loss after a skipped sample can leave the client without
@@ -18,8 +23,8 @@ pub(crate) struct DatagramHealth {
     progress: u32,
     retry_at: Option<u64>,
     cooldown_ms: u64,
-    owner: Option<(u64, u64)>,
-    motion: Option<(u64, u64)>,
+    timing: Timing,
+    confirming: bool,
 }
 
 impl DatagramHealth {
@@ -34,6 +39,8 @@ impl DatagramHealth {
     ) -> Result<(bundle::SplitFrames, bool), bundle::BundleError> {
         let mut last_owner = self.last_owner_ms;
         let mut fallback = false;
+        let mut eligible = Keys::default();
+        let mut reliable = Keys::default();
         let sparse = std::cell::Cell::new(false);
         // Before the normal loss detector takes over, keep a paired action
         // receipt with its combat events when datagram ACKs are overdue.
@@ -57,12 +64,14 @@ impl DatagramHealth {
                 if frame.starts_with(b"NB01") {
                     owner.set(true);
                     let Some(last) = last_owner.replace(now) else {
+                        reliable.include(frame);
                         return false; // First owner stays with the welcome.
                     };
                     if now.saturating_sub(last) >= SPARSE_OWNER_MS {
                         sparse.set(true);
                     }
                 }
+                eligible.include(frame);
                 true
             },
             |size| {
@@ -74,10 +83,20 @@ impl DatagramHealth {
                 {
                     return false;
                 }
+                let sparse_acks = self.attempts >= 12 && self.progress.saturating_mul(2) < self.attempts;
+                if self.retry_at.is_none() && self.timing.compare(now, sparse_acks) {
+                    return false;
+                }
                 fallback = !self.try_send(now);
                 !fallback
             },
         )?;
+        if parts.datagram.is_some() {
+            self.timing.sent(eligible, true, now);
+        } else {
+            reliable.merge(eligible);
+        }
+        self.timing.sent(reliable, false, now);
         self.last_owner_ms = last_owner;
         Ok((parts, fallback))
     }
@@ -103,7 +122,10 @@ impl DatagramHealth {
         // Intermittent success can mask severe shaping. Require both a
         // full observation period and enough traffic to avoid classifying idle peers.
         if now.saturating_sub(*self.window_start.get_or_insert(now)) >= 3000 {
-            if self.attempts >= 24 && self.progress.saturating_mul(5) < self.attempts {
+            let scarce = self.progress.saturating_mul(5) < self.attempts;
+            let better_stream = self.progress.saturating_mul(2) < self.attempts
+                && self.timing.reliable_is_timely(now);
+            if self.attempts >= 24 && (scarce || better_stream) {
                 self.failed(now);
                 return false;
             }
@@ -118,6 +140,8 @@ impl DatagramHealth {
     }
 
     pub fn failed(&mut self, now: u64) {
+        self.timing.reset_datagrams();
+        self.confirming = false;
         self.cooldown_ms = (self.cooldown_ms * 2).clamp(MIN_COOLDOWN_MS, MAX_COOLDOWN_MS);
         self.retry_at = Some(now.saturating_add(self.cooldown_ms));
         self.window_start = None;
@@ -127,48 +151,62 @@ impl DatagramHealth {
         self.sent = 0;
     }
 
-    // Called only after the datagram has passed session validation. Stream
-    // progress and unrelated client traffic cannot establish datagram health.
-    pub fn observe(&mut self, plain: &[u8]) {
-        let (owner, motion) = if plain.starts_with(b"IACK") {
-            let Ok(ack) = CombinedAck::decode(plain) else { return };
-            (ack.owner_ack, ack.motion_ia_seq.map(|seq| (ack.stream_id, seq)))
-        } else if plain.len() == 20 && plain.starts_with(b"IA\x01\x00") {
-            (None, Some((
-                u64::from_le_bytes(plain[4..12].try_into().unwrap()),
-                u64::from_le_bytes(plain[12..20].try_into().unwrap()),
-            )))
-        } else if plain.starts_with(b"NB01\x03") {
-            (battle::decode_ack(plain).ok(), None)
-        } else {
-            return;
-        };
-        let owner_progress = Self::advance(&mut self.owner, owner.map(|(epoch, tick, _)| (epoch, tick)));
-        let motion_progress = Self::advance(&mut self.motion, motion);
-        if owner_progress || motion_progress {
-            self.progress = self.progress.saturating_add(1);
-        }
-        if (owner_progress || motion_progress) && self.pending_since.is_some() {
+    // Both channels are authenticated before this call. Stream feedback
+    // supplies a baseline, never a datagram success.
+    pub fn observe(&mut self, plain: &[u8], datagram: bool, now: u64) -> Transition {
+        let Some(age) = self.timing.receipt(plain, datagram, now) else { return Transition::None; };
+        if !datagram { return Transition::None; }
+        if self.retry_at.is_some() {
+            if self.pending_since.is_none() { return Transition::None; }
+            if age >= ACK_GRACE_MS || self.timing.worse(now, age) {
+                self.failed(now);
+                return Transition::None;
+            }
             self.pending_since = None;
             self.sent = 0;
+            if !self.confirming {
+                self.confirming = true;
+                self.retry_at = Some(now.saturating_add(250));
+                return Transition::None;
+            }
+            self.confirming = false;
             self.retry_at = None;
             self.cooldown_ms = 0;
+            self.window_start = None;
+            self.attempts = 0;
+            self.progress = 0;
+            return Transition::Recovered;
         }
-    }
-
-    fn advance(last: &mut Option<(u64, u64)>, next: Option<(u64, u64)>) -> bool {
-        let Some(value) = next else { return false };
-        if last.is_some_and(|prior| value.0 == prior.0 && value.1 <= prior.1) {
-            return false;
+        if self.timing.persistently_slow(now, age) {
+            self.failed(now);
+            return Transition::Slower;
         }
-        *last = Some(value);
-        true
+        self.progress = self.progress.saturating_add(1);
+        self.pending_since = None;
+        self.sent = 0;
+        Transition::None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use infinite_protocol::{battle, bundle::CombinedAck};
+
+    pub(super) fn motion(seq: u64) -> Vec<u8> {
+        let mut buf = b"IS\x03\0".to_vec();
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf
+    }
+
+    pub(super) fn ack(seq: u64) -> [u8; 20] {
+        CombinedAck { stream_id: 1, motion_ia_seq: Some(seq), ..Default::default() }.ia_frame().unwrap()
+    }
+
+    pub(super) fn send(path: &mut DatagramHealth, seq: u64, now: u64) -> bool {
+        path.split(motion(seq), 1100, now).unwrap().0.datagram.is_some()
+    }
 
     #[test]
     fn initial_owner_uses_the_welcome_stream_and_frequent_updates_use_datagrams() {
@@ -223,12 +261,14 @@ mod tests {
             assert_eq!(parts.reliable.unwrap(), batch);
             assert!(parts.datagram.is_none());
             assert_eq!(path.attempts, 0);
-            let (probe, _) = path.split(motion.to_vec(), 1100, 8350).unwrap();
-            assert_eq!(probe.datagram.unwrap(), motion);
+            let (probe, _) = path.split(self::motion(2), 1100, 8350).unwrap();
+            assert_eq!(probe.datagram.unwrap(), self::motion(2));
             assert_eq!(path.attempts, 1);
             let ack = CombinedAck { stream_id: 1, motion_ia_seq: Some(2), ..Default::default() };
-            path.observe(&ack.ia_frame().unwrap());
-            assert!(path.split(owner.to_vec(), 1100, 8400).unwrap().0.datagram.is_some());
+            path.observe(&ack.ia_frame().unwrap(), true, 8370);
+            assert!(path.split(owner.to_vec(), 1100, 8400).unwrap().0.datagram.is_none());
+            assert!(send(&mut path, 3, 8620));
+            assert_eq!(path.observe(&self::ack(3), true, 8650), Transition::Recovered);
         }
     }
 
@@ -262,8 +302,9 @@ mod tests {
             assert!(path.split(events.clone(), 1100, 1250).unwrap().1);
             path.split(events.clone(), 1100, 9200).unwrap();
             assert!(path.split(events.clone(), 1100, 9250).unwrap().0.datagram.is_some());
-            path.observe(&battle::acknowledge(1, 1, 0));
-            assert!(path.split(events, 1100, 9300).unwrap().0.datagram.is_some());
+            path.observe(&battle::acknowledge(1, 1, 0), true, 9275);
+            assert!(path.split(events, 1100, 9300).unwrap().0.datagram.is_none());
+            assert!(path.retry_at.is_some());
         }
     }
 
@@ -271,33 +312,40 @@ mod tests {
     fn loss_is_session_local_and_duplicate_ack_does_not_clear_a_stall() {
         let mut bad = DatagramHealth::default();
         let mut good = DatagramHealth::default();
-        bad.observe(&battle::acknowledge(1, 1, 0));
+        bad.observe(&ack(1), true, 0);
         for i in 0..=12 {
-            assert_eq!(bad.try_send(i * 100), i < 12);
-            assert!(good.try_send(i * 100));
-            bad.observe(b"IACK");
-            bad.observe(&battle::acknowledge(1, 1, 0));
+            assert_eq!(send(&mut bad, i + 2, i * 100), i < 12);
+            assert!(send(&mut good, i + 1, i * 100));
+            bad.observe(b"IACK", true, i * 100);
+            bad.observe(&ack(1), true, i * 100);
             if i % 5 == 0 {
-                good.observe(&battle::acknowledge(1, i + 1, 0));
+                good.observe(&ack(i + 1), true, i * 100);
             }
         }
         assert!(bad.try_send(9200));
         assert!(!bad.try_send(9300));
         assert!(!bad.try_send(10_400)); // failed probe, double cooldown
         assert!(!bad.try_send(26_399));
-        assert!(bad.try_send(26_400));
-        bad.observe(&battle::acknowledge(1, 5, 0));
-        assert!(bad.try_send(26_401));
-        assert!(bad.try_send(26_402));
+        assert!(send(&mut bad, 20, 26_400));
+        bad.observe(&ack(5), true, 26_401);
+        bad.observe(&ack(20), false, 26_402);
+        assert!(!send(&mut bad, 21, 26_403));
+        bad.observe(&ack(20), true, 26_420);
+        assert!(!send(&mut bad, 22, 26_669));
+        assert!(send(&mut bad, 23, 26_670));
+        bad.observe(&ack(20), true, 26_680);
+        assert!(!send(&mut bad, 24, 26_681));
+        assert_eq!(bad.observe(&ack(23), true, 26_700), Transition::Recovered);
+        assert!(send(&mut bad, 25, 26_701));
     }
 
     #[test]
     fn sparse_progress_cannot_mask_persistent_loss() {
         let mut path = DatagramHealth::default();
         for i in 0..30 {
-            assert!(path.try_send(i * 100));
+            assert!(send(&mut path, i + 1, i * 100));
             if i % 10 == 9 {
-                path.observe(&battle::acknowledge(1, i, 0));
+                path.observe(&ack(i + 1), true, i * 100);
             }
         }
         assert!(!path.try_send(3000));
@@ -312,10 +360,16 @@ mod tests {
         assert!(path.try_send(5000));
         path.failed(5000);
         assert!(!path.try_send(12_999));
-        assert!(path.try_send(13_000));
+        assert!(send(&mut path, 2, 13_000));
         let ack = CombinedAck { stream_id: 1, motion_ia_seq: Some(2), ..Default::default() };
-        path.observe(&ack.ia_frame().unwrap());
-        assert!(path.try_send(13_001));
-        assert!(path.try_send(13_002));
+        path.observe(&ack.ia_frame().unwrap(), true, 13_001);
+        assert!(!send(&mut path, 3, 13_002));
+        assert!(send(&mut path, 4, 13_251));
+        let combined = CombinedAck { stream_id: 1, motion_ia_seq: Some(4), ..Default::default() };
+        assert_eq!(path.observe(&combined.encode().unwrap(), true, 13_290), Transition::Recovered);
+        assert!(send(&mut path, 5, 13_300));
     }
 }
+
+#[cfg(test)]
+mod replay;

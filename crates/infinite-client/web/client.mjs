@@ -1,6 +1,53 @@
 // Browser boundary only: sockets (WebTransport QUIC BiStream + UDP Datagrams & WebSocket fallback),
 // buffers and render samples. All authoritative decoding, collision, planning and prediction execute in shared Rust/WASM.
 
+// Keep transport timing per connection. Only a matching movement receipt
+// can clear an input cooldown. A clock echo tunes retries, not delivery.
+const routes = new WeakMap();
+function route(socket) {
+  let path = routes.get(socket);
+  if (!path) {
+    path = { pause: 0, misses: 0, lastMiss: -Infinity, lastMove: -Infinity,
+      clockAt: -Infinity, echo: -1, mean: 0, jitter: 0, samples: 0, count: 0 };
+    routes.set(socket, path);
+  }
+  return path;
+}
+
+function coolDown(socket, now) {
+  const path = route(socket);
+  if (now < (socket.preferStreamUntil ?? 0)) return;
+  path.pause = Math.min(60_000, Math.max(8000, 2 * path.pause));
+  path.count++;
+  path.misses = 0;
+  socket.preferStreamUntil = now + path.pause;
+}
+
+function observeClock(path, now, receipt) {
+  const sent = receipt.echoMs;
+  const age = now - sent;
+  if (!Number.isFinite(sent) || sent <= path.echo || age < 0 || age > 4000) return false;
+  if (now - path.clockAt > 3000) {
+    path.mean = age;
+    path.jitter = 0;
+    path.samples = 1;
+  } else {
+    path.jitter += (Math.abs(age - path.mean) - path.jitter) / 4;
+    path.mean += (age - path.mean) / 8;
+    path.samples++;
+  }
+  path.clockAt = now;
+  path.echo = sent;
+  return true;
+}
+
+function retryDelay(socket, now, base) {
+  const path = route(socket);
+  if (path.samples < 3 || now - path.clockAt > 3000) return base;
+  // Allow a server tick for the receipt. Never extend the stream deadline.
+  return Math.max(base, Math.min(220, Math.ceil(path.mean + 2 * path.jitter + 25)));
+}
+
 /**
  * Drop-in WebSocket-compatible Hybrid HTTP/3 WebTransport wrapper:
  * - `send(bytes)` -> Length-prefixed `[u32_le][ISG1]` over QUIC Reliable Bidirectional Stream
@@ -217,7 +264,7 @@ export class HybridWebTransportSocket {
     }
     try {
       void this._dgramWriter.write(payload.slice()).catch(() => {
-        this.preferStreamUntil = performance.now() + 8000;
+        if (!this._closed) coolDown(this, performance.now());
       });
       return true;
     } catch {
@@ -259,6 +306,19 @@ export class AdaptiveTransport {
   #blocked = new Map();
   #forceWebSocket = false;
   #progress = new WeakMap();
+  #tcp = new Map();
+
+  diagnostics(socket) {
+    const path = socket && routes.get(socket);
+    if (!path) return null;
+    const now = performance.now();
+    return {
+      clockMs: now - path.clockAt <= 3000 ? Math.round(path.mean) : null,
+      input: !socket.isWebTransport ? 'websocket' :
+        now < (socket.preferStreamUntil ?? 0) ? 'stream' : path.pause ? 'probing' : 'datagram',
+      inputFallbacks: path.count,
+    };
+  }
 
   open({ ws, wt, wtCertHashSha256 }) {
     const now = performance.now();
@@ -277,17 +337,29 @@ export class AdaptiveTransport {
       } catch { /* unusable optional endpoint */ }
     }
     this.#forceWebSocket = false;
+    let tcpOrigin;
+    try { tcpOrigin = new URL(ws).origin; } catch { /* keep relative WS endpoints usable */ }
     if (!origin || pin?.byteLength !== 32 || this.#blocked.has(origin)) {
-      return new WebSocket(ws);
+      const socket = new WebSocket(ws);
+      if (tcpOrigin) this.#progress.set(socket, { tcp: true, tcpOrigin });
+      return socket;
     }
     const socket = connectWebTransportSocket(wt, pin);
-    const state = { ready: false, progress: now, lastCheck: now };
+    const state = { ready: false, progress: now, lastCheck: now, tcpOrigin, slow: 0, since: now };
     this.#progress.set(socket, state);
     socket.addEventListener('open', () => { state.progress = performance.now(); });
     const watch = setInterval(() => {
       const time = performance.now();
       // Background timer throttling and laptop suspension do not describe the network.
-      if (globalThis.document?.hidden || time - state.lastCheck > 1500) state.progress = time;
+      if (globalThis.document?.hidden || time - state.lastCheck > 1500) {
+        state.progress = time;
+        state.slow = 0;
+        const path = routes.get(socket);
+        if (path) {
+          path.clockAt = -Infinity;
+          path.lastMove = -Infinity;
+        }
+      }
       state.lastCheck = time;
       const timeout = socket.readyState === 0 ? 3000 : state.ready ? 4000 : 5000;
       if (time - state.progress >= timeout) {
@@ -312,9 +384,37 @@ export class AdaptiveTransport {
   observe(socket, packet, ready, isDatagram = false) {
     const state = this.#progress.get(socket);
     if (!state || !ready || !packet) return;
-    const clock = !isDatagram && (packet.result === 5 || packet.updates?.some(u => u.result === 5));
-    if (!state.ready || clock) state.progress = performance.now();
+    const now = performance.now();
+    const clock = !isDatagram && (packet.result === 5 ? packet : packet.updates?.find(u => u.result === 5));
+    if (!state.ready || clock) state.progress = now;
     state.ready = true;
+    if (!clock || globalThis.document?.hidden) return;
+    const path = route(socket);
+    const gap = now - path.clockAt;
+    if (!observeClock(path, now, clock)) return;
+    if (gap > 1500) state.slow = 0;
+    if (state.tcp) {
+      if (path.samples >= 4 && gap <= 1500) {
+        this.#tcp.set(state.tcpOrigin, { at: now, cost: path.mean + 2 * path.jitter });
+        if (this.#tcp.size > 32) this.#tcp.delete(this.#tcp.keys().next().value);
+      }
+      return;
+    }
+
+    // Streams and datagrams share QUIC congestion control. Do not tear down
+    // a session for high RTT alone. Require a recent, materially faster TCP
+    // alternative, sustained slow echoes and no timely movement progress.
+    const tcp = this.#tcp.get(state.tcpOrigin);
+    if (!tcp || now - tcp.at > 300_000 || now - path.lastMove < 3000 ||
+        now - clock.echoMs < Math.max(1200, 3 * tcp.cost) || now - state.lastCheck > 1500) {
+      state.slow = 0;
+      return;
+    }
+    if (state.slow++ === 0) state.since = now;
+    if (state.slow >= 6 && now - state.since >= 3000 && socket.readyState === 1) {
+      this.#tcp.delete(state.tcpOrigin);
+      socket._finalizeClose(1006, 'wt-sustained-latency');
+    }
   }
 }
 
@@ -344,15 +444,34 @@ export class NativeClient {
     }
     this.unackedMove = null;
   }
+  _observeInputAck() {
+    if (!this.e.received_sequence) return;
+    const received = BigInt.asUintN(64, this.e.received_sequence());
+    if (received > this.lastAckedServerSeq) this.lastAckedServerSeq = received;
+    const state = this.unackedMove;
+    if (!state || received < state.seq) return;
+    if (received === state.seq) {
+      const path = route(state.socket);
+      const now = performance.now();
+      if (now >= (state.socket.preferStreamUntil ?? 0)) {
+        path.misses = 0;
+        path.pause = 0;
+        if (now - state.sent <= 300) path.lastMove = now;
+      }
+    }
+    this._clearUnackedMove();
+  }
   _scheduleUnackedMoveHeartbeat(seq, kind, packetCopy, socket, pending) {
     this._clearUnackedMove();
     const state = {
       seq, kind, packet: packetCopy, socket, retries: 0,
       firstSeq: pending?.firstSeq ?? seq,
-      started: pending?.started ?? performance.now(),
+      started: pending?.started ?? performance.now(), sent: performance.now(),
     };
     this.unackedMove = state;
-    const initialDelayMs = kind === 0 || kind === 4 ? 40 : 95;
+    const base = kind === 0 || kind === 4 ? 40 : 95;
+    const initialDelayMs = retryDelay(socket, state.sent, base);
+    const deadline = state.sent + base + 270;
     const pulse = () => {
       this._unackedMoveTimer = null;
       if (
@@ -369,20 +488,21 @@ export class NativeClient {
         return;
       }
       // A held direction must reach the server before a later stop replaces it.
-      // After three retries, order the tail on the stream (310–365 ms). A
+      // After up to three retries, order the tail on the stream (310–365 ms). A
       // single delayed ACK need not penalize a healthy high-RTT path for 8 s.
       const now = performance.now();
       const stalled = now - state.started >= 1000;
-      const retryDatagram = ++state.retries <= 3 && !stalled;
+      const retryDatagram = ++state.retries <= 3 && !stalled && now < deadline;
       if (retryDatagram && typeof socket.sendUnreliable === 'function' &&
           now >= (socket.preferStreamUntil ?? 0) &&
           socket.sendUnreliable(this.sealDatagram(state.packet))) {
-        this._unackedMoveTimer = setTimeout(pulse, 90);
+        this._unackedMoveTimer = setTimeout(pulse, Math.min(90, deadline - now));
       } else {
         // Once queued on the stream, later datagrams must not overtake this input.
-        if (retryDatagram || stalled) {
-          socket.preferStreamUntil = now + 8000;
-        }
+        const path = route(socket);
+        path.misses = now - path.lastMiss < 3000 ? path.misses + 1 : 1;
+        path.lastMiss = now;
+        if (retryDatagram || stalled || path.misses >= 2 || path.pause > 0) coolDown(socket, now);
         this.lastOrderedSeq = seq;
         socket.send(this.sealWire(state.packet));
         this.unackedMove = null;
@@ -480,6 +600,11 @@ export class NativeClient {
     const payloadLength = bytes.byteLength;
     this.load(bytes);
     const result = this.checked(this.e.receive_frame(payloadLength, BigInt(nowUs)));
+    if (result === 5 && !sealAckAsDatagram && payloadLength === 24) {
+      const echo = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(8, true);
+      return { result, payloadLength, ack: null, ackUnreliable: false, echoMs: Number(echo) / 1000 };
+    }
+    if ([2, 3, 4, 8].includes(result)) this._observeInputAck();
     if (result === 1) {
       this._clearUnackedMove();
       this.seq = 0n;
@@ -523,7 +648,7 @@ export class NativeClient {
     const hasPending = pending && pending.seq > this.lastAckedServerSeq;
     const stalled = hasPending && pending.firstSeq > this.lastAckedServerSeq;
     if (stalled && performance.now() - pending.started >= 1000) {
-      socket.preferStreamUntil = performance.now() + 8000;
+      coolDown(socket, performance.now());
     }
     const canRace = hybrid && this.lastAckedServerSeq >= this.lastOrderedSeq &&
       performance.now() >= (socket.preferStreamUntil ?? 0);
@@ -539,7 +664,8 @@ export class NativeClient {
         return;
       }
       // Only mirror a cast when all older ordered inputs have been confirmed.
-      if (!movement) socket.sendUnreliable(this.sealDatagram(packet));
+      if (movement) coolDown(socket, performance.now());
+      if (!movement && !route(socket).pause) socket.sendUnreliable(this.sealDatagram(packet));
     }
     this.lastOrderedSeq = seq;
     socket.send(this.sealWire(packet));

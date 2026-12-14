@@ -103,6 +103,24 @@ impl StateHistory{
         if identity(&full)?!=(epoch,tick){return Err("delta identity");}Ok(full.into())
     }
 }
+/// Read the ACK identity of an already encoded server state without
+/// expanding a delta. Header inspection only, not a client packet validator.
+pub fn sent_identity(packet: &[u8]) -> Option<(u64, u64)> {
+    if packet.len() < COMPACT_HEADER || !packet.starts_with(b"NM04") { return None; }
+    match packet[4] {
+        129 => identity(packet).ok(),
+        131 if packet.len() >= HEADER => Some((q(packet, 8), q(packet, 24))),
+        133 => {
+            let mut at = COMPACT_HEADER;
+            let epoch = read_var_u64(packet, &mut at).ok()?;
+            let base = read_var_u64(packet, &mut at).ok()?;
+            let delta = read_var_u64(packet, &mut at).ok()?;
+            Some((epoch, base.checked_add(delta)?))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct StateEncoder{history:StateHistory,ack:Option<(u64,u64)>}
 impl StateEncoder{
@@ -198,4 +216,23 @@ fn timing_only_for_advancing_retained_ack() {
     assert_eq!(encoder.acknowledge_sample_us(7, 2), Ok(None));
     assert!(encoder.acknowledge_sample_us(7, 1).is_err());
     assert_eq!(encoder.acknowledge_sample_us(7, 3), Ok(Some(150_000)));
+}
+
+#[test]
+fn ack_identity_is_consistent_across_the_three_state_encodings() {
+    let mut sender = StateEncoder::default();
+    let mut state = vec![0; STATE_HEADER];
+    state[..8].copy_from_slice(b"NM04\x81\0\0\0");
+    state[8..16].copy_from_slice(&257u64.to_le_bytes());
+    state[16..24].copy_from_slice(&301u64.to_le_bytes());
+    sender.commit_sent(state.clone().into()).unwrap();
+    sender.acknowledge(257, 301).unwrap();
+    state[16..24].copy_from_slice(&600u64.to_le_bytes());
+    let delta = sender.encode(&state).unwrap();
+    let compact = sender.encode_compact(&state).unwrap();
+    assert_eq!((delta[4], compact[4]), (131, 133));
+    for packet in [state, delta, compact] {
+        assert_eq!(sent_identity(&packet), Some((257, 600)));
+        assert_eq!(sent_identity(&packet[..8]), None);
+    }
 }
