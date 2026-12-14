@@ -1,0 +1,62 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {assess,fleet,freshness} from './health.mjs';
+
+const host = live=>({world:false,live:{storage:'Healthy',players:50,compute:4000,...live}});
+const state = live=>assess(host(live)).result;
+
+test('healthy and standby nodes remain distinct from missing or unsampled nodes',()=>{
+  assert.equal(state({}).color,'green');
+  assert.equal(state({compute:null}).color,'grey');
+  assert.equal(assess(null).result.title,'管理入口不可达');
+  const candidate={world:true,replicas:['1','1','1']};
+  assert.equal(assess(candidate).result.label,'待命');
+  assert.equal(fleet([candidate],['B']).result.color,'red');
+  assert.equal(fleet([candidate],['B'],{member:true}).result.color,'grey');
+  assert.equal(fleet([host({}),candidate],['A','B']).result.color,'green');
+  const setup={phase:'running',group:5,members:[1,2,3]};
+  const group=[{...host({}),setup},{...candidate,setup,replicas:null}];
+  assert.equal(fleet(group,['A','B'],{member:true}).result.color,'grey');
+  assert.equal(fleet(group,['A','B']).result.color,'amber');
+  assert.equal(fleet([host({})],['A'],{readOnly:true}).result.color,'amber');
+});
+
+test('prioritize archive integrity across nodes, irrespective of list order',()=>{
+  const nodes=[host({busy:true}),host({warningKind:'DelayedAcks'}),host({failed:1})];
+  const names=['A','B','C'];
+  const before=fleet(nodes,names);
+  assert.equal(before.result.index,2);
+  assert.equal(before.result.title,'存档写入失败');
+  assert.equal(before.result.color,'red');
+  assert.match(before.result.action,/磁盘/);
+  assert.equal(fleet(nodes.toReversed(),names.toReversed()).result.scope,'C');
+  nodes[0].replicas=['1',null,null];
+  assert.equal(fleet(nodes,names).result.rank,100);
+  nodes[0].replicas=['1','1',null];
+  assert.equal(fleet(nodes,names).result.index,2);
+});
+
+test('differentiate ACK delays from bandwidth limits and keep automatic recovery quiet',()=>{
+  assert.match(state({warningKind:'DelayedAcks',warning:'old snapshot',saturated:true}).action,/丢包/);
+  assert.match(state({warningKind:'LocalLimit'}).action,/资源服/);
+  assert.match(state({warningKind:'SharedLimit'}).action,/同组/);
+  assert.match(state({pressure:'Scheduling'}).action,/同机/);
+  assert.match(state({pressure:'Connections'}).action,/分流/);
+  assert.equal(state({effort:'Reduced'}).color,'blue');
+  assert.equal(state({storage:'Recovering'}).color,'blue');
+  assert.equal(state({thinned:true}).color,'blue');
+  assert.equal(state({effort:'Paused'}).color,'amber');
+  assert.equal(state({warning:'旧版节点告警'}).color,'amber');
+  assert.equal(assess({...host({}),machine:{disk:true}}).result.color,'amber');
+  assert.equal(state({storage:'Paused'}).color,'red');
+  const recovery={pressure:'Bandwidth'};
+  assert.equal(state({recovery}).title,'重连正在限速');
+  assert.equal(state({warningKind:'DelayedAcks',recovery}).title,'多人网络确认延迟');
+});
+
+test('no green verdict survives a failed, paused, expired or rolled-back refresh',()=>{
+  assert.equal(freshness(1000,13000,false,true),null);
+  for(const args of [[1000,13001,false,true],[1000,2000,true,true],[1000,1100,false,false],[1000,100,false,true]]) {
+    assert.equal(freshness(...args).color,'grey');
+  }
+});

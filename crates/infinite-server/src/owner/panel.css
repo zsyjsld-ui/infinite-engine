@@ -130,3 +130,33 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 #console:has(#setup:not([hidden])) #routeInfo{display:none}
 #routeInfo .link{margin-left:auto}#routeInfo b{flex:1;min-width:140px}
 #portalPanel .head{flex-wrap:wrap}#portalPanel .pairTitle>div{min-width:0;overflow-wrap:anywhere}
+
+/* One actionable status above the gauges. Keep node roles independent. */
+.verdict{display:flex;align-items:center;gap:16px;padding:18px 22px;margin-bottom:18px;border-radius:14px;border:1px solid color-mix(in srgb,currentColor 18%,white)}
+.verdict .mark{display:grid;place-items:center;width:44px;height:44px;border-radius:50%;background:#ffffffb8;flex:none}
+.mark svg{width:26px;height:26px}
+.verdict .message{flex:1;min-width:0;overflow-wrap:anywhere}
+.verdict h2{display:flex;align-items:center;gap:10px;font-size:17px;line-height:1.45}
+.verdict h2 span{font-size:12px;white-space:nowrap;border:1px solid;border-radius:6px;padding:1px 7px}
+.verdict p{color:#394b60;margin:4px 0 0;font-size:14px}
+.verdict .tools{display:flex;align-items:center;gap:18px;flex:none}
+.verdict .link{color:inherit}
+.verdict .btn{padding:6px 14px}
+.nodes .pill{max-width:175px;white-space:normal;line-height:1.5}
+.nodes .pill:before{flex:none}
+.nodes td:nth-child(2){width:16%}
+#adaptive{border-top:1px solid var(--line);padding:14px 22px}
+#adaptive summary{color:var(--green);cursor:pointer;font-weight:550}
+#signals{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:16px;padding:16px 0 4px}
+#signals small{display:block;margin-bottom:3px}
+#advice{border-bottom:1px solid var(--line)}
+.entry .link{margin-left:auto;white-space:nowrap}
+@media(max-width:740px){
+ .verdict{padding:15px;flex-wrap:wrap;align-items:flex-start;gap:10px}
+ .verdict .mark{width:30px;height:30px}.mark svg{width:21px;height:21px}
+ .verdict .tools{width:100%;justify-content:flex-end}
+ .verdict h2{font-size:16px;flex-wrap:wrap;gap:5px}
+ .nodes tr td:nth-child(2){width:auto}.nodes .pill{text-align:left}
+ .entry{flex-wrap:wrap;gap:8px}.entry div{flex:1;min-width:140px}
+ #adaptive{padding:14px}
+}

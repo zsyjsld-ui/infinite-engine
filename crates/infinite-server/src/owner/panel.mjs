@@ -1,7 +1,11 @@
+import {fleet,freshness} from './health.mjs';
 import {pairing} from './pair.mjs';
 import {wizard} from './wizard.mjs';
 const $ = id => document.getElementById(id);
 const icons = {
+ check:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M8 12l3 3 5-6',
+ warning:'M12 3 2 21h20L12 3 M12 10v4 M12 17v.1',
+ pulse:'M2 12h5l3-8 4 16 3-8h5',
  network:'M9 3h6v5H9z M12 8v4 M5 16v-4h14v4 M2 16h6v5H2z M16 16h6v5h-6z',
  grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
  sliders:'M3 7h5m4 0h9M3 17h10m4 0h4 M8 4h4v6H8z M13 14h4v6h-4z',
@@ -55,41 +59,19 @@ async function api(path, body) {
   }
   return body===undefined ? r.json() : r.text();
 }
-const reasons={Cpu:'模拟计算压力偏高',Scheduling:'模拟步进不稳定',Egress:'出口带宽不足',Bandwidth:'重连受带宽压力限制',
-  SharedEgress:'共享出口额度不足',Network:'网络确认延迟',Connections:'连接数接近上限',Storage:'存档压力偏高',Full:'游戏连接已满'};
+let snapshot, failed=false, expiry;
+const outdated=()=>freshness(history.at(-1)?.at,Date.now(),failed,auto);
+const subject=e=>(e.scope ? e.scope+' · ' : '')+e.title;
 const phases={Healthy:'正常',Limited:'限流',Paused:'暂停新增',Recovering:'恢复中'};
 function role(n) {return !n?'不可达':n.live?(n.world?'主用':'运行中'):n.stopped?'已停止':({ready:'待部署',staged:'已准备',blocked:'需检修',running:'候选'})[n.setup?.phase]??'未接管'}
-function alarms(n,i) {
-  if(!n) return ['管理入口不可达，请检查服务、配对授权和隧道'];
-  const r=n.live, a=[];
-  if(n.replicas?.includes(null)) a.push(n.replicas.filter(x=>x!==null).length<2?'少于两份副本响应，请立即检查':'一份副本未响应，请检查线路和磁盘');
-  if(n.setup?.phase==='blocked') a.push('部署中断，请检查原存档目录');
-  if(!r) return n.stopped?[...a,'宿主已停止']:a;
-  if(r.warning) a.push(r.warning);
-  else if(r.saturated) a.push('出口拥堵，检查带宽和连接确认延迟');
-  if(r.failed) a.push('存档写入失败，请立即检查磁盘');
-  if(r.overdue) a.push('在线检查点超时');
-  if(r.blocked) a.push('存档内存额度已满');
-  if(r.storage!=='Healthy') a.push('存档保护 · '+phases[r.storage]);
-  if(r.busy) a.push(reasons.Cpu);
-  for(const code of [r.pressure,r.recovery?.pressure]) if(reasons[code]) a.push(reasons[code]);
-  return [...new Set(a)];
-}
 function record(events) {
   const at=time();
   timeline.unshift(...events.map(text=>({at,text})));
   timeline.length=Math.min(timeline.length,100);
 }
 function track(next) {
-  const now=next.flatMap((n,i)=>alarms(n,i).map(s=>names[i]+' · '+s));
-  if(pair.readonly()) now.unshift('管理接管未就绪 · 暂停写入，请在开服组网核对授权和连接');
-  if(!pair.member() && !next.some(n=>n?.live) && next.some(n=>n && (!n.setup || n.setup.phase==='running'))) now.unshift('尚未观测到活动宿主，请检查候选节点和副本状态');
-  const groups=new Set(next.filter(n=>n?.setup?.phase==='running').map(n=>n.setup.group));
-  for(const group of groups) {
-    const members=next.filter(n=>n?.setup?.group===group);
-    if(!pair.member() && members.length<members[0].setup.members.length) now.push('组 '+group+' · 部分节点不可见，请检查配对连接或管理隧道');
-    if(next.some(n=>n?.live) && !members.some(n=>n.live)) now.push('组 '+group+' · 暂未观测到主用节点');
-  }
+  snapshot=fleet(next,names,{member:pair.member(),readOnly:pair.readonly()});
+  const now=snapshot.issues.filter(e=>e.rank>=40).map(subject);
   if(nodes.length) record(next.flatMap((n,i)=>role(n)!==role(nodes[i]) ? [names[i]+' · '+role(nodes[i])+' → '+role(n)] : []));
   record([...now.filter(s=>!incidents.includes(s)).map(s=>'出现 · '+s),
           ...incidents.filter(s=>!now.includes(s)).map(s=>'解除 · '+s)]);
@@ -105,14 +87,27 @@ function card(label,value,unit,foot,symbol,color) {
   return `<article class="panel"><div class="stat">${label}<span class="icon ${color}">${icon(symbol)}</span></div><div class="big">${value}<small>${unit}</small></div><small>${esc(foot)}</small></article>`;
 }
 const bar = pct => `<progress class="${pct>=85?'hot':''}" value="${Math.min(100,Math.max(0,+pct))}" max="100"></progress>`;
-function row(n,i) {
-  const r=n?.live, count=alarms(n,i).length, a=r?.recovery;
+const alertList = (issues,links) => issues.map(e=>'<div class="entry">'+pill(e.label,e.color)+
+  '<div><b>'+esc(links?subject(e):e.title)+'</b><small>'+esc(e.action)+'</small></div>'+
+  (links && nodes[e.index]?'<button class="link" data-open="'+e.index+'">查看节点 ›</button>':'')+'</div>').join('');
+
+function summaryCard(v,stale) {
+  const iconName=v.color==='green'?'check':v.rank>=40?'warning':'pulse';
+  const extra=!stale && v.rank>=40 && nodes[v.index] ? '<button class="btn" data-open="'+v.index+'">查看节点 ›</button>' : '';
+  const all=!stale && incidents.length ? '<button class="link" data-page="alerts">全部告警 ('+incidents.length+')</button>' : '';
+  return '<div class="verdict '+v.color+'"><span class="mark">'+icon(iconName)+'</span>'+
+    '<div class="message"><h2>'+(v.rank?'<span>'+esc(v.label)+'</span>':'')+esc(subject(v))+'</h2><p>'+esc(v.action)+'</p></div>'+
+    (extra || all ? '<div class="tools">'+all+extra+'</div>' : '')+'</div>';
+}
+
+function row(n,i,stale) {
+  const r=n?.live, status=stale || snapshot.reports[i].result, a=r?.recovery;
   const stats=r?[
-    num(r.players),r.compute===null?'采样中':num(r.compute/100)+'%'+bar(r.compute/100),
-    mb(r.out)+' / '+mb(r.target)+bar(100*r.out/Math.max(1,r.target)),num(a?.waiting),
+    num(r.players),!Number.isFinite(r.compute)?'采样中':num(r.compute/100)+'%'+bar(r.compute/100),
+    mb(r.out)+' / '+(r.target>0?mb(r.target)+bar(100*r.out/r.target):'未设'),num(a?.waiting),
   ]:['—','—','—','—'];
-  return `<tr><td><div class="name"><span class="server">${icon('server')}</span><div><strong>${esc(names[i])}</strong><small>${n?'节点 '+num(n.id)+(r?' · '+num(r.maps)+' 张地图':''):'连接失败'}</small></div></div></td>
-  <td>${pill(role(n),!n?'red':count?'amber':r?'green':'grey')}</td>
+  return `<tr><td><div class="name"><span class="server">${icon('server')}</span><div><strong>${esc(names[i])}</strong><small>${n?'节点 '+num(n.id)+' · '+esc(role(n))+(r?' · '+num(r.maps)+' 张地图':''):'连接失败'}</small></div></div></td>
+  <td>${pill(status.rank?status.title:status.label,status.color)}</td>
   ${stats.map((s,k)=>`<td data-label="${['活跃玩家','计算占用','出口 / 额度 (Mbps)','重连排队'][k]}">${s}</td>`).join('')}
   <td><button class="link" data-open="${i}" ${n?'':'disabled'}>详情与设置 ›</button></td></tr>`;
 }
@@ -148,19 +143,24 @@ function render() {
   setup.render(nodes,names);
   $('count').hidden=!incidents.length;
   $('count').textContent=incidents.length;
-  const noHost=!s.open;
-  $('notice').hidden=!incidents.length;
-  $('notice').innerHTML=incidents.length?esc(incidents[0])+' <button data-page="alerts">查看全部告警</button>':'';
+  const stale=outdated();
+  const verdict=stale || snapshot.result;
+  $('verdict').innerHTML=summaryCard(verdict,stale);
+  $('notice').hidden=page==='home' || (!stale && (page==='alerts' || !incidents.length));
+  $('notice').innerHTML=stale ? esc(stale.title+'。'+stale.action) :
+    esc(incidents[0]??'')+' <button data-page="alerts">查看全部告警</button>';
   const missing=nodes.some(n=>!n);
-  $('health').innerHTML=pill(missing?'数据不完整':noHost?(pair.member()?'本机未接管':incidents.length?'等待接管':'等待开服'):incidents.length?'需要关注':'运行正常',missing||noHost||incidents.length?'amber':'green');
+  $('health').innerHTML=stale?pill(stale.label,'grey'):missing?pill('数据不完整','amber'):
+    '<span class="muted">'+s.open+' 个活动节点</span>';
   $('summary').innerHTML=card('活跃玩家',num(s.players),'人',s.players===null?'等待有效采样':num(s.maps)+' 张已挂载地图','users','blue')+
     card('出口流量',mb(s.out),'Mbps','当前总额度 '+mb(s.target)+' Mbps','traffic','green')+
     card('待写存档',num(s.pending),'份','最久等待 '+num(s.open?Math.max(...nodes.map(n=>n?.live?.oldest??0)):null)+' ms','disk','purple')+
     card('重连排队',num(s.waiting),'人',s.open+' 个活动节点 · '+nodes.length+' 个已配置','queue','amber');
   $('size').textContent=nodes.length;
-  $('list').innerHTML=`<table class="nodes"><thead><tr>${['节点名称','角色','活跃玩家','计算占用','出口 / 额度 (Mbps)','重连排队','操作'].map(t=>'<th>'+t+'</th>').join('')}</tr></thead><tbody>${nodes.map(row).join('')}</tbody></table>`;
+  $('list').innerHTML=`<table class="nodes"><thead><tr>${['节点 / 角色','健康状态','活跃玩家','计算占用','出口 / 额度 (Mbps)','重连排队','操作'].map(t=>'<th>'+t+'</th>').join('')}</tr></thead><tbody>${nodes.map((n,i)=>row(n,i,stale)).join('')}</tbody></table>`;
   chart(); replicas();
-  $('incidents').innerHTML=incidents.map(e=>`<div class="entry">${pill('告警','amber')}${esc(e)}</div>`).join('')||'<div class="entry muted">未发现活动告警</div>';
+  $('incidents').innerHTML=alertList(snapshot.issues.filter(e=>e.rank>=40),true)||
+    '<div class="entry muted">'+(stale?'等待刷新后确认':verdict.color==='grey'?'等待有效数据':'未发现活动告警')+'</div>';
   $('timeline').innerHTML=timeline.map(e=>`<div class="entry"><small>${e.at}</small>${esc(e.text)}</div>`).join('')||'<div class="entry muted">访问期间暂无变更</div>';
   if(page==='settings') details();
 }
@@ -222,11 +222,31 @@ function archiveRecovery(a) {
 }
 function details() {
   const n=nodes[current], r=n?.live, valid=!!n;
+  const report=snapshot?.reports[current], stale=outdated();
+  const advice=stale || report?.result;
+  if(page==='settings') $('notice').hidden=!!stale || !incidents.length || snapshot.issues[0]?.index===current;
+  $('advice').innerHTML=!advice?'':report?.issues.length && !stale ? alertList(report.issues,false) :
+    '<div class="entry">'+pill(advice.label,advice.color)+'<div>'+esc(advice.action)+'</div></div>';
+  $('adaptive').hidden=!r;
+  if(r) {
+    const pct=n=>Number.isFinite(n)?num(n/100)+'%':'—';
+    const spare=Number.isFinite(r.recommended) && Number.isFinite(r.players) ?
+      Math.max(0,r.recommended-r.players):null;
+    const mode=r.switches?.[2]===false?'已关闭':r.effort==='Paused'?'暂时停用':
+      ({Full:'完整',Reduced:'轻量'})[r.effort];
+    const detail=({Economy:'节省带宽',Balanced:'均衡',Detail:'高细节'})[r.motionQuality];
+    $('signals').innerHTML=[
+      ['建议新增',stale?'等待刷新':advice?.rank || snapshot.issues.some(e=>e.index==null && e.rank>=40)?'暂缓新增':spare===null || advice?.color==='grey'?'样本不足':num(spare)+' 人'],
+      ['计算占用',pct(r.compute)],['主步迟到占比',pct(r.late)],['确认延迟占比',pct(r.delayed)],
+      ['压缩计算上限',mode??'—'],['移动细节',detail??'—'],
+      ['封包检测到出口压力',r.packingPressure==null?'—':r.packingPressure?'是':'否'],
+    ].map(v=>detailPair(...v)).join('');
+  }
   archiveRecovery(r?.recovery?.archives);
   snapshotTransfers(n?.transfers);
   machineBudget(n?.machine);
   $('about').innerHTML=[['当前状态',role(n)],['地图代次',r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
-    ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],['存档状态',phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>detailPair(...row)).join('');
+    ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],['存档状态',r?.failed>0?'写入失败':r?.overdue?'检查点超时':r?.blocked?'内存不足':phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>detailPair(...row)).join('');
   switches.forEach((box,i)=>{box.disabled=!r || saving || pair.readonly();box.checked=r?.switches[i]??false});
   for(const el of $('profile').elements) el.disabled=!valid || saving || (pair.readonly() && el.type==='submit');
   if(!edit && n) {draft=n; fill(n.next)}
@@ -340,14 +360,18 @@ async function refresh(){
       $('replica').value=Math.max(0,names.indexOf(replica));
     }
     pair.render(info,next);
+    failed=false;
     track(next);
+    clearTimeout(expiry);
+    expiry=setTimeout(()=>{if(outdated()) render()},12050);
     $('last').textContent='更新于 '+time();
     render();
   })();
   try {await refreshing}
   catch(e) {
+    failed=true;
     pair.disconnected();
-    if(page==='settings') details();
+    if(snapshot) render();
     throw e;
   }
   finally {refreshing=false;$('refresh').disabled=false}
@@ -370,6 +394,7 @@ $('auto').onclick=()=>{
   auto=!auto;
   $('auto').setAttribute('aria-pressed',String(auto));
   $('auto').textContent=auto?'自动刷新':'已暂停';
+  render();
   if(auto) sample();
 };
 $('logout').onclick=()=>location.reload();
@@ -385,6 +410,6 @@ $('login').onsubmit=async e=>{
     for(const el of [document.querySelector('nav'),$('logout'),$('console')]) el.hidden=false;
     await navigate((pair.portal() && !nodes.length) || (nodes.some(n=>n?.setup) && !nodes.some(n=>n?.live))?'setup':'home');
     setInterval(()=>{if(auto && !document.hidden) sample()},3000);
-    document.addEventListener('visibilitychange',()=>{if(auto && !document.hidden) sample()});
+    document.addEventListener('visibilitychange',()=>{if(auto && !document.hidden) { if(outdated()) render(); sample(); }});
   } catch(e) { $('login').hidden=false; $('loginError').textContent=e.message }
 };

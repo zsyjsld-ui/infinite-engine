@@ -60,6 +60,10 @@ async fn local_only_authenticated_and_bounded() {
     assert!(reply.contains(r#"["zone \"A\""]"#));
     let reply=get("/api/0/state",key.expose(),"localhost").await;
     assert!(reply.contains(r#""id":7"#) && !reply.contains("cluster_secret"));
+    for field in ["warningKind", "motionQuality", "effort", "packingPressure", "delayed", "late", "thinned"] {
+        assert!(reply.contains(&format!("\"{field}\":")), "{field}");
+    }
+    assert!(get("/health.mjs","","localhost").await.contains("export function assess"));
     assert!(reply.contains("Cache-Control: no-store") && !reply.contains(key.expose()));
     drop(host);
     assert!(get("/api/0/state",key.expose(),"localhost").await.contains(r#""stopped":true"#));

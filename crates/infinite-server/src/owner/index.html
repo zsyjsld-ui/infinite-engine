@@ -40,6 +40,7 @@
     <div id="routeInfo" class="row" hidden><span class="icon blue" data-icon="network"></span><b id="routeLabel"></b><button type="button" class="link" data-page="setup">查看连接 ›</button></div>
     <p id="controlLost" class="amber" role="alert" hidden>本机管理页无法刷新，以下为上次数据。请检查连接，或用存活节点的地址和对应密钥登录。</p>
     <section id="home" hidden>
+      <div id="verdict" role="status" aria-live="polite" aria-atomic="true"></div>
       <div id="summary" class="cards"></div>
       <article class="panel fleet">
         <div class="head"><h2>服务器组 <span id="size"></span></h2><span id="health"></span></div>
@@ -135,7 +136,9 @@
     <section id="settings" hidden>
       <article class="panel">
         <div class="head"><h2>管理节点</h2><select id="node" aria-label="管理节点"></select></div>
+        <div id="advice"></div>
         <div id="about"></div>
+        <details id="adaptive"><summary>自动调节与采样详情</summary><div id="signals"></div></details>
       </article>
       <article class="panel" id="archiveRecovery" hidden>
         <div class="head"><h2>本代角色恢复</h2><span id="archiveMode" class="pill"></span></div>

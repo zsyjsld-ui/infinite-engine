@@ -505,6 +505,14 @@ impl SpatialFrame {
         self.collect_rows_cached(view,cache)?;
         out.clear();out.extend(cache.rows.iter().map(|&(_,row)|self.entries[row].state));Ok(())
     }
+    pub(crate) fn positions(&self) -> impl Iterator<Item = GridPosition> + '_ {
+        self.entries.iter().map(|row| row.state.position)
+    }
+
+    pub(crate) fn validate_view(&self, view: ViewRect) -> Result<(),SyncError> {
+        self.view_cells(view).map(|_| ())
+    }
+
     fn view_cells(&self,view:ViewRect)->Result<CellRect,SyncError>{
         if self.tick.is_none() { return Err(SyncError::NoFrame); }
         if view.min.x > view.max.x || view.min.y > view.max.y { return Err(SyncError::InvalidView); }

@@ -53,6 +53,7 @@ impl From<SyncError> for CombatSyncError { fn from(error:SyncError)->Self{Self::
 /// motion_frame for motion replication too: one spatial capture per World tick.
 /// Dense component rows share the spatial frame's world iteration order.
 pub struct CombatFrame {
+    shared:shared::Views,
     milliseconds:bool,
     spatial:SpatialFrame, serial:u64, tick:Option<Tick>,
     states:Vec<CapturedVital>,events:Vec<CapturedFeedback>,event_blocks:Vec<Option<ViewRect>>,
@@ -69,12 +70,12 @@ pub(crate) fn valid_control(kind:crate::ControlKind,move_bps:u16)->bool{
 }
 impl CombatFrame {
     pub(crate) fn serial(&self)->u64{self.serial}
-    pub(crate) fn frozen_copy(&self)->Self{Self{milliseconds:self.milliseconds,spatial:self.spatial.frozen_copy(),serial:self.serial,tick:self.tick,states:self.states.clone(),events:self.events.clone(),event_blocks:self.event_blocks.clone()}}
-    pub fn new(cell_size:NonZeroU32)->Self{Self{milliseconds:false,spatial:SpatialFrame::new(cell_size),serial:0,tick:None,states:Vec::new(),events:Vec::new(),event_blocks:Vec::new()}}
+    pub(crate) fn frozen_copy(&self)->Self{Self{shared:Default::default(),milliseconds:self.milliseconds,spatial:self.spatial.frozen_copy(),serial:self.serial,tick:self.tick,states:self.states.clone(),events:self.events.clone(),event_blocks:self.event_blocks.clone()}}
+    pub fn new(cell_size:NonZeroU32)->Self{Self{shared:Default::default(),milliseconds:false,spatial:SpatialFrame::new(cell_size),serial:0,tick:None,states:Vec::new(),events:Vec::new(),event_blocks:Vec::new()}}
     pub fn new_milliseconds(cell_size:NonZeroU32)->Self{let mut frame=Self::new(cell_size);frame.milliseconds=true;frame}
     pub fn timebase(&self)->CombatTimebase{if self.milliseconds{CombatTimebase::Milliseconds}else{CombatTimebase::SimulationTicks}}
     /// Retained element capacities, not allocator metadata or process RSS.
-    pub fn retained_payload_capacity_bytes(&self)->usize{self.spatial.retained_payload_capacity_bytes()+self.states.capacity()*std::mem::size_of::<CapturedVital>()+self.events.capacity()*std::mem::size_of::<CapturedFeedback>()+self.event_blocks.capacity()*std::mem::size_of::<Option<ViewRect>>()}
+    pub fn retained_payload_capacity_bytes(&self)->usize{self.shared.retained()+self.spatial.retained_payload_capacity_bytes()+self.states.capacity()*std::mem::size_of::<CapturedVital>()+self.events.capacity()*std::mem::size_of::<CapturedFeedback>()+self.event_blocks.capacity()*std::mem::size_of::<Option<ViewRect>>()}
     /// Classify only the current pending cast, once per world capture.
     /// Unclassified windups remain visible at full detail.
     pub fn classify_basic_windups(&mut self, mut basic:impl FnMut(EntityId)->bool) {
@@ -119,6 +120,7 @@ impl CombatFrame {
         if self.tick.is_some_and(|t|now<=t){return Err(SyncError::StaleTick);}
         let serial=self.serial.checked_add(1).ok_or(SyncError::LimitExceeded)?;
         self.spatial.capture_adaptive(world)?;
+        self.shared.clear();
         // Stationary actors can still take damage or change their windup. Read
         // these columns every frame in the same immutable world's dense order.
         self.states.clear();
@@ -187,10 +189,13 @@ impl VitalChange {
     }
 }
 mod interest;
+mod shared;
+pub(crate) use shared::EventBytes;
 
 /// One recipient. observe MUST run on every captured frame, including while an
 /// older packet awaits ACK. prepare may drain feedback over several packets.
 pub struct CombatSyncSender {
+    encoded:Option<std::sync::Arc<EventBytes>>,
     contacts:interest::Contacts,
     pub(crate) conserve_observers:bool,
     milliseconds:bool,reactions:bool,controls:bool,treatments:bool,
@@ -211,7 +216,7 @@ impl CombatSyncSender {
     pub fn new(stream:u64,config:CombatSyncConfig)->Result<Self,CombatSyncError>{
         if config.pending_events==0||config.pending_events>MAX_PENDING_COMBAT_EVENTS||config.events_per_packet==0
             ||config.events_per_packet>MAX_COMBAT_EVENTS_PER_PACKET||config.events_per_packet>config.pending_events{return Err(CombatSyncError::InvalidConfig);}
-        Ok(Self{contacts:interest::Contacts::default(),conserve_observers:false,milliseconds:false,reactions:false,controls:false,treatments:false,compact:false,batched:false,shielded:false,stream,config,observed:0,tick:Tick(0),last_observed:None,issued:0,confirmed:0,initialized:false,
+        Ok(Self{encoded:None,contacts:interest::Contacts::default(),conserve_observers:false,milliseconds:false,reactions:false,controls:false,treatments:false,compact:false,batched:false,shielded:false,stream,config,observed:0,tick:Tick(0),last_observed:None,issued:0,confirmed:0,initialized:false,
             baseline:Vec::new(),latest:Vec::new(),staged:Vec::new(),visible:VisibleRows::default(),candidate:Vec::new(),feedback:Vec::new(),
             queued:VecDeque::new(),changes:Vec::new(),packet:Vec::new(),baseline_observed:0,pending:None})
     }
@@ -266,9 +271,52 @@ impl CombatSyncSender {
         let tick=frame.tick.ok_or(SyncError::NoFrame)?;
         if self.observed!=0&&self.observed.checked_add(1)!=Some(frame.serial){return Err(CombatSyncError::FrameGap);}
         if self.last_observed.is_some_and(|old|tick<=old){return Err(SyncError::StaleTick.into());}
+        let mut report=CombatObserveReport{captured_events:frame.events.len(),..CombatObserveReport::default()};
+        let share=self.treatments && frame.shared.eligible(frame);
+        let mut public=if share {frame.shared.find(view)} else {None};
+        if let Some(p)=public {
+            frame.spatial.validate_view(view)?;
+            self.feedback.clone_from(&p.feedback);
+            self.candidate.clone_from(&p.states);
+        } else {
+            self.gather(frame,view,&mut report)?;
+            if share {public=frame.shared.publish(frame,view,self);}
+        }
+        // All personal filters below can only remove events, never reorder
+        // or rewrite them. Apply them after the visibility/redaction pass.
+        if !samples.is_empty() {
+            self.feedback.retain(|e| owner==Some(e.attacker) || owner==Some(e.target)
+                || e.attacker==e.target || !matches!(e.kind,CombatFeedbackKind::Hit{damage:1..,remaining:1..})
+                || !samples.iter().any(|s|s.0==e.target));
+            for state in &mut self.candidate {
+                let entity=state.entity;
+                if owner==Some(entity) || !samples.iter().any(|&(id,due)|id==entity && !due) {continue;}
+                if let Ok(i)=self.latest.binary_search_by_key(&key(entity),|v|key(v.entity)) {
+                    if let (Some(old),Some(hp))=(self.latest[i].health,state.health) {
+                        if hp.current > 0 && hp.current < old.current && hp.maximum==old.maximum {
+                            state.health=Some(old);
+                        }
+                    }
+                }
+            }
+        }
+        let contacts=self.project(frame,owner,priorities,samples,public.map(|p|p.rows.as_slice()));
+        if self.queued.len()+self.feedback.len()+inflight>self.config.pending_events{return Err(CombatSyncError::EventBackpressure);}
+        // An exact, complete, unmodified event section fits this packet.
+        // Never splice across earlier queued events, chunking or another tick.
+        self.encoded=public.filter(|p|self.queued.is_empty() && self.feedback.len()==p.feedback.len()
+            && (4..=self.config.events_per_packet).contains(&self.feedback.len()))
+            .map(|p|p.encoded.get_or_init(Default::default).clone());
+        self.contacts=contacts;
+        self.queued.extend(self.feedback.iter().copied());
+        std::mem::swap(&mut self.latest,&mut self.candidate);
+        self.observed=frame.serial;self.last_observed=Some(tick);self.tick=tick;
+        report.queued_events=self.feedback.len();report.filtered_events=report.captured_events-report.queued_events;Ok(report)
+    }
+
+    fn gather(&mut self,frame:&CombatFrame,view:ViewRect,report:&mut CombatObserveReport)->Result<(),CombatSyncError>{
         frame.spatial.collect_rows_cached(view,&mut self.visible)?;
         self.feedback.clear();
-        let mut report=CombatObserveReport{captured_events:frame.events.len(),..CombatObserveReport::default()};
         for (block,bounds) in frame.events.chunks(EVENT_BLOCK_SIZE).zip(&frame.event_blocks){
             let Some(b)=bounds else{report.skipped_blocks+=1;continue;};
             if b.max.x<view.min.x||b.max.y<view.min.y||b.min.x>view.max.x||b.min.y>view.max.y{
@@ -285,12 +333,6 @@ impl CombatSyncSender {
                     // Controls/treatments describe the visible target. Their source may
                     // have departed or be hidden; don't leak that identity.
                     if matches!(feedback.kind,CombatFeedbackKind::ControlApplied{..}|CombatFeedbackKind::ControlEnded{..}|CombatFeedbackKind::Treatment{..})&&!event.control_source.is_some_and(|p|view.contains(p)){feedback.attacker=feedback.target;}
-                    // Only the explicit public presentation may omit a
-                    // bystander's ordinary positive, non-terminal hit.
-                    if !samples.is_empty() && owner != Some(feedback.attacker)
-                        && owner != Some(feedback.target) && feedback.attacker != feedback.target
-                        && matches!(feedback.kind,CombatFeedbackKind::Hit {damage:1..,remaining:1..})
-                        && samples.iter().any(|s|s.0==feedback.target) {continue;}
                     self.feedback.push(feedback);
                 }
             }
@@ -300,27 +342,9 @@ impl CombatSyncSender {
             let captured=frame.states[row];let mut state=captured.state;
             debug_assert_eq!(state.entity,entity);
             if !captured.windup_target.is_some_and(|p|view.contains(p)){state.windup=None;}
-            if !samples.is_empty() && owner != Some(entity)
-                && samples.iter().any(|&(id,due)|id==entity && !due) {
-                // Never invent a baseline on first sight or across a generation.
-                if let Ok(i)=self.latest.binary_search_by_key(&key(entity),|v|key(v.entity)) {
-                    if let (Some(old),Some(hp))=(self.latest[i].health,state.health) {
-                        if hp.current > 0 && hp.current < old.current && hp.maximum==old.maximum {
-                            state.health=Some(old);
-                        }
-                    }
-                }
-            }
             self.candidate.push(state);
         }
-        let contacts=self.project(frame,owner,priorities,samples);
-        if self.queued.len()+self.feedback.len()+inflight>self.config.pending_events{return Err(CombatSyncError::EventBackpressure);}
-        self.contacts=contacts;
-        // Commit only after view validation and event-capacity preflight.
-        self.queued.extend(self.feedback.iter().copied());
-        std::mem::swap(&mut self.latest,&mut self.candidate);
-        self.observed=frame.serial;self.last_observed=Some(tick);self.tick=tick;
-        report.queued_events=self.feedback.len();report.filtered_events=report.captured_events-report.queued_events;Ok(report)
+        Ok(())
     }
     // The committed observation already excludes sources outside the view.
     pub(crate) fn incoming_sources(&self, owner: Option<EntityId>) -> impl Iterator<Item = EntityId> + '_ {
@@ -398,7 +422,7 @@ impl CombatSyncSender {
         let sequence=self.issued.checked_add(1).ok_or(SyncError::LimitExceeded)?;
         let header=SyncHeader{stream:self.stream,sequence,base:self.confirmed,tick:self.tick,reset:!self.initialized};
         self.feedback.clear();self.feedback.extend(self.queued.iter().take(self.config.events_per_packet).copied());
-        if self.treatments{crate::combat_sync_wire::encode_treatments_milliseconds(header,&self.changes,&self.baseline,&self.latest,&self.feedback,&mut self.packet);}
+        if self.treatments{crate::combat_sync_wire::encode_treatments_milliseconds(header,&self.changes,&self.baseline,&self.latest,&self.feedback,&mut self.packet,self.encoded.take().as_deref());}
         else if self.controls{crate::combat_sync_wire::encode_controls_milliseconds(header,&self.changes,&self.baseline,&self.latest,&self.feedback,&mut self.packet);}
         else if self.reactions{crate::combat_sync_wire::encode_reactions_milliseconds(header,&self.changes,&self.baseline,&self.latest,&self.feedback,&mut self.packet);}
         else if self.milliseconds{crate::combat_sync_wire::encode_milliseconds(header,&self.changes,&self.baseline,&self.latest,&self.feedback,&mut self.packet);}

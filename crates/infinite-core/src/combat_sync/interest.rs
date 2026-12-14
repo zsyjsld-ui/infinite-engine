@@ -51,7 +51,7 @@ impl CombatSyncSender {
         }
     }
     pub(super) fn project(&mut self, frame:&CombatFrame, owner:Option<EntityId>,
-        priorities:Option<&[EntityId]>, samples:&[(EntityId,bool)]) -> Contacts {
+        priorities:Option<&[EntityId]>, samples:&[(EntityId,bool)], rows:Option<&[(EntityId,usize)]>) -> Contacts {
         let Some(owner)=owner else {return Contacts::default();};
         let step=frame.serial;
         let mut contacts=self.contacts;
@@ -69,7 +69,7 @@ impl CombatSyncSender {
         let sampled=|id|samples.iter().any(|s|s.0==id);
         let related=|id|contacts.recent(id) || pins.contains(&id);
         let important=|a,b|related(a) || b==owner || (!sampled(b) && related(b));
-        let visible=&self.visible.rows;
+        let visible=rows.unwrap_or(&self.visible.rows);
         let ordinary=|e:&CombatFeedback,started_at,hit_at| {
             let Ok(i)=visible.binary_search_by_key(&key(e.attacker),|&(id,_)|key(id)) else {return false;};
             let c=frame.states[visible[i].1];

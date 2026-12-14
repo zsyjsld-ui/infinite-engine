@@ -240,6 +240,7 @@ pub struct BattleVisibility{
  raid:raid::Samples,
  crowd:Option<bool>,
  sample_observers:bool,
+ share_views:bool,
  motion_priority:bool,
  motion_headroom:bool,
  motion_quality:crate::MotionQuality,
@@ -265,7 +266,7 @@ impl BattleVisibility{
  fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
   let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
   Ok(Self{
-   raid:raid::Samples::default(),crowd:None,sample_observers:true,motion_priority:false,motion_headroom:true,motion_quality:crate::MotionQuality::Balanced,recent_combat:0,pressure_combat:false,link_busy:false,
+   raid:raid::Samples::default(),crowd:None,sample_observers:true,share_views:true,motion_priority:false,motion_headroom:true,motion_quality:crate::MotionQuality::Balanced,recent_combat:0,pressure_combat:false,link_busy:false,
    fanout:(0,0),
    frame:None,
    net,
@@ -342,6 +343,8 @@ impl BattleVisibility{
  /// Disable for clients requiring every ordinary bystander hit and start.
  /// Explicit boss damage settings remain independent.
  pub fn set_observer_sampling(&mut self, enabled:bool) {self.sample_observers=enabled;}
+ /// Reuse identical public combat views without changing per-player priorities.
+ pub fn set_shared_views(&mut self, enabled:bool) {self.share_views=enabled;}
  pub(crate) fn priorities(&mut self,id:ConnectionId,target:Option<infinite_core::EntityId>,pins:&[infinite_core::EntityId]) {
   if let Some(s)=self.slot_mut(id) {
    s.target=target;
@@ -490,6 +493,7 @@ impl BattleVisibility{
     rates:&[(infinite_core::EntityId,BossDamageRate)])->Result<(),NetworkError>{
   self.fanout=(0,0);
   let combat_frame=self.frame.get_or_insert_with(||infinite_core::CombatFrame::new_milliseconds(NonZeroU32::new(4096).unwrap()));
+  combat_frame.set_shared_views(self.share_views && self.active_indices.len() >= 8);
   battle.capture_combat(combat_frame).map_err(infinite_core::CombatSyncError::from)?;self.faults.clear();
   // Avoid adding a second cadence during movement-only bursts and
   // re-entry. Hold the mode across short gaps between attack cycles.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::combat_sync::EventBytes;
 // One bounded stack buffer per encode call. Every record has at most 55 bytes;
 // keeping 64 bytes free also covers a ten-byte varint's checked scratch window.
 struct Buffer { bytes:[u8;2048],len:usize }
@@ -27,27 +28,27 @@ impl Buffer {
 }
 /// Packet-local reuse only: no hidden/off-screen state is retained by the peer.
 pub(crate) fn encode_compact(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
-    encode_format::<false,1,false,false,false,false>(h,changes,baseline,latest,events,out);
+    encode_format::<false,1,false,false,false,false>(h,changes,baseline,latest,events,out,None);
 }
 pub(crate) fn encode_batched(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
-    encode_format::<true,1,false,false,false,false>(h,changes,baseline,latest,events,out);
+    encode_format::<true,1,false,false,false,false>(h,changes,baseline,latest,events,out,None);
 }
 pub(crate) fn encode_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
-    encode_time::<false,false,false>(h,changes,baseline,latest,events,out);
+    encode_time::<false,false,false>(h,changes,baseline,latest,events,out,None);
 }
 pub(crate) fn encode_reactions_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
-    encode_time::<true,false,false>(h,changes,baseline,latest,events,out);
+    encode_time::<true,false,false>(h,changes,baseline,latest,events,out,None);
 }
-pub(crate) fn encode_controls_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){encode_time::<true,true,false>(h,changes,baseline,latest,events,out);}
-pub(crate) fn encode_treatments_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){encode_time::<true,true,true>(h,changes,baseline,latest,events,out);}
-fn encode_time<const REACTIONS:bool,const CONTROLS:bool,const TREATMENTS:bool>(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
+pub(crate) fn encode_controls_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){encode_time::<true,true,false>(h,changes,baseline,latest,events,out,None);}
+pub(crate) fn encode_treatments_milliseconds(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>,shared:Option<&EventBytes>){encode_time::<true,true,true>(h,changes,baseline,latest,events,out,shared);}
+fn encode_time<const REACTIONS:bool,const CONTROLS:bool,const TREATMENTS:bool>(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>,shared:Option<&EventBytes>){
     // Packet-local lossless unit. Header stays absolute milliseconds. Mixed or
-    // fractional-tick deadlines retain scale 1; no rounding or shared cache.
+    // fractional-tick deadlines use scale 1 and a separate event cache.
     let aligned=h.tick.0%50==0&&changes.iter().all(|c|c.resolve(baseline,latest).2.and_then(|s|s.windup).is_none_or(|w|w.started_at.0%50==0&&w.hit_at.0%50==0))
         &&events.iter().all(|e|e.tick.0%50==0&&match e.kind{CombatFeedbackKind::WindupStarted{started_at,hit_at}=>started_at.0%50==0&&hit_at.0%50==0,CombatFeedbackKind::WindupCancelled{started_at}=>started_at.0%50==0,CombatFeedbackKind::ControlApplied{expires_at,..}=>expires_at.0%50==0,_=>true});
-    if aligned{encode_format::<true,50,true,REACTIONS,CONTROLS,TREATMENTS>(h,changes,baseline,latest,events,out);}else{encode_format::<true,1,true,REACTIONS,CONTROLS,TREATMENTS>(h,changes,baseline,latest,events,out);}
+    if aligned{encode_format::<true,50,true,REACTIONS,CONTROLS,TREATMENTS>(h,changes,baseline,latest,events,out,shared);}else{encode_format::<true,1,true,REACTIONS,CONTROLS,TREATMENTS>(h,changes,baseline,latest,events,out,shared);}
 }
-fn encode_format<const BATCHED:bool,const SCALE:u64,const MILLISECONDS:bool,const REACTIONS:bool,const CONTROLS:bool,const TREATMENTS:bool>(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>){
+fn encode_format<const BATCHED:bool,const SCALE:u64,const MILLISECONDS:bool,const REACTIONS:bool,const CONTROLS:bool,const TREATMENTS:bool>(h:SyncHeader,changes:&[VitalChange],baseline:&[VitalState],latest:&[VitalState],events:&[CombatFeedback],out:&mut Vec<u8>,shared:Option<&EventBytes>){
     out.clear();out.extend_from_slice(if BATCHED{b"IC\x03"}else{b"IC\x02"});out.push(u8::from(h.reset));
     if MILLISECONDS{out[2]=if TREATMENTS{9}else if CONTROLS{8}else if REACTIONS{7}else{6};if SCALE==50{out[3]|=2;}}
     for n in [h.stream,h.sequence,h.base,h.tick.0]{out.extend_from_slice(&n.to_le_bytes());}
@@ -90,6 +91,15 @@ fn encode_format<const BATCHED:bool,const SCALE:u64,const MILLISECONDS:bool,cons
         if mask&MAX!=0{buffer.var(u64::from(after.health.unwrap().maximum.get()));}
         if mask&WINDUP!=0{buffer.byte(u8::from(after.windup.is_some()));if let Some(w)=after.windup{buffer.entity(w.target);buffer.var((h.tick.0-w.started_at.0)/SCALE);buffer.var((w.hit_at.0-w.started_at.0)/SCALE);}}
     }
+    // Header and state deltas above remain recipient-specific. Only
+    // the event suffix starts with a clean previous-event context.
+    let cache = shared.map(|e| if SCALE == 50 { &e.steps } else { &e.millis });
+    let start = out.len() + buffer.len;
+    if let Some(bytes) = cache.and_then(|slot| slot.get()) {
+        buffer.flush(out);
+        out.extend_from_slice(bytes);
+        return;
+    }
     let mut previous_event:Option<&CombatFeedback>=None;
     for e in events{
         buffer.room(out);
@@ -115,6 +125,7 @@ fn encode_format<const BATCHED:bool,const SCALE:u64,const MILLISECONDS:bool,cons
         previous_event=Some(e);
     }
     buffer.flush(out);
+    if let Some(slot) = cache { slot.get_or_init(|| out[start..].into()); }
 }
 
 #[cfg(test)]

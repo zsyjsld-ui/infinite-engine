@@ -98,7 +98,8 @@ impl Local {
             let admission = host.admission_stats();
             let number = |v: Option<u32>| v.map(|x|x.to_string()).unwrap_or_else(||"null".into());
             let pressure = assessment.and_then(|s|s.pressure).map(|s|format!("{s:?}")).unwrap_or_default();
-            let warning = host.bandwidth_warning().map(|w|w.to_string()).unwrap_or_default();
+            let warning = host.bandwidth_warning();
+            let warning_kind = warning.map(|w|format!("{:?}",w.state)).unwrap_or_default();
             let recovery = a.recovery.map(|(r,s)|format!(concat!(
                 r#"{{"open":{},"total":{},"rate":{},"waiting":{},"peak":{},"deferred":{},"pressure":"{:?}","#,
                 r#""archives":{{"restoreUs":{},"shared":{},"disk":{},"sharedBytes":{},"avoidedReadBytes":{},"#,
@@ -110,13 +111,17 @@ impl Local {
             format!(concat!(
                 r#"{{"socket":"{}","epoch":"{}","edit":"{}","switches":{:?},"maps":{},"players":{},"recommended":{},"compute":{},"pressure":{},"#,
                 r#""out":{},"target":{},"saturated":{},"warning":{},"missed":{},"busy":{},"tickUs":{},"#,
+                r#""warningKind":"{}","motionQuality":"{:?}","effort":"{:?}","packingPressure":{},"delayed":{},"late":{},"thinned":{},"#,
                 r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
                 r#""accepted":{},"timeouts":{},"recovery":{}}}"#),
                 host.local_addr(),a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
                 number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
                 number(assessment.map(|s|s.compute_bps)),json_quote(&pressure),
-                net.payload_kbps,net.target_kbps,net.saturated,json_quote(&warning),
+                net.payload_kbps,net.target_kbps,net.saturated,json_quote(&warning.map(|w|w.to_string()).unwrap_or_default()),
                 tick.missed_deadlines,tick.under_pressure,tick.last_work_us,
+                warning_kind,host.motion_quality(),host.packing_effort(),host.packing_stats().egress_pressure,
+                number(assessment.map(|v| v.delayed_players_bps)),number(assessment.map(|v| v.late_turns_bps)),
+                assessment.is_some_and(|v| v.motion_thinned),
                 storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
                 storage.checkpoint_overdue(),storage.memory.blocked,admission.accepted,admission.timed_out,recovery)
         } else { "null".into() };
