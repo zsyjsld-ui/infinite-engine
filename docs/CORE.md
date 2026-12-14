@@ -1064,9 +1064,35 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 `web/ground-view.mjs` 的 `GroundView` 使用正交相机。输入视口尺寸、中心和缩放，默认水平角 0°、俯角 30°、景深轴比例 2，此时与平面投影一致。模型单位由 `pixelsPerUnit` 指定。地面逻辑坐标由 `screenPoint` 与 `worldPoint` 双向换算，`viewMove` 将屏幕方向还原为逻辑移动。技能射程和区域先在逻辑平面计算。默认可见范围围绕角色横向 1024、纵向 768 逻辑像素，部署时应传入实际分片范围。镜头只收紧画面，不扩大实体订阅。
 
-渲染适配器可调用 `applyCamera` 设置正交相机，用 `ray` 查询场景，用 `pickSurface` 过滤不可达楼层和被遮挡的目标。交点回调返回沿射线的距离、类型（`ground`、`actor` 或 `blocker`）、地表和可选对象 ID。应用只允许当前有交互资格的同步实体参与命中。公开示例保留原有二维画面，三维资源与具体渲染器由应用提供。
+渲染适配器可调用 `applyCamera` 设置正交相机，用 `ray` 查询场景，用 `pickSurface` 过滤不可达楼层和被遮挡的目标。交点回调返回沿射线的距离、类型（`ground`、`actor` 或 `blocker`）、地表和可选对象 ID。应用只允许当前有交互资格的同步实体参与命中。默认保留原有经典画面，应用可接入自己的三维模型与渲染器。
 
-`web/scene-residency.mjs` 的 `SceneResidency.update(keys)` 按重要性接收带版本的资源键，限制在途任务，取消过时请求并保留当前可见资源。缓存容量是软上限，当前视口所需资源都被保留。离场时调用 `dispose()`。按 `FrameBudget.sample(dtMs)` 返回的 0 至 2 档先降低远景精度与非关键动画频率，恢复时等待持续稳定的帧耗时。模拟时钟与交互判定保持不变。
+`web/scene-residency.mjs` 的 `SceneResidency.update(keys)` 按重要性接收带版本的资源键，限制在途任务，取消过时请求并保留当前可见资源。缓存容量是软上限，当前视口所需资源都被保留。离场时调用 `dispose()`。应用可根据 `FrameBudget.sample(dtMs)` 返回的 0 至 2 档降低远景精度与非关键动画频率。模拟时钟与交互判定保持不变。
+
+### 百人同屏与低配设备
+
+从仓库根目录执行 `python -m http.server 8700 --bind 127.0.0.1 --directory crates/infinite-client`，打开 [百人同屏示例](http://127.0.0.1:8700/examples/crowd-view.html)。两种视角共用 100 个逻辑位置。经典模式每人四层，覆盖 RGBA、单通道索引和带透明度的语义索引。三维示例用 WebGL2 实例化绘制带深度的几何体，支持旋转、俯仰和地面点选。可在目标设备观察帧率、绘制批数和当前分辨率。合成负载只用于回归，完整地图、特效和骨骼蒙皮需要另测。
+
+`SpriteView` 保持原有深度和透明混合顺序，每批最多使用八张图集，另留一个纹理单元给调色板。换调色板、图集超限或顶点缓冲写满时提交。只有所有装备层都离开视口才裁剪远端角色。外部角色画布更新时，同尺寸复用已有纹理存储。批量绘制和缩放后备缓冲的依据见 [MDN WebGL 性能建议](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices#batch_draw_calls)。
+
+默认开启自适应。连续绘制时，帧间隔超过 24 ms 累积 600 ms 降一档，正常帧抵消慢帧积累。连续低于 19 ms 达 4 秒才升一档。切图、非连续帧和超过 500 ms 的停顿会清空当前采样积累。缩放只影响绘图缓冲，视口、点击坐标、战斗和移动仍使用原来的单位和时钟。请用 CSS 独立设定画布宽高，避免画布元素跟随后备缓冲改变尺寸。
+
+| 档位 | 每边绘制比例 | 普通设备每帧上传 / 并发解码 | 低内存设备每帧上传 / 并发解码 |
+| --- | --- | --- | --- |
+| 0 | 100% | 8 MiB / 4 | 4 MiB / 2 |
+| 1 | 85% | 4 MiB / 2 | 2 MiB / 1 |
+| 2 | 70% | 2 MiB / 1 | 1 MiB / 1 |
+
+浏览器报告 `deviceMemory` 大于零且不超过 4 时，纹理缓存默认从 192 MiB 降到 64 MiB。未知设备先使用普通配置。表中数值是本引擎的初始策略。场景可设置 `adaptiveQuality: false` 固定原始画质。场景的 `maxTextureBytes`、`targetTextureBytes`、`maxUploadBytesPerFrame` 可覆盖默认值，构造参数 `cacheOptions` 中的 `maxBytes`、`targetBytes`、`maxUploadBytesPerFrame`、`maxConcurrent` 优先，换图后继续生效。诊断导出中的 `renderer` 包含档位、渲染比例、待上传字节和预算。
+
+未标记 `pinned` 的场景原始图集首次使用时上传，被淘汰后按原格式从场景字节恢复。主角和选中对象优先。等待上传的图像达到两帧预算、缓存上限四分之一或 32 张时，暂停普通解码。正在解码的图片仍可能完成，前景资源保留插队机会。单张超大图集允许独占一帧，避免永久等待。预算不包括场景源字节、应用自己的模型、独立画布和浏览器驱动开销。切图取消旧队列，已经在途的共享资源块可完成，迟到的旧位图立即关闭。
+
+### 接入三维世界
+
+`createApplicationExtension` 可获取 `view`。用 `view.setWorldRenderer(adapter)` 切换，传入 `null` 返回经典模式。参见 [crowd-world.mjs](../crates/infinite-client/examples/crowd-world.mjs) 和 [示例页面](../crates/infinite-client/examples/crowd-view.html)。
+
+- 应用把独立的 `adapter.canvas` 对齐覆盖在原输入画布上。引擎管理绘制尺寸和指针穿透。适配器在 `camera` 中指定角度、比例和订阅半径。
+- `render({ground, scene, position, now, options, qualityLevel, renderScale})` 负责绘制整个三维世界，包括应用所需的角色、掉落、战斗反馈与 `options.worldOverlay`。可返回 `{drawCalls, culledCount}`。切换、换图或渲染失败会调用 `dispose()` 释放资源。渲染异常回退到经典视角，可用 `onError(error)` 接收原因。
+- 平地可直接使用 `worldPoint`。多层场景需提供当前 `surface` 和同步 `intersect(ray)`，返回包括墙体在内的全部候选交点。可用 `canInteract(id)` 进一步缩小允许交互的范围。输入流程通过 `view.pickPoint` 选择最近的有效表面。被遮挡、错误楼层、未同步目标或射线未命中时返回空值。精确命中的实体优先于重叠的二维热区，服务端继续验证权限和距离。
 
 ## 可选多层地图
 

@@ -25,8 +25,14 @@ import {
   skillFxFrame,
   DEFAULT_STALL_FRAME_GEOMETRY,
 } from './world-interaction.mjs';
+import { FrameBudget } from './scene-residency.mjs';
+import { GroundView } from './ground-view.mjs';
 import { BoundedTextureCache } from './texture-cache.mjs';
 
+// Use eight image units without reordering translucent sprites. Unit 1
+// stays dedicated to the palette. Slot zero preserves the original vertex
+// encoding, including untextured solids and rings.
+const IMAGE_UNITS = [0,2,3,4,5,6,7,8];
 const VERTEX_FLOATS = 9; // x, y, u, v, r, g, b, a, paletteMode
 const QUAD_FLOATS = VERTEX_FLOATS * 6; // 54 floats per quad
 const MODE_RGBA = -1.0;
@@ -278,13 +284,16 @@ in float aPalette;
 uniform vec4 uView;
 out vec2 vUv;
 out vec4 vColor;
-out float vPalette;
+flat out highp float vPalette;
+flat out highp int vImage;
 void main() {
   vec2 p = (aPosition - uView.xy) / uView.zw;
   gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
   vUv = aUv;
   vColor = aColor;
-  vPalette = aPalette;
+  vImage = int(max(0.0, floor(aPalette * 0.25)));
+  vPalette = aPalette - 4.0 * float(vImage);
+  if (vPalette >= 3.0) vPalette = -1.0;
 }`,
       ),
     );
@@ -296,16 +305,28 @@ void main() {
 precision mediump float;
 in vec2 vUv;
 in vec4 vColor;
-in float vPalette;
-uniform sampler2D uImage;
+flat in highp float vPalette;
+flat in highp int vImage;
+uniform sampler2D uImage[8];
 uniform sampler2D uPalette;
 out vec4 color;
+vec4 readImage() {
+  // WebGL2 requires constant indices for sampler arrays.
+  if (vImage == 0) return texture(uImage[0], vUv);
+  if (vImage == 1) return texture(uImage[1], vUv);
+  if (vImage == 2) return texture(uImage[2], vUv);
+  if (vImage == 3) return texture(uImage[3], vUv);
+  if (vImage == 4) return texture(uImage[4], vUv);
+  if (vImage == 5) return texture(uImage[5], vUv);
+  if (vImage == 6) return texture(uImage[6], vUv);
+  return texture(uImage[7], vUv);
+}
 void main() {
   float flash = clamp(max(0.0, max(vColor.r, max(vColor.g, vColor.b)) - 1.0), 0.0, 1.0);
   vec3 baseTint = min(vColor.rgb, vec3(1.0));
   if (vPalette >= 2.0) {
     // realm-assets indexed-v1 semantic GL_RGBA8: R=index, G=RLE alpha, B=kind(0|1|2|3)
-    vec4 px = texture(uImage, vUv);
+    vec4 px = readImage();
     float kind = floor(px.b * 255.0 + 0.5);
     if (kind < 0.5) { discard; }
     if (kind > 2.5) {
@@ -317,12 +338,12 @@ void main() {
       color = vec4(mix(lut.rgb * baseTint, vec3(1.0), flash), outA * vColor.a);
     }
   } else if (vPalette >= 0.0) {
-    float idx = floor(texture(uImage, vUv).r * 255.0 + 0.5);
+    float idx = floor(readImage().r * 255.0 + 0.5);
     if (idx < 0.5) { discard; }
     vec4 lut = texture(uPalette, vec2((idx + 0.5) / 256.0, vPalette));
     color = vec4(mix(lut.rgb * baseTint, vec3(1.0), flash), lut.a * vColor.a);
   } else if (vPalette > -1.5) {
-    vec4 t = texture(uImage, vUv);
+    vec4 t = readImage();
     color = vec4(mix(t.rgb * baseTint, vec3(1.0), flash), t.a * vColor.a);
   } else if (vPalette > -2.5) {
     color = vColor;
@@ -340,7 +361,9 @@ void main() {
     }
     gl.useProgram(program);
     this.viewUniform = gl.getUniformLocation(program, 'uView');
-    gl.uniform1i(gl.getUniformLocation(program, 'uImage'), 0);
+    this.images = [];
+    this.batchLimit = gl.activeTexture ? IMAGE_UNITS.length : 1;
+    IMAGE_UNITS.forEach((unit,i) => gl.uniform1i(gl.getUniformLocation(program, 'uImage['+i+']'), unit));
     const palLoc = gl.getUniformLocation(program, 'uPalette');
     if (palLoc) gl.uniform1i(palLoc, 1);
 
@@ -407,18 +430,20 @@ void main() {
       });
     }
 
+    this.cacheOptions = cacheOptions;
+    this.frameBudget = new FrameBudget();
+    this.worldRenderer = null;
+    this.ground = null;
     this.cache = new BoundedTextureCache({
-      uploadTexture: (bitmap, w, h) => this.upload(bitmap, w, h, 'rgba'),
+      uploadTexture: (bitmap, w, h, raw) => raw
+        ? this.upload(bitmap.bytes, w, h, bitmap.format ?? 'actor-rgba')
+        : this.upload(bitmap, w, h, 'rgba'),
       deleteTexture: tex => gl.deleteTexture(tex),
       fetchBitmap: cacheOptions.fetchBitmap ?? null,
       readAsset: cacheOptions.readAsset,
       onUpload,
-      maxBytes: cacheOptions.maxBytes ?? scene.maxTextureBytes ?? 192 * 1024 * 1024,
-      targetBytes: cacheOptions.targetBytes ?? scene.targetTextureBytes ?? null,
-      maxUploadBytesPerFrame:
-        cacheOptions.maxUploadBytesPerFrame ?? scene.maxUploadBytesPerFrame ?? 8 * 1024 * 1024,
-      maxConcurrent: cacheOptions.maxConcurrent ?? 4,
     });
+    this.#configureBudget();
 
     this.vertices = new Float32Array(QUAD_FLOATS * 16384);
     this.used = 0;
@@ -446,7 +471,115 @@ void main() {
     }
   }
 
+  #configureBudget() {
+    const opts = this.cacheOptions, scene = this.scene;
+    this.adaptiveQuality = opts.adaptiveQuality ?? scene.adaptiveQuality ?? true;
+    const memory = opts.deviceMemory ?? globalThis.navigator?.deviceMemory;
+    const compact = this.adaptiveQuality && memory > 0 && memory <= 4;
+    const mib = 1024 * 1024;
+    this.setTextureBudget(opts.maxBytes ?? scene.maxTextureBytes ?? (compact ? 64 : 192) * mib,
+      opts.targetBytes ?? scene.targetTextureBytes);
+    this.baseUpload = opts.maxUploadBytesPerFrame ?? scene.maxUploadBytesPerFrame ?? (compact ? 4 : 8) * mib;
+    this.baseConcurrency = opts.maxConcurrent ?? (compact ? 2 : 4);
+    this.#applyLevel(this.adaptiveQuality ? this.frameBudget.level : 0);
+  }
+
+  #applyLevel(level) {
+    this.qualityLevel = level;
+    this.renderScale = [1, 0.85, 0.7][level];
+    this.cache.setUploadBudget(this.baseUpload / (1 << level));
+    this.cache.maxConcurrent = Math.max(1, Math.floor(this.baseConcurrency / (1 << level)));
+  }
+
+  #resize(target) {
+    const w = Math.max(1, Math.round(this.width * this.renderScale));
+    const h = Math.max(1, Math.round(this.height * this.renderScale));
+    if (target.width === w && target.height === h) return;
+    if (target.width !== w) target.width = w;
+    if (target.height !== h) target.height = h;
+    // A canvas without independent CSS sizing follows its backing store.
+    // Reject that resize once instead of recursively shrinking the input area.
+    if (target === this.canvas && this.renderScale < 1 &&
+        (target.clientWidth !== this.width || target.clientHeight !== this.height)) {
+      target.width = this.width;
+      target.height = this.height;
+      this.renderScale = 1;
+    }
+  }
+
+  // Keep the host's input surface and the 3D depth buffer independent.
+  setWorldRenderer(renderer) {
+    if (renderer === this.worldRenderer) return;
+    if (renderer && (!renderer.canvas || renderer.canvas === this.canvas ||
+        typeof renderer.render !== 'function')) throw new TypeError('Expected a separate world canvas and render()');
+    const previous = this.worldRenderer;
+    this.worldRenderer = renderer;
+    this.ground = null;
+    this.groundDirection = undefined;
+    this.#applyLevel(this.qualityLevel);
+    this.lastDrawNow = null;
+    if (previous) {
+      previous.canvas.hidden = true;
+      if (previous.canvas.style) previous.canvas.style.visibility = 'hidden';
+      try { previous.dispose?.(); }
+      catch (error) { console.error(error); }
+    }
+    if (renderer) {
+      this.cache.retirePending();
+      this.#clearActorSurfaceTextures();
+      renderer.canvas.hidden = false;
+      if (renderer.canvas.style) {
+        renderer.canvas.style.pointerEvents = 'none';
+        renderer.canvas.style.visibility = 'visible';
+      }
+    }
+  }
+
+  #drawWorld(position, now, options) {
+    const renderer = this.worldRenderer, zoom = this.effectiveZoom;
+    try {
+      const settings = { ...renderer.camera, width: this.width, height: this.height,
+        x: this.camera.x, y: this.camera.y, zoom, ownerX: position.x, ownerY: position.y };
+      if (!this.ground) {
+        this.ground = new GroundView(settings);
+        this.groundDirection = this.ground.groundDirection.bind(this.ground);
+      } else this.ground.update(settings);
+      this.effectiveZoom = this.ground.effectiveZoom;
+      this.left = this.ground.bounds.left;
+      this.top = this.ground.bounds.top;
+      this.#resize(renderer.canvas);
+      const counts = renderer.render({ground: this.ground, scene: this.scene, position, now, options,
+        qualityLevel: this.qualityLevel, renderScale: this.renderScale});
+      if (renderer.intersect) {
+        const ids = this.visibleIds ??= new Set();
+        ids.clear();
+        for (const actor of options.remotes ?? []) ids.add(actor.id);
+      }
+      this.drawCalls = counts?.drawCalls ?? 0;
+      this.culledCount = counts?.culledCount ?? 0;
+      return true;
+    } catch (error) {
+      this.setWorldRenderer(null);
+      this.effectiveZoom = zoom;
+      if (renderer.onError) renderer.onError(error);
+      else console.error(error);
+      return false;
+    }
+  }
+
   switchScene(scene) {
+    this.setWorldRenderer(null);
+    this.cache.retirePending();
+    for (const key of Object.keys(this.scene.rawTextures ?? {})) this.cache.discard(key);
+    for (const key of Object.keys(this.scene.palettes ?? {})) {
+      const palette = this.palettes.get(key);
+      if (palette && palette !== this.defaultPalette) {
+        this.gl.deleteTexture(palette.texture);
+        this.palettes.delete(key);
+      }
+    }
+    this.palettes.set('default', this.defaultPalette);
+    this.boundPalette = null;
     this.scene = scene;
     this.camera = { ...(scene.spawn ?? { x: 0, y: 0 }) };
     this.cameraFollow.reset();
@@ -456,11 +589,8 @@ void main() {
     this.remoteAnimation.clear();
     this.groundCache = null;
     this.#clearActorSurfaceTextures();
-    this.cache.beginFrame(this.frame);
-    this.setTextureBudget(scene.maxTextureBytes ?? 192 * 1024 * 1024, scene.targetTextureBytes);
-    if (scene.maxUploadBytesPerFrame) {
-      this.cache.setUploadBudget(scene.maxUploadBytesPerFrame);
-    }
+    this.#configureBudget();
+    this.cache.beginFrame(this.frame, scene.player);
     this.#ingestSceneCatalogs(scene);
     this.#prepareSceneDecor(scene);
     this.#refreshCameraBounds(scene);
@@ -498,7 +628,8 @@ void main() {
     }
     if (scene?.rawTextures && typeof scene.rawTextures === 'object') {
       for (const [key, spec] of Object.entries(scene.rawTextures)) {
-        if (spec?.bytes instanceof Uint8Array && spec.width > 0 && spec.height > 0) {
+        this.cache.discard(key);
+        if (spec?.pinned && spec.bytes instanceof Uint8Array && spec.width > 0 && spec.height > 0) {
           this.registerRawTexture(
             key,
             spec.bytes,
@@ -645,7 +776,7 @@ void main() {
       throw Error('Palette LUT requires 256*rows*4 RGBA Uint8Array');
     }
     const prev = this.palettes.get(id);
-    if (prev?.texture) {
+    if (prev?.texture && prev !== this.defaultPalette) {
       this.gl.deleteTexture(prev.texture);
     }
     const uploaded = this.upload(rgbaBytes, 256, h, 'rgba');
@@ -655,7 +786,25 @@ void main() {
   }
 
   texture(url, highPriority = false) {
-    return this.cache.request(url, highPriority);
+    const raw = this.scene.rawTextures?.[url];
+    return this.cache.request(url, highPriority,
+      raw?.bytes instanceof Uint8Array && raw.width > 0 && raw.height > 0 ? raw : null);
+  }
+
+  #imageSlot(texture, palette = null) {
+    if (this.used + QUAD_FLOATS > this.vertices.length ||
+        (palette && this.batchPalette && this.batchPalette !== palette)) this.flush();
+    this.bound = texture;
+    let slot = this.images.indexOf(texture);
+    if (slot < 0) {
+      if (this.images.length === this.batchLimit) this.flush();
+      slot = this.images.push(texture)-1;
+    }
+    if (palette) {
+      this.batchPalette = palette;
+      this.#bindPaletteForFlush(palette);
+    }
+    return slot;
   }
 
   #ensureCapacity(extraFloats) {
@@ -681,9 +830,13 @@ void main() {
   flush() {
     if (!this.used) return;
     const gl = this.gl;
-    const texHandle = (this.bound ?? this.whiteTexture).texture;
-    gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
-    gl.bindTexture(gl.TEXTURE_2D, texHandle);
+    // Texture uploads may have changed the active binding since submission.
+    for (let i = this.images.length-1; i >= 0; --i) {
+      gl.activeTexture?.((gl.TEXTURE0 ?? 0x84c0)+IMAGE_UNITS[i]);
+      gl.bindTexture(gl.TEXTURE_2D, this.images[i].texture);
+    }
+    this.images.length = 0;
+    this.batchPalette = null;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
     const uploadStart = this.onUpload ? performance.now() : 0;
     gl.bufferData(gl.ARRAY_BUFFER, this.vertices.subarray(0, this.used), gl.DYNAMIC_DRAW);
@@ -759,19 +912,11 @@ void main() {
     }
     const isIndexed = Boolean(texture.indexed);
     const targetPal = isIndexed ? (paletteEntry ?? this.defaultPalette) : null;
-    if (
-      this.bound !== texture ||
-      (isIndexed && this.boundPalette !== targetPal) ||
-      this.used + QUAD_FLOATS > this.vertices.length
-    ) {
-      this.flush();
-      this.bound = texture;
-      if (isIndexed) this.#bindPaletteForFlush(targetPal);
-    }
+    const slot = this.#imageSlot(texture, targetPal);
     const vRow = isIndexed
       ? (Math.max(0, Math.min(targetPal.rows - 1, paletteRow | 0)) + 0.5) / targetPal.rows
       : 0;
-    const mode = isIndexed ? (texture.indexedSemantic ? 2.0 + vRow : vRow) : MODE_RGBA;
+    const mode = 4 * slot + (isIndexed ? (texture.indexedSemantic ? 2.0 + vRow : vRow) : slot ? 3 : MODE_RGBA);
     this.#emitQuad(x, y, x + w, y + h, u0, v0, u1, v1, r, g, b, alpha, mode);
   }
 
@@ -846,20 +991,12 @@ void main() {
     const isIndexed = Boolean(t.indexed);
     const palId = paletteId ?? frame.paletteId ?? null;
     const targetPal = isIndexed ? (palId != null ? (this.palettes.get(palId) ?? this.defaultPalette) : this.defaultPalette) : null;
-    if (
-      this.bound !== t ||
-      (isIndexed && this.boundPalette !== targetPal) ||
-      this.used + QUAD_FLOATS > this.vertices.length
-    ) {
-      this.flush();
-      this.bound = t;
-      if (isIndexed) this.#bindPaletteForFlush(targetPal);
-    }
+    const slot = this.#imageSlot(t, targetPal);
     const row = paletteId != null ? paletteRow : (frame.paletteRow ?? paletteRow);
     const vRow = isIndexed
       ? (Math.max(0, Math.min(targetPal.rows - 1, row | 0)) + 0.5) / targetPal.rows
       : 0;
-    const mode = isIndexed ? (t.indexedSemantic ? 2.0 + vRow : vRow) : MODE_RGBA;
+    const mode = 4 * slot + (isIndexed ? (t.indexedSemantic ? 2.0 + vRow : vRow) : slot ? 3 : MODE_RGBA);
     const lx0 = (frame.offX ?? 0) * scale;
     const ly0 = (frame.offY ?? 0) * scale;
     const lx1 = lx0 + drawWidth(frame) * scale;
@@ -889,12 +1026,22 @@ void main() {
     return true;
   }
 
-  worldPoint(x, y) {
+  pickPoint(x, y) {
+    const renderer = this.worldRenderer;
+    if (!renderer?.intersect) return this.worldPoint(x, y);
+    if (!this.ground) return null;
+    return this.ground.pickSurface(x, y, renderer.surface, ray => renderer.intersect(ray),
+      id => this.visibleIds?.has(id) && (renderer.canInteract?.(id) ?? true));
+  }
+
+  worldPoint(x, y, elevation = 0) {
+    if (this.ground) return this.ground.worldPoint(x, y, elevation);
     const z = this.effectiveZoom || this.zoom;
     return { x: this.left + x / z, y: this.top + y / z };
   }
 
-  screenPoint(x, y) {
+  screenPoint(x, y, elevation = 0) {
+    if (this.ground) return this.ground.screenPoint(x, y, elevation);
     const z = this.effectiveZoom || this.zoom;
     return { x: (x - this.left) * z, y: (y - this.top) * z };
   }
@@ -990,7 +1137,6 @@ void main() {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
-      if (this.bound) gl.bindTexture(gl.TEXTURE_2D, this.bound.texture);
       entry = {
         texture,
         width: w,
@@ -1008,8 +1154,12 @@ void main() {
     if (entry.revision !== rev || entry.width !== w || entry.height !== h) {
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, entry.texture);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
-      if (this.bound) gl.bindTexture(gl.TEXTURE_2D, this.bound.texture);
+      if (gl.texSubImage2D && entry.width === w && entry.height === h &&
+          w === surface.canvas.width && h === surface.canvas.height) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+      }
       entry.width = w;
       entry.height = h;
       entry.bytes = w * h * 4;
@@ -1049,7 +1199,6 @@ void main() {
             gl.bindTexture(gl.TEXTURE_2D, tex.texture);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            if (this.bound) gl.bindTexture(gl.TEXTURE_2D, this.bound.texture);
             tex._linearApplied = true;
           }
           this.quad(tex, sheet.x, sheet.y, sheet.w, sheet.h, 0, 0, 1, 1, sheet.alpha ?? 1);
@@ -1075,10 +1224,9 @@ void main() {
       this.cache.request(this.groundCache.texUrl, false);
       const verts = this.groundCache.vertices;
       if (verts.length > 0) {
-        if (this.bound !== this.groundCache.tex || this.used + verts.length > this.vertices.length) {
-          this.flush();
-          this.bound = this.groundCache.tex;
-        }
+        // Cached geometry is encoded for slot zero.
+        if (this.used) this.flush();
+        this.#imageSlot(this.groundCache.tex);
         this.vertices.set(verts, this.used);
         this.used += verts.length;
         this.drawnSprites += this.groundCache.drawn;
@@ -1102,7 +1250,10 @@ void main() {
         const fh = drawHeight(f);
         const tx = x * cw + (y % 2) * (cw / 2) - fw / 2;
         const ty = y * rh - fh / 2;
-        if (!inViewport(tx, ty, fw, fh, this.left, this.top, right, bottom)) {
+        // Cache a guard band for sub-tile movement within the same key.
+        if (!inViewport(tx, ty, fw, fh, x0 ? (x0+2)*cw : -Infinity, y0 ? (y0+4)*rh : -Infinity,
+            x1 === scene.gridWidth ? Infinity : (x1-2)*cw,
+            y1 === scene.gridHeight ? Infinity : (y1-4)*rh)) {
           this.culledCount++;
           continue;
         }
@@ -1116,7 +1267,7 @@ void main() {
       !multiTex &&
       singleTexUrl &&
       this.drawCalls === startFlushes &&
-      this.bound?.texture
+      this.bound?.texture && !this.bound.indexed && startUsed === 0 && this.images.length === 1
     ) {
       this.groundCache = {
         key: cacheKey,
@@ -1171,7 +1322,6 @@ void main() {
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, this.labelTexture.texture);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, measuredW, lineH, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
-      if (this.bound) gl.bindTexture(gl.TEXTURE_2D, this.bound.texture);
     }
 
     const entry = {
@@ -1484,14 +1634,12 @@ void main() {
     this.drawnLabels = 0;
     this.drawnVfx = 0;
     this.culledCount = 0;
-    this.cache.beginFrame(this.frame);
     if (!this.bound) this.bound = this.whiteTexture;
-
     this.width = this.canvas.clientWidth;
     this.height = this.canvas.clientHeight;
-    if (this.canvas.width !== this.width || this.canvas.height !== this.height) {
-      this.canvas.width = this.width;
-      this.canvas.height = this.height;
+    if (!this.width || !this.height) {
+      this.lastDrawNow = null;
+      return;
     }
 
     const dtSeconds =
@@ -1499,6 +1647,11 @@ void main() {
         ? Math.max(0, (now - this.lastDrawNow) / 1000)
         : 0;
     this.lastDrawNow = now;
+    if (this.adaptiveQuality) {
+      const continuous = options.continuous !== false && !globalThis.document?.hidden;
+      const level = this.frameBudget.sample(continuous ? dtSeconds * 1000 : 0);
+      if (level !== this.qualityLevel) this.#applyLevel(level);
+    }
     if (options.epoch !== undefined && this.lastCameraEpoch !== options.epoch) {
       this.lastCameraEpoch = options.epoch;
       this.cameraFollow.reset();
@@ -1528,6 +1681,20 @@ void main() {
       this.effectiveZoom = this.zoom;
     }
 
+    if (this.worldRenderer && this.#drawWorld(position, now, options)) return;
+    this.#resize(this.canvas);
+    const ownerApp = options.appearances?.get?.(options.owner) ?? null;
+    const ownerActors = options.actors ?? null;
+    const ownerInfo = ownerActors?.get?.(options.owner) ?? null;
+    const ownerClipSet = resolveClipSet(scene, ownerInfo, ownerApp);
+    this.cache.beginFrame(this.frame, ownerClipSet);
+    // Reserve foreground work before ground sheets and crowd layers.
+    const ownerLayers = options.actorSurfaces?.get?.(options.owner)?.canvas
+      ? null : resolvePaperdollLayers(scene, ownerInfo, ownerApp);
+    for (const layer of ownerLayers ?? []) {
+      const clip = layer.clipSet?.idle;
+      if (clip?.texture) this.texture(clip.texture, true);
+    }
     const viewW = this.width / this.effectiveZoom;
     const viewH = this.height / this.effectiveZoom;
     this.left = this.camera.x - viewW / 2;
@@ -1535,20 +1702,12 @@ void main() {
     const right = this.left + viewW;
     const bottom = this.top + viewH;
 
-    gl.viewport(0, 0, this.width, this.height);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clearColor(0.08, 0.13, 0.1, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.uniform4f(this.viewUniform, this.left, this.top, viewW, viewH);
 
     this.animation.update(position, now, options.motion, options.epoch);
-
-    const ownerApp = options.appearances?.get?.(options.owner) ?? null;
-    const ownerActors = options.actors ?? null;
-    const ownerInfo = ownerActors?.get?.(options.owner) ?? null;
-    const ownerClipSet = resolveClipSet(scene, ownerInfo, ownerApp);
-    for (const clip of Object.values(ownerClipSet ?? {})) {
-      if (clip?.texture) this.cache.pin(clip.texture);
-    }
 
     const cw = scene.navigation.columnWidth;
     const rh = scene.navigation.rowHeight;
@@ -1686,7 +1845,9 @@ void main() {
     }
 
     const poses = options.combat;
-    const points = new Map((options.remotes ?? []).map(a => [a.id, a]));
+    const points = this.actorPoints ??= new Map();
+    points.clear();
+    for (const actor of options.remotes ?? []) points.set(actor.id,actor);
     if (options.owner) points.set(options.owner, position);
 
     const poseFrame = (id, anim, pos, clipSet) => {
@@ -1739,8 +1900,10 @@ void main() {
         item.selectedRing = isSelected;
         return;
       }
-      const paperdoll = resolvePaperdollLayers(scene, info, app);
+      const paperdoll = entityId === options.owner ? ownerLayers : resolvePaperdollLayers(scene, info, app);
       if (paperdoll) {
+        const start = poolCount;
+        let visible = entityId === options.owner;
         let emittedAny = false;
         for (let li = 0; li < paperdoll.length; li++) {
           const layer = paperdoll[li];
@@ -1754,9 +1917,12 @@ void main() {
           item.frame = lf;
           item.x = pos.x + (lf.offX ?? 0);
           item.y = pos.y + (lf.offY ?? 0);
+          // A weapon or wing may extend into the viewport even if the
+          // body is outside. Cull the actor only after checking all layers.
+          visible ||= inViewport(item.x,item.y,drawWidth(lf),drawHeight(lf),this.left,this.top,right,bottom);
           item.alpha = style.alpha;
           item.foot = !emittedAny ? pos : null;
-          item.priority = true;
+          item.priority = entityId === options.owner || isSelected;
           item.paletteId = layer.paletteId;
           item.paletteRow = layer.paletteRow;
           item.tint = style.tint;
@@ -1764,7 +1930,10 @@ void main() {
           item.selectedRing = !emittedAny && isSelected;
           emittedAny = true;
         }
-        if (emittedAny) return;
+        if (emittedAny) {
+          if (!visible) { poolCount = start; this.culledCount++; }
+          return;
+        }
       }
       const clipSet = entityId === options.owner ? ownerClipSet : resolveClipSet(scene, info, app);
       const f = poseFrame(entityId, anim, pos, clipSet);
@@ -1808,7 +1977,7 @@ void main() {
       item.y = ay;
       item.alpha = style.alpha;
       item.foot = pos;
-      item.priority = true;
+      item.priority = entityId === options.owner || isSelected;
       item.paletteId = app?.paletteId ?? null;
       item.paletteRow = app?.palette ?? 0;
       item.tint = style.tint;
@@ -1818,7 +1987,8 @@ void main() {
 
     pushActorLayers(options.owner, this.animation, position, ownerInfo, ownerApp, 1, false, options.ownerHitFlash ?? 0);
 
-    const visibleIds = new Set();
+    const visibleIds = this.visibleIds ??= new Set();
+    visibleIds.clear();
     for (const actor of options.remotes ?? []) {
       visibleIds.add(actor.id);
       let anim = this.remoteAnimation.get(actor.id);
@@ -1836,7 +2006,9 @@ void main() {
       if (!visibleIds.has(id)) this.remoteAnimation.delete(id);
     }
 
-    const activeSlice = this.drawPool.slice(0, poolCount);
+    const activeSlice = this.activeItems ??= [];
+    activeSlice.length = poolCount;
+    for (let i = 0; i < poolCount; i++) activeSlice[i] = this.drawPool[i];
     activeSlice.sort((a, b) => a.depth - b.depth || a.order - b.order);
 
     const serverNowMs = options.serverNowMs ?? now;

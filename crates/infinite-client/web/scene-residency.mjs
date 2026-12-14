@@ -75,7 +75,10 @@ export class SceneResidency {
 export class FrameBudget {
   constructor() { this.level = 0; this.slow = 0; this.fast = 0; }
   sample(dtMs) {
-    if (!Number.isFinite(dtMs) || dtMs <= 0 || dtMs > 500) return this.level;
+    if (!Number.isFinite(dtMs) || dtMs <= 0 || dtMs > 500) {
+      this.fast = this.slow = 0;
+      return this.level;
+    }
     this.slow = dtMs > 24 ? this.slow + dtMs : Math.max(0,this.slow - dtMs);
     this.fast = dtMs < 19 ? this.fast + dtMs : 0;
     if (this.slow >= 600 || this.fast >= 4000) {

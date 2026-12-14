@@ -1,7 +1,7 @@
 import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
 import { SessionPool, watchSocket } from './session.mjs';
 import { SpriteView } from './renderer.mjs';
-import { viewMove } from './ground-view.mjs';
+import { inputPoint, viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
 import { SoundScheduler } from './audio.mjs';
 import { StagedResourceLoader } from './resource-loader.mjs';
@@ -262,7 +262,7 @@ function resolveReachableGoal(targetUnits, shoreline = true) {
 }
 
 function selectHoldPoint(point) {
-  if (!client?.ready) return false;
+  if (!point || !client?.ready) return false;
   const selected = resolveReachableGoal({
     x: Math.round(point.x * 16),
     y: Math.round(point.y * 16),
@@ -282,7 +282,7 @@ function selectHoldPoint(point) {
 }
 
 function commitRouteWorldPoint(point) {
-  if (!client?.ready) return false;
+  if (!point || !client?.ready) return false;
   const selected = resolveReachableGoal({
     x: Math.round(point.x * 16),
     y: Math.round(point.y * 16),
@@ -637,6 +637,7 @@ function draw(now) {
         if (extOverlay.bars.length) battlePanel.worldOverlay.bars.push(...extOverlay.bars);
       }
       view.draw(position, now, {
+        continuous: continuousFrame,
         motion: s.motion,
         epoch: s.epoch,
         blocked: showBlocked,
@@ -703,7 +704,7 @@ function draw(now) {
       }
 
       if (diagnostics) {
-        $('metrics').textContent = `服务 tick ${s.tick} / 输入 ${s.intent}\n预测待确认 ${s.pending} / 本地工作 ${s.navigationWork}\n纠正峰值 ${metrics.maxReplayPx.toFixed(2)} px\n显示滞后 ${displayLagPx.toFixed(2)} px / 恢复失败 ${s.displayFailures}\n收 / 发 ${(metrics.receivedBytes / 1024).toFixed(1)} / ${(metrics.sentBytes / 1024).toFixed(1)} KiB\n绘制 ${view.drawCalls} 批 / 裁剪 ${view.culledCount} / 纹理 ${(view.textureBytes / 1048576).toFixed(1)} MiB (驱逐 ${view.evictions})\nWASM ${(client.e.memory.buffer.byteLength / 1048576).toFixed(2)} MiB / 音效 ${sound?.metrics.played ?? 0}`;
+        $('metrics').textContent = `服务 tick ${s.tick} / 输入 ${s.intent}\n预测待确认 ${s.pending} / 本地工作 ${s.navigationWork}\n纠正峰值 ${metrics.maxReplayPx.toFixed(2)} px\n显示滞后 ${displayLagPx.toFixed(2)} px / 恢复失败 ${s.displayFailures}\n收 / 发 ${(metrics.receivedBytes / 1024).toFixed(1)} / ${(metrics.sentBytes / 1024).toFixed(1)} KiB\n渲染 ${view.ground ? '3D' : '2.5D'} ${Math.round((view.renderScale ?? 1) * 100)}% / 待上传 ${((view.cache?.readyBytes ?? 0) / 1048576).toFixed(1)} MiB\n绘制 ${view.drawCalls} 批 / 裁剪 ${view.culledCount} / 纹理 ${(view.textureBytes / 1048576).toFixed(1)} MiB (驱逐 ${view.evictions})\nWASM ${(client.e.memory.buffer.byteLength / 1048576).toFixed(2)} MiB / 音效 ${sound?.metrics.played ?? 0}`;
       }
 
       gestures?.tick(now);
@@ -720,18 +721,16 @@ function draw(now) {
         phase: s.phase,
         diagnostics,
         loading: view.loading,
-        queued: view.queue.length,
+        queued: view.cache?.queuedCount ?? view.queue.length,
         textureBytes: view.textureBytes,
       };
 
       if (performanceCapture) {
-        const actorsInView = remotes.filter(
-          p =>
-            p.x >= view.left &&
-            p.x <= view.left + view.width / (view.effectiveZoom || view.zoom) &&
-            p.y >= view.top &&
-            p.y <= view.top + view.height / (view.effectiveZoom || view.zoom),
-        ).length;
+        let actorsInView = 0;
+        for (const p of remotes) {
+          const {x,y} = view.screenPoint(p.x, p.y);
+          if (x >= 0 && x <= view.width && y >= 0 && y <= view.height) actorsInView++;
+        }
         const visibleProjectiles = battlePanel?.visibleProjectileCount ?? 0;
         performanceCapture.frame({
           at: end,
@@ -751,7 +750,7 @@ function draw(now) {
           visibleProjectiles,
           wasmBytes: client.e.memory.buffer.byteLength,
           textureBytes: view.textureBytes,
-          queuedResources: view.queue.length,
+          queuedResources: view.cache?.queuedCount ?? view.queue.length,
         });
         if (now - performanceMemoryAt >= 1000) {
           performanceMemoryAt = now;
@@ -794,7 +793,8 @@ keyboard = new ClassicKeyboardController({
   onSkillSlot: (slot, { smartCast }) => {
     if (!battlePanel) return null;
     const worldPt =
-      smartCast && view ? smartCursor.project(pt => view.worldPoint(pt.x, pt.y)) : null;
+      smartCast && view ? smartCursor.project(pt => inputPoint(view, pt.x, pt.y)) : null;
+    if (smartCast && smartCursor.point && !worldPt && view?.worldRenderer?.intersect) return null;
     return battlePanel.triggerSkillSlot?.(slot, {
       smartCast,
       worldPoint: worldPt,
@@ -824,17 +824,20 @@ gestures = new PointerGestureController({
   onPointerHover: (cx, cy) => smartCursor.remember({ x: cx, y: cy }),
   onSecondaryContext: (cx, cy) => {
     if (!view) return false;
+    const point = worldInteraction.screenToWorld(cx, cy);
+    if (!point) return false;
     if (
       worldInteraction.dispatchSecondary(
         { x: cx, y: cy },
         { ctrlHeld: keyboard?.ctrlHeld ?? false },
+        point,
       )
     ) {
       return true;
     }
     return Boolean(
       battlePanel?.secondaryContext?.(
-        view.worldPoint(cx, cy),
+        point,
         { x: cx, y: cy },
         metrics.remotes ?? [],
       ),
@@ -842,17 +845,20 @@ gestures = new PointerGestureController({
   },
   onLongPress: (cx, cy) => {
     if (!view) return false;
+    const point = worldInteraction.screenToWorld(cx, cy);
+    if (!point) return false;
     if (
       worldInteraction.dispatchSecondary(
         { x: cx, y: cy },
         { ctrlHeld: keyboard?.ctrlHeld ?? false, longPress: true },
+        point,
       )
     ) {
       return true;
     }
     return Boolean(
       battlePanel?.secondaryContext?.(
-        view.worldPoint(cx, cy),
+        point,
         { x: cx, y: cy },
         metrics.remotes ?? [],
       ),
@@ -860,15 +866,20 @@ gestures = new PointerGestureController({
   },
   onTapPrimary: (cx, cy, event) => {
     if (!view) return false;
+    const worldPt = worldInteraction.screenToWorld(cx, cy);
+    if (!worldPt) {
+      primaryHold.clear();
+      return false;
+    }
     const extAction = worldInteraction.dispatchPrimary(
       { x: cx, y: cy },
       { ctrlHeld: keyboard?.ctrlHeld ?? false, event },
+      worldPt,
     );
     if (extAction) {
       primaryHold.clear();
       return extAction;
     }
-    const worldPt = view.worldPoint(cx, cy);
     if (!battlePanel) {
       // Pure movement demo scene fallback: left-click also moves cleanly.
       return commitRouteWorldPoint(worldPt);
@@ -924,13 +935,13 @@ gestures = new PointerGestureController({
   onCommitRoute: (cx, cy) => {
     if (!view) return;
     primaryHold.clear();
-    commitRouteWorldPoint(view.worldPoint(cx, cy));
+    commitRouteWorldPoint(inputPoint(view, cx, cy));
   },
   onDragStep: (cx, cy) => {
     if (!view) return;
     primaryHold.clear();
     dragGoal = pendingRoute = null;
-    selectHoldPoint(view.worldPoint(cx, cy));
+    selectHoldPoint(inputPoint(view, cx, cy));
   },
   onReleaseRoute: () => {
     if (dragGoal) {
@@ -1171,8 +1182,14 @@ globalThis.infiniteDiagnostics = () => ({
           angle: a.angle,
         })),
         failures: view.failures,
+        qualityLevel: view.qualityLevel,
+        renderScale: view.renderScale,
+        decodedBytes: view.cache?.readyBytes ?? 0,
+        textureBudget: view.cache?.maxBytes,
+        uploadBudget: view.cache?.maxUploadBytesPerFrame,
+        projection: view.ground ? '3d' : 'classic',
         loading: view.loading,
-        queued: view.queue.length,
+        queued: view.cache?.queuedCount ?? view.queue.length,
         textureBytes: view.textureBytes,
         evictions: view.evictions,
         evictedBytes: view.evictedBytes,
@@ -1273,6 +1290,7 @@ async function activateScene(bundle, generation) {
     if (extension?.createApplicationExtension) {
       battlePanel.attachExtension(
         extension.createApplicationExtension({
+          view,
           client,
           battlePanel,
           scene,

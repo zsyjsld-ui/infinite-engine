@@ -32,16 +32,17 @@ export class BoundedTextureCache {
 
     this.fetchBitmap =
       fetchBitmap ??
-      (async url => {
+      (async (url, signal) => {
         const started = this.onUpload ? performance.now() : 0;
         let blob;
         if (readAsset) {
-          blob = new Blob([await readAsset(url)]);
+          blob = new Blob([await readAsset(url, {signal})]);
         } else {
-          const response = await fetch(url);
+          const response = await fetch(url, {signal});
           if (!response.ok) throw new Error(`图片 HTTP ${response.status}`);
           blob = await response.blob();
         }
+        signal?.throwIfAborted();
         const resourceBytes = blob.size;
         const bitmap = await createImageBitmap(blob);
         this.onUpload?.({
@@ -62,6 +63,7 @@ export class BoundedTextureCache {
     this.frameUploadedBytes = 0;
     this.readyRevision = 0;
     this.loading = 0;
+    this.readyBytes = 0;
     this.textureBytes = 0;
     this.evictions = 0;
     this.evictedBytes = 0;
@@ -86,6 +88,11 @@ export class BoundedTextureCache {
     );
   }
 
+  get queuedCount() {
+    return this.highQueue.length + this.normalQueue.length +
+      this.highReadyUploads.length + this.normalReadyUploads.length;
+  }
+
   get queue() {
     const out = [];
     if (this.highQueue.length) out.push(...this.highQueue);
@@ -95,11 +102,31 @@ export class BoundedTextureCache {
     return out;
   }
 
-  beginFrame(frame) {
+  beginFrame(frame, ownerClips) {
     this.frame = frame;
     this.frameUploadedBytes = 0;
     this.pinned.clear();
+    if (ownerClips) for (const clip of Object.values(ownerClips)) this.pin(clip?.texture);
     this.flushUploads();
+    this.pump();
+  }
+
+  // Keep reusable resident textures, never upload work from the old map.
+  // An uninterruptible decoder still occupies its slot until it settles.
+  retirePending() {
+    for (const [url,item] of this.textures) {
+      if (!item.texture) {
+        this.textures.delete(url);
+        item.controller?.abort();
+      }
+    }
+    for (const queue of [this.highReadyUploads,this.normalReadyUploads]) {
+      for (const entry of queue) entry.bitmap.close?.();
+      queue.length = 0;
+    }
+    this.readyBytes = 0;
+    this.highQueue.length = this.normalQueue.length = 0;
+    this.pinned.clear();
   }
 
   pin(url) {
@@ -110,6 +137,7 @@ export class BoundedTextureCache {
   registerUploaded(url, uploaded, pinned = false) {
     if (!url || !uploaded?.texture) return null;
     const prev = this.textures.get(url);
+    prev?.controller?.abort();
     if (prev?.texture) {
       this.deleteTexture(prev.texture);
       this.textureBytes = Math.max(0, this.textureBytes - prev.bytes);
@@ -139,7 +167,19 @@ export class BoundedTextureCache {
     return item;
   }
 
-  request(url, highPriority = false) {
+  discard(url) {
+    const item = this.textures.get(url);
+    if (!item) return;
+    this.textures.delete(url);
+    item.controller?.abort();
+    if (item.texture) {
+      this.deleteTexture(item.texture);
+      this.textureBytes -= item.bytes;
+      this.readyRevision++;
+    }
+  }
+
+  request(url, highPriority = false, raw = null) {
     if (!url) return null;
     if (highPriority) this.pinned.add(url);
     let item = this.textures.get(url);
@@ -154,16 +194,12 @@ export class BoundedTextureCache {
         failCount: 0,
       };
       this.textures.set(url, item);
-      if (highPriority) this.highQueue.push(item);
-      else this.normalQueue.push(item);
-      this.pump();
+      this.#enqueue(item, raw);
     } else if (item.failed && !item.queued && !item.uploading && this.frame >= (item.retryAtFrame ?? 0)) {
       item.failed = false;
       item.queued = true;
       item.priority = Boolean(highPriority);
-      if (highPriority) this.highQueue.push(item);
-      else this.normalQueue.push(item);
-      this.pump();
+      this.#enqueue(item, raw);
     } else if (highPriority && !item.priority) {
       item.priority = true;
       if (item.queued) {
@@ -171,6 +207,7 @@ export class BoundedTextureCache {
         if (idx !== -1) {
           this.normalQueue.splice(idx, 1);
           this.highQueue.push(item);
+          this.pump();
         }
       } else if (item.uploading) {
         const rIdx = this.normalReadyUploads.findIndex(r => r.item === item);
@@ -184,11 +221,35 @@ export class BoundedTextureCache {
     return item.texture ? item : null;
   }
 
-  flushUploads() {
+  #enqueue(item, raw) {
+    if (!raw) {
+      (item.priority ? this.highQueue : this.normalQueue).push(item);
+      this.pump();
+      return;
+    }
+    // Scene-owned byte arrays need no download or extra decoded allocation.
+    // Retain their original format even when reloading after eviction.
+    const estimatedBytes = raw.width * raw.height * (raw.format === 'indexed8' ? 1 : 4);
+    item.queued = false;
+    item.uploading = true;
+    this.readyBytes += estimatedBytes;
+    (item.priority ? this.highReadyUploads : this.normalReadyUploads)
+      .push({item, bitmap:raw, estimatedBytes, raw:true});
+    // Never delete textures referenced by geometry still awaiting drawArrays.
+    this.flushUploads(false);
+  }
+
+  flushUploads(evict = true) {
     while (this.highReadyUploads.length > 0 || this.normalReadyUploads.length > 0) {
       const nextQueue = this.highReadyUploads.length > 0 ? this.highReadyUploads : this.normalReadyUploads;
       const candidate = nextQueue[0];
       const estimatedBytes = candidate.estimatedBytes;
+      if (this.textures.get(candidate.item.url) !== candidate.item) {
+        nextQueue.shift();
+        this.readyBytes -= estimatedBytes;
+        candidate.bitmap.close?.();
+        continue;
+      }
       // Always allow at least one upload when frameUploadedBytes === 0 so a large atlas never deadlocks;
       // otherwise defer remaining uploads to the next frame once budget is reached.
       if (
@@ -199,22 +260,24 @@ export class BoundedTextureCache {
         break;
       }
       nextQueue.shift();
+      this.readyBytes -= estimatedBytes;
       const { item, bitmap } = candidate;
       item.uploading = false;
       try {
-        const uploaded = this.uploadTexture(bitmap, bitmap.width, bitmap.height);
+        const uploaded = this.uploadTexture(bitmap, bitmap.width, bitmap.height, candidate.raw);
         bitmap.close?.();
         item.texture = uploaded.texture;
         item.width = uploaded.width;
         item.height = uploaded.height;
         item.bytes = uploaded.bytes;
         item.indexed = Boolean(uploaded.indexed);
+        item.indexedSemantic = Boolean(uploaded.indexedSemantic);
         item.failCount = 0;
         item.last = this.frame;
         this.frameUploadedBytes += uploaded.bytes;
         this.textureBytes += uploaded.bytes;
         this.readyRevision++;
-        if (this.textureBytes > this.maxBytes) {
+        if (evict && this.textureBytes > this.maxBytes) {
           this.evictIfNeeded();
         }
       } catch (error) {
@@ -230,6 +293,7 @@ export class BoundedTextureCache {
     item.failCount = (item.failCount ?? 0) + 1;
     const backoff = Math.min(MAX_RETRY_FRAMES, BASE_RETRY_FRAMES * 2 ** (item.failCount - 1));
     item.retryAtFrame = this.frame + backoff;
+    if (this.failures.length >= 128) this.failures.shift();
     this.failures.push({
       url: item.url,
       attempt: item.failCount,
@@ -239,27 +303,42 @@ export class BoundedTextureCache {
   }
 
   pump() {
-    while (
-      this.loading < this.maxConcurrent &&
-      (this.highQueue.length > 0 || this.normalQueue.length > 0)
-    ) {
+    // Decode backpressure is separate from the GPU residency budget.
+    // Already running jobs may finish. Keep one foreground escape slot
+    // when only low-priority decoded images are waiting for upload.
+    const limit = Math.min(this.maxBytes / 4, this.maxUploadBytesPerFrame * 2);
+    while (this.loading < this.maxConcurrent && (this.highQueue.length || this.normalQueue.length)) {
+      if ((this.readyBytes >= limit || this.highReadyUploads.length + this.normalReadyUploads.length >= 32) &&
+          !(this.highQueue.length && !this.highReadyUploads.length && this.loading === 0)) break;
       const item = this.highQueue.length > 0 ? this.highQueue.shift() : this.normalQueue.shift();
+      if (this.textures.get(item.url) !== item) continue;
       item.queued = false;
+      item.controller = new AbortController();
+      const {signal} = item.controller;
       this.loading++;
       Promise.resolve()
-        .then(() => this.fetchBitmap(item.url))
+        .then(() => {
+          signal.throwIfAborted();
+          return this.fetchBitmap(item.url,signal);
+        })
         .then(bitmap => {
+          if (signal.aborted || this.textures.get(item.url) !== item) {
+            bitmap.close?.();
+            return;
+          }
           const estimatedBytes = Math.max(4, (bitmap.width || 1) * (bitmap.height || 1) * 4);
           item.uploading = true;
+          this.readyBytes += estimatedBytes;
           const entry = { item, bitmap, estimatedBytes };
           if (item.priority) this.highReadyUploads.push(entry);
           else this.normalReadyUploads.push(entry);
           this.flushUploads();
         })
         .catch(error => {
-          this.#recordFailure(item, error);
+          if (!signal.aborted && this.textures.get(item.url) === item) this.#recordFailure(item, error);
         })
         .finally(() => {
+          item.controller = null;
           this.loading--;
           this.pump();
         });

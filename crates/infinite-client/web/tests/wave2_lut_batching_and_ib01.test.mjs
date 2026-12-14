@@ -12,6 +12,10 @@ import {
 } from '../sprite-geometry.mjs';
 import { BoundedTextureCache } from '../texture-cache.mjs';
 import { SoundScheduler } from '../audio.mjs';
+import { crowdScene } from '../../examples/crowd-view.mjs';
+import { WorldInteraction } from '../world-interaction.mjs';
+import { SmartCastCursor } from '../touch-input.mjs';
+import { viewMove } from '../ground-view.mjs';
 import { SpriteView } from '../renderer.mjs';
 import { NativeBattleClient } from '../battle-client.mjs';
 
@@ -611,4 +615,160 @@ test('WASM Wave 2 bridge: 40B NB01 extended cast/charge, variable NA01(kind=3) w
   assert.equal(r2.updates[0].privateDelta.sequence, 2n);
   assert.equal(String.fromCharCode(...r2.ack.subarray(0, 4)), 'IACK');
   assert.notEqual(r2.ack[4] & 0x10, 0, 'IACK bitmask must set ACK_MASK_PRIVATE_IB01 (0x10)');
+});
+
+test('100 mixed four-layer actors batch in depth order and cull only fully hidden sets', () => {
+  const {canvas} = makeWebGL2Mock(800,500);
+  const {scene,options} = crowdScene();
+  const view = new SpriteView(canvas,scene);
+  assert.equal(view.textures.size,0);
+  view.draw(scene.spawn,0,options);
+  assert.equal(view.drawnSprites,400);
+  assert.equal(view.drawCalls,1);
+  assert.equal(view.textures.size,8);
+  const last = options.remotes.at(-1);
+  last.x = -500;
+  view.draw(scene.spawn,16,options);
+  assert.equal(view.drawnSprites,396);
+  assert.equal(view.culledCount,1);
+  last.x = -17; // body outside, other layers still reach the left edge
+  view.draw(scene.spawn,32,options);
+  assert.equal(view.drawnSprites,400);
+  assert.equal(view.drawCalls,1);
+});
+
+test('slow frames lower GPU and decode load, retain CSS picks, then recover in steps', () => {
+  const {canvas} = makeWebGL2Mock(800,500);
+  const {scene,options} = crowdScene(2);
+  const view = new SpriteView(canvas,scene,null,{deviceMemory:2});
+  assert.equal(view.cache.maxBytes,64*1024*1024);
+  assert.equal(view.cache.maxConcurrent,2);
+  let now = 0;
+  const draw = (dt=40) => view.draw(scene.spawn, now+=dt, options);
+  draw();
+  const point = view.worldPoint(75,117);
+  for (let i=0;i<14;i++) draw();
+  draw(2000);
+  for (let i=0;i<14;i++) draw();
+  assert.equal(view.renderScale,1);
+  draw();
+  assert.equal(view.renderScale,0.85);
+  for (let i=0;i<15;i++) draw();
+  assert.deepEqual([canvas.width,canvas.height],[560,350]);
+  assert.deepEqual(view.worldPoint(75,117),point);
+  assert.equal(view.cache.maxUploadBytesPerFrame,1024*1024);
+  assert.equal(view.cache.maxConcurrent,1);
+  assert.equal(view.drawnSprites,8);
+  for (let i=0;i<250;i++) draw(16);
+  assert.equal(view.renderScale,0.85);
+  for (let i=0;i<250;i++) draw(16);
+  assert.equal(view.renderScale,1);
+  assert.equal(view.cache.maxConcurrent,2);
+  view.switchScene({...scene,adaptiveQuality:false,maxTextureBytes:1048576});
+  for (let i=0;i<35;i++) draw();
+  assert.equal(view.cache.maxBytes,1048576);
+  assert.equal(view.renderScale,1);
+});
+
+test('a world renderer shares the input plane, restores classic on error and retires on cutover', () => {
+  const {canvas} = makeWebGL2Mock(800,500);
+  const {scene,options} = crowdScene(2);
+  const view = new SpriteView(canvas,scene);
+  view.draw(scene.spawn,0,options);
+  const p = view.screenPoint(210,162);
+  let calls=0, disposed=0, error;
+  const world = {canvas:{style:{}},camera:{yaw:0,pitch:30},dispose(){ disposed++; },
+    render(frame) {
+      calls++;
+      assert.equal(frame.options,options);
+      return {drawCalls:3};
+    },onError(e){ error=e; }};
+  assert.throws(()=>view.setWorldRenderer({...world,canvas}));
+  view.setWorldRenderer(world);
+  view.draw(scene.spawn,16,options);
+  assert.equal(calls,1);
+  assert.equal(view.drawCalls,3);
+  assert.deepEqual(view.screenPoint(210,162),p);
+  world.camera.yaw = 90;
+  view.draw(scene.spawn,32,options);
+  const q = view.screenPoint(210,162,4);
+  assert.notDeepEqual(q,p);
+  const back = view.worldPoint(q.x,q.y,4);
+  assert.ok(Math.hypot(back.x-210,back.y-162)<1e-8);
+  assert.equal(viewMove(view,1,0).y,-32767);
+  world.camera.pitch = 0;
+  view.draw(scene.spawn,48,options);
+  assert.ok(error instanceof RangeError);
+  assert.equal(world.canvas.hidden,true);
+  assert.equal(disposed,1);
+  assert.equal(view.drawnSprites,8);
+  assert.deepEqual(viewMove(view,1,0),{x:1,y:0});
+  assert.deepEqual(view.screenPoint(210,162),p);
+  view.setWorldRenderer({...world,camera:{}});
+  view.switchScene(scene);
+  assert.equal(disposed,2);
+  assert.equal(view.ground,null);
+});
+
+test('unseen raw sheets stay cold and evicted semantic sheets return without URL downloads', () => {
+  const {canvas} = makeWebGL2Mock(800,500);
+  const {scene} = crowdScene();
+  const data = {bytes:new Uint8Array(256*256*4),width:256,height:256,format:'indexed-v1'};
+  scene.rawTextures = {first:data,second:data,unused:data};
+  const view = new SpriteView(canvas,scene,null,{maxBytes:262144,maxUploadBytesPerFrame:4096});
+  const c = view.cache;
+  assert.equal(c.textureBytes,0);
+  assert.equal(view.texture('first').indexedSemantic,true);
+  assert.equal(view.texture('second'),null);
+  assert.equal(c.queuedCount,1);
+  c.beginFrame(1);
+  assert.equal(c.textures.has('first'),false);
+  assert.equal(c.textures.has('unused'),false);
+  assert.equal(view.texture('first'),null);
+  c.beginFrame(2);
+  assert.equal(view.texture('first').indexedSemantic,true);
+  assert.equal(c.loading,0);
+  assert.equal(c.evictions,2);
+  assert.equal(c.readyBytes,0);
+  view.switchScene({...scene,rawTextures:{}});
+  assert.equal(c.textures.size,0);
+});
+
+test('3D ray hits reject occlusion, wrong floors and unreplicated actors across tap and smart cast', () => {
+  const {canvas} = makeWebGL2Mock(800,500);
+  const {scene,options} = crowdScene(3);
+  const view = new SpriteView(canvas,scene);
+  const first={kind:'actor',id:'p2',distance:830,surface:7};
+  let hits=[first];
+  view.setWorldRenderer({canvas:{},surface:7,camera:{yaw:52,pitch:38},render(){},intersect:()=>hits});
+  view.draw(scene.spawn,0,options);
+  const smartCursor=new SmartCastCursor();
+  smartCursor.remember({x:400,y:250});
+  const world=new WorldInteraction({view,smartCursor,getRemotes:()=>options.remotes,
+    getActors:()=>new Map([['p1',{kind:'player'}],['p2',{kind:'player'}]])});
+  let picks=0;
+  world.registerExtension({onPrimaryTap({hit}) {picks++;return hit?.target?.id;}});
+  assert.equal(world.dispatchPrimary(smartCursor.point),'p2');
+  assert.equal(world.smartCastTarget().hit.target.id,'p2');
+  for(const block of [{kind:'blocker',distance:821}, {...first,surface:6}, {...first,id:'gone'}]) {
+    hits=[{...first,distance:840},block];
+    assert.equal(world.dispatchPrimary(smartCursor.point),null);
+    assert.equal(world.smartCastTarget(scene.spawn),null);
+    assert.equal(world.screenToWorld(400,250),null);
+  }
+  assert.equal(picks,1);
+});
+
+test('intrinsic canvas sizing keeps its full input area under sustained pressure', () => {
+  const {canvas} = makeWebGL2Mock(800,500);
+  Object.defineProperties(canvas,{
+    clientWidth:{get(){return this.width;}},
+    clientHeight:{get(){return this.height;}},
+  });
+  const {scene,options}=crowdScene(2);
+  const view=new SpriteView(canvas,scene);
+  for (let i=0;i<45;i++) view.draw(scene.spawn,i*40,options);
+  assert.equal(view.qualityLevel,2);
+  assert.equal(view.renderScale,1);
+  assert.deepEqual([canvas.width,canvas.height],[800,500]);
 });

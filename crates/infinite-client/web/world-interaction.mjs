@@ -2,6 +2,7 @@
 // Stall Signboard Hit-Mask, and Zero-Intrusion `ClientExtension` / `WorldInteraction` API.
 // Pure open-source client framework primitives — zero closed-source business rules.
 
+import { actorDistanceSquared, inputPoint } from './ground-view.mjs';
 import { drawWidth, drawHeight, pickGroundDrop } from './sprite-geometry.mjs';
 
 export const CAMERA_SMOOTH_RATE = 14;
@@ -527,10 +528,10 @@ export class WorldInteraction {
 
   screenToWorld(clientX, clientY) {
     if (!this.view) return { x: clientX, y: clientY, unitsX: Math.round(clientX * 16), unitsY: Math.round(clientY * 16) };
-    const pt = this.view.worldPoint(clientX, clientY);
+    const pt = inputPoint(this.view, clientX, clientY);
+    if (!pt) return null;
     return {
-      x: pt.x,
-      y: pt.y,
+      ...pt,
       unitsX: Math.round(pt.x * 16),
       unitsY: Math.round(pt.y * 16),
     };
@@ -545,7 +546,8 @@ export class WorldInteraction {
   smartCastTarget(fallbackWorldPoint = null) {
     let world = null;
     if (this.smartCursor && this.view) {
-      world = this.smartCursor.project(pt => this.view.worldPoint(pt.x, pt.y));
+      world = this.smartCursor.project(pt => inputPoint(this.view,pt.x,pt.y));
+      if (!world && this.smartCursor.point && this.view.worldRenderer?.intersect) return null;
     }
     if (!world && fallbackWorldPoint) {
       world = { x: fallbackWorldPoint.x, y: fallbackWorldPoint.y };
@@ -594,7 +596,8 @@ export class WorldInteraction {
 
     // 1. Stall signboard / stall body
     const stalls = this.allStalls();
-    const stall = pickWorldStall(worldPoint, stalls);
+    const direct = worldPoint.surface != null && worldPoint.kind === 'actor';
+    const stall = !direct && pickWorldStall(worldPoint, stalls);
     if (stall) return { kind: 'stall', target: stall };
 
     // 2. Online player
@@ -604,9 +607,7 @@ export class WorldInteraction {
       for (const r of remotes) {
         const a = actors.get?.(r.id) ?? r.actor;
         if (a?.kind !== 'player' || a.online === false) continue;
-        const dx = r.x - worldPoint.x;
-        const dy = r.y - 20 - worldPoint.y;
-        const d = dx * dx + dy * dy;
+        const d = actorDistanceSquared(worldPoint,r);
         if (d < bestDist) {
           bestDist = d;
           bestPlayer = { id: r.id, x: r.x, y: r.y, actor: a };
@@ -616,11 +617,11 @@ export class WorldInteraction {
     }
 
     // 3. Ground drop
-    const drop = pickGroundDrop(worldPoint, this.getDrops() ?? []);
+    const drop = !direct && pickGroundDrop(worldPoint, this.getDrops() ?? []);
     if (drop) return { kind: 'drop', target: drop };
 
     // 4. Portal or friendly service NPC
-    for (const portal of scene.portals ?? []) {
+    for (const portal of direct ? [] : scene.portals ?? []) {
       const hitR = portal.hitRadiusPx ?? 36;
       const dx = portal.x - worldPoint.x;
       const dy = portal.y - worldPoint.y;
@@ -633,9 +634,7 @@ export class WorldInteraction {
       if (a?.kind !== 'npc') continue;
       const v = vitals.get?.(r.id);
       if (v?.health?.current > 0 && !scene.friendlyNpcs?.includes(a.species)) continue;
-      const dx = r.x - worldPoint.x;
-      const dy = r.y - 20 - worldPoint.y;
-      if (dx * dx + dy * dy <= 40 * 40) {
+      if (actorDistanceSquared(worldPoint,r) <= 40 * 40) {
         return { kind: 'npc', target: { id: r.id, x: r.x, y: r.y, species: a.species, actor: a } };
       }
     }
@@ -647,9 +646,7 @@ export class WorldInteraction {
       for (const r of remotes) {
         const v = vitals.get?.(r.id);
         if (!v?.health?.current) continue;
-        const dx = r.x - worldPoint.x;
-        const dy = r.y - 20 - worldPoint.y;
-        const d = dx * dx + dy * dy;
+        const d = actorDistanceSquared(worldPoint,r);
         if (d < bestDist) {
           bestDist = d;
           bestHostile = { id: r.id, x: r.x, y: r.y, vital: v, actor: actors.get?.(r.id) ?? null };
@@ -661,8 +658,8 @@ export class WorldInteraction {
     return null;
   }
 
-  dispatchPrimary(clientPoint, modifiers = {}) {
-    const world = this.screenToWorld(clientPoint.x, clientPoint.y);
+  dispatchPrimary(clientPoint, modifiers = {}, world = this.screenToWorld(clientPoint.x, clientPoint.y)) {
+    if (!world) return null;
     const hit = this.hitTestWorld(world, {
       includePlayers: !modifiers.ctrlHeld,
       includeHostile: true,
@@ -674,8 +671,8 @@ export class WorldInteraction {
     return null;
   }
 
-  dispatchSecondary(clientPoint, modifiers = {}) {
-    const world = this.screenToWorld(clientPoint.x, clientPoint.y);
+  dispatchSecondary(clientPoint, modifiers = {}, world = this.screenToWorld(clientPoint.x, clientPoint.y)) {
+    if (!world) return false;
     const hit = this.hitTestWorld(world, { includePlayers: true, includeHostile: true });
     for (const ext of this.extensions) {
       if (ext.onSecondaryContext?.({ clientPoint, world, hit, modifiers }, this) === true) {

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>百人同屏 · 引擎视角测试</title>
+<style>
+  * {box-sizing:border-box}
+  body {margin:0;color:#eef6f1;background:#0b1419;font:16px/1.6 system-ui,sans-serif}
+  main {margin:5vh auto;padding:0 18px;max-width:978px}
+  h1 {font-size:clamp(22px,4vw,34px);margin:.3em 0;letter-spacing:.04em}
+  p,small {color:#a5b8be}
+  section {position:relative;aspect-ratio:8/5;overflow:hidden;border-radius:12px;outline:1px solid #30424e}
+  canvas {position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
+  nav,footer {display:flex;gap:1em;align-items:center;flex-wrap:wrap;margin:1em 0}
+  button,input {accent-color:#72e4cf;vertical-align:middle;cursor:pointer}
+  button {color:inherit;background:#243744;border:1px solid transparent;border-radius:8px;font:inherit;padding:7px 16px}
+  button[aria-pressed=true] {color:#092029;background:#72e4cf}
+  output {font-variant-numeric:tabular-nums;color:#72e4cf}
+  #point {margin-left:auto;color:#fac87d}
+</style>
+<main>
+  <small>INFINITE ENGINE &nbsp; / &nbsp; WebGL 2</small>
+  <h1>百人同屏 · 视角测试</h1>
+  <p>同一组位置，经典模式每人四层图像，三维模式使用带深度的几何体。点击画面查看地面坐标。</p>
+  <nav>
+    <button id="flat" aria-pressed="true">经典 2.5D</button>
+    <button id="orbit" aria-pressed="false">自由视角 3D</button>
+    <label>旋转 <input id="yaw" type="range" min="-180" max="180" value="0"></label>
+    <label>俯角 <input id="pitch" type="range" min="10" max="90" value="30"></label>
+  </nav>
+  <section><canvas id="base"></canvas><canvas id="world" hidden></canvas></section>
+  <footer><output id="stats"></output><output id="point"></output></footer>
+  <small>数值取自当前设备。帧率受屏幕刷新率、浏览器限速和窗口可见性影响。示例不加载游戏素材。</small>
+</main>
+<script type="module">
+  import {SpriteView} from '../web/renderer.mjs';
+  import {crowdScene} from './crowd-view.mjs';
+  import {crowdWorld} from './crowd-world.mjs';
+  const get=id=>document.getElementById(id);
+  const {scene,options}=crowdScene();
+  const view=new SpriteView(get('base'),scene);
+  const camera={yaw:0,pitch:30};
+  let message='';
+  function mode(active) {
+    if (Boolean(view.worldRenderer)!==active) {
+      try {
+        message='';
+        const renderer=active ? crowdWorld(get('world'),camera) : null;
+        if (renderer) renderer.onError=e=>{ message=e.message; mode(false); };
+        view.setWorldRenderer(renderer);
+      } catch (e) { message=e.message; active=false; }
+    }
+    get('point').value=message;
+    get('flat').setAttribute('aria-pressed',String(!active));
+    get('orbit').setAttribute('aria-pressed',String(active));
+  }
+  get('flat').onclick=()=>mode(false);
+  get('orbit').onclick=()=>mode(true);
+  for (const key of ['yaw','pitch']) get(key).oninput=e=>{
+    camera[key]=Number(e.target.value);
+    mode(true);
+  };
+  get('base').onpointerdown=e=>{
+    const rect=e.currentTarget.getBoundingClientRect();
+    const p=view.worldPoint((e.clientX-rect.left)*view.width/rect.width,
+      (e.clientY-rect.top)*view.height/rect.height);
+    get('point').value='地面  '+p.x.toFixed(1)+' , '+p.y.toFixed(1);
+  };
+  let start=0,frames=0;
+  function frame(now) {
+    view.draw(scene.spawn,now,options);
+    frames++;
+    if (!start || now-start>=1000) {
+      const fps=start ? Math.round(frames*1000/(now-start))+' FPS' : '采样中';
+      get('stats').value=[fps,view.drawCalls+' 批',Math.round(view.renderScale*100)+'% 分辨率',
+        view.ground ? '旋转 '+camera.yaw+'° · 俯角 '+camera.pitch+'°' : view.drawnSprites+' 层'].join('   /   ');
+      start=now;
+      frames=0;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+</script>
+</html>

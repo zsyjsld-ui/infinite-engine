@@ -359,3 +359,70 @@ test('SpriteView renders pre-composited groundImages without small tiles and dep
   assert.equal(view.actorSurfaceTextures.size, 0);
   assert.ok(deleted.length >= 1, 'actor surface WebGL texture should be released on switchScene');
 });
+
+test('decoded backlog stops new work but allows a foreground sheet to pass waiting scenery', async () => {
+  let fetched=0, closed=0;
+  const sent=[];
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  const cache=new BoundedTextureCache({
+    maxConcurrent:1, maxUploadBytesPerFrame:4096, deleteTexture(){},
+    fetchBitmap:async url=>{
+      fetched++;
+      return {url,width:32,height:32,close(){ closed++; }};
+    },
+    uploadTexture:bitmap=>{
+      sent.push(bitmap.url);
+      return {texture:{},bytes:4096,width:32,height:32};
+    },
+  });
+  cache.beginFrame(1);
+  for(let i=0;i<20;i++) cache.request('tile'+i);
+  await tick();
+  assert.equal(fetched,3);
+  assert.equal(cache.readyBytes,8192);
+  cache.request('owner',true);
+  await tick();
+  assert.equal(fetched,4);
+  cache.beginFrame(2,{walk:{texture:'owner'}});
+  assert.deepEqual(sent,['tile0','owner']);
+  for(let frame=3;frame<=22;frame++) { cache.beginFrame(frame); await tick(); }
+  assert.equal(sent.length,21);
+  assert.equal(closed,21);
+  assert.equal(cache.readyBytes,0);
+  assert.equal(cache.queuedCount,0);
+});
+
+test('scene cutover closes decoded and late bitmaps even with a reused URL', async () => {
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  const pending=[], closed=[], sent=[];
+  const cache=new BoundedTextureCache({
+    maxConcurrent:2, maxUploadBytesPerFrame:4096, deleteTexture(){},
+    fetchBitmap:(url,signal)=>new Promise(resolve=>pending.push({url,signal,
+      finish:id=>resolve({id,width:32,height:32,close(){closed.push(id);}})})),
+    uploadTexture:bitmap=>{
+      sent.push(bitmap.id);
+      return {texture:{},bytes:4096,width:32,height:32};
+    },
+  });
+  cache.beginFrame(1);
+  for (const url of ['a','b','same']) cache.request(url);
+  await tick();
+  pending[0].finish('resident');
+  pending[1].finish('waiting');
+  await tick();
+  cache.retirePending();
+  assert.equal(pending[2].signal.aborted,true);
+  assert.deepEqual(closed,['resident','waiting']);
+  assert.equal(cache.readyBytes,0);
+  cache.beginFrame(2);
+  cache.request('same',true);
+  await tick();
+  pending[3].finish('fresh');
+  pending[2].finish('stale');
+  await tick();
+  assert.deepEqual(sent,['resident','fresh']);
+  assert.equal(closed.length,4);
+  assert.equal(cache.loading,0);
+  assert.equal(cache.failures.length,0);
+  assert.equal(cache.textures.size,2);
+});

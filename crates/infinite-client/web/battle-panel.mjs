@@ -4,6 +4,7 @@
 // preserves non-combat NPCs & appearing summons, renders owner HP & floating numbers,
 // and arbitrates 5-stage primary interactions + Q~Y hotbar / SmartCast / approach-pickup.
 
+import { actorDistanceSquared } from './ground-view.mjs';
 import { BattlePresentation } from './battle-presentation.mjs';
 import {
   decodeAppearances,
@@ -789,9 +790,7 @@ export class BattlePanel {
     for (const r of remotes) {
       const actor = this.actors.get(r.id);
       if (actor?.kind !== 'player' || !actor.online) continue;
-      const dx = r.x - point.x;
-      const dy = r.y - 20 - point.y;
-      const d = dx * dx + dy * dy;
+      const d = actorDistanceSquared(point,r);
       if (d < bestDist) {
         bestDist = d;
         best = { id: r.id, x: r.x, y: r.y, actor };
@@ -803,7 +802,8 @@ export class BattlePanel {
   #findNpcOrPortalAt(point, remotes) {
     const candidates = [];
     let best = Infinity;
-    for (const portal of this.scene.portals ?? []) {
+    const direct = point.surface != null && point.kind === 'actor';
+    for (const portal of direct ? [] : this.scene.portals ?? []) {
       if (portal.policyClosed) continue;
       const distance = Math.hypot(portal.x - point.x, portal.y - point.y);
       if (!Number.isFinite(distance) || distance > (portal.hitRadiusPx ?? 36) || distance > best) continue;
@@ -831,9 +831,7 @@ export class BattlePanel {
       const vital = this.vitalById.get(r.id);
       // Service NPCs have no combat health (or explicit friendly flag)
       if (vital?.health?.current > 0 && !this.scene.friendlyNpcs?.includes(actor.species)) continue;
-      const dx = r.x - point.x;
-      const dy = r.y - 20 - point.y;
-      if (dx * dx + dy * dy <= 40 * 40) {
+      if (actorDistanceSquared(point,r) <= 40 * 40) {
         return {
           kind: 'npc',
           id: r.id,
@@ -859,9 +857,7 @@ export class BattlePanel {
       if (actor?.kind === 'player' && !allowPlayer) continue;
       const vital = this.vitalById.get(t.id);
       if (!vital?.health?.current) continue;
-      const dx = p.x - point.x;
-      const dy = p.y - 20 - point.y;
-      const d = dx * dx + dy * dy;
+      const d = actorDistanceSquared(point,p);
       if (d < bestDist) {
         bestDist = d;
         best = t;
@@ -879,11 +875,12 @@ export class BattlePanel {
     const ctrlHeld = Boolean(modifiers.ctrlHeld);
     const primedSkillId = this.selectedSkillId;
 
-    const stallHit = this.#findStallAt(point, remotes);
+    const direct = point.surface != null && point.kind === 'actor';
+    const stallHit = !direct && this.#findStallAt(point, remotes);
     const playerHit = !ctrlHeld && primedSkillId == null && !this.scene.pvpFreeForAll
       ? this.#findPlayerAt(point, remotes)
       : null;
-    const dropHit = pickGroundDrop(point, this.groundDrops);
+    const dropHit = !direct && pickGroundDrop(point, this.groundDrops);
     const npcOrPortalHit = primedSkillId == null ? this.#findNpcOrPortalAt(point, remotes) : null;
     const hostileTargetHit = this.#findHostileTargetAt(
       point,

@@ -119,3 +119,14 @@ export function viewMove(view, dx, dy) {
   const {x,y} = view.groundDirection(dx,dy);
   return {x:Math.trunc(x*32767),y:Math.trunc(y*32767)};
 }
+
+// Picking may miss. Never retry a rejected surface against the plane behind it.
+export function inputPoint(view,x,y) {
+  return view.pickPoint ? view.pickPoint(x,y) : view.worldPoint(x,y);
+}
+
+export function actorDistanceSquared(point,actor) {
+  if (point.surface != null) return point.kind==='actor' && point.id===actor.id ? 0 : Infinity;
+  const dx=actor.x-point.x, dy=actor.y-20-point.y;
+  return dx*dx+dy*dy;
+}

@@ -52,7 +52,7 @@ export class SmartCastCursor {
     if (!this.point || typeof worldProjector !== 'function') return null;
     const world = worldProjector({ ...this.point });
     return world && Number.isFinite(world.x) && Number.isFinite(world.y)
-      ? { x: world.x, y: world.y }
+      ? (world.surface != null ? { ...world } : { x: world.x, y: world.y })
       : null;
   }
 }

@@ -559,6 +559,11 @@ test('BattlePanel coalesces ITB2 receiveBatch, keeps non-combat NPCs & Appearing
   assert.equal(d1.kind, 'stall');
   assert.equal(interacts.at(-1)?.kind, 'stall');
 
+  // A frontmost 3D mesh overrides overlapping planar player and stall hitboxes.
+  const meshHit = panel.pick({x:130,y:100,surface:7,kind:'actor',id:'4:1'},visible,ownerAtOrigin);
+  assert.equal(meshHit.kind,'attack');
+  assert.equal(attacked.at(-1),'4:1');
+
   // Stage 2: Peaceful player click opens whisper (unless Ctrl force-attack is held!)
   scene.stalls = [];
   const d2 = panel.pick({ x: 130, y: 100 }, visible, ownerAtOrigin, { ctrlHeld: false });
