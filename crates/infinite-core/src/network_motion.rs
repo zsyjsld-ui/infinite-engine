@@ -84,8 +84,9 @@ impl MotionPeer {
     if self.sender.in_flight_is_reset(f.sequence) {
      // Mixed transports deliver reset snapshots over the reliable stream.
      interval = c.ordered_retry_ms();
-    } else if self.delayed(now, c) {
-     // A fresh delta can still supersede this one on the next turn.
+    } else if self.delayed(now, c) || self.sender.pacing_datagrams() {
+     // A paced crowd snapshot can replace this delta. Retrying on the
+     // normal timer between slots would refill the queue with stale state.
      let floor = c.retry_ms.saturating_mul(3).min(c.ordered_retry_ms());
      interval = interval.max(floor);
     }

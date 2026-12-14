@@ -76,12 +76,12 @@ struct Slot {generation:u32,peer:Option<Peer>}
 /// namespace after process restart and authenticates every connection/ACK.
 /// observe must admit every CombatFrame in order, including during disconnect;
 /// on backpressure the host retains/retries that frame or starts explicit recovery.
-pub struct CombatConnections {config:NetworkConfig,ordered:bool,datagram_feedback:bool,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,coordinate_stride:u8,motion_lod:Option<crate::MotionLodPolicy>}
+pub struct CombatConnections {config:NetworkConfig,ordered:bool,datagram_feedback:bool,pace_crowd:bool,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,coordinate_stride:u8,motion_lod:Option<crate::MotionLodPolicy>}
 impl CombatConnections {
     pub fn new(first_stream:u64,config:NetworkConfig)->Result<Self,NetworkError>{
         if config.connections==0||config.connections>MAX_NETWORK_CONNECTIONS||config.quantum_bytes==0||config.quantum_bytes>crate::MAX_COMBAT_SYNC_PACKET_BYTES+4||config.retry_ms==0||config.ack_timeout_ms<config.retry_ms||config.blocked_timeout_ms==0{return Err(NetworkError::InvalidConfig);}
         if config.combat.pending_events==0||config.combat.pending_events>crate::MAX_PENDING_COMBAT_EVENTS||config.combat.events_per_packet==0||config.combat.events_per_packet>crate::MAX_COMBAT_EVENTS_PER_PACKET||config.combat.events_per_packet>config.combat.pending_events{return Err(NetworkError::InvalidConfig);}
-        Ok(Self{config,ordered:false,datagram_feedback:false,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,coordinate_stride:1,motion_lod:None})
+        Ok(Self{config,ordered:false,datagram_feedback:false,pace_crowd:false,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,coordinate_stride:1,motion_lod:None})
     }
     /// Applied at the next motion poll, including connections opened after the change.
     pub fn set_coordinate_stride(&mut self, ticks: u8) {
@@ -108,6 +108,11 @@ impl CombatConnections {
         for motion in self.slots.iter_mut().filter_map(|s| s.peer.as_mut()?.motion.as_mut()) {
             motion.datagram_feedback = enabled;
         }
+    }
+    /// Pace new public motion snapshots in dense combat. Only
+    /// enable when the owner also receives an independent authority stream.
+    pub fn configure_crowd_motion_pacing(&mut self, enabled: bool) {
+        self.pace_crowd = enabled;
     }
     pub fn configure_motion_window(&mut self,packets:usize){
         let cap=packets.clamp(1,crate::MAX_MOTION_WINDOW_PACKETS);
@@ -313,7 +318,10 @@ impl CombatConnections {
             if selected==Some(2){if let Some(kind)=p.components.as_mut().unwrap().poll(components,frame,now,reliable,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if !p.components.as_ref().unwrap().partial(){p.next_channel=0;}continue;}
             let motion_turn=if p.components.is_some(){selected==Some(1)}else{!combat_partial&&p.motion.as_ref().is_some_and(|m|m.partial()||(m.ready(frame,now,self.config)&&(p.prefer_motion||!combat_ready)))};
             if motion_turn{
-                p.motion.as_mut().unwrap().sender.set_coordinate_stride(self.coordinate_stride);
+                let sender = &mut p.motion.as_mut().unwrap().sender;
+                sender.set_coordinate_stride(self.coordinate_stride);
+                sender.pace_crowd = self.pace_crowd;
+                sender.combat_waiting = p.first_sent.is_some_and(|at| now.saturating_sub(at) >= self.config.retry_ms / 2);
                 let before=r.packets;if let Some(kind)=p.motion.as_mut().unwrap().poll(frame,now,self.config,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if r.packets>before{p.prefer_motion=false;}if !p.motion.as_ref().unwrap().partial(){p.next_channel=2;}continue;}
             p.next_channel=1;
             if p.window.is_some(){let before=r.packets;poll_window(p,id,now,reliable,budget,&mut r,notices,write);if r.packets>before{p.prefer_motion=true;}continue;}

@@ -296,6 +296,12 @@ impl BattleVisibility{
  pub(crate) fn configure_ordered_delivery(&mut self){
   self.net.configure_ordered_delivery(true);
   self.net.configure_datagram_feedback(true);
+  self.set_crowd_motion_pacing(true);
+ }
+ /// Pace shared movement snapshots under pressure. The separate owner
+ /// channel, reliable combat events and visibility changes remain eligible.
+ pub fn set_crowd_motion_pacing(&mut self, enabled: bool) {
+  self.net.configure_crowd_motion_pacing(enabled);
  }
  pub(crate) fn motion_delayed(&self,id:ConnectionId,now:u64)->bool{self.net.motion_delayed(id,now)}
  pub(crate) fn set_coordinate_stride(&mut self, ticks:u8) {

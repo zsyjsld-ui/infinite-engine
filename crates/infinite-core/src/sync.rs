@@ -632,6 +632,8 @@ pub struct SyncSender {
     visible:VisibleRows,
     compact_v3: bool,
     coordinate_stride: u8,
+    pub(crate) pace_crowd: bool,
+    pub(crate) combat_waiting: bool,
     crowd: Option<(EntityId,Option<EntityId>,u8)>,
     lod: Option<MotionLodPolicy>,
     last_outer_tick: Option<Tick>,
@@ -660,7 +662,7 @@ impl SyncSender {
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
             baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default(),
-            compact_v3:false,coordinate_stride:1,crowd:None,lod:None,last_outer_tick:None,pending_outer_tick:None,
+            compact_v3:false,coordinate_stride:1,pace_crowd:false,combat_waiting:false,crowd:None,lod:None,last_outer_tick:None,pending_outer_tick:None,
             window_capacity:1,in_flight:VecDeque::new(),
             datagram_mode:false,datagram_base_seq:0,last_issued_staged:Vec::new(),sent_states:VecDeque::new() }
     }
@@ -749,6 +751,9 @@ impl SyncSender {
         self.coordinate_stride = ticks.max(1);
     }
 
+    pub(crate) fn pacing_datagrams(&self) -> bool {
+        self.pace_crowd && self.datagram_mode && self.crowd.is_some() && self.coordinate_stride >= 6
+    }
     pub fn is_compact_v3(&self) -> bool { self.compact_v3 }
     pub fn lod_policy(&self) -> Option<MotionLodPolicy> { self.lod }
     pub fn prepare(&mut self, frame: &SpatialFrame, view: ViewRect) -> Result<Option<&[u8]>,SyncError> {
@@ -791,6 +796,26 @@ impl SyncSender {
         };
         let stride = u64::from(stride);
         let defer_inner = has_baseline && stride > 1 && tick.0.wrapping_add(self.stream) % stride != 0;
+        // In a crowded fight, different players start or stop moving on
+        // almost every turn. Datagrams repeat changes since the last ACK,
+        // while a reliable stream accumulates non-replaceable old snapshots.
+        // Pace before issuing a sequence. Never postpone AOI or relocations.
+        if defer_inner && pipelined && self.crowd.is_some() && self.pace_crowd {
+            // The fixed phase is independent of the changing stride. Always
+            // offer a sample at least once per 12 turns. Use the halfway
+            // slot too unless movement or combat confirmations are late.
+            let phase = tick.0.wrapping_add(self.stream);
+            let interval = if congested || self.combat_waiting { 12 } else { 6 };
+            let issued = if datagram { &self.last_issued_staged } else { &self.baseline };
+            if phase % interval != 0
+                && self.staged.len() == issued.len()
+                && self.staged.iter().zip(issued).all(|(a, b)| {
+                    a.entity == b.entity && a.motion_revision == b.motion_revision
+                }) {
+                self.last_tick = tick;
+                return Ok(None);
+            }
+        }
         // Under node-wide pressure, the confirmed base can still predate
         // a transition even before this individual receiver's ACK is late.
         let congested = if datagram {
@@ -1234,5 +1259,128 @@ mod visibility_cache_tests {
         w.set_position(extra[0],p(33)).unwrap();f.capture(&w).unwrap();check(&w,&f,&mut c,v,false);
         assert_eq!(f.collect_rows_cached(rect(0,33),&mut c),Err(SyncError::LimitExceeded));check(&w,&f,&mut c,v,false);
         for id in extra{w.despawn(id).unwrap();}f.capture(&w).unwrap();check(&w,&f,&mut c,v,false);assert!(c.complete);assert_eq!(c.candidates.len(),1);
+    }
+}
+
+#[cfg(test)]
+mod crowd_motion {
+    use super::*;
+    use crate::sync_wire::Replica;
+
+    struct View {
+        world: World,
+        sender: SyncSender,
+        client: Replica,
+        frame: SpatialFrame,
+        rect: ViewRect,
+        actor: EntityId,
+    }
+
+    impl View {
+        fn new() -> Self {
+            let mut world = World::default();
+            let owner = world.spawn(GridPosition::default()).unwrap();
+            let actor = world.spawn(GridPosition { x: 1, y: 0 }).unwrap();
+            let mut sender = SyncSender::new_compact_v3(12, None);
+            sender.set_datagram_mode(true);
+            sender.set_coordinate_stride(12);
+            sender.pace_crowd = true;
+            sender.crowd_focus(Some(owner), None);
+            let mut client = Replica::new(12);
+            client.set_datagram_mode(true);
+            let mut v = Self {
+                world, sender, client, actor,
+                rect: ViewRect { min: GridPosition::default(), max: GridPosition { x: 10, y: 10 } },
+                frame: SpatialFrame::new(NonZeroU32::new(8).unwrap()),
+            };
+            v.deliver();
+            v
+        }
+        fn step(&mut self) -> Option<Vec<u8>> {
+            self.world.advance_tick().unwrap();
+            self.frame.capture(&self.world).unwrap();
+            self.sender.prepare(&self.frame, self.rect).unwrap().map(<[u8]>::to_vec)
+        }
+        fn deliver(&mut self) {
+            let packet = self.step().unwrap();
+            let ack = self.client.apply(&packet).unwrap().acknowledgement();
+            self.sender.acknowledge_packet(&ack).unwrap();
+        }
+        fn move_to(&mut self, x: i32, status: MovementStatus) {
+            self.world.set_directional_position(self.actor, GridPosition { x, y: 0 }, status).unwrap();
+        }
+    }
+
+    #[test]
+    fn pacing_keeps_membership_revision_and_return_to_acknowledged_position() {
+        let mut v = View::new();
+        v.move_to(2, MovementStatus::Moving);
+        assert!(v.step().is_none());
+        v.world.relocate(v.actor, GridPosition { x: 3, y: 0 }).unwrap();
+        v.deliver();
+        assert_eq!(v.client.states()[1].motion_revision, 1);
+        v.rect.max.x = 0;
+        v.deliver();
+        assert_eq!(v.client.states().len(), 1);
+        v.rect.max.x = 10;
+        v.deliver();
+        let base = v.client.states().to_vec();
+        // Deliver tick six but lose its ACK. A return to the confirmed
+        // state must still undo the excursion on this client.
+        v.move_to(4, MovementStatus::Stopped);
+        let packet = v.step().unwrap();
+        v.client.apply(&packet).unwrap();
+        assert_ne!(v.client.states(), base);
+        v.move_to(3, base[1].movement);
+        assert!(v.step().is_none());
+        v.sender.set_coordinate_stride(1);
+        v.deliver();
+        assert_eq!(v.client.states(), base);
+        assert!(v.client.apply(&packet).unwrap().duplicate);
+    }
+
+    #[test]
+    fn ordered_samples_chain_to_the_last_issued_frame_and_keep_it_until_ack() {
+        let mut v = View::new();
+        v.sender = SyncSender::new_compact_v3(12, None);
+        v.sender.set_window_capacity(4);
+        v.sender.set_coordinate_stride(6);
+        v.sender.pace_crowd = true;
+        v.sender.crowd_focus(Some(v.actor), None);
+        let mut client = Replica::new_windowed(12);
+        let first = v.step().unwrap();
+        v.move_to(4, MovementStatus::Moving);
+        assert!(v.step().is_none());
+        v.world.relocate(v.actor, GridPosition { x: 6, y: 0 }).unwrap();
+        let second = v.step().unwrap();
+        assert_eq!(v.sender.in_flight_count(), 2);
+        v.move_to(7, MovementStatus::Stopped);
+        assert!(v.step().is_none());
+        let third = v.step().unwrap();
+        assert_eq!(v.sender.in_flight_count(), 3);
+        assert_eq!(v.sender.pending_packet().unwrap(), first);
+        client.apply(&first).unwrap();
+        client.apply(&second).unwrap();
+        let ack = client.apply(&third).unwrap().acknowledgement();
+        v.sender.acknowledge_packet(&ack).unwrap();
+        assert_eq!(v.sender.in_flight_count(), 0);
+        assert_eq!(client.states()[1].position.x, 7);
+    }
+
+    #[test]
+    fn changing_stride_cannot_starve_a_stop_or_hold_it_after_leaving_combat() {
+        let mut v = View::new();
+        v.sender.combat_waiting = true;
+        v.move_to(2, MovementStatus::Stopped);
+        for tick in 2..12 {
+            v.sender.set_coordinate_stride(if tick == 8 { 12 } else { 10 });
+            assert!(v.step().is_none());
+        }
+        v.deliver();
+        assert_eq!(v.client.states()[1].position.x, 2);
+        v.move_to(3, MovementStatus::Moving);
+        v.sender.crowd_focus(None, None);
+        v.deliver();
+        assert_eq!(v.client.states()[1].position.x, 3);
     }
 }
