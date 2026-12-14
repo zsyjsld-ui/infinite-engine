@@ -27,7 +27,7 @@ fn key(path:&Path)->io::Result<Key> {
 }
 
 fn invalid()->io::Error {
-    io::Error::other("usage: launch [--setup | --portal] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N] [--game-mbps N] [--assets-origin HTTPS_ORIGIN] [--machine-dir DIR]")
+    io::Error::other("usage: launch [--setup | --portal] [--partitioned] [--join-file FILE] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N] [--game-mbps N] [--assets-origin HTTPS_ORIGIN] [--machine-dir DIR]")
 }
 
 // The interactive preset uses its own directory, separate from local demos.
@@ -76,6 +76,8 @@ async fn main()->io::Result<()> {
     let mut root=None;
     let mut port=None;
     let mut setup=false;
+    let mut split=false;
+    let mut join_file:Option<PathBuf>=None;
     let mut portal=false;
     let mut node=None;
     let mut pair_port=None;
@@ -88,9 +90,11 @@ async fn main()->io::Result<()> {
     let mut args=std::env::args().skip(1);
     while let Some(flag)=args.next() {
         if flag=="--portal" {portal=true;continue}
+        if flag=="--partitioned" {split=true;continue}
         if flag=="--setup" {setup=true;continue}
         let v=args.next().ok_or_else(invalid)?;
         match flag.as_str() {
+            "--join-file"=>join_file=Some(PathBuf::from(v)),
             "--data"=>root=Some(PathBuf::from(v)),
             "--port"=>port=Some(v.parse::<u16>().map_err(|_|invalid())?),
             "--pair-port"=>pair_port=Some(v.parse::<u16>().map_err(|_|invalid())?),
@@ -104,6 +108,7 @@ async fn main()->io::Result<()> {
             _=>return Err(invalid()),
         }
     }
+    if (join_file.is_some() && node.is_none()) || (split && !setup && node.is_none()) {return Err(invalid())}
     if portal {
         if assets.is_some() || machine.is_some() || game_mbps.is_some() ||
             setup || node.is_some() || pair_port.is_some() || count!=0 ||
@@ -171,16 +176,21 @@ async fn main()->io::Result<()> {
         edge.http_handler=assets.clone();
         edge.worker_threads=NonZeroUsize::new(cores.min(2)).unwrap();
         edge.capacity.total_cpu_millicores=cores as u32*1000;
-        let maps=(1..=2).map(|slot|Map {
+        let maps=(1..=if split {4} else {2}).map(|slot|Map {
             archive:ArchiveSpec {slot,map:MapId(u32::from(slot)),channel:ChannelId::PRIMARY,hash:[7;32]},
             demand:WorkloadDemand::dedicated_open_world_map(13,0,13),initial:Arc::from([1]),
         }).collect();
         let config=Config::new(edge,root.join(format!("node-{id}")),maps);
         let label=if node.is_some() {format!("服务器 {id:02}")} else {format!("本机节点 {id:02}")};
         let auth=player.clone();
-        let (handle,entry)=Launch::enroll(&label,config,bind,
+        let (handle,entry)=Launch::enroll_with_partitions(&label,config,bind,split,
             |_|Ok((WorldShardSpec::new(owner_world::map()),Box::new(owner_world::Sample))),
-            move |request|(request.bearer_token()==Some(auth.expose())).then_some(Admission {account:100,slot:1})).await?;
+            move |request|{
+                if request.bearer_token()!=Some(auth.expose()) {return None}
+                // Only for this synthetic demo, with a distinct test account per slot.
+                let slot=if split {request.header("x-demo-slot").unwrap_or("1").parse().ok()?} else {1};
+                Some(Admission {account:99+u64::from(slot),slot})
+            }).await?;
         nodes.push(entry);
         handles.push(handle);
     }
@@ -189,6 +199,9 @@ async fn main()->io::Result<()> {
     } else {
         Console::discover(port,admin.clone(),nodes,root.join("peers")).await?
     };
+    if let Some(file)=join_file {
+        panel.join_group(&fs::read_to_string(file)?).await?;
+    }
     println!("http://127.0.0.1:{}/",panel.port());
     println!("{}",admin.expose());
     io::stdout().flush()?;
@@ -196,16 +209,19 @@ async fn main()->io::Result<()> {
     eprintln!("本机退出请在数据目录中新建空文件 STOP。整组停机需先在各机创建 DRAIN，全部出现 DRAINED 后再创建 STOP。");
 
     let started=Instant::now();
-    let mut epochs=vec![None;handles.len()];
+    let mut epochs=vec![std::collections::BTreeMap::new();handles.len()];
     let mut clients=tokio::task::JoinSet::new();
     while !stop.try_exists()? && !drain.try_exists()? && !duration.is_some_and(|t|started.elapsed().as_secs()>=t) {
         while clients.try_join_next().is_some() {}
         for (site,previous) in handles.iter().zip(&mut epochs) {
-            if let Some(world)=site.active() {
-                if *previous!=Some(world.epoch()) {
+            for world in site.active_worlds() {
+                let first=world.archives()[0].slot;
+                if previous.get(&first)!=Some(&world.epoch()) {
                     eprintln!("节点 {} 已接管，玩家入口 {}",world.node().0,world.ws_endpoint());
-                    *previous=Some(world.epoch());
-                    for i in 1..=count {clients.spawn(owner_world::player(world.clone(),i));}
+                    previous.insert(first,world.epoch());
+                    for i in 1..=count {
+                        if !split || first==1+(i%2) as u16 {clients.spawn(owner_world::player(world.clone(),i));}
+                    }
                 }
             }
         }

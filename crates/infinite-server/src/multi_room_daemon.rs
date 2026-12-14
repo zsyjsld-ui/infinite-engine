@@ -481,6 +481,7 @@ struct EdgeDaemonShared {
     room_handles: Mutex<BTreeMap<u64, HostedPackRoom>>,
     gateway_backing_shards: Mutex<BTreeMap<u64, u64>>,
     world_map_backing_shards: Mutex<BTreeMap<(MapId, ChannelId), u64>>,
+    admitting: std::sync::atomic::AtomicUsize,
     live_clients: Mutex<BTreeMap<ShardAccount, LiveClientLink>>,
     vpc_peer_addrs: RwLock<BTreeMap<NodeId, SocketAddr>>,
     vpc_trunks: AsyncMutex<BTreeMap<NodeId, VpcTrunkClientHandle>>,
@@ -891,6 +892,7 @@ impl MultiRoomEdgeServer {
             room_handles: Mutex::new(BTreeMap::new()),
             gateway_backing_shards: Mutex::new(BTreeMap::new()),
             world_map_backing_shards: Mutex::new(BTreeMap::new()),
+            admitting: Default::default(),
             live_clients: Mutex::new(BTreeMap::new()),
             vpc_peer_addrs: RwLock::new(BTreeMap::new()),
             vpc_trunks: AsyncMutex::new(BTreeMap::new()),
@@ -2114,6 +2116,14 @@ impl MultiRoomEdgeServer {
         self.shared.admission.stats(&self.shared)
     }
 
+    pub(crate) fn idle_after_pause(&self)->bool {
+        self.in_maintenance() && self.shared.admitting.load(Ordering::Acquire)==0 && self.online_sessions()==0
+    }
+
+    pub(crate) fn online_sessions(&self)->usize {
+        self.shared.live_clients.lock().map(|c|c.len()).unwrap_or(usize::MAX)
+    }
+
     pub(crate) fn in_maintenance(&self) -> bool {
         self.shared.admission.maintenance.load(Ordering::Acquire)
     }
@@ -2345,6 +2355,7 @@ async fn handle_edge_ws_connection(
     let ingress_order = shared.allocate_session_order()?;
     let (control_tx,mut control_rx)=tokio::sync::watch::channel(None);
     let mut gateway = GatewayConnection {shared: &shared, slot: None, seat: None, control:Some(control_tx)};
+    let registering=Registering::new(&shared.admitting);
     let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), false).await {
         Ok(s) => s,
         Err(err) => {
@@ -2507,6 +2518,7 @@ async fn handle_edge_ws_connection(
         _cutover_hold: None,
     });
 
+    drop(registering);
     let owner_ack_deadline = tokio::time::Instant::now() + OWNER_ACK_TIMEOUT;
     let mut rate_limiter = shared
         .inbound_rate_limit
@@ -2784,6 +2796,7 @@ async fn handle_edge_wt_connection(
         seat: None,
         control: Some(control_tx),
     };
+    let registering=Registering::new(&shared.admitting);
     let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), true).await
     {
         Ok(s) => s,
@@ -2963,6 +2976,7 @@ async fn handle_edge_wt_connection(
         },
     );
 
+    drop(registering);
     let owner_ack_deadline = tokio::time::Instant::now() + OWNER_ACK_TIMEOUT;
     let mut rate_limiter = shared
         .inbound_rate_limit
@@ -3261,6 +3275,19 @@ impl Drop for GatewayConnection<'_> {
         }
     }
 }
+// Cover the interval between final admission and live link registration.
+// A cancelled handshake also relinquishes its reservation.
+struct Registering<'a>(&'a std::sync::atomic::AtomicUsize);
+impl<'a> Registering<'a> {
+    fn new(count:&'a std::sync::atomic::AtomicUsize)->Self {
+        count.fetch_add(1,Ordering::AcqRel);
+        Self(count)
+    }
+}
+impl Drop for Registering<'_> {
+    fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}
+}
+
 async fn admit_handshake(
     gateway: &mut GatewayConnection<'_>,
     shared: &EdgeDaemonShared,

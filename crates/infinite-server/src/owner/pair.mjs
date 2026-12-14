@@ -169,6 +169,10 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
   };
   function render(info,nodes) {
     portalView(info);
+    $('balance').hidden=!info?.balance;
+    $('balance').textContent=info?.balance?'分线调度 · '+info.balance:'';
+    $('autoHost').hidden=!info?.expandable;
+    $('cancelInstall').hidden=!info?.provisioning;
     $('pairing').hidden=!info || !!info.portal;
     if(info?.portal) {current=info;return}
     $('pairHelp').hidden=!!info || !nodes.some(n=>n?.setup);
@@ -251,13 +255,21 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     try {
       if(title && !await confirmChange(title,lines)) return;
       const reply=await api('pair/'+action,body);
+      if(action==='provision') {
+        if(!reply.startsWith('#!/usr/bin/python3')) throw Error('服务端不支持自动安装。');
+        const link=document.createElement('a');
+        link.href=URL.createObjectURL(new Blob([reply],{type:'application/octet-stream'}));
+        link.download='infinite-user-data.py';
+        link.click();
+        setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+      }
       if(action==='issue' || action==='issue-host') {
         const [stamp,code]=reply.split('\n');
         generation=stamp;
         $('issued').value=code;
         until=Date.now()+300000;
       } else if(action!=='forget') clearCode();
-      const text=({'issue-host':'把加入码交给原配对发起节点，仅用于可信私网。',extend:'宿主已登记，正在核对启动条件。请查看下方组网状态。',unlink:'已从组内移除。',detach:'本机已移除，请在原发起节点核对回执。重启后可重新登记。',permit:'已允许管理接管。',withdraw:'本机已暂停参与。',enable:'已启用自动接管。',issue:'请复制配对码，在主控的“添加服务器”中使用。',cancel:'配对码已作废。',add:current?.control.installed?'已恢复配对，请在该节点重新允许接管。':'已添加服务器，主控可继续部署。',revoke:'已撤销主控授权。',forget:'已从主控移除管理连接。'})[action];
+      const text=({provision:'脚本已生成，请在 30 分钟内交给新机。完成后下方会出现新宿主。','cancel-provision':'已撤销待用的新机授权。','issue-host':'把加入码交给原配对发起节点，仅用于可信私网。',extend:'宿主已登记，正在核对启动条件。请查看下方组网状态。',unlink:'已从组内移除。',detach:'本机已移除，请在原发起节点核对回执。重启后可重新登记。',permit:'已允许管理接管。',withdraw:'本机已暂停参与。',enable:'已启用自动接管。',issue:'请复制配对码，在主控的“添加服务器”中使用。',cancel:'配对码已作废。',add:current?.control.installed?'已恢复配对，请在该节点重新允许接管。':'已添加服务器，主控可继续部署。',revoke:'已撤销主控授权。',forget:'已从主控移除管理连接。'})[action];
       result(text);
       record([text]);
       await refresh();
@@ -269,6 +281,15 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
       $('pairing').removeAttribute('aria-busy');
     }
   }
+  $('installer').onsubmit=e=>{
+    e.preventDefault();
+    const url=$('releaseUrl').value.trim(), hash=$('releaseHash').value.trim(), rate=$('releaseMbps').value;
+    if(!/^https:\/\/[^@?#\s]+$/.test(url) || !/^[0-9a-f]{64}$/i.test(hash)) return result('请使用无查询参数的 HTTPS 文件地址和构建方提供的 SHA-256。',true);
+    change('provision',[url,hash,rate].join('\n'),'为一台新服务器授权自动部署？',[
+      '将自动分配编号，新机独立出口 '+rate+' Mbps。只使用已核验的同版本 Linux 服务端文件。',
+      '脚本包含一次性入组授权。新机器可读写本组存档，请仅交给自己管理的可信机器。']);
+  };
+  $('cancelInstall').onclick=()=>change('cancel-provision','','撤销未使用的自动入组授权？',['已加入的机器继续工作。']);
   $('issueHost').onclick=()=>change('issue-host','','允许本机加入运行中的组？',['持码人可以把这台机器加入其接管池并管理它。只交给可信组，5 分钟内单次有效。']);
   $('extendPeer').onsubmit=e=>{
     e.preventDefault();

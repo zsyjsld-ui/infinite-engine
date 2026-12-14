@@ -3,7 +3,7 @@
 //! A dedicated one-use invitation is separate from initial group pairing.
 use super::*;
 use crate::quorum::{Layout,Member};
-const MAX:usize=8;
+pub(super) const MAX:usize=8;
 
 pub(in crate::owner::launch) fn read_mark(site:&Station)->io::Result<Option<String>> {
     Ok(disk::read(site,"participation")?.filter(|v|v!="off"))
@@ -60,7 +60,8 @@ fn parse(site:&Station,data:&str)->io::Result<Mounted> {
         members.try_into().map_err(|_|invalid())?).map_err(|_|invalid())?;
     group.set_node_capacity(site.config.edge.capacity);
     let plan=Plan {text:String::new(),label:label.into(),index:3,ids,addresses};
-    Ok(Mounted {plan,group,_voters:Vec::new(),service:None,phase:Phase::Parked})
+    let groups=site.partition_groups(&group).map_err(|_|invalid())?;
+    Ok(Mounted {plan,group,groups,_voters:Vec::new(),service:None,phase:Phase::Parked})
 }
 
 pub(in crate::owner::launch) fn restore_worker(site:&Station)->io::Result<Option<Mounted>> {
@@ -155,8 +156,10 @@ impl Pairing {
         let mut config=s.config.clone();
         saved.launch(&mut config.edge,false)?;
         config.check().map_err(|_|422u16)?;
-        drop(TcpListener::bind(config.edge.bind_addr).await.map_err(|_|423u16)?);
-        if m.group.inspect().await.iter().any(Option::is_none) {return Err(503)}
+        s.check_ports(config.edge.bind_addr).await?;
+        for group in &m.groups {
+            if group.inspect().await.iter().any(Option::is_none) {return Err(503)}
+        }
         if self.credential(5)?!=credential {return Err(410)}
         self.access.lock().unwrap().code=None;
         let mut state=s.state.lock().unwrap();
@@ -167,6 +170,7 @@ impl Pairing {
         disk::save(s,"game-host",input).map_err(|_|500u16)?;
         state.error=0;
         state.socket.take();
+        state.reserved.clear();
         state.mounted=Some(m);
         saved.revision=saved.revision.wrapping_add(1);
         state.revision=state.revision.wrapping_add(1);

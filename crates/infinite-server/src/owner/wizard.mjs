@@ -23,8 +23,10 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     const ok=primary!==undefined;
     const staged=list.some(i=>nodes[i].setup.phase==='staged');
     const paused=list.every(i=>nodes[i].setup.phase==='parked');
+    const split=nodes[list[0]].setup.partitions?.length;
+    const owned=list.flatMap(i=>nodes[i].setup.partitions||[]).filter(s=>s.epoch!=='0');
     const title=paused?'所示宿主均已退出':pair.member() && !ok && !staged?'本机为候选节点':preview?(single?'单机部署':'三节点组网'):ok?'服务已接管':staged?'等待完成部署':'等待主节点就绪';
-    const root=preview?'部署预览':ok?'游戏入口 · '+esc(active(primary).socket):pair.member()?'当前未在本机接管':'暂无活动入口';
+    const root=preview?'部署预览':split?'独立分线 · 当前可见 '+owned.length+' / '+split:ok?'游戏入口 · '+esc(active(primary).socket):pair.member()?'当前未在本机接管':'暂无活动入口';
     const local=list.every(i=>/^(127\.|\[::1\])/.test(nodes[i].setup.address));
     let tip=single?'三份副本保存在同一节点，无法防护整机故障。':
       local?'这些副本使用回环地址，适合本机演练。整机容灾需要三个独立故障域。':'需要三个独立故障域和互通的副本端口。请确认节点不共用同一主机或磁盘。';
@@ -32,6 +34,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     const visible=list.filter(i=>!nodes[i].setup.extra).length;
     if(pair.member()) tip='请到主控管理台查看全部成员和当前游戏入口。';
     else if(!preview && expected>visible) tip='当前只能观测 '+visible+' / '+expected+' 个副本节点，请检查配对连接或管理隧道。';
+    if(!preview && split) tip+=' 各分线独立接管。维护将影响本机承载的全部分线。';
     if(!preview && !single) tip+=' 计划整组停服时，先退出所有候选，再维护并保存退出主用。退出接管仍保留存档副本。';
     return `<article class="panel diagram"><div class="head"><h2>${title}</h2>${preview?pill('待确认','blue'):pill('组 '+nodes[list[0]].setup.group,ok?'green':'amber')}</div>
       <div class="body"><div class="hub">${icon('network')}${root}</div>
@@ -40,6 +43,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
         const position=preview?k:s.members.indexOf(nodes[i].id);
         return `<div class="branch"><div class="machine"><div class="stat"><strong>${label(i)}</strong>${status(i)}</div>
           <small>${preview?'计划挂载':'配置'} ${+s.maps} 张地图 · 节点 ${+nodes[i].id}</small>
+          ${preview?'':(s.partitions||[]).filter(l=>l.epoch!=='0').map(l=>'<div class="lane"><b>地图 '+(+l.map)+' · 线 '+(+l.channel)+'</b>　'+(+l.players)+' 人 · '+(+l.out)+' kbps<small>'+esc(l.socket)+' · 代次 '+esc(l.epoch)+'</small></div>').join('')}
           <div class="disk">${icon('disk')}${s.extra?'接管宿主 · 无投票副本':single?'本机三副本':'副本 0'+(position+1)}<span>${s.extra?(active(i)?esc(active(i).socket):s.port?'游戏端口 '+(+s.port):'接管时分配端口'):esc(s.address)}</span></div>
           ${preview || pair.readonly()?'':'<div class="row hostControls">'+hostButtons(nodes[i],i)+'</div>'}</div></div>`;
       }).join('')}</div><p class="note">${tip}</p>${preview?'':'<div class="row end"><button type="button" class="link" data-page="home">查看运行总览 ›</button></div>'}</div></article>`;
@@ -68,8 +72,10 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     }
   }
   function select() {
+    const split=sites().some(i=>idle(i)&&nodes[i].setup.partitions?.length);
+    if(split && !sites().some(i=>idle(i)&&!nodes[i].setup.partitions?.length)) size=3;
     const resume=sites().some(i=>nodes[i].setup.phase==='staged');
-    const mode=(n,title,text)=>`<button type="button" data-size="${n}" class="mode" aria-pressed="${size===n}" ${resume?'disabled':''}>
+    const mode=(n,title,text)=>`<button type="button" data-size="${n}" class="mode" aria-pressed="${size===n}" ${resume || n===1 && split && !sites().some(i=>idle(i)&&!nodes[i].setup.partitions?.length)?'disabled':''}>
       <span class="icon ${n===1?'blue':'green'}">${icon(n===1?'server':'network')}</span>
       <span><b>${title}</b><small>${text}</small></span></button>`;
     $('stage').innerHTML=`<div class="modes">${mode(1,'单机开服','在一个节点启动，适合快速试用')}${mode(3,'三节点组网','每节点一份副本，自动选出主用宿主')}</div>
@@ -228,7 +234,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     const changed=identity()!==signature;
     if(changed || done) {
       signature=identity();
-      if(pair.group()) size=3;
+      if(pair.group() || sites().some(i=>idle(i)&&nodes[i].setup.partitions?.length)) size=3;
       step=0;choose();draw();
       done=false;
     } else if(updated && step===0) select();

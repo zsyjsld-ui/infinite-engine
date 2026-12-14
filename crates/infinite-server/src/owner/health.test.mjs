@@ -88,3 +88,21 @@ test('parked, joining and unconfirmed stops are never presented as active or sim
   assert.match(assess(site('joining')).result.title,/正在加入/);
   assert.match(fleet([site('draining')],['B']).result.title,/存档/);
 });
+
+import {aggregate} from './host.mjs';
+
+test('partition totals share one uplink and expose a missing writer',()=>{
+  const archive={pending:4,oldest:50,failed:0,waiting:3,rate:2,deferred:1,storage:'Healthy'};
+  const shard={players:6,epoch:'5',out:500,cpu:2200,archive};
+  const setup={phase:'running',group:'g',members:[1],partitions:[{...shard,slot:1},{...shard,slot:2}]};
+  const n={id:1,setup,live:{recovery:{},target:2500},machine:{ceiling:4000}};
+  aggregate(n);
+  assert.equal(n.live.players,12);
+  assert.equal(n.live.maps,2);
+  assert.equal(n.live.out,1000);
+  assert.equal(n.live.target,4000);
+  assert.equal(n.live.pending,8);
+  assert.equal(n.live.recovery.waiting,6);
+  n.setup.partitions[1].epoch='0';
+  assert.ok(fleet([n],['host']).issues.some(i=>i.title.includes('分线 2')));
+});

@@ -116,8 +116,20 @@
           <form id="extendPeer" autocomplete="off" hidden>
             <label for="hostCode">加入运行中的服务器组</label>
             <div class="pairInput"><input id="hostCode" type="password" placeholder="粘贴新机器生成的 IEH1 加入码" required autocomplete="off" maxlength="160"><button class="primary">加入接管池</button></div>
-            <small>仅添加可信游戏宿主。原有三份存档和管理席位保持不变，新增宿主待命，故障时参与接管。</small>
+            <small>仅添加可信游戏宿主。整区模式下新机待命，独立分线模式下可自动接手空闲分线。原有三份存档和管理席位保持不变。</small>
           </form>
+          <details id="autoHost" hidden>
+            <summary>全新云服务器 · 自动安装并入组</summary>
+            <form id="installer" autocomplete="off">
+              <small>适用于已连通私网的 Ubuntu 22.04 / 24.04 x86-64 新机，需要 Python 3、systemd 和 cloud-init。</small>
+              <label>资源服上的服务端程序<input id="releaseUrl" type="url" required maxlength="1024" placeholder="https://assets.example.org/assets/server-linux-x64"></label>
+              <label>构建时得到的 SHA-256<input id="releaseHash" required pattern="[a-fA-F0-9]{64}" maxlength="64" placeholder="64 位十六进制校验值" spellcheck="false"></label>
+              <div class="row"><label>独立出口（Mbps）<input id="releaseMbps" type="number" min="1" max="100000" step="1" value="5" required></label>
+                <button class="primary" type="submit">下载初始化脚本</button>
+                <button class="btn" id="cancelInstall" type="button" hidden>撤销待用授权</button></div>
+              <small>把脚本填入云平台的“用户数据”。仅供一台可信新机使用，授权 30 分钟，重新签发后原授权失效。请勿上传到资源服。</small>
+            </form>
+          </details>
           <div id="pairLinks" class="row"></div>
           <p id="pairResult" role="status" hidden></p>
         </div>
@@ -126,6 +138,7 @@
         <summary>如何使用一次性配对码添加其他机器？</summary>
         <p>当前为本机演练。多机部署时，在每台服务器运行 <code>launch --setup</code>，输入不同的编号和各自的私网 IP，确保组内 TCP 9100、8911 互通。登录新服务器生成配对码，回到主控粘贴添加。</p>
       </details>
+      <div id="balance" class="panel body" hidden role="status"></div>
       <div id="topology"></div>
       <article id="guide" class="panel">
         <div class="head"><h2>开服向导</h2><span id="discovered" class="muted"></span></div>

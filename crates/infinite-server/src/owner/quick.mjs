@@ -74,10 +74,11 @@ export function quickPanel({$,read,update,navigate,serialize,labels,units}) {
     $('paceNote').textContent=current>0?'约 '+Math.ceil(current/60)+' 分钟后恢复自动调节。':
       '适合短时集中登录。新登录和重连可能排队，不会踢人或减少已有团战流量。';
     $('pace').textContent=current>0?'提前恢复':current===0?'限速 10 分钟':'版本未支持';
-    $('pace').disabled ||= !Number.isSafeInteger(current);
+    $('pace').disabled ||= r.multi || !Number.isSafeInteger(current);
+    if(r.multi) $('paceNote').textContent='多分线分别自动调节，临时限速仅适用于单一实例。';
     const on=r.switches.every(Boolean);
     $('defaults').textContent=on?'已全部开启':'全部开启';
-    $('defaults').disabled ||= on;
+    $('defaults').disabled ||= on || r.multi;
     const {values,error}=profile();
     $('undoProfile').hidden=!changed(n.next,n.running);
     $('saveQuick').disabled ||= !!error || !changed(values,n.next);

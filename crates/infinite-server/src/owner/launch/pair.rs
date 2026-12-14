@@ -6,6 +6,8 @@ mod control;
 pub(in crate::owner) use control::portal::Portal;
 mod disk;
 mod workers;
+mod bootstrap;
+mod balance;
 pub(super) use workers::{read_mark,write_mark,restore_worker};
 mod transport;
 
@@ -49,6 +51,8 @@ pub(in crate::owner) struct Pairing {
     addr:SocketAddr,
     access:Mutex<Access>,
     edit:Arc<AsyncMutex<()>>,
+    provision:Mutex<Option<bootstrap::Provision>>,
+    balance:Mutex<String>,
     control:std::sync::OnceLock<control::Control>,
 }
 
@@ -108,7 +112,7 @@ impl Pairing {
         let remote=workers::worker_key(&site)?.or(remote);
         let portal=control::portal::Gate::open(&site)?;
         let access=Mutex::new(Access {remote,permit,portal,links:disk::load_links(&site)?,workers:workers::load(&site)?,code:None});
-        let pair=Arc::new(Self {site,node,addr,access,edit:Default::default(),control:Default::default()});
+        let pair=Arc::new(Self {site,node,addr,access,balance:Default::default(),provision:Default::default(),edit:Default::default(),control:Default::default()});
         pair.restore_control()?;
         Ok((pair,listener))
     }
@@ -152,7 +156,9 @@ impl Pairing {
         let workers=access.workers.iter().map(|p|p.id).collect::<Vec<_>>();
         let extra=self.site.state.lock().unwrap().mounted.as_ref().is_some_and(Mounted::extra);
         let expandable=self.expandable();
-        format!(r#"{{"workers":{workers:?},"extra":{extra},"expandable":{expandable},"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
+        let provisioning=self.provision_key().is_ok();
+        let status=json_quote(&self.balance.lock().unwrap());
+        format!(r#"{{"workers":{workers:?},"extra":{extra},"expandable":{expandable},"provisioning":{provisioning},"balance":{status},"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
             s.id(),self.addr,s.fresh(),access.remote.is_some())
     }
 
@@ -208,6 +214,8 @@ impl Pairing {
     }
 
     pub(in crate::owner) async fn change(self:&Arc<Self>,action:&str,input:&str)->Result<String,u16> {
+        if action=="provision" {return self.provision(input)}
+        if action=="cancel-provision" { *self.provision.lock().unwrap()=None;return Ok("ok".into()) }
         if action=="extend" {return self.extend(input).await}
         if action=="unlink" {return self.unlink(input).await}
         if action=="detach" {return self.detach_worker(self.credential(0)?,input).await}

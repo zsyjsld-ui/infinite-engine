@@ -31,6 +31,10 @@ impl Exchange {
         self.context.extend(nonce);
         Ok(())
     }
+    async fn receive_slow(&mut self)->Result<String,u16> {
+        let (_,data)=read_frame(&mut self.socket,&self.key,&self.context,256,Duration::from_secs(21)).await.map_err(|_|502u16)?;
+        String::from_utf8(data).map_err(|_|502)
+    }
     async fn receive(&mut self,limit:usize)->Result<String,u16> {
         let (n,data)=read_frame(&mut self.socket,&self.key,&self.context,limit,HELLO).await.map_err(|_|502u16)?;
         self.context.extend(n);
@@ -75,7 +79,10 @@ impl Peer {
             } else if state.socket.is_none() {return Err(CONFLICT)}
         }
         stream.send(body).await?;
-        let reply=stream.receive(32768).await?;
+        let reply=if mode==7 {
+            // The hub connects back and verifies all replicas before replying.
+            stream.receive_slow().await?
+        } else {stream.receive(32768).await?};
         let (code,data)=reply.split_once('/').ok_or(502u16)?;
         match code.parse::<u16>() {
             Ok(200)=>Ok(data.into()),
@@ -112,6 +119,7 @@ impl Peer {
 
 impl Pairing {
     async fn connection(self:Arc<Self>,mut socket:TcpStream)->Result<(),u16> {
+        let source=socket.peer_addr().map_err(|_|502u16)?.ip();
         let _=socket.set_nodelay(true);
         let random=random()?;
         socket.write_all(&[&MAGIC[..],&random].concat()).await.map_err(|_|502u16)?;
@@ -121,6 +129,7 @@ impl Pairing {
         let key=||match request[0] {
             2=>self.control_key(sender),
             6=>workers::receipt_key(&self.site),
+            7=>self.provision_key(),
             mode @ (3|4)=>self.grant_key(mode),
             mode=>self.credential(mode),
         };
@@ -139,7 +148,9 @@ impl Pairing {
         // A relayed 16 KiB preview also carries a grant tag and RPC name.
         let limit=if request[0]==2 {16512} else {16432};
         let body=timeout(HELLO,stream.receive(limit)).await.map_err(|_|504u16)??;
-        let result=if request[0]==6 {
+        let result=if request[0]==7 {
+            self.redeem_host(credential,source,&body).await
+        } else if request[0]==6 {
             if body!="receipt" || key()?!=credential {return Err(403)}
             Ok("removed".into())
         } else if request[0]==5 {
@@ -157,6 +168,7 @@ impl Pairing {
                 self.control_request(sender,action,input).await
             } else {
                 match action {
+                    "survey" if input.is_empty()=>self.survey(),
                     "unlink-host"=>self.detach_worker(credential,input).await,
                     "control-check"|"control-stage"|"control-probe"|"control-arm"=>
                         self.install(action,input,Some(credential)).await,
@@ -174,6 +186,7 @@ impl Pairing {
     pub(in crate::owner) async fn run(self:Arc<Self>,listener:TcpListener) {
         let mut work=JoinSet::new();
         work.spawn(self.clone().heartbeat());
+        if self.site.split {work.spawn(self.clone().balance());}
         loop {
             tokio::select! {
                 _=work.join_next(), if !work.is_empty()=>{},
@@ -181,7 +194,7 @@ impl Pairing {
                     let Ok((socket,_))=conn else {break};
                     if work.len()>=17 {continue}
                     let this=self.clone();
-                    work.spawn(async move {let _=timeout(Duration::from_secs(12),this.connection(socket)).await;});
+                    work.spawn(async move {let _=timeout(Duration::from_secs(22),this.connection(socket)).await;});
                 }
             }
         }

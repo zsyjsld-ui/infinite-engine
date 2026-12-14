@@ -386,3 +386,56 @@ async fn managed_group_can_park_restart_and_verify_removal_without_giving_a_work
     assert_eq!(hub.pair.nodes().len(),2);
     assert_eq!(hub.pair.site.group().unwrap().inspect().await.iter().flatten().count(),3);
 }
+
+async fn partitioned(lab:&Lab,id:u32)->Agent {
+    let (_,node)=lab.with_partitions(id,(id+1) as u8,true).await.unwrap();
+    let (pair,listener)=Pairing::open(Arc::new(node),0).await.unwrap();
+    let task=tokio::spawn(pair.clone().run(listener));
+    Agent{pair,task}
+}
+
+#[tokio::test]
+async fn bootstrap_and_spread_one_partition_with_fresh_quorum_and_preserve_other_writers() {
+    let lab=Lab::new();
+    let agents=[partitioned(&lab,1).await,partitioned(&lab,2).await,partitioned(&lab,3).await];
+    let hub=&agents[0].pair;
+    for a in &agents[1..] {hub.change("add",&a.code().await).await.unwrap();}
+    let mut nodes=vec![hub.node.clone()];
+    nodes.extend(hub.nodes().into_iter().map(Arc::new));
+    let mut selection=Vec::new();
+    for (i,p) in agents.iter().enumerate() {
+        selection.push(format!("{i}/{}",p.pair.local().saved.lock().await.revision));
+    }
+    deploy(&nodes,&selection.join(","),false).await.unwrap();
+    let inspect=|a:&Agent|Launch(a.pair.site.clone()).active_worlds();
+    wait_for(||agents.iter().map(|p|inspect(p).len()).sum::<usize>()==4).await;
+    let original=agents.iter().flat_map(inspect).collect::<Vec<_>>();
+    let input=format!("https://assets.example.org/assets/launch\n{}\n5","a".repeat(64));
+    assert!(hub.change("provision",&input.replace("https","http")).await.is_err());
+    let script=hub.change("provision",&input).await.unwrap();
+    assert!(script.starts_with("#!/usr/bin/python3"));
+    let parcel=script.lines().find(|l|l.starts_with("PARCEL = ")).unwrap().split('"').nth(1).unwrap();
+    let spec=String::from_utf8(Base64UrlUnpadded::decode_vec(parcel).unwrap()).unwrap();
+    let ticket=spec.lines().last().unwrap();
+    assert!(!hub.info().contains(ticket));
+    let worker=partitioned(&lab,4).await;
+    worker.pair.enroll_from(ticket).await.unwrap();
+    assert!(hub.provision_key().is_err());
+    let next=partitioned(&lab,5).await;
+    assert!(next.pair.enroll_from(ticket).await.is_err());
+    wait_for(||inspect(&worker).len()==1).await;
+    let moved=inspect(&worker).pop().unwrap();
+    let slot=moved.archives()[0].slot;
+    assert!(moved.grant(Admission {account:42,slot}).await.is_ok());
+    for w in original {
+        if w.archives()[0].slot==slot {
+            assert!(moved.epoch()>w.epoch());
+            assert!(w.checkpoint().await.is_err());
+        } else {w.checkpoint().await.unwrap();}
+    }
+    assert_eq!(agents.iter().map(|p|inspect(p).len()).sum::<usize>(),3);
+    participate(&worker,"maintain").await;
+    participate(&worker,"leave").await;
+    wait_for(||agents.iter().map(|p|inspect(p).len()).sum::<usize>()==4).await;
+    assert!(agents.iter().flat_map(inspect).any(|w|w.archives()[0].slot==slot && w.epoch()>moved.epoch()));
+}

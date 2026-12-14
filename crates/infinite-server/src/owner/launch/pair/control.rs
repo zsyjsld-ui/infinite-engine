@@ -42,6 +42,8 @@ impl Control {
             lease:Mutex::new(Lease::new(Instant::now(),rank,restart))})
     }
 
+    pub(super) fn contains(&self,id:u32)->bool {self.peers.iter().any(|p|p.id==id)}
+
     fn peer(&self,id:u32)->Result<&Peer,u16> {
         self.peers.iter().find(|p|p.id==id).ok_or(403)
     }

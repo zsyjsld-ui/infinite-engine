@@ -51,7 +51,7 @@ pub(super) struct Plan {
 impl Plan {
     pub fn check(site:&Station, input:&str)->Result<Self,u16> {
         let members:Vec<_>=input.split(';').collect();
-        if !matches!(members.len(),1|3) || input.len()>2048 { return Err(400); }
+        if (site.split && members.len()!=3) || !matches!(members.len(),1|3) || input.len()>2048 { return Err(400); }
         let mut ids=Vec::new();
         let mut addresses=Vec::new();
         let mut nonces=Vec::new();

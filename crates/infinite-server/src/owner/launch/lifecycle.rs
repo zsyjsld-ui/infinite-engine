@@ -22,7 +22,7 @@ impl Mounted {
     pub(super) fn epoch(&self)->u64 {
         match self.phase {
             Phase::Retry(id)|Phase::Draining(id)=>id,
-            _=>self.service.as_ref().and_then(|s|s.active()).map_or(0,|s|s.client.epoch()),
+            _=>self.service.as_ref().map_or(0,Services::generation),
         }
     }
 }
@@ -38,14 +38,12 @@ impl Station {
     }
 
     async fn join(self:&Arc<Self>,saved:Arc<AsyncMutex<settings::Saved>>)->Result<(),u16> {
-        let group=self.group().ok_or(409u16)?;
-        if group.inspect().await.iter().flatten().count()<2 {return Err(503)}
+        self.verify_groups(2).await?;
         let mut saved=saved.try_lock_owned().map_err(|_|409u16)?;
         let mut config=self.config.clone();
         saved.launch(&mut config.edge,false)?;
         config.check().map_err(|_|422u16)?;
-        let listener=TcpListener::bind(config.edge.bind_addr).await.map_err(|_|423u16)?;
-        drop(listener);
+        self.check_ports(config.edge.bind_addr).await?;
         self.mark(true).await?;
         let site=self.clone();
         let result=tokio::task::spawn_blocking(move ||site.activate(&mut saved,true)).await.map_err(|_|500u16)?;
@@ -61,10 +59,10 @@ impl Station {
             }
         }
         let mut service=self.state.lock().unwrap().mounted.as_mut().unwrap().service.take().ok_or(409u16)?;
-        let result=service.retire(epoch,Duration::from_secs(45)).await;
+        let result=service.retire(self,epoch,Duration::from_secs(45)).await;
         // A newly elected primary won the standby race. Keep serving and
         // ask for a new confirmation against the actual live epoch.
-        let raced=epoch==0 && result.is_err() && service.active().is_some();
+        let raced=service.raced;
         let restored=if raced { self.mark(true).await } else {Ok(())};
         let mut state=self.state.lock().unwrap();
         let m=state.mounted.as_mut().unwrap();
@@ -95,14 +93,12 @@ impl Local {
         let retry=m.phase==Phase::Retry(epoch);
         match (action,m.phase) {
             ("maintain"|"cancel", Phase::Running) if epoch!=0=>{
-                let session=m.service.as_ref().and_then(|s|s.active()).ok_or(409u16)?;
-                if session.client.epoch()!=epoch { return Err(409) }
-                session.client.maintenance_mode(action=="maintain")?;
+                m.service.as_ref().ok_or(409u16)?.maintain(epoch,action=="maintain")?;
             }
             ("join",Phase::Parked)=>m.phase=Phase::Joining,
             ("leave",Phase::Running)=>{
                 let service=m.service.as_ref().ok_or(409u16)?;
-                if epoch!=0 && !service.active().is_some_and(|s|s.client.epoch()==epoch && s.client.maintenance()) {
+                if epoch!=service.generation() || service.active().iter().any(|s|!s.maintenance()) {
                     return Err(409)
                 }
                 m.phase=Phase::Draining(epoch);

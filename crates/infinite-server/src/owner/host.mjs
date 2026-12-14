@@ -32,3 +32,31 @@ export function hostAction(nodes,i,action) {
   return {title,lines,payload:['host',n.id,s.revision,s.epoch,action].join('/'),
     valid:current=>current?.setup?.revision===s.revision && current.setup.epoch===s.epoch && current.setup.phase===s.phase};
 }
+
+// Aggregate independent channels once per host. Never multiply an
+// uplink budget by the number of worlds sharing it.
+export function aggregate(node) {
+  const live=node?.live;
+  const lanes=node?.setup?.partitions?.filter(s=>s.epoch!=='0');
+  if(!live || !lanes?.length) return;
+  const total=field=>lanes.reduce((n,l)=>n+l[field],0);
+  live.players=total('players');
+  live.maps=lanes.length;
+  live.out=total('out');
+  live.maintenance=lanes.every(s=>s.maintenance);
+  if(lanes.length<2) return;
+  live.multi=true;
+  live.sizing=null;
+  live.compute=total('cpu');
+  const stores=lanes.map(l=>l.archive).filter(Boolean);
+  const sum=k=>stores.reduce((t,s)=>t+s[k],0);
+  live.failed=sum('failed');
+  live.pending=sum('pending');
+  live.oldest=Math.max(0,...stores.map(s=>s.oldest));
+  live.overdue=stores.some(s=>s.overdue);
+  live.blocked=stores.some(s=>s.blocked);
+  live.storage=['Paused','Limited','Recovering','Healthy'].find(k=>stores.some(s=>s.storage===k));
+  if(node.machine?.ceiling) live.target=node.machine.ceiling;
+  if(live.recovery) Object.assign(live.recovery,{waiting:sum('waiting'),rate:sum('rate'),
+    deferred:sum('deferred'),open:lanes.length,total:lanes.length,archives:null});
+}

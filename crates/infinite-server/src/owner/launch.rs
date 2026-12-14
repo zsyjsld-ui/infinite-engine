@@ -7,6 +7,8 @@ use infinite_cluster::durable::MapImage;
 use std::{fs, io::Write, net::SocketAddr, path::{Path,PathBuf}};
 use tokio::net::TcpListener;
 mod plan;
+mod partitions;
+use partitions::Services;
 mod lifecycle;
 use lifecycle::Phase;
 mod ready;
@@ -18,7 +20,8 @@ struct Mounted {
     plan: Plan,
     group: Group,
     _voters: Vec<Replica>,
-    service: Option<Failover<World>>,
+    service: Option<Services>,
+    groups:Vec<Group>,
     phase: Phase,
 }
 
@@ -27,11 +30,13 @@ struct State {
     detached:bool,
     revision:u64,
     socket: Option<ready::Ready>,
+    reserved:Vec<TcpListener>,
     mounted: Option<Mounted>,
 }
 
 pub(super) struct Station {
     dir: PathBuf,
+    split:bool,
     config: Config,
     manifest:[u8;32],
     nonce:u128,
@@ -81,7 +86,16 @@ impl Launch {
     /// Use a dedicated persistent cache_parent per node. The supplied cluster
     /// secret must be private and random. Manually registered peers share it.
     /// Invitation-based peers keep independent local secrets.
-    pub async fn enroll(name:&str, mut config:Config, bind:SocketAddr,
+    pub async fn enroll(name:&str, config:Config, bind:SocketAddr,
+        load:impl Fn(&MapImage)->Result<(WorldShardSpec,Box<dyn BattleApplication>),String>+Send+Sync+'static,
+        auth:impl Fn(&EdgeHttpRequest)->Option<Admission>+Send+Sync+'static,
+    ) -> io::Result<(Self,Node)> {
+        Self::enroll_with_partitions(name,config,bind,false,load,auth).await
+    }
+
+    /// Opt in only for fresh, independently restorable channels. Each channel
+    /// reserves one consecutive private voter port and one game listener.
+    pub async fn enroll_with_partitions(name:&str, mut config:Config, bind:SocketAddr,split:bool,
         load:impl Fn(&MapImage)->Result<(WorldShardSpec,Box<dyn BattleApplication>),String>+Send+Sync+'static,
         auth:impl Fn(&EdgeHttpRequest)->Option<Admission>+Send+Sync+'static,
     ) -> io::Result<(Self,Node)> {
@@ -91,7 +105,14 @@ impl Launch {
         let root=config.cache_parent.clone();
         let original=config.edge.clone();
         let mut prepared=Prepared::load_world(&root,&mut config)?;
-        let digest=config.check().map_err(|_|io::Error::other("invalid world configuration"))?;
+        let mut digest=config.check().map_err(|_|io::Error::other("invalid world configuration"))?;
+        if split {
+            use sha2::{Digest,Sha256};
+            if !(2..=8).contains(&config.maps.len()) || config.public_ws.is_some() {
+                return Err(io::Error::other("partitioned worlds require 2..8 separate channels and per-channel routes"))
+            }
+            digest=Sha256::new().chain_update(b"partitioned-v1").chain_update(digest).finalize().into();
+        }
         let tag=plan::manifest_tag(&config,digest);
         config.edge=original;
         let dir=root.join("membership");
@@ -109,7 +130,7 @@ impl Launch {
             getrandom::fill(&mut bytes).map_err(|_|io::Error::other("random"))?;
             (bind,u128::from_le_bytes(bytes))
         };
-        let socket=TcpListener::bind(address).await?;
+        let (socket,reserved)=partitions::reserve(address,if split {config.maps.len()} else {1},prior.is_some()).await?;
         let address=socket.local_addr()?;
         let offer=plan::sign(&config,&tag,address,nonce);
         if let Some(text)=prior {
@@ -118,13 +139,13 @@ impl Launch {
         let (load,auth)=(Arc::new(load),Arc::new(auth));
         let ready=ready::Ready::listen(socket,&offer);
         let site=Arc::new(Station {
-            dir,config,tag,offer,address,manifest:digest,nonce,binding:Default::default(),
+            split,dir,config,tag,offer,address,manifest:digest,nonce,binding:Default::default(),
             start:Box::new(move |group,config| {
                 let (a,b)=(load.clone(),auth.clone());
                 group.worlds(config,move |m|a(m),move |r|b(r)).map_err(|_|422)
             }),
             workers:Default::default(),changes:Default::default(),
-            state:Mutex::new(State {error:0,detached:false,revision:getrandom::u64().map_err(|_|io::Error::other("random"))?,socket:Some(ready),mounted:None}),
+            state:Mutex::new(State {error:0,detached:false,revision:getrandom::u64().map_err(|_|io::Error::other("random"))?,socket:Some(ready),reserved,mounted:None}),
         });
         pair::restore(&site)?;
         let enabled=existing(&site.dir.join("enabled"))?;
@@ -143,6 +164,7 @@ impl Launch {
             {
                 let mut state=site.state.lock().unwrap();
                 state.socket.take();
+                state.reserved.clear();
                 state.mounted=Some(m);
             }
             if resume { site.activate(&mut prepared.saved,true).map_err(|_|io::Error::other("cannot resume candidate"))?; }
@@ -184,7 +206,7 @@ impl Launch {
             m.service.take().map(|s|(s,epoch))
         });
         if let Some((mut service,epoch))=service {
-            if let Err(e)=service.retire(epoch,limit).await {
+            if let Err(e)=service.retire(&self.0,epoch,limit).await {
                 self.0.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
                 return Err(e);
             }
@@ -193,7 +215,14 @@ impl Launch {
     }
 
     pub fn active(&self) -> Option<World> {
-        Some(self.0.state.lock().unwrap().mounted.as_ref()?.service.as_ref()?.active()?.client)
+        self.active_worlds().into_iter().next()
+    }
+
+    /// Live channel endpoints in stable manifest order. A split host can
+    /// serve several while the other channels run on different machines.
+    pub fn active_worlds(&self)->Vec<World> {
+        self.0.state.lock().unwrap().mounted.as_ref().and_then(|m|m.service.as_ref())
+            .map(|s|s.active()).unwrap_or_default()
     }
 }
 
@@ -212,11 +241,15 @@ impl Station {
         self.state.lock().unwrap().mounted.as_ref().map(|m|m.group.clone())
     }
 
+    pub(super) fn multiple_active(&self)->bool {
+        self.split && self.state.lock().unwrap().mounted.as_ref().and_then(|m|m.service.as_ref())
+            .is_some_and(|s|s.active().len()>1)
+    }
+
     fn observe(&self)->Result<Option<Active>,()> {
         let state=self.state.lock().unwrap();
         let Some(service)=state.mounted.as_ref().and_then(|m|m.service.as_ref()) else {return Ok(None)};
-        let observe=service.observe_host();
-        Ok(observe()?.map(|(host,epoch,stats,archives)|Active {host,epoch,recovery:Some((stats,archives))}))
+        service.observe()
     }
 
     pub(super) fn status(&self)->String {
@@ -230,7 +263,8 @@ impl Station {
         let extra=state.mounted.as_ref().is_some_and(|m|m.extra());
         let epoch=state.mounted.as_ref().map_or(0,Mounted::epoch);
         let workers=self.workers.lock().unwrap().clone();
-        format!(r#"{{"phase":"{phase}","hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
+        let partitions=self.partition_json(&state);
+        format!(r#"{{"phase":"{phase}","partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
             &self.manifest_tag()[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
     }
 
@@ -240,6 +274,9 @@ impl Station {
             for _ in 0..2 {extra.push(TcpListener::bind("127.0.0.1:0").await.map_err(|_|503u16)?)}
         }
         let group=plan.group(self,&extra)?;
+        let groups=self.partition_groups(&group)?;
+        let sockets=std::mem::take(&mut self.state.lock().unwrap().reserved);
+        if sockets.len()+1!=groups.len() {return Err(423)}
         group.set_node_capacity(self.config.edge.capacity);
         let ready=self.state.lock().unwrap().socket.take().ok_or(409u16)?;
         let socket=ready.take().await?;
@@ -261,22 +298,33 @@ impl Station {
             };
             voters.push(voter.map_err(|_|500u16)?);
         }
-        self.state.lock().unwrap().mounted=Some(Mounted {plan,group,_voters:voters,service:None,phase:Phase::Staged});
+        for (i,socket) in sockets.into_iter().enumerate() {
+            let idx=plan.index;
+            let group=groups[i+1].clone();
+            let path=self.dir.join(format!("partition-{}-voter-{idx}",i+1));
+            let voter=if reopen {
+                group.open_replica(idx,&path,socket).await
+            } else {
+                tokio::task::spawn_blocking(move ||group.create_replica(idx,path,socket)).await.map_err(|_|500u16)?
+            };
+            voters.push(voter.map_err(|_|500u16)?);
+        }
+        self.state.lock().unwrap().mounted=Some(Mounted {plan,group,groups,_voters:voters,service:None,phase:Phase::Staged});
         Ok(())
     }
 
     fn activate(&self, saved:&mut settings::Saved, reopen:bool) -> Result<(),u16> {
-        let (group,label)={
+        let (groups,label,index)={
             let state=self.state.lock().unwrap();
             let m=state.mounted.as_ref().ok_or(409u16)?;
             if m.service.is_some() {return Ok(())}
-            (m.group.clone(),m.plan.label.clone())
+            (m.groups.clone(),m.plan.label.clone(),m.plan.index)
         };
         let mut config=self.config.clone();
         saved.launch(&mut config.edge,true)?;
         config.check().map_err(|_|422u16)?;
         if !reopen {create(&self.dir.join("enabled"),&label).map_err(|_|500u16)?}
-        let service=(self.start)(&group,config)?;
+        let service=Services::start(self,groups,config,index)?;
         let mut state=self.state.lock().unwrap();
         let m=state.mounted.as_mut().unwrap();
         m.service=Some(service);
@@ -307,14 +355,12 @@ impl Station {
                     config.check().map_err(|_|422u16)?;
                     Ok::<_,u16>((saved,config.edge.bind_addr))
                 }).await.map_err(|_|500u16)??;
-                let socket=TcpListener::bind(addr).await.map_err(|_|423u16)?;
-                drop(socket);
+                self.check_ports(addr).await?;
                 plan.preflight(&self).await?;
             }
             "stage" if !mounted => self.mount(plan,false).await?,
             "verify"|"activate" if !running => {
-                let group=self.group().ok_or(409u16)?;
-                if group.inspect().await.iter().any(Option::is_none) {return Err(503)}
+                self.verify_groups(3).await?;
                 if action=="activate" {
                     tokio::task::spawn_blocking(move ||self.activate(&mut saved,false)).await.map_err(|_|500u16)??;
                 }

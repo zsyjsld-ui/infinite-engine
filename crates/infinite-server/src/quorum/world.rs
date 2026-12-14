@@ -109,6 +109,19 @@ pub struct World {
 
 impl World {
     pub fn epoch(&self)->u64 { self.epoch }
+
+    /// Route only the declared slots to this generation.
+    pub fn archives(&self)->&[ArchiveSpec] {&self.slots}
+
+    pub(crate) fn host(&self)->Option<Arc<UnifiedEdgeHost>> {
+        self.host.upgrade().filter(|_|self.fence.ready())
+    }
+
+    pub(crate) async fn release_partition(&self)->Result<(),Error> {
+        self.command(Command::Drain).await?;
+        self.fence.revoke();
+        Ok(())
+    }
     /// Stop issuing public tickets while existing connections finish playing.
     pub fn maintenance(&self)->bool {
         self.host.upgrade().is_some_and(|h|h.in_maintenance())

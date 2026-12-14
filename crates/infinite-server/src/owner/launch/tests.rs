@@ -13,13 +13,25 @@ impl Lab {
         Self(path)
     }
     pub(super) async fn enroll(&self,id:u32,secret:u8)->io::Result<(Launch,Node)> {
+        self.with_partitions(id,secret,false).await
+    }
+    pub(super) async fn with_partitions(&self,id:u32,secret:u8,split:bool)->io::Result<(Launch,Node)> {
         let edge=UnifiedEdgeConfig::loopback_2c_5m(NodeId(id),[secret;32]);
         let map=Map {
             archive:ArchiveSpec {slot:1,map:MapId(1),channel:ChannelId::PRIMARY,hash:[1;32]},
             demand:WorkloadDemand::dedicated_open_world_map(8,0,8),initial:Arc::from([0]),
         };
-        let cfg=Config::new(edge,self.0.join(id.to_string()),vec![map]);
-        Launch::enroll("test",cfg,"127.0.0.1:0".parse().unwrap(), |_|{
+        let mut maps=vec![map.clone()];
+        if split {
+            for slot in 2..=4 {
+                let mut m=map.clone();
+                m.archive.slot=slot;
+                m.archive.map=MapId(slot.into());
+                maps.push(m);
+            }
+        }
+        let cfg=Config::new(edge,self.0.join(id.to_string()),maps);
+        Launch::enroll_with_partitions("test",cfg,"127.0.0.1:0".parse().unwrap(),split, |_|{
             let n=|i|NonZeroU32::new(i).unwrap();
             let map=CollisionMap::new(GridPosition::default(),n(8),n(8),n(256)).unwrap();
             Ok((WorldShardSpec::new(MapAsset {map,hash:[1;32]}),Box::new(NoApplication)))
@@ -50,6 +62,20 @@ async fn leader(all:&[Launch])->(usize,World) {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }).await.unwrap()
+}
+
+#[tokio::test]
+async fn quick_restart_waits_for_original_ports_without_changing_identity() {
+    let lab=Lab::new();
+    let (old,node)=lab.with_partitions(1,2,true).await.unwrap();
+    let offer=old.0.offer.clone();
+    let (reopened,())=tokio::join!(lab.with_partitions(1,2,true),async move {
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        drop((old,node));
+    });
+    let (site,_)=reopened.unwrap();
+    assert_eq!(site.0.offer,offer);
+    assert_eq!(site.0.state.lock().unwrap().reserved.len(),3);
 }
 
 #[tokio::test]

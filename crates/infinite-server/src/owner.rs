@@ -79,8 +79,12 @@ impl Local {
         Ok(active)
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> Result<String,u16> {
-        let settings = self.saved.try_lock().map_err(|_|503u16)?.json();
+        self.snapshot_with(self.saved.try_lock().map_err(|_|503u16)?.json())
+    }
+
+    fn snapshot_with(&self,settings:String)->Result<String,u16> {
         let replicas = self.replicas.lock().unwrap().as_ref()
             .filter(|(at,_)|at.elapsed()<Duration::from_secs(12))
             .map(|(_,items)|format!("[{}]",items.iter().map(|n|match n {
@@ -153,6 +157,7 @@ impl Local {
     }
 
     fn switches(&self, body: &str, valid: impl FnOnce()->bool) -> Result<String,u16> {
+        if self.station.as_ref().is_some_and(|s|s.multiple_active()) {return Err(409)}
         let mut version = self.edits.lock().unwrap();
         let a = self.active().ok().flatten().ok_or(409u16)?;
         let mut parts = body.split('/');
@@ -196,7 +201,13 @@ impl Local {
 
     async fn checked(&self, action:&str, body:&str, valid:impl FnOnce()->bool+Send+'static)->Result<String,u16> {
         match action {
-            "state" => self.snapshot(),
+            "state" => {
+                // Joining publishes its link before activation. Briefly wait
+                // for configuration commit rather than report a false outage.
+                let settings=tokio::time::timeout(Duration::from_secs(1),self.saved.lock()).await.map_err(|_|503u16)?.json();
+                self.snapshot_with(settings)
+            }
+            "live" if body.starts_with("shift/") => self.shift(body,valid).await,
             "live" if body.starts_with("host/") => self.host_change(body,valid).await,
             "live" => self.switches(body,valid),
             "preview" | "save" => {

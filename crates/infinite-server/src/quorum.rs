@@ -58,6 +58,7 @@ impl Layout {
 }
 
 struct Tail {
+    defer:Mutex<std::time::Instant>,
     // Weak references only. A candidate cannot keep a stopped voter alive.
     local: [Mutex<std::sync::Weak<Mutex<Voter>>>; 3],
     transfers: Mutex<SnapshotTransfers>,
@@ -86,6 +87,7 @@ impl Group {
             hash.update(member.key);
         }
         let tail=Arc::new(Tail {
+            defer:Mutex::new(std::time::Instant::now()),
             local:std::array::from_fn(|_|Mutex::new(std::sync::Weak::new())),
             transfers:Mutex::default(),
             flow:Arc::default(),
@@ -93,6 +95,31 @@ impl Group {
             behind:std::array::from_fn(|_|Mutex::new(None)),
         });
         Ok(Self { history,layout,members,tag:hash.finalize().into(),tail })
+    }
+
+    // Partition zero uses the base group. Each additional channel has
+    // independent history, tickets, journal, voters and election fence.
+    pub(crate) fn partition(&self,index:u16)->Result<Self,Error> {
+        if index==0 {return Ok(self.clone())}
+        let derive=|key:&[u8]|-> [u8;32] {
+            Sha256::new().chain_update(b"split-world-v1").chain_update(index.to_le_bytes()).chain_update(key).finalize().into()
+        };
+        let mut members=self.members.clone();
+        for m in &mut members {
+            m.address.set_port(m.address.port().checked_add(index).ok_or(Error::Configuration)?);
+            m.key=derive(&m.key);
+        }
+        Self::new(derive(&self.history)[..16].try_into().unwrap(),self.layout,members)
+    }
+
+    // A hint delays only future candidacy. It cannot elect a writer or
+    // prolong authority. A missing coordinator cannot leave a permanent pin.
+    pub(crate) fn defer_election(&self,delay:Duration) {
+        *self.tail.defer.lock().unwrap()=std::time::Instant::now()+delay;
+    }
+
+    fn deferred(&self)->bool {
+        std::time::Instant::now()<*self.tail.defer.lock().unwrap()
     }
 
     /// Register the physical game uplink, including on a voter-only node.
@@ -484,8 +511,10 @@ impl Group {
         let leave=retiring.clone();
         let task=tokio::spawn(async move {
             while !leave.load(Ordering::Acquire) {
+                if group.deferred() {sleep(Duration::from_millis(150)).await;continue}
                 match group.acquire().await {
                     Ok(_) if leave.load(Ordering::Acquire)=>break,
+                    Ok(_) if group.deferred()=>continue,
                     Ok(mirror)=>{
                         let (term,alive)=(mirror.term,mirror.alive.clone());
                         let Ok(log)=CriticalJournal::from_backend(mirror,group.layout.domain()) else { break };

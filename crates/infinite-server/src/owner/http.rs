@@ -23,6 +23,7 @@ impl Key {
 }
 
 pub struct Console {
+    pair: Option<Arc<pair::Pairing>>,
     port: u16,
     task: JoinHandle<()>,
 }
@@ -32,6 +33,13 @@ impl Drop for Console {
 }
 
 impl Console {
+    /// Redeem a private one-time deployment ticket on a fresh machine.
+    /// On restart an existing enrollment always wins over an obsolete ticket.
+    pub async fn join_group(&self,ticket:&str)->io::Result<()> {
+        let pair=self.pair.as_ref().ok_or_else(||io::Error::other("pairable console required"))?;
+        pair.enroll_from(ticket).await.map_err(|code|io::Error::other(format!("automatic enrollment failed ({code})")))
+    }
+
     pub fn port(&self) -> u16 { self.port }
 
     /// Hold this handle for the lifetime of the console. No public bind option.
@@ -70,6 +78,7 @@ impl Console {
             Some(p)=>Some(pair::Pairing::open(nodes[0].clone(),p).await?),
             None=>None,
         };
+        let pair=transport.as_ref().map(|(p,_)|p.clone());
         let task = tokio::spawn(async move {
             let mut samples = JoinSet::new();
             let pairing=transport.map(|(pair,listener)| {
@@ -82,12 +91,21 @@ impl Console {
                     samples.spawn(async move {
                         let Source::Local(local) = &all.source else {return};
                         loop {
-                            let group=local.group.clone().or_else(||local.station.as_ref().and_then(|s|s.group()));
-                            let Some(group)=group else {
+                            let groups=local.station.as_ref().map_or_else(||local.group.clone().into_iter().collect(),|s|s.all_groups());
+                            if groups.is_empty() {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                                 continue;
                             };
-                            let data = group.inspect().await.map(|sample|sample.map(|state|state.mark.sequence));
+                            // Report a replica only if every partition responded.
+                            let mut probes=JoinSet::new();
+                            for group in groups {probes.spawn(async move {group.inspect().await});}
+                            let mut data=[Some(u64::MAX);3];
+                            while let Some(reply)=probes.join_next().await {
+                                let Ok(states)=reply else {data=[None;3];break};
+                                for (v,state) in data.iter_mut().zip(states) {
+                                    *v=v.zip(state).map(|(n,s)|n.min(s.mark.sequence));
+                                }
+                            }
                             *local.replicas.lock().unwrap() = Some((Instant::now(),data));
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
@@ -151,7 +169,7 @@ impl Console {
                 }
             }
         });
-        Ok(Self {port,task})
+        Ok(Self {port,task,pair})
     }
 }
 

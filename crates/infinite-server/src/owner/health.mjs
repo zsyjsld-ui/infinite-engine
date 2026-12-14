@@ -91,6 +91,13 @@ export function fleet(nodes,names,{member=false,readOnly=false}={}) {
     if(!member && (members.length<members[0].setup.members.length ||
        (members.some(n=>n.setup.extra) && members[0].setup.members.some(id=>!members.some(n=>n.id===id)))))
       issues.push(finding(67,'部分节点不可见','检查配对连接和管理隧道。',scope));
+    if(!member && members[0].setup.partitions?.length) {
+      for(const p of members[0].setup.partitions) {
+        const count=members.filter(n=>n.setup.partitions?.some(q=>q.slot===p.slot && q.epoch!=='0')).length;
+        if(!count) issues.push(finding(72,'分线 '+p.slot+' 等待确认','请查看开服组网的交接进度，核对副本、候选和接管宿主。',scope));
+        if(count>1) issues.push(finding(91,'分线 '+p.slot+' 代次正在变化','刷新确认唯一主用，在代次稳定前暂停手工操作。',scope));
+      }
+    }
     if(active && !members.some(n=>n.live))
       issues.push(finding(88,'未观测到主用节点','检查副本响应与接管进度。',scope));
   }

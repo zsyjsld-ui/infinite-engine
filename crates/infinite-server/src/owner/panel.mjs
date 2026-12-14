@@ -1,3 +1,4 @@
+import {aggregate} from './host.mjs';
 import {hostAction} from './host.mjs';
 import {quickPanel} from './quick.mjs';
 import {capacity,planningSignal} from './planning.mjs';
@@ -55,6 +56,7 @@ async function api(path, body) {
       if(path==='pair/portal-revoke' && !r.ok) throw Error('撤销未全部确认，请恢复三台连接后在当前主控再次撤销。');
       if(path==='pair/enable' && r.status===423) throw Error('请先在另外两台的开服组网页面允许管理接管。');
       if(path==='pair/enable' && [502,504].includes(r.status)) throw Error('请检查三台配对端口双向互通、版本和授权，恢复后再次启用。');
+      if(path==='pair/provision' && r.status===400) throw Error('请核对 HTTPS 下载地址、SHA-256 和出口额度。');
       const errors={400:'配对码格式错误',409:'节点已绑定或状态有变，请刷新后核对原主控和编号',410:'配对码无效、已过期或已被使用，请重新生成',422:'节点身份或地图清单不匹配',500:'无法保存配对记录，请检查磁盘和目录权限',502:'配对端口不可达，请检查私网地址和防火墙',504:'请求超时，请刷新核对结果'};
       if(errors[r.status]) throw Error(errors[r.status]);
     }
@@ -144,7 +146,7 @@ function chart() {
 }
 function replicas() {
   const n=nodes[+$('replica').value];
-  $('replicas').innerHTML=n?.replicas ? n.replicas.map((seq,j)=>`<div class="details"><div><b>副本 0${j+1}</b><small>${seq===null?'检查线路、密钥和磁盘':'日志序号 '+esc(seq)}</small></div>${seq===null?pill('未响应','red'):pill('已响应')}</div>`).join('') : `<div class="body muted">${!n?'节点不可达':n.world?'等待副本采样…':'此节点未配置副本监测'}</div>`;
+  $('replicas').innerHTML=n?.replicas ? n.replicas.map((seq,j)=>`<div class="details"><div><b>副本 0${j+1}</b><small>${seq===null?'检查线路、密钥和磁盘':(n.setup?.partitions?.length?'各分线最小序号 ':'日志序号 ')+esc(seq)}</small></div>${seq===null?pill('未响应','red'):pill('已响应')}</div>`).join('') : `<div class="body muted">${!n?'节点不可达':n.world?'等待副本采样…':'此节点未配置副本监测'}</div>`;
 }
 function render() {
   const s=history.at(-1);
@@ -255,9 +257,9 @@ function details() {
   archiveRecovery(r?.recovery?.archives);
   snapshotTransfers(n?.transfers);
   machineBudget(n?.machine);
-  $('about').innerHTML=[['当前状态',role(n)],['地图代次',r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
+  $('about').innerHTML=[['当前状态',role(n)],['地图代次',n?.setup?.partitions?.length?'见开服组网':r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
     ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],['存档状态',r?.failed>0?'写入失败':r?.overdue?'检查点超时':r?.blocked?'内存不足':phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>detailPair(...row)).join('');
-  switches.forEach((box,i)=>{box.disabled=!r || saving || pair.readonly();box.checked=r?.switches[i]??false});
+  switches.forEach((box,i)=>{box.disabled=!r || r.multi || saving || pair.readonly();box.checked=r?.switches[i]??false});
   for(const el of $('profile').elements) el.disabled=!valid || saving || (pair.readonly() && el.type==='submit');
   if(!edit && n) {draft=n; fill(n.next)}
   if(!n) { if(!edit) fields.forEach(id=>$(id).value=''); $('pending').textContent='节点当前不可达，暂不可编辑。';return }
@@ -380,6 +382,7 @@ async function refresh(){
       $('node').value=current;
       $('replica').value=Math.max(0,names.indexOf(replica));
     }
+    next.forEach(aggregate);
     pair.render(info,next);
     if(failed) $('toast').hidden=true;
     failed=false;
