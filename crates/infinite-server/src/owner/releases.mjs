@@ -1,6 +1,6 @@
 // The portal may only request reviewed files from the private staging area.
 export function releases({$,api,confirmChange}) {
-  let view, pending=false, revision=0;
+  let view, starter=false, pending=false, revision=0;
   const span=(text,style='')=>{
     const el=document.createElement('span');
     el.textContent=text;
@@ -17,6 +17,20 @@ export function releases({$,api,confirmChange}) {
   };
   function render(s) {
     view=s;
+    $('backupBox').hidden=!starter;
+    const backup=s?.backup, age=Math.floor(Date.now()/1000)-backup?.at;
+    const recent=backup?.at && age>=-60 && age<=300;
+    if(starter) {
+      const healthy=recent && backup.ok;
+      const status=backup?.active?'正在校验':healthy?'已校验':backup?.ok?'备份较旧':'需要检查';
+      $('backupBadge').replaceChildren(span(status,'pill '+(healthy?'green':backup?.active?'blue':'amber')));
+      $('backupDetail').textContent=backup?.at?'上次完整备份 · '+new Date(backup.at*1000).toLocaleString()+
+        ' · '+backup.lanes+' 条分线':'尚未确认完整备份';
+      $('backupTip').textContent='三份投票副本都在首台游戏服。'+(healthy?
+        '整机故障时，须先隔离原机，再用资源服备份恢复。':backup?.active?
+        '正在从游戏服增量拉取，请等待整批校验完成。':'请检查资源服备份进程、SSH 隧道和可用磁盘。');
+    }
+    $('rollout').textContent=starter?'停服升级':'全组滚动升级';
     $('entryBox').hidden=!s?.quality?.length;
     $('entryRows').replaceChildren(...(s?.quality??[]).map(q=>{
       const row=document.createElement('p');
@@ -30,7 +44,7 @@ export function releases({$,api,confirmChange}) {
     $('releaseBox').hidden=!s;
     if(!s) return;
     const frozen=pending || s.busy || s.stale, paused=s.recover && !s.busy;
-    const ok=s.ready && !paused;
+    const ok=s.ready && !paused && (!starter || recent && (backup.ok || backup.active));
     const state=s.stale?'已过期':frozen?'执行中':paused?'需要恢复':ok?'全组就绪':'等待检查';
     $('releaseBadge').replaceChildren(span(state,'pill '+(frozen?'blue':ok?'green':'amber')));
     $('releaseTitle').textContent=s.current?'当前版本 '+label(s,s.current):'正在核对各机版本';
@@ -60,11 +74,18 @@ export function releases({$,api,confirmChange}) {
   }
   async function refresh(info,nodes) {
     const seq=++revision;
-    if(!info?.portal || !info.configured) {render(null);return}
+    starter=!!(info?.starter && (info.offline || nodes[0]?.setup?.starter));
+    if(!(info?.portal && info.configured || starter)) {render(null);return}
     try {
       const s=await api('releases');
       if(seq!==revision) return;
       if(s && nodes.some(n=>n?.setup?.group && n.setup.group!==s.group)) throw Error();
+      if(info?.offline && s) {
+        s.stale=true;
+        s.quality=[];
+        s.message="首台游戏服离线，请先检查 SSH 隧道和游戏服务。";
+        if(s.backup) s.backup={...s.backup,ok:false,active:false};
+      }
       render(s);
     } catch {
       if(seq!==revision) return;
@@ -83,8 +104,9 @@ export function releases({$,api,confirmChange}) {
     if(op==='rollback') lines.push('目标版本 '+label(s,s.previous)+' · '+s.previous);
     lines.push(file?'仅发布到资源服，暂不重启游戏服。':
       restore?'按相反顺序恢复中断批次的旧程序，保留存档。':
+      starter?'首台游戏服重启期间全组停服。请确认备份时间及存档兼容性，安排维护时段。':
       '逐台排空并重启，在线玩家可能短暂重连。请确认新旧版本的协议和存档双向兼容。');
-    if(!await confirmChange(titles[op],lines)) return;
+    if(!await confirmChange(starter && op==='rollout'?'停服升级':titles[op],lines)) return;
     const result=$('releaseResult');
     if(view?.nonce!==s.nonce) {result.textContent='版本状态已更新，请重新核对。';return}
     pending=true;

@@ -50,12 +50,19 @@ fn parse(site:&Station,data:&str)->io::Result<Mounted> {
     for row in roster.split(';') {
         let (name,key)=row.split_once(',').ok_or_else(invalid)?;
         let (id,address)=endpoint(name)?;
-        if id==site.id() || address==site.address || ids.last().is_some_and(|&n|n>=id)
+        if id==site.id() || address==site.address || ids.last().is_some_and(|&n|n>id)
             || addresses.contains(&address) {return Err(invalid())}
         ids.push(id);
         addresses.push(address);
         members.push(Member {address,key:decode(key)?});
     }
+    if ids.len()==3 && ids[0]==ids[2] {
+        if !site.split || (1..3).any(|n|addresses[n].ip()!=addresses[0].ip()
+            || addresses[n].port().checked_sub(addresses[0].port())!=Some(n as u16*8)) {
+            return Err(invalid())
+        }
+        ids.truncate(1);
+    } else if ids.windows(2).any(|p|p[0]==p[1]) {return Err(invalid())}
     let group=Group::new(history.try_into().map_err(|_|invalid())?,Layout::World,
         members.try_into().map_err(|_|invalid())?).map_err(|_|invalid())?;
     group.set_node_capacity(site.config.edge.capacity);
@@ -75,8 +82,8 @@ pub(in crate::owner::launch) fn restore_worker(site:&Station)->io::Result<Option
 pub(super) fn load(site:&Station)->io::Result<Vec<Peer>> {
     let Some(text)=disk::read(site,"game-links")? else {return Ok(Vec::new())};
     let state=site.state.lock().unwrap();
-    let m=state.mounted.as_ref().filter(|m|!m.extra() && m.plan.ids.len()==3).ok_or_else(invalid)?;
-    if site.binding.get().is_none_or(|b|b.hub!=site.id()) {return Err(invalid())}
+    let m=state.mounted.as_ref().filter(|m|!m.extra() && m.plan.addresses.len()==3).ok_or_else(invalid)?;
+    if !m.plan.starter() && site.binding.get().is_none_or(|b|b.hub!=site.id()) {return Err(invalid())}
     let mut list=Vec::new();
     for line in text.lines() {
         let (name,k)=line.split_once('/').ok_or_else(invalid)?;
@@ -92,9 +99,10 @@ pub(super) fn load(site:&Station)->io::Result<Vec<Peer>> {
 
 impl Pairing {
     pub(super) fn expandable(&self)->bool {
-        self.site.binding.get().is_some_and(|b|b.hub==self.site.id()) &&
-            self.site.state.lock().unwrap().mounted.as_ref().is_some_and(|m|
-                !m.extra() && m.plan.ids.len()==3 && matches!(m.phase,Phase::Running|Phase::Parked))
+        self.site.state.lock().unwrap().mounted.as_ref().is_some_and(|m|
+            !m.extra() && (m.plan.starter() || m.plan.ids.len()==3 &&
+                self.site.binding.get().is_some_and(|b|b.hub==self.site.id())) &&
+            matches!(m.phase,Phase::Running|Phase::Parked))
     }
 
     fn material(&self)->Result<String,u16> {
@@ -102,8 +110,9 @@ impl Pairing {
         let s=&self.site;
         let state=s.state.lock().unwrap();
         let plan=&state.mounted.as_ref().ok_or(CONFLICT)?.plan;
-        let history=plan::derive(s.authority(),b"history",&plan.text);
-        let members=plan.ids.iter().zip(&plan.addresses).enumerate().map(|(i,(id,addr))|{
+        let history=state.mounted.as_ref().unwrap().group.history_id();
+        let members=plan.addresses.iter().enumerate().map(|(i,addr)|{
+            let id=plan.ids[i%plan.ids.len()];
             format!("{id}@{addr},{}",encode(&plan::derive(s.authority(),&[i as u8],&plan.text)))
         }).collect::<Vec<_>>().join(";");
         Ok(format!("{}/{}/{members}",plan.label,encode(&history[..16])))
@@ -119,6 +128,7 @@ impl Pairing {
 
     pub(super) async fn extend(self:&Arc<Self>,input:&str)->Result<String,u16> {
         let _edit=self.edit.clone().try_lock_owned().map_err(|_|CONFLICT)?;
+        let (proof,input)=input.split_once('\n').unwrap_or(("",input));
         let code=input.trim().strip_prefix("IEH1-").ok_or(400u16)?;
         let invitation=invite(&format!("IE1-{code}"))?;
         let material=self.material()?;
@@ -131,7 +141,15 @@ impl Pairing {
         if workers.len()>=MAX {return Err(CONFLICT)}
         let key=random()?;
         // The target stays parked until the hub has persisted its return link.
-        let revision=invitation.enroll_host(&self.site,&format!("{}/{material}",encode(&key))).await?;
+        let starter=self.site.state.lock().unwrap().mounted.as_ref().is_some_and(|m|m.plan.starter());
+        let approval=if starter && self.site.ticketed.get().is_some() {
+            let (group,tag)=proof.split_once('/').ok_or(422u16)?;
+            if material.split_once('/').unwrap().0!=group || tag.len()!=64 || !tag.bytes().all(|b|b.is_ascii_hexdigit()) {
+                return Err(422)
+            }
+            tag
+        } else {""};
+        let revision=invitation.enroll_host(&self.site,starter,approval,&format!("{}/{material}",encode(&key))).await?;
         let revision=revision.parse::<u64>().map_err(|_|502u16)?;
         let peer=Peer {key,..invitation};
         workers.push(peer.clone());

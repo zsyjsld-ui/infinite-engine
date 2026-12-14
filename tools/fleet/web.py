@@ -65,6 +65,27 @@ class Board:
         self.result = ""
         self.changed = threading.Event()
         self.worker = None
+        self.config_path=config
+        self.update(starter=self.config.get("starter"))
+
+    def backups(self,portal):
+        from vault import Vault, tunnel
+        while True:
+            state=dict(active=True,ok=False,at=0,lanes=0,sent=0)
+            try:
+                store=Vault(self.config_path)
+                require(store.group==self.config["group"],"请重启版本服务")
+                past=store.generations()
+                if past:
+                    state.update(at=past[0]["start"],lanes=len(past[0]["lanes"]))
+                self.update(backup=state.copy())
+                item=store.capture(tunnel(portal))
+                state.update(at=item["start"],lanes=len(item["lanes"]),sent=item["sent"],ok=True)
+            except TRANSIENT:
+                pass
+            state["active"]=False
+            self.update(backup=state)
+            time.sleep(60 if state["ok"] else 15)
 
     def update(self, **fields):
         with self.lock:
@@ -137,8 +158,9 @@ class Board:
             if all(r["version"]==version for r in rows.values()):
                 new["current"] = version
             try:
-                fleet.healthy(rows, c.group, dict.fromkeys(rows, version))
-                new.update(ready=True,message=self.result or "全部节点已确认，可逐台切换。")
+                fleet.healthy(rows, c.group, dict.fromkeys(rows, version),c.starter)
+                message="单机升级会短暂停服，建议先核对异地备份。" if c.starter else "全部节点已确认，可逐台切换。"
+                new.update(ready=True,message=self.result or message)
             except Refused as e:
                 new["message"] = str(e)
             if new["recover"]:
@@ -177,6 +199,10 @@ class Board:
                 target=next((r["sha"] for r in entries if r["name"]==name),None)
                 require(target and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}",name), "未登记的文件")
             if op in ("rollout","rollback"):
+                if self.config.get("starter"):
+                    b=s.get("backup",{})
+                    require((b.get("active") or b.get("ok")) and 0<=time.time()-b.get("at",0)<=300,
+                            "请先完成一次异地备份")
                 require(s["ready"] and target and target!=s["current"], "不可切换")
             self.update(busy=True,active=0,done=0,ready=False,nonce=secrets.token_hex(16),
                         message="正在校验文件" if op=="publish" else "正在核对版本与节点，准备切换")
@@ -258,6 +284,8 @@ def main():
         with socketserver.UnixStreamServer(str(path),Handler) as server:
             server.board=board
             threading.Thread(target=board.run,daemon=True).start()
+            if board.config.get("starter"):
+                threading.Thread(target=board.backups,args=(root,),daemon=True).start()
             if board.config.get("probe"):
                 threading.Thread(target=board.quality,daemon=True).start()
             try:

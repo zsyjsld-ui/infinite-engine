@@ -369,10 +369,16 @@ async function refresh(){
   if(refreshing) return refreshing;
   $('refresh').disabled=true;
   refreshing=(async()=>{
-    const [labels,info]=await Promise.all([api('nodes'),api('pair/info')]);
-    const next=await Promise.all(labels.map((_,i)=>api(i+'/state').catch(()=>null)));
+    const [labels,info]=await Promise.all([api('nodes'),api('pair/info')]).catch(async error=>{
+      // The authenticated resource-host companion can still report the last
+      // backup when the SSH tunnel or the storage machine is unavailable.
+      const local=await api('releases').catch(()=>null);
+      if(!local?.starter) throw error;
+      return [['首台游戏服'],{offline:true,portal:true,starter:true,control:{installed:false}}];
+    });
+    const next=info?.offline?[null]:await Promise.all(labels.map((_,i)=>api(i+'/state').catch(()=>null)));
     // A registration can move indices. Discard samples taken during a change.
-    if(JSON.stringify(await api('nodes'))!==JSON.stringify(labels)) throw Error('节点清单已更新，请刷新。');
+    if(!info?.offline && JSON.stringify(await api('nodes'))!==JSON.stringify(labels)) throw Error('节点清单已更新，请刷新。');
     if(JSON.stringify(labels)!==JSON.stringify(names)) {
       const replica=names[+$('replica').value];
       const index=labels.indexOf(names[current]);

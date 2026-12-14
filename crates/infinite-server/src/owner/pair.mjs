@@ -128,6 +128,13 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     $('portalAdmin').hidden=!issuer;
     $('joinPortal').hidden=!portal || (info.configured && info.online.length>0);
     $('routeInfo').hidden=!portal || !info.configured;
+    if(info?.offline) {
+      $('joinPortal').hidden=true;
+      $('portalStatus').innerHTML=pill('暂时离线','amber');
+      $('portalTitle').textContent='无法连接首台游戏服';
+      $('portalTip').textContent='请检查 SSH 隧道和游戏服务。仍可在运行总览查看资源服的备份记录。';
+      return;
+    }
     if(!portal) {
       if(!issuer || ticketId!==info.grant.generation) clearTicket();
       expiry=issuer && info.grant.seconds?Date.now()+info.grant.seconds*1000:0;
@@ -226,7 +233,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     $('networkHelp').textContent=info?.overlay?
       '跨云加机 · 资源服走公网 HTTPS，游戏节点使用 Tailscale 虚拟 IPv6。支持 Ubuntu 22.04 / 24.04 x86-64 新机。':
       '资源服可在任意网络。新机须能通过私网或加密隧道直达原登记地址。请勿公开配对或副本端口。';
-    $('autoHost').hidden=!info?.expandable;
+    $('autoHost').hidden=!info?.expandable || !!info.starter || info.ticketed && !info.hub;
     $('cancelInstall').hidden=!info?.provisioning;
     $('pairing').hidden=!info || !!info.portal;
     if(info?.portal) {current=info;return}
@@ -249,18 +256,25 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     $('pairHint').textContent=installed?'固定管理组 · 配对发起节点 '+hub:!enabled?'原组继续沿用已有管理方式。':member?
       '配对后仍保留本机管理权限。重新授权仅限原主控。':
       links.length===2?'已添加两台服务器，可在下方检查组网。':'仅在受保护的私网配对。每台服务器保留独立的管理密钥。';
+    if(info.expandable && !hub) {
+      $('pairRole').innerHTML=pill('单机存档 · 可扩容','blue');
+      $('pairHint').textContent='新增宿主会接手空闲分线。三份投票副本仍在本机，请确认资源服的异地备份。';
+    }
     if(info.extra) {
       $('pairRole').innerHTML=pill('接管宿主','blue');
       $('pairHint').textContent='本机不保存投票副本。退出接管后可由原发起节点移除。';
     }
-    $('extendPeer').hidden=!info.expandable;
+    if(info.expandable && !hub && info.ticketed) $('pairHint').textContent=info.starter?
+      '请先在资源服登记新机入口并分发专用密钥，再粘贴加入码。配置核对后会自动分配空闲分线。':
+      '请在资源服统一入口添加游戏服。新机须先登记登录配置。';
+    $('extendPeer').hidden=!info.expandable || info.ticketed && !hub && !info.starter;
     $('issueHost').hidden=!fresh && !(info.extra && nodes[0]?.setup?.phase==='parked');
-    $('issue').hidden=!!info.extra;
-    $('addPeer').hidden=info.extra || !enabled || member || (installed?nodes.slice(1,3).every(Boolean):links.length>=2);
+    $('issue').hidden=!!info.extra || !!info.starter;
+    $('addPeer').hidden=info.starter || info.extra || !enabled || member || (installed?nodes.slice(1,3).every(Boolean):links.length>=2);
     $('addPeer').querySelector('label').textContent=installed?'恢复已有节点的配对授权':'在主控添加服务器';
     $('addPeer').querySelector('small').textContent=installed?'撤销后仅可重新配对原编号、原地址，之后需重新允许接管。':'每组可添加两台服务器。请先核对编号和私网地址。';
     $('addPeer').querySelector('button').textContent=installed?'恢复授权':'添加服务器';
-    $('sendCode').hidden=info.extra && nodes[0]?.setup?.phase!=='parked' || !enabled || root || (installed && authorized);
+    $('sendCode').hidden=info.starter || info.extra && nodes[0]?.setup?.phase!=='parked' || !enabled || root || (installed && authorized);
     $('pairPending').hidden=!pending;
     $('pairCreate').hidden=pending;
     $('issued').parentElement.hidden=!generation;
@@ -414,6 +428,6 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
       clearTicket();
       if(current.portal) $('routeLabel').textContent='统一入口 · 等待本机连接恢复';
     },
-    readonly:()=>current?.control.installed && (!current.control.primary || !$('controlLost').hidden),
+    readonly:()=>current?.offline || current?.control.installed && (!current.control.primary || !$('controlLost').hidden),
     group:()=>current?.links?.length>0};
 }

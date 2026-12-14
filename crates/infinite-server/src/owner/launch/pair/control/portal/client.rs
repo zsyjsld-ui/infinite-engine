@@ -10,6 +10,7 @@ const READ:Duration=Duration::from_millis(1500);
 
 pub(in crate::owner) struct Portal {
     dir:PathBuf,
+    pub(in crate::owner) starter:Option<(u16,Key)>,
     cipher:Aes256Gcm,
     edit:Arc<AsyncMutex<()>>,
     fleet:Mutex<Option<Arc<Fleet>>>,
@@ -116,7 +117,16 @@ impl Portal {
         let secret=decode_hex(key.expose())?;
         let cipher=Aes256Gcm::new((&plan::derive(&secret,b"portal-local-v1",FILE)).into());
         let fleet=disk::unseal(&dir,FILE,&cipher)?.map(|data|Fleet::parse(&data).map(Arc::new)).transpose()?;
-        Ok(Arc::new(Self {dir,cipher,edit:Default::default(),fleet:Mutex::new(fleet)}))
+        // Explicit loopback SSH tunnel to a single storage host. Independent
+        // of portal grants, never available to an installed quorum portal.
+        let starter=existing(&dir.join("starter.link"))?.map(|raw|{
+            let (port,secret)=raw.trim().split_once('/').ok_or_else(invalid)?;
+            let port=port.parse::<u16>().map_err(|_|invalid())?;
+            let login=Key::parse(secret)?;
+            if fleet.is_some() || port==0 || login.expose()==key.expose(){return Err(invalid())}
+            Ok((port,login))
+        }).transpose()?;
+        Ok(Arc::new(Self {dir,cipher,starter,edit:Default::default(),fleet:Mutex::new(fleet)}))
     }
 
     fn current(&self)->Option<Arc<Fleet>> {self.fleet.lock().unwrap().clone()}
@@ -165,9 +175,13 @@ impl Portal {
             let path=self.dir.join("release.sock");
             if !path.exists() && input.is_none() {return Ok("null".into())}
             let _lock=self.edit.try_lock().map_err(|_|409u16)?;
-            let fleet=self.current().ok_or(403u16)?;
             let request=if let Some(body)=input {
                 let group=release_group(body).ok_or(400u16)?;
+                if let Some((port,key))=&self.starter {
+                    let state=timeout(READ,http::relay(*port,key,"GET","0/state","")).await.map_err(|_|504u16)??;
+                    if !state.contains(&format!(r#""group":"{group}""#)) || !state.contains(r#""starter":true"#) {return Err(409)}
+                } else {
+                let fleet=self.current().ok_or(403u16)?;
                 let view=fleet.health().await;
                 if view.primary==0 || view.online.len()<2 {return Err(503)}
                 // Resolve the group from independently authenticated state.
@@ -175,6 +189,7 @@ impl Portal {
                 let marker=format!(r#""group":"{group}""#);
                 if [a,b,c].iter().filter(|state|state.as_ref().is_ok_and(|v|v.contains(&marker))).count()<2 {
                     return Err(409)
+                }
                 }
                 body
             } else {"status"};

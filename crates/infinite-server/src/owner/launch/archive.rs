@@ -1,0 +1,120 @@
+//! A starter retains its original live voters. Only the SSH-side administrator
+//! can request an agreed image. Never serve a live journal or a local path.
+use super::*;
+use infinite_store::{JournalMark, replica::{State as Head, IMAGE_LIMIT}};
+use sha2::{Digest,Sha256};
+
+const BLOCK:usize=64*1024;
+type Checked<T>=Result<T,u16>;
+
+pub(super) struct Capture {
+    id:String,
+    data:Vec<u8>,
+}
+
+pub(super) fn decode<const N:usize>(s:&str)->Checked<[u8;N]> {
+    if s.len()!=N*2 || !s.bytes().all(|v|v.is_ascii_hexdigit()) {return Err(422)}
+    let mut bytes=[0;N];
+    for (i,b) in bytes.iter_mut().enumerate() {
+        *b=u8::from_str_radix(&s[i*2..i*2+2],16).map_err(|_|422u16)?;
+    }
+    Ok(bytes)
+}
+
+fn checksum(bytes:&[u8])->String {plan::hex(&Sha256::digest(bytes))}
+
+impl Station {
+    pub(in crate::owner) async fn capture(self:&Arc<Self>,input:&str)->Checked<String> {
+        let (label,n)=input.split_once('/').ok_or(400u16)?;
+        let lane=n.parse::<usize>().map_err(|_|400u16)?;
+        let guard=self.exporting.clone().try_lock_owned().map_err(|_|409u16)?;
+        let (lane_group,prefix)={
+            let state=self.state.lock().unwrap();
+            let m=state.mounted.as_ref().filter(|m|m.plan.starter() && !m.extra()
+                && m.plan.label==label && matches!(m.phase,Phase::Running|Phase::Parked)).ok_or(409u16)?;
+            let g=m.groups.get(lane).ok_or(400u16)?;
+            (g.clone(), format!("IEB1 {label} {} {} {}",plan::hex(&self.manifest),m.groups.len(),
+                plan::hex(&m.group.history_id())))
+        };
+        let out=self.export.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard=guard;
+            // Only one image in memory, no per-request accumulation.
+            out.lock().unwrap().take();
+            let (s,mut image)=lane_group.capture().map_err(|_|503u16)?;
+            let mut data=format!("{prefix} {lane} {} {} {} {}\n",plan::hex(&s.mark.history),s.mark.sequence,
+                s.accepted,plan::hex(&s.mark.digest)).into_bytes();
+            data.append(&mut image);
+            let id=checksum(&data);
+            let mut index=format!("{prefix} {lane} {} {} {id}\n",s.mark.sequence,data.len());
+            for block in data.chunks(BLOCK) {
+                index.push_str(&checksum(block));
+                index.push('\n');
+            }
+            *out.lock().unwrap()=Some(Capture{id,data});
+            Ok(index)
+        }).await.map_err(|_|500u16)?
+    }
+
+    pub(in crate::owner) fn block(&self,input:&str)->Checked<Vec<u8>> {
+        let (id,n)=input.split_once('/').ok_or(400u16)?;
+        let at=n.parse::<usize>().ok().and_then(|n|n.checked_mul(BLOCK)).ok_or(400u16)?;
+        let export=self.export.lock().unwrap();
+        let c=export.as_ref().filter(|c|c.id==id && at<c.data.len()).ok_or(409u16)?;
+        Ok(c.data[at..(at+BLOCK).min(c.data.len())].to_vec())
+    }
+}
+
+fn folder(dir:&Path)->PathBuf {dir.parent().unwrap().join("recover")}
+
+fn index(dir:&Path,manifest:[u8;32],count:usize)->Checked<(String,Vec<String>,[u8;16])>{
+    let root=folder(dir);
+    if root.is_symlink() {return Err(422)}
+    let list=existing(&root.join("index")).map_err(|_|422u16)?.ok_or(422u16)?;
+    let mut lines=list.lines();
+    let header=lines.next().ok_or(422u16)?;
+    let fields=header.split(' ').collect::<Vec<_>>();
+    let ["IEB1",group,m,n,h]=fields[..] else {return Err(422)};
+    decode::<6>(group)?;
+    if m!=plan::hex(&manifest) || n!=count.to_string(){return Err(422)}
+    let hashes=lines.map(str::to_owned).collect::<Vec<_>>();
+    if hashes.len()!=count {return Err(422)}
+    for hash in &hashes {decode::<32>(hash)?;}
+    Ok((header.to_string(),hashes,decode(h)?))
+}
+
+pub(super) fn origin(dir:&Path,manifest:[u8;32],count:usize)->Checked<[u8;16]> {
+    Ok(index(dir,manifest,count)?.2)
+}
+
+fn read(dir:&Path,lane:usize,header:&str,hash:&str,g:&Group)->Checked<(Head,Vec<u8>)> {
+    let file=folder(dir).join(format!("{lane}.ieb"));
+    let meta=fs::symlink_metadata(&file).map_err(|_|422u16)?;
+    if !meta.is_file() || meta.len()>IMAGE_LIMIT as u64+512 {return Err(422)}
+    let bytes=fs::read(file).map_err(|_|422u16)?;
+    if checksum(&bytes)!=hash {return Err(422)}
+    let cut=bytes.iter().position(|b|*b==b'\n').ok_or(422u16)?;
+    let row=std::str::from_utf8(&bytes[..cut]).map_err(|_|422u16)?;
+    let rest=row.strip_prefix(&format!("{header} {lane} ")).ok_or(422u16)?;
+    let fields=rest.split(' ').collect::<Vec<_>>();
+    let [h,n,t,d]=fields[..] else {return Err(422)};
+    let term=t.parse::<u128>().map_err(|_|422u16)?;
+    let mark=JournalMark{history:decode(h)?,sequence:n.parse().map_err(|_|422u16)?,digest:decode(d)?};
+    if term==0 || g.history_id()!=mark.history {return Err(422)}
+    let image=bytes[cut+1..].to_vec();
+    infinite_store::replica::verify(&image,mark,b"world-v1").map_err(|_|422u16)?;
+    Ok((Head{promise:term,accepted:term,mark},image))
+}
+
+pub(super) fn restore(dir:&Path,manifest:[u8;32],groups:Vec<Group>)->Checked<()> {
+    let (prefix,hashes,history)=index(dir,manifest,groups.len())?;
+    if history!=groups[0].history_id(){return Err(422)}
+    // Fail before creating any voters if even the last channel is damaged.
+    for (lane,g) in groups.iter().enumerate() {read(dir,lane,&prefix,&hashes[lane],g)?;}
+    create(&dir.join("source-history"),&plan::hex(&history)).map_err(|_|500u16)?;
+    for (lane,g) in groups.iter().enumerate(){
+        let (state,image)=read(dir,lane,&prefix,&hashes[lane],g)?;
+        g.seed(dir,lane,state,&image).map_err(|_|500u16)?;
+    }
+    Ok(())
+}

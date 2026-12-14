@@ -44,6 +44,9 @@ impl Exchange {
 
 impl Peer {
     async fn exchange(&self,mode:u8,body:&str,site:Option<&Station>,sender:u32)->Result<String,u16> {
+        // Mode 8 is only for single-host storage groups. The proof travels
+        // over the management tunnel, never in the worker roster.
+        let (expected_login,body)=if mode==8 {body.split_once('\n').ok_or(422u16)?} else {("",body)};
         let mut socket=TcpStream::connect(self.addr).await.map_err(|_|502u16)?;
         let _=socket.set_nodelay(true);
         let mut hello=[0;24];
@@ -58,28 +61,30 @@ impl Peer {
         // The issuer proves possession of the current code before receiving
         // any group material. An unrelated service cannot elicit credentials.
         let challenge=encode(&stream.context);
-        let proof=stream.receive(180).await.map_err(|_|if matches!(mode,1|3|5) {410u16} else {502})?;
+        let proof=stream.receive(180).await.map_err(|_|if matches!(mode,1|3|5|8) {410u16} else {502})?;
         let (id,fields)=proof.split_once('/').ok_or(502u16)?;
         if id!=self.id.to_string() {return Err(422)}
         if let Some(site)=site {
             let (hash,binding)=fields.split_once('/').ok_or(502u16)?;
-            if encode(&site.manifest)!=hash {return Err(422)}
+            let (manifest,tag)=hash.split_once('+').unwrap_or((hash,""));
+            if encode(&site.manifest)!=manifest || tag!=expected_login {return Err(422)}
             // A replacement invitation may only reconnect to the original
             // management group. Never disclose its key to a new site once
             // immutable membership has been committed.
-            let expected=if mode==5 {workers::proof(body,&challenge)?}
+            let expected=if matches!(mode,5|8) {workers::proof(body,&challenge)?}
                 else {encode(&plan::derive(&site.link_key(),b"rejoin",&challenge))};
             if binding!="-" && binding!=expected {return Err(CONFLICT)}
             let state=site.state.lock().unwrap();
-            if mode==5 {
+            if matches!(mode,5|8) {
                 let m=state.mounted.as_ref().ok_or(CONFLICT)?;
-                if m.extra() || m.plan.ids.contains(&self.id) || m.plan.ids.len()!=3 {return Err(CONFLICT)}
+                if m.plan.starter()!=(mode==8) {return Err(422)}
+                if m.extra() || m.plan.ids.contains(&self.id) || m.plan.addresses.len()!=3 {return Err(CONFLICT)}
             } else if let Some(m)=&state.mounted {
                 if binding!=expected || !m.plan.ids.contains(&self.id) {return Err(CONFLICT)}
             } else if state.socket.is_none() {return Err(CONFLICT)}
         }
         stream.send(body).await?;
-        let reply=if matches!(mode,5|7) {
+        let reply=if matches!(mode,5|7|8) {
             // Both bootstrap and its callback wait for voter checks.
             // Each is bounded by its own outer timeout and a small reply.
             stream.receive_slow().await?
@@ -92,8 +97,9 @@ impl Peer {
         }
     }
 
-    pub(super) async fn enroll_host(&self,site:&Station,data:&str)->Result<String,u16> {
-        timeout(Duration::from_secs(10),self.exchange(5,data,Some(site),0)).await.map_err(|_|504u16)?
+    pub(super) async fn enroll_host(&self,site:&Station,starter:bool,tag:&str,data:&str)->Result<String,u16> {
+        let request=if starter {format!("{tag}\n{data}")} else {data.into()};
+        timeout(Duration::from_secs(10),self.exchange(if starter {8} else {5},&request,Some(site),0)).await.map_err(|_|504u16)?
     }
 
     pub(in crate::owner) async fn call(&self,action:&str,body:&str)->Result<String,u16> {
@@ -131,6 +137,7 @@ impl Pairing {
             2=>self.control_key(sender),
             6=>workers::receipt_key(&self.site),
             7=>self.provision_key(),
+            8=>self.credential(5),
             mode @ (3|4)=>self.grant_key(mode),
             mode=>self.credential(mode),
         };
@@ -138,14 +145,17 @@ impl Pairing {
         let mut stream=Exchange::new(socket,&credential,self.addr,random,request[1..].try_into().unwrap(),request[0]);
         let binding=if request[0]==1 {
             self.site.binding.get().map(|b|encode(&plan::derive(&b.key,b"rejoin",&encode(&stream.context))))
-        } else if request[0]==5 {
+        } else if matches!(request[0],5|8) {
             match disk::read(&self.site,"game-host").map_err(|_|500u16)?.as_deref() {
                 None=>None,
                 Some(value) if value.starts_with("off/")=>None,
                 Some(data)=>Some(workers::proof(data,&encode(&stream.context))?),
             }
         } else {None};
-        stream.send(&format!("{}/{}/{}",self.site.id(),encode(&self.site.manifest),binding.as_deref().unwrap_or("-"))).await?;
+        let admission=if request[0]==8 {
+            self.site.ticketed.get().map(|key|format!("+{}",plan::hex(&key.worker_proof(&credential)))).unwrap_or_default()
+        } else {String::new()};
+        stream.send(&format!("{}/{}{admission}/{}",self.site.id(),encode(&self.site.manifest),binding.as_deref().unwrap_or("-"))).await?;
         // A relayed 16 KiB preview also carries a grant tag and RPC name.
         let limit=if request[0]==2 {16512} else {16432};
         let body=timeout(HELLO,stream.receive(limit)).await.map_err(|_|504u16)??;
@@ -154,7 +164,7 @@ impl Pairing {
         } else if request[0]==6 {
             if body!="receipt" || key()?!=credential {return Err(403)}
             Ok("removed".into())
-        } else if request[0]==5 {
+        } else if matches!(request[0],5|8) {
             self.receive_worker(credential,&body).await
         } else if request[0]==3 {
             self.redeem(credential,&body).await

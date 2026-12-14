@@ -11,6 +11,7 @@ mod partitions;
 pub(super) mod paths;
 use partitions::Services;
 mod lifecycle;
+mod archive;
 use lifecycle::Phase;
 mod ready;
 pub(super) mod pair;
@@ -40,6 +41,9 @@ pub(super) struct Station {
     split:bool,
     config: Config,
     manifest:[u8;32],
+    ticketed:std::sync::OnceLock<Arc<crate::quorum::world::LoginKey>>,
+    export:Arc<Mutex<Option<archive::Capture>>>,
+    exporting:Arc<AsyncMutex<()>>,
     nonce:u128,
     binding:std::sync::OnceLock<pair::Binding>,
     tag: String,
@@ -95,6 +99,11 @@ impl Launch {
         Self::enroll_with_partitions(name,config,bind,false,load,auth).await
     }
 
+    /// Call before opening the pairing listener on each ticketed host.
+    pub fn require_ticketed_workers(&self,key:Arc<crate::quorum::world::LoginKey>) {
+        self.0.ticketed.get_or_init(||key);
+    }
+
     /// Opt in only for fresh, independently restorable channels. Each channel
     /// reserves one consecutive private voter port and one game listener.
     pub async fn enroll_with_partitions(name:&str, mut config:Config, bind:SocketAddr,split:bool,
@@ -132,7 +141,11 @@ impl Launch {
             getrandom::fill(&mut bytes).map_err(|_|io::Error::other("random"))?;
             (bind,u128::from_le_bytes(bytes))
         };
-        let (socket,reserved)=partitions::reserve(address,if split {config.maps.len()} else {1},prior.is_some()).await?;
+        let lanes=if split {config.maps.len()} else {1};
+        // Ephemeral loopback assignments can otherwise collide with another
+        // enrollment between preflight and activation. Hold both extra ranges.
+        let width=if split && address.port()==0 {16+lanes} else {lanes};
+        let (socket,reserved)=partitions::reserve(address,width,prior.is_some()).await?;
         let address=socket.local_addr()?;
         let offer=plan::sign(&config,&tag,address,nonce);
         if let Some(text)=prior {
@@ -141,7 +154,7 @@ impl Launch {
         let (load,auth)=(Arc::new(load),Arc::new(auth));
         let ready=ready::Ready::listen(socket,&offer);
         let site=Arc::new(Station {
-            split,dir,config,tag,offer,address,manifest:digest,nonce,binding:Default::default(),
+            split,dir,config,tag,offer,address,manifest:digest,ticketed:Default::default(),export:Default::default(),exporting:Default::default(),nonce,binding:Default::default(),
             start:Box::new(move |group,config| {
                 let (a,b)=(load.clone(),auth.clone());
                 group.worlds(config,move |m|a(m),move |r|b(r)).map_err(|_|422)
@@ -187,7 +200,7 @@ impl Launch {
                     Ok::<_,io::Error>(prepared)
                 }).await??;
             }
-        } else if parked.is_some() || enabled.is_some() || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
+        } else if parked.is_some() || enabled.is_some() || site.dir.join("source-history").try_exists()? || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
             return Err(io::Error::other("missing membership, refusing to initialize"));
         }
         let observer=site.clone();
@@ -260,6 +273,7 @@ impl Station {
             Some(m)=>(m.phase.name(),m.plan.label.as_str(),m.plan.ids.as_slice()),
             None=>(if state.detached {"detached"} else if state.socket.is_some() {"ready"} else {"blocked"},"",&[][..]),
         };
+        let starter=state.mounted.as_ref().is_some_and(|m|m.plan.starter() && !m.extra());
         let rev=state.revision;
         let error=state.error;
         let extra=state.mounted.as_ref().is_some_and(|m|m.extra());
@@ -267,20 +281,48 @@ impl Station {
         let workers=self.workers.lock().unwrap().clone();
         let partitions=self.partition_json(&state);
         let paths=self.paths.lock().unwrap().json(group);
-        format!(r#"{{"phase":"{phase}","paths":{paths},"partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
+        format!(r#"{{"phase":"{phase}","paths":{paths},"starter":{starter},"partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
             &self.manifest_tag()[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
     }
 
     async fn mount(&self,plan:Plan,reopen:bool)->Result<(),u16> {
         let mut extra=Vec::new();
-        if plan.ids.len()==1 {
+        if plan.ids.len()==1 && !self.split {
             for _ in 0..2 {extra.push(TcpListener::bind("127.0.0.1:0").await.map_err(|_|503u16)?)}
         }
-        let group=plan.group(self,&extra)?;
+        let mut group=plan.group(self,&extra)?;
+        let mut seeded=false;
+        if !reopen && self.dir.parent().unwrap().join("recover").try_exists().map_err(|_|500u16)? {
+            if !plan.starter() {return Err(409)}
+            let dir=self.dir.clone();
+            let manifest=self.manifest;
+            let count=self.config.maps.len();
+            let history=tokio::task::spawn_blocking(move ||archive::origin(&dir,manifest,count)).await.map_err(|_|500u16)??;
+            group=plan.with_history(self,history)?;
+            seeded=true;
+        }
         let groups=self.partition_groups(&group)?;
-        let sockets=std::mem::take(&mut self.state.lock().unwrap().reserved);
-        if sockets.len()+1!=groups.len() {return Err(423)}
+        let held=self.state.lock().unwrap().reserved.len()+1;
+        let mut additional=if held==16+groups.len() {Vec::new()}
+            else if held==groups.len() {plan.reserve_extra(groups.len(),reopen).await?}
+            else {return Err(423)};
         group.set_node_capacity(self.config.edge.capacity);
+        if seeded {
+            let dir=self.dir.clone();
+            let manifest=self.manifest;
+            let copies=groups.clone();
+            tokio::task::spawn_blocking(move ||archive::restore(&dir,manifest,copies)).await.map_err(|_|500u16)??;
+        }
+        let mut sockets=std::mem::take(&mut self.state.lock().unwrap().reserved);
+        if held==16+groups.len() {
+            let rest=sockets.split_off(groups.len()-1);
+            if plan.starter() {
+                for (n,s) in rest.into_iter().enumerate() {
+                    let offset=n+groups.len();
+                    if offset>=8 && offset%8<groups.len(){additional.push((offset%8,offset/8,s));}
+                }
+            }
+        }
         let ready=self.state.lock().unwrap().socket.take().ok_or(409u16)?;
         let socket=ready.take().await?;
         if !reopen {
@@ -292,7 +334,7 @@ impl Station {
         for (i,socket) in std::iter::once(socket).chain(extra).enumerate() {
             let idx=i+plan.index;
             let path=self.dir.join(format!("voter-{idx}"));
-            let voter=if reopen {
+            let voter=if reopen || seeded {
                 if !path.is_dir() {return Err(500)}
                 group.open_replica(idx,&path,socket).await
             } else {
@@ -301,11 +343,11 @@ impl Station {
             };
             voters.push(voter.map_err(|_|500u16)?);
         }
-        for (i,socket) in sockets.into_iter().enumerate() {
-            let idx=plan.index;
-            let group=groups[i+1].clone();
-            let path=self.dir.join(format!("partition-{}-voter-{idx}",i+1));
-            let voter=if reopen {
+        additional.extend(sockets.into_iter().enumerate().map(|(i,s)|(i+1,plan.index,s)));
+        for (lane,idx,socket) in additional {
+            let path=self.dir.join(if lane==0 {format!("voter-{idx}")} else {format!("partition-{lane}-voter-{idx}")});
+            let group=groups[lane].clone();
+            let voter=if reopen || seeded {
                 group.open_replica(idx,&path,socket).await
             } else {
                 tokio::task::spawn_blocking(move ||group.create_replica(idx,path,socket)).await.map_err(|_|500u16)?

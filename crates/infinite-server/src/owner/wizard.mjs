@@ -18,7 +18,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
       draining:pill('正在退出','amber'),joining:pill('正在加入','blue'),retry:pill('退出待确认','red'),running:pill('候选','grey'),blocked:pill('检查存档','red')
     })[nodes[i].setup.phase];
   function diagram(list,preview=false) {
-    const single=list.length===1 && (preview||nodes[list[0]].setup.members.length===1);
+    const single=preview?list.length===1:nodes[list[0]].setup.members.length===1;
     const primary=list.find(active);
     const ok=primary!==undefined;
     const staged=list.some(i=>nodes[i].setup.phase==='staged');
@@ -73,12 +73,12 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
   }
   function select() {
     const split=sites().some(i=>idle(i)&&nodes[i].setup.partitions?.length);
-    if(split && !sites().some(i=>idle(i)&&!nodes[i].setup.partitions?.length)) size=3;
+    if(pair.group()) size=3;
     const resume=sites().some(i=>nodes[i].setup.phase==='staged');
-    const mode=(n,title,text)=>`<button type="button" data-size="${n}" class="mode" aria-pressed="${size===n}" ${resume || n===1 && split && !sites().some(i=>idle(i)&&!nodes[i].setup.partitions?.length)?'disabled':''}>
+    const mode=(n,title,text)=>`<button type="button" data-size="${n}" class="mode" aria-pressed="${size===n}" ${resume || n===1 && pair.group()?'disabled':''}>
       <span class="icon ${n===1?'blue':'green'}">${icon(n===1?'server':'network')}</span>
       <span><b>${title}</b><small>${text}</small></span></button>`;
-    $('stage').innerHTML=`<div class="modes">${mode(1,'单机开服','在一个节点启动，适合快速试用')}${mode(3,'三节点组网','每节点一份副本，自动选出主用宿主')}</div>
+    $('stage').innerHTML=`<div class="modes">${mode(1,'单机开服',split?'保留本机三副本，可逐步增加游戏服':'在一个节点启动，适合快速试用')}${mode(3,'三节点组网','每节点一份副本，自动选出主用宿主')}</div>
       <div class="stat"><b>${resume?'继续原组部署':'选择已登记的节点'}</b><small>已选 ${picked.length} / ${size}</small></div>
       <div class="roster">${sites().map(i=>{
         const n=nodes[i], checked=picked.includes(i);
@@ -234,7 +234,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
     const changed=identity()!==signature;
     if(changed || done) {
       signature=identity();
-      if(pair.group() || sites().some(i=>idle(i)&&nodes[i].setup.partitions?.length)) size=3;
+      size=pair.group() || all.filter(idle).length>=3 && sites().some(i=>idle(i)&&nodes[i].setup.partitions?.length)?3:1;
       step=0;choose();draw();
       done=false;
     } else if(updated && step===0) select();

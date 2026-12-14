@@ -77,6 +77,14 @@ fn endpoint(name:&str)->io::Result<(u32,SocketAddr)> {
     Ok((id,addr))
 }
 
+// The login broker sees only a hash of the invitation, never the code itself.
+pub(in crate::owner) fn admission_probe(code:&str)->Result<String,u16> {
+    use sha2::{Digest,Sha256};
+    let raw=code.trim().strip_prefix("IEH1-").ok_or(400u16)?;
+    let worker=invite(&format!("IE1-{raw}"))?;
+    Ok(format!("/internal/enroll/{}/{}/{}",worker.id,worker.addr.ip(),plan::hex(&Sha256::digest(worker.key))))
+}
+
 fn invite(code:&str)->Result<Peer,u16> {
     if code.len()>160 {return Err(400)}
     let (node,secret)=code.trim().strip_prefix("IE1-").and_then(|s|s.split_once('/')).ok_or(400u16)?;
@@ -156,11 +164,12 @@ impl Pairing {
         let links=access.links.iter().map(|p|p.id).collect::<Vec<_>>();
         let workers=access.workers.iter().map(|p|p.id).collect::<Vec<_>>();
         let extra=self.site.state.lock().unwrap().mounted.as_ref().is_some_and(Mounted::extra);
+        let ticketed=s.ticketed.get().is_some();
         let expandable=self.expandable();
         let provisioning=self.provision_key().is_ok();
         let overlay=bootstrap::overlay(self.addr);
         let status=json_quote(&self.balance.lock().unwrap());
-        format!(r#"{{"workers":{workers:?},"extra":{extra},"expandable":{expandable},"overlay":{overlay},"provisioning":{provisioning},"balance":{status},"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
+        format!(r#"{{"workers":{workers:?},"extra":{extra},"ticketed":{ticketed},"expandable":{expandable},"overlay":{overlay},"provisioning":{provisioning},"balance":{status},"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
             s.id(),self.addr,s.fresh(),access.remote.is_some())
     }
 

@@ -203,3 +203,62 @@ async fn parked_single_keeps_voters_and_needs_a_fresh_revision_after_restart() {
     assert!(world.epoch()>epoch);
     site.stop_candidate(LIMIT).await.unwrap();
 }
+
+#[tokio::test]
+async fn starter_recovery_checks_every_lane_and_reopens_the_original_history() {
+    use sha2::{Digest,Sha256};
+    let source=Lab::new();
+    let target=Lab::new();
+    let (first,node)=source.with_partitions(1,11,true).await.unwrap();
+    let all=[Arc::new(node)];
+    deploy(&all,&request_list(&all).await,false).await.unwrap();
+    tokio::time::timeout(LIMIT,async {
+        while first.active_worlds().len()!=4 {tokio::time::sleep(Duration::from_millis(25)).await;}
+    }).await.unwrap();
+    let epochs=first.active_worlds().iter().map(World::epoch).collect::<Vec<_>>();
+    for w in first.active_worlds() {w.checkpoint().await.unwrap();}
+    let label=first.0.state.lock().unwrap().mounted.as_ref().unwrap().plan.label.clone();
+    assert!(first.0.capture("invalid/0").await.is_err());
+    let dir=target.0.join("2/recover");
+    fs::create_dir_all(&dir).unwrap();
+    let mut index=String::new();
+    for lane in 0..4 {
+        let head=first.0.capture(&format!("{label}/{lane}")).await.unwrap();
+        let fields=head.lines().next().unwrap().split(' ').collect::<Vec<_>>();
+        if lane==0 {index=fields[..5].join(" ")+"\n";}
+        let hash=fields[8];
+        index.push_str(&format!("{hash}\n"));
+        let mut image=Vec::new();
+        for (n,line) in head.lines().skip(1).enumerate() {
+            let chunk=first.0.block(&format!("{hash}/{n}")).unwrap();
+            assert_eq!(line,plan::hex(&Sha256::digest(&chunk)));
+            image.extend(chunk);
+        }
+        assert_eq!(hash,plan::hex(&Sha256::digest(&image)));
+        fs::write(dir.join(format!("{lane}.ieb")),image).unwrap();
+    }
+    fs::write(dir.join("index"),index).unwrap();
+    first.stop_candidate(LIMIT).await.unwrap();
+    let (second,entry)=target.with_partitions(2,12,true).await.unwrap();
+    let nodes=[Arc::new(entry)];
+    let body=request_list(&nodes).await;
+    let last=dir.join("3.ieb");
+    let good=fs::read(&last).unwrap();
+    fs::write(&last,b"short").unwrap();
+    assert_eq!(deploy(&nodes,&body,false).await,Err(422));
+    assert!(!target.0.join("2/membership/voter-0").exists());
+    fs::write(last,good).unwrap();
+    deploy(&nodes,&body,false).await.unwrap();
+    tokio::time::timeout(LIMIT,async {
+        while second.active_worlds().len()!=4 {tokio::time::sleep(Duration::from_millis(25)).await;}
+    }).await.unwrap();
+    for (i,w) in second.active_worlds().iter().enumerate(){assert!(w.epoch()>epochs[i]);}
+    assert_eq!(first.0.group().unwrap().history_id(),second.0.group().unwrap().history_id());
+    second.stop_candidate(LIMIT).await.unwrap();
+    drop(nodes);
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (third,_)=target.with_partitions(2,12,true).await.unwrap();
+    assert_eq!(first.0.group().unwrap().history_id(),third.0.group().unwrap().history_id());
+    third.stop_candidate(LIMIT).await.unwrap();
+}

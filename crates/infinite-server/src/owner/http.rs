@@ -184,6 +184,37 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
         return Err(401);
     }
     if let Some(p)=portal {
+        if let Some((port,key))=&p.starter {
+            if r.path!="/api/releases" {
+                let path=r.path.strip_prefix("/api/").ok_or(403u16)?;
+                let post=r.method=="POST";
+                if post && r.header("origin").is_none() {return Err(403)}
+                let numbered=path.split_once('/').is_some_and(|(i,a)|i.len()<=2 && i.parse::<u8>().is_ok()
+                    && if post {matches!(a,"live"|"preview"|"save")} else {a=="state"});
+                let allowed=if post { matches!(path,"check"|"deploy"|"pair/extend"|"pair/unlink") }
+                    else {r.method=="GET" && matches!(path,"nodes"|"pair/info")};
+                if !allowed && !(numbered && (post || r.method=="GET")) {return Err(403)}
+                let body=r.body_utf8().map_err(|_|400u16)?;
+                let approved;
+                let body=if path=="pair/extend" {
+                    let info=timeout(Duration::from_secs(3),relay(*port,key,"GET","pair/info","")).await.map_err(|_|504u16)??;
+                    if info.contains(r#""ticketed":true"#) {
+                        let url=pair::admission_probe(body)?;
+                        let request=format!("GET {url} HTTP/1.1\r\nHost: 127.0.0.1:8922\r\nConnection: close\r\n\r\n");
+                        let proof=timeout(Duration::from_secs(2),loopback(8922,request)).await.map_err(|_|422u16)?.map_err(|_|422u16)?;
+                        if proof.len()!=77 || !proof.is_ascii() {return Err(422)}
+                        approved=format!("{proof}\n{body}");
+                        &approved
+                    } else {body}
+                } else {body};
+                let mut data=timeout(Duration::from_secs(32),relay(*port,key,&r.method,path,body)).await.map_err(|_|504u16)??;
+                if path=="pair/info" {
+                    if !data.starts_with('{') || !data.contains(r#""hub":0,"#) || !data.contains(r#""extra":false,"#) {return Err(409)}
+                    data.insert_str(1,r#""starter":true,"#);
+                }
+                return Ok(if post {Response::text(200,data)} else {Response::json(200,data)})
+            }
+        }
         return match (r.method.as_str(),r.path.as_str()) {
             ("GET","/api/releases")=>Ok(Response::json(200,p.releases(None).await?)),
             ("POST","/api/releases") if r.header("origin").is_some()=>
@@ -198,6 +229,18 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
                 let data=p.request(index,op,r.body_utf8().map_err(|_|400u16)?).await?;
                 Ok(if op=="state" {Response::json(200,data)} else {Response::text(200,data)})
             }
+        }
+    }
+    if matches!(r.path.as_str(),"/api/archive"|"/api/archive-block") {
+        if r.method!="POST" || r.header("origin").is_none() {return Err(403)}
+        let Some(Source::Local(local))=nodes.first().map(|n|&n.source) else {return Err(403)};
+        let site=local.station.as_ref().ok_or(409u16)?;
+        let body=r.body_utf8().map_err(|_|400u16)?;
+        if body.len()>80 {return Err(400)}
+        return if r.path=="/api/archive" {
+            Ok(Response::text(200,site.capture(body).await?).with_header("Cache-Control","no-store"))
+        } else {
+            Ok(Response::bytes(200,"application/octet-stream",site.block(body)?).with_header("Cache-Control","no-store"))
         }
     }
     if r.path=="/api/seed" && r.method=="POST" {
@@ -252,9 +295,16 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
 
 // No redirects, DNS, client-provided targets or peer-to-peer recursion.
 pub(super) async fn forward(port: u16,key: &Key,action: &str,body: &str) -> Result<String,u16> {
-    let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.map_err(|_|502u16)?;
-    let method = if action=="state" {"GET"} else {"POST"};
-    let request = format!("{method} /api/local/{action} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",key.expose(),body.len());
+    relay(port,key,if action=="state" {"GET"} else {"POST"},&format!("local/{action}"),body).await
+}
+
+pub(super) async fn relay(port:u16,key:&Key,method:&str,path:&str,body:&str)->Result<String,u16>{
+    let request = format!("{method} /api/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",key.expose(),body.len());
+    loopback(port,request).await
+}
+
+async fn loopback(port:u16,request:String)->Result<String,u16> {
+    let mut socket=TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.map_err(|_|502u16)?;
     socket.write_all(request.as_bytes()).await.map_err(|_|502u16)?;
     let mut reply = String::new();
     socket.take(32769).read_to_string(&mut reply).await.map_err(|_|502u16)?;

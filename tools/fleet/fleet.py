@@ -38,6 +38,43 @@ def save(path, state):
     sync(path.parent)
 
 
+def initialize(c, folder):
+    """Issue only the first node credential, before a world ID exists."""
+    import login
+    host=c.get("starter")
+    require(type(host)==int and not c.get("group") and set(c["nodes"])==set(c["routes"])=={str(host)}
+            and not (folder/"login.json").exists() and not (folder/"versions.json").exists(),
+            "仅支持全新的单机配置")
+    ip,wss=c["routes"][str(host)]
+    path=folder/("node-%d.json"%host)
+    row=dict(id=host,ip=ip,origin=c["origin"])
+    require(not path.is_symlink(),"凭据路径不能是链接")
+    if path.exists():
+        previous=json.loads(path.read_text())
+        require(previous==dict(row,key=previous["key"]),"已有不同的首机配置")
+        row=previous
+    else:
+        row["key"]=secrets.token_hex(32)
+    login.Broker(dict(secret=secrets.token_hex(32),starter=host,nodes=[dict(row,wss=wss)])).pool.shutdown()
+    save(path,row)
+    print("首台游戏服凭据已准备。请在该机安装专用文件，单机开服后运行 prepare --portal 管理目录。")
+
+
+def bind(c, path, portal):
+    from vault import tunnel
+    require(type(c.get("starter"))==int and not c.get("group") and len(c["nodes"])==1,
+            "只可首次绑定单机存档组")
+    host=c["starter"]
+    require((path.resolve().parent/("node-%d.json"%host)).is_file(),"请先执行 init")
+    state=json.loads(tunnel(portal)("0/state",None))
+    s=state["setup"]
+    require(state["id"]==host and s["starter"] and s["members"]==[host] and s["phase"]=="running"
+            and s["address"].rsplit(":",1)[0].strip("[]")==c["routes"][str(host)][0]
+            and re.fullmatch("[a-f0-9]{12}",s["group"]), "无法确认首机身份或存档组")
+    c["group"]=s["group"]
+    save(path,c)
+
+
 def prepare(c, folder):
     """Refresh a private inventory, never distributing the account signing key to workers."""
     import login
@@ -54,16 +91,27 @@ def prepare(c, folder):
         ip, wss = c["routes"][name]
         i = int(name)
         previous = known.get(i)
+        # Reuse the first credential through the two-stage bootstrap.
+        if not old["nodes"] and c.get("starter")==i:
+            path=folder/("node-%d.json"%i)
+            if path.exists():
+                require(not path.is_symlink(), "请核对首机凭据")
+                previous=json.loads(path.read_text())
+                require(previous["id"]==i and previous["origin"]==c["origin"],"首机身份不符")
         require(not previous or previous["ip"] == ip, "节点地址已变化，请先核实身份并轮换密钥")
         rows.append(dict(id=i, ip=ip, wss=wss, alternates=alternates.get(name, []),
                          webtransport=transports.get(name, {}), key=previous["key"] if previous else secrets.token_hex(32)))
     cfg = {"group":c["group"], "secret":old["secret"], "nodes":rows, "probe":c.get("probe", False)}
+    if c.get("starter") is not None:
+        cfg["starter"]=c["starter"]
+        require(len(rows)<=9, "单机存档组最多接入八台扩容宿主")
+    require(old.get("starter")==cfg.get("starter") or not old["nodes"], "已登记的存档模式不允许更改")
     login.Broker(cfg).pool.shutdown()
-    save(active, cfg)
     for row in rows:
         save(folder / ("node-%d.json" % row["id"]),
              dict(id=row["id"], origin=c["origin"], key=row["key"], ip=row["ip"]))
-    print("已生成独立登录配置及各机专用文件，请私下分发并重载登录进程")
+    save(active,cfg)
+    print("已生成独立登录配置及各机专用文件。请私下分发，单机存档组支持自动加载新增节点。")
 
 
 def publish(public, tag, file, state, expected=None):
@@ -102,12 +150,16 @@ def publish(public, tag, file, state, expected=None):
     return version
 
 
-def healthy(rows, group, expected):
+def healthy(rows, group, expected, starter=None):
     require(all(r["ready"] and r["id"] == i and r["group"] == group and
                 r["version"] == expected[i] for i, r in rows.items()), "组、版本、存档或副本未就绪")
     voters = set(next(iter(rows.values()))["members"])
     workers = set(rows)-voters
-    require(len(voters) == 3 and voters <= set(rows) and
+    if starter is not None:
+        require(voters=={starter} and starter in rows and rows[starter].get("starter") and
+                not any(r["armed"] for r in rows.values()),"请确认原单机存档组")
+        require(not workers and not rows[starter]["workers"],"已有扩容宿主，升级存档机前须先安全退出并移除扩容宿主")
+    require(len(voters) == (1 if starter else 3) and voters <= set(rows) and
             all(set(r["members"]) == voters and r["extra"] == (i in workers) for i, r in rows.items())
             and set().union(*(set(r["workers"]) for r in rows.values())) == workers,
             "固定副本或新增宿主与清单不符")
@@ -125,7 +177,10 @@ class Controller:
     def __init__(self, config, journal, rpc=remote):
         self.nodes = {int(k): v for k,v in config["nodes"].items()}
         self.group = config["group"]
-        require(re.fullmatch("[0-9a-f]{12}", self.group) and 3 <= len(self.nodes) <= 12 and
+        self.starter=config.get("starter")
+        require(self.starter is None or type(self.starter)==int and self.starter>0 and self.starter in self.nodes,
+                "主存档节点未登记")
+        require(re.fullmatch("[0-9a-f]{12}", self.group) and (1 if self.starter else 3) <= len(self.nodes) <= 12 and
                 len(self.nodes) == len(set(self.nodes.values())) == len(config["nodes"]), "请核对组号与节点清单")
         self.path = journal
         self.rpc = rpc
@@ -150,7 +205,7 @@ class Controller:
         while True:
             try:
                 rows = self.inspect()
-                healthy(rows, self.group, expected)
+                healthy(rows, self.group, expected,self.starter)
                 if baseline:
                     require(all((r["members"],r["slots"],r["armed"]) ==
                                 (baseline[i]["members"],baseline[i]["slots"],baseline[i]["armed"])
@@ -195,7 +250,7 @@ class Controller:
         old = sha(next(iter(rows.values()))["version"])
         require(baseline_version is None or old == baseline_version, "线上版本已改变")
         expected = dict.fromkeys(self.nodes, old)
-        healthy(rows, self.group, expected)
+        healthy(rows, self.group, expected,self.starter)
         if old == version:
             print("全组已运行该版本")
             return
@@ -234,8 +289,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--config", type=Path, default=Path("fleet.json"))
     sub = p.add_subparsers(dest="action", required=True)
-    for cmd in ("list", "status", "recover", "rollback", "prepare"):
+    for cmd in ("list", "status", "recover", "rollback", "init"):
         sub.add_parser(cmd)
+    sub.add_parser("prepare").add_argument("--portal",type=Path)
     release = sub.add_parser("publish")
     release.add_argument("tag")
     release.add_argument("binary", type=Path)
@@ -248,6 +304,10 @@ def main():
     require(public not in (folder, *folder.parents), "管理目录必须独立于公开资源目录")
     with (folder / "fleet.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action=="init":
+            return initialize(c,folder)
+        if args.action=="prepare" and args.portal:
+            bind(c,args.config,args.portal)
         fleet = Controller(c, folder / "versions.json")
         state = fleet.state
         if args.action == "prepare":
@@ -273,7 +333,7 @@ def main():
                 for i,s in rows.items():
                     print("节点", i, s["version"][:12], "就绪" if s["ready"] else "待检查",
                           "分线", s["owners"], "在线", s["players"], "管理主控" if i == s["primary"] else "")
-                healthy(rows, fleet.group, dict.fromkeys(rows,next(iter(rows.values()))["version"]))
+                healthy(rows, fleet.group, dict.fromkeys(rows,next(iter(rows.values()))["version"]),fleet.starter)
 
 
 if __name__ == "__main__":

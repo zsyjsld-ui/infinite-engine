@@ -11,6 +11,7 @@ import agent
 import fleet
 import login
 import web
+import vault
 
 OLD = "1"*64
 NEW = "2"*64
@@ -55,6 +56,44 @@ class ReleaseTest(unittest.TestCase):
         (b.inbox/"v2").write_bytes(b"\x7fELF\2\1"+bytes(12)+b">\0demo")
         b.refresh()
         return b
+
+    def test_one_host_requires_explicit_starter_and_all_lanes(self):
+        cfg=dict(self.config,nodes={"1":"node1"})
+        with self.assertRaises(agent.Refused):
+            fleet.Controller(cfg,self.path)
+        cfg["starter"]=1
+        self.rows={1:dict(self.rows[1],members=[1],workers=[],armed=False,primary=0,
+                          starter=True,owners=[1,2])}
+        ctrl=fleet.Controller(cfg,self.path,self.rpc)
+        ctrl.rollout(NEW)
+        self.assertEqual(self.changes,[("switch",1)])
+        for update in (dict(workers=[2]),dict(owners=[1]),dict(starter=False),dict(armed=True)):
+            row=dict(self.rows[1],**update)
+            with self.assertRaises(agent.Refused):
+                fleet.healthy({1:row},GROUP,{1:NEW},1)
+
+    def test_bootstrap_preserves_first_credential_and_checks_login_inventory(self):
+        cfg=dict(starter=1,nodes={"1":"node1"},origin="https://assets.example.org",
+                 routes={"1":["10.0.0.1","wss://one.example.org"]})
+        fleet.initialize(cfg,self.folder)
+        first=json.loads((self.folder/"node-1.json").read_text())
+        self.assertFalse((self.folder/"login.json").exists())
+        fleet.initialize(cfg,self.folder)
+        cfg["group"]=GROUP
+        fleet.prepare(cfg,self.folder)
+        cfg["nodes"]["2"]="node2"
+        cfg["routes"]["2"]=["10.0.0.2","wss://two.example.org"]
+        fleet.prepare(cfg,self.folder)
+        data=json.loads((self.folder/"login.json").read_text())
+        self.assertEqual(first["key"],data["nodes"][0]["key"])
+        with self.assertRaises(ValueError):
+            login.Broker(dict(data,starter=None))
+        b=login.Broker(data)
+        self.addCleanup(b.pool.shutdown)
+        self.assertIsNone(b.enrollment("1","10.0.0.1",OLD))
+        self.assertIsNone(b.enrollment("2","10.0.0.1",OLD))
+        self.assertIsNone(b.enrollment("2","10.0.0.2","short"))
+        self.assertNotEqual(b.enrollment("2","10.0.0.2",OLD),b.enrollment("2","10.0.0.2",NEW))
 
     def test_release_board_confirms_content_and_rolls_back(self):
         b=self.board()
@@ -223,6 +262,72 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(agent.Refused):
                 agent.dispatch(request)
             self.assertEqual([c.args[1] for c in activate.call_args_list],[NEW,OLD])
+
+
+class BackupTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        public=self.root/"public"
+        public.mkdir()
+        config=self.root/"fleet.json"
+        fleet.save(config,dict(public=str(public),nodes={"1":"game1"},group=GROUP,starter=1))
+        self.v=vault.Vault(config)
+        self.seq=5
+        self.break_last=False
+        self.calls=0
+
+    def pull(self,op,body):
+        value,index=body.split("/")
+        n=int(index)
+        if op=="archive-block":
+            self.calls+=1
+            return b"bad" if self.break_last and self.lane==1 else self.blocks[n]
+        self.assertEqual(value,GROUP)
+        self.lane=n
+        prefix="IEB1 "+GROUP+" "+OLD+" 2 "+"a"*32
+        seq=5 if n==0 else self.seq
+        head=f"{prefix} {n} {'b'*32} {seq} 3 {NEW}\n".encode()
+        data=head+bytes(vault.BLOCK*2)
+        self.blocks=[data[i:i+vault.BLOCK] for i in range(0,len(data),vault.BLOCK)]
+        return (f"{prefix} {n} {seq} {len(data)} {vault.digest(data)}\n"+
+                "\n".join(map(vault.digest,self.blocks))).encode()
+
+    def capture(self):
+        return self.v.capture(self.pull,pause=lambda delay:None)
+
+    def test_incremental_resume_and_no_partial_publication(self):
+        first=self.capture()
+        self.assertLess(self.calls,6)
+        self.assertEqual(self.capture()["sent"],0)
+        self.assertEqual(len(self.v.generations()),1)
+        self.seq+=1
+        self.break_last=True
+        with self.assertRaises(agent.Refused):
+            self.capture()
+        self.assertEqual(self.v.generations()[0]["lanes"],first["lanes"])
+        self.break_last=False
+        self.assertEqual(self.capture()["sent"],vault.BLOCK)
+        self.seq=4
+        with self.assertRaises(agent.Refused):
+            self.capture()
+        self.assertEqual(len(self.v.generations()),2)
+
+    def test_restore_preflights_corruption_and_never_overwrites(self):
+        item=self.capture()
+        out=self.root/"recover"
+        self.v.export(out)
+        self.assertEqual(len((out/"index").read_text().splitlines()),3)
+        for path in [out,self.root/"public"/"export"]:
+            with self.assertRaises(agent.Refused):
+                self.v.export(path)
+        (self.v.blocks/item["lanes"][-1]["blocks"][-1]).write_bytes(b"broken")
+        with self.assertRaises(agent.Refused):
+            self.v.export(self.root/"new")
+        self.assertFalse((self.root/"new").exists())
+        self.assertGreater(self.capture()["sent"],0)
+        self.v.export(self.root/"new")
 
 
 class LoginTest(unittest.TestCase):

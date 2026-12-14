@@ -139,8 +139,12 @@ def status():
              (not live or sound(live) and not live["maintenance"]) and
              all(sound(p["archive"]) and not p["maintenance"] for p in active))
     missing = [n for n,v in zip(s["members"],copies) if v is None] if len(copies)==3 else s["members"]
+    starter=s.get("starter",False)
+    if starter:
+        require(s["members"]==[state["id"]] and not s["extra"] and len(parts)>=2,"异常的单机存档配置")
+        missing=[] if len(copies)==3 and None not in copies else [state["id"]]
     ready = sound_host and not missing
-    return dict(localReady=sound_host, missing=missing, id=state["id"], group=s["group"], members=s["members"], extra=s["extra"],
+    return dict(starter=starter,localReady=sound_host, missing=missing, id=state["id"], group=s["group"], members=s["members"], extra=s["extra"],
                 workers=s["workers"], armed=control.get("armed", False),
                 primary=control.get("primary", 0), version=installed(), ready=ready,
                 slots=[p["slot"] for p in parts] or [0],
@@ -230,6 +234,8 @@ def dispatch(q):
     s = status()
     require(s["ready"] and (s["id"], s["group"], current) ==
             (q["id"], q["group"], old), "节点身份、健康或基线版本已变")
+    if s.get("starter"):
+        require(not s["workers"] and sorted(s["slots"])==sorted(s["owners"]),"请先安全退出并移除扩容宿主")
     if op == "stage":
         cache(old).parent.mkdir(mode=0o700, exist_ok=True)
         if not cache(old).exists():

@@ -51,7 +51,11 @@ async fn fingerprint(addr:SocketAddr)->io::Result<[u8;32]> {
 
 impl Plan {
     pub(super) async fn preflight(&self,site:&Station)->Result<(),u16> {
-        if self.ids.len()==1 {return Ok(())}
+        if self.ids.len()==1 {
+            let held=site.state.lock().unwrap().reserved.len()+1;
+            if held==site.config.maps.len() {self.reserve_extra(held,false).await?;}
+            return Ok(())
+        }
         let mut jobs=JoinSet::new();
         for (i,(&addr,offer)) in self.addresses.iter().zip(self.text.split(';')).enumerate() {
             if i==self.index {continue}

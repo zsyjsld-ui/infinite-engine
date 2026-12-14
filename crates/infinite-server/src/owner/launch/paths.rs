@@ -144,7 +144,7 @@ impl Station {
     }
 
     fn target(&self,m:&Mounted)->Option<Target> {
-        if m.plan.ids.len()!=3 {return None}
+        if m.plan.ids.len()!=3 && !(m.extra() && m.plan.starter()) {return None}
         let peers=m.plan.ids.iter().zip(&m.plan.addresses).enumerate()
             .filter_map(|(i,(&id,&addr))|(id!=self.config.edge.node_id.0).then_some((i,id,addr))).collect();
         let cap=m.service.as_ref().map_or(0,|s|s.net);

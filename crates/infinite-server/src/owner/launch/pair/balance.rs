@@ -94,7 +94,8 @@ impl Station {
             }
             loads.push(l);
         }
-        let cost=self.paths.lock().unwrap().placement(&m.plan.label);
+        let cost=if m.plan.starter() && !m.extra() {Some(0)}
+            else {self.paths.lock().unwrap().placement(&m.plan.label)};
         Some(Sample{id:self.id(),cpu,net,accepting,cost,loads})
     }
 }

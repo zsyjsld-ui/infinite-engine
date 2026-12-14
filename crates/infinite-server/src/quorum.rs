@@ -9,6 +9,7 @@ use std::{collections::VecDeque,net::SocketAddr,path::Path,sync::{Arc,Mutex,atom
 use tokio::{net::TcpListener,sync::{watch,Semaphore},task::{JoinHandle,JoinSet},time::{timeout,sleep}};
 mod wire;
 mod snapshot;
+mod backup;
 mod stream;
 pub use snapshot::SnapshotTransfers;
 pub(crate) use wire::{read as read_frame, write as write_frame};

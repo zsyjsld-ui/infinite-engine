@@ -460,3 +460,35 @@ async fn bootstrap_and_spread_one_partition_with_fresh_quorum_and_preserve_other
     wait_for(||agents.iter().map(|p|inspect(p).len()).sum::<usize>()==4).await;
     assert!(agents.iter().flat_map(inspect).any(|w|w.archives()[0].slot==slot && w.epoch()>moved.epoch()));
 }
+
+#[tokio::test]
+async fn starter_expands_without_new_history_and_retains_the_old_voters() {
+    let lab=Lab::new();
+    let first=partitioned(&lab,1).await;
+    let hub=&first.pair;
+    let v=hub.local().saved.lock().await.revision;
+    deploy(&[hub.node.clone()],&format!("0/{v}"),false).await.unwrap();
+    let worlds=|a:&Agent|Launch(a.pair.site.clone()).active_worlds();
+    wait_for(||worlds(&first).len()==4).await;
+    assert!(hub.expandable() && !hub.installed());
+    let original=worlds(&first);
+    for w in &original {w.checkpoint().await.unwrap();}
+    let worker=partitioned(&lab,2).await;
+    let pass=worker.pair.change("issue-host","").await.unwrap();
+    let code=pass.split_once('\n').unwrap().1;
+    hub.change("extend",code).await.unwrap();
+    assert!(hub.change("extend",code).await.is_err());
+    wait_for(||!worlds(&worker).is_empty()).await;
+    let after=worlds(&worker).pop().unwrap();
+    let slot=after.archives()[0].slot;
+    let old=original.iter().find(|w|w.archives()[0].slot==slot).unwrap();
+    assert!(after.epoch()>old.epoch() && old.checkpoint().await.is_err());
+    assert!(after.grant(Admission{account:52,slot}).await.is_ok());
+    assert_eq!(worlds(&first).len()+worlds(&worker).len(),4);
+    assert_eq!(worker.pair.site.state.lock().unwrap().mounted.as_ref().unwrap()._voters.len(),0);
+    let state=hub.site.state.lock().unwrap();
+    let m=state.mounted.as_ref().unwrap();
+    assert_eq!(m._voters.len(),12);
+    assert_eq!(m.plan.ids,[1]);
+    assert_eq!(m.groups.len(),4);
+}

@@ -158,12 +158,17 @@ class Broker:
         self.secret = key(cfg["secret"])
         self.nodes = [Node(row) for row in cfg["nodes"]]
         n = len(self.nodes)
-        if (not 3 <= n <= 12 or len({self.secret, *(p.secret for p in self.nodes)}) != n+1 or
+        self.starter = cfg.get("starter")
+        if self.starter is not None and (type(self.starter)!=int or self.starter not in {p.id for p in self.nodes}):
+            raise ValueError("missing starter host")
+        if (not (1 if self.starter else 3) <= n <= 12 or len({self.secret, *(p.secret for p in self.nodes)}) != n+1 or
                 any(type(p.id) is not int or not 0 < p.id <= 2**32-1 for p in self.nodes) or
                 any(len({getattr(p,field) for p in self.nodes}) != n for field in ("id","host","public"))):
             raise ValueError("expected distinct game machines and independent keys")
         self.probe = cfg.get("probe",False)
         self.group = cfg.get("group")
+        if self.starter and self.group is not None and not re.fullmatch("[a-f0-9]{12}",self.group):
+            raise ValueError("invalid storage group")
         paths = [endpoint(url) for p in self.nodes for url in p.paths]
         if type(self.probe) is not bool or len(set(paths))!=len(paths) or (not self.probe and len(paths)>n):
             raise ValueError("use distinct game origins and enable probing for alternate paths")
@@ -172,6 +177,15 @@ class Broker:
         self.pool = ThreadPoolExecutor(max_workers=16)
         self.locks = {i:threading.Lock() for i in range(1,9)}
         self.cache = {}
+
+    def enrollment(self, node, address, challenge):
+        if not self.starter or not self.group or node==str(self.starter) or not re.fullmatch("[a-f0-9]{64}",challenge):
+            return None
+        for p in self.nodes:
+            if str(p.id)==node and str(ipaddress.ip_address(p.host))==address:
+                proof=hmac.new(p.secret,b"IE-ENROLL-1"+bytes.fromhex(challenge),hashlib.sha256)
+                return (self.group+"/"+proof.hexdigest()).encode("ascii")
+        return None
 
     def route(self, slot):
         # One discovery per active slot, shared by concurrent reconnects.
@@ -283,6 +297,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return token
 
     def do_GET(self):
+        if self.path.startswith("/internal/enroll/"):
+            fields=self.path.split("/")
+            proof=self.server.broker.enrollment(*fields[3:]) if len(fields)==6 else None
+            if not proof:
+                self.reply(403,{}, {})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type","text/plain")
+            self.send_header("Content-Length",str(len(proof)))
+            self.send_header("Cache-Control","no-store")
+            self.end_headers()
+            self.wfile.write(proof)
+            return
         if self.path == "/internal/quality":
             self.reply(200, {}, self.server.broker.summary())
             return
@@ -338,6 +365,32 @@ class Server(http.server.ThreadingHTTPServer):
             self.capacity.release()
 
 
+def reload_starter(server,path):
+    # Additive updates only. Do not invalidate in-flight requests or accept a
+    # switched group, key, host, public origin or an accidental removal.
+    while True:
+        time.sleep(3)
+        old=server.broker
+        try:
+            cfg=json.loads(path.read_text())
+            if len(cfg["nodes"])<=len(old.nodes):
+                continue
+            new=Broker(cfg)
+            previous={p.id:vars(p) for p in old.nodes}
+            if not (new.starter==old.starter and old.secret==new.secret and old.group==new.group and
+                    all(p.id not in previous or vars(p)==previous[p.id] for p in new.nodes)
+                    and set(previous)<={p.id for p in new.nodes}):
+                new.pool.shutdown()
+                continue
+            server.broker=new
+            # Existing handler references keep the old executor alive until completion.
+        except ERRORS:
+            continue
+
+
 if __name__ == "__main__":
-    with Server(Broker(json.loads(Path(sys.argv[1]).read_text()))) as server:
+    path=Path(sys.argv[1])
+    with Server(Broker(json.loads(path.read_text()))) as server:
+        if server.broker.starter:
+            threading.Thread(target=reload_starter,args=(server,path),daemon=True).start()
         server.serve_forever()

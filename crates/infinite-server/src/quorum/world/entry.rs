@@ -13,6 +13,15 @@ impl LoginKey {
         (bytes != [0; 32]).then_some(Self(bytes))
     }
 
+    // A one-use pairing proof. Separate domain from all admission tokens.
+    pub(crate) fn worker_proof(&self, invitation:&[u8;32])->[u8;32] {
+        use sha2::Digest;
+        let mut mac=Hmac::<Sha256>::new_from_slice(&self.0).unwrap();
+        mac.update(b"IE-ENROLL-1");
+        mac.update(&Sha256::digest(invitation));
+        mac.finalize().into_bytes().into()
+    }
+
     pub fn authorize(&self, request: &EdgeHttpRequest, node: u32) -> Option<Admission> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         self.check(request.bearer_token()?, &request.path, node, now)

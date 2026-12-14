@@ -191,6 +191,12 @@ async fn main()->io::Result<()> {
         }
         Some(Arc::new(infinite_server::quorum::world::LoginKey::from_hex(text.trim()).ok_or_else(invalid)?))
     } else {None};
+    // A missing environment variable must not silently resume a ticketed
+    // deployment with the sample account handler.
+    let required=root.join("entry-required");
+    if login.is_some() {
+        if !required.try_exists()? {fs::File::create_new(required)?.sync_all()?}
+    } else if required.try_exists()? {return Err(io::Error::other("missing login key"))}
     let mut handles=Vec::new();
     let mut nodes=Vec::new();
     let cores=std::thread::available_parallelism().map_or(1,NonZeroUsize::get).min(8);
@@ -223,6 +229,7 @@ async fn main()->io::Result<()> {
                 let slot=if split {request.header("x-demo-slot").unwrap_or("1").parse().ok()?} else {1};
                 Some(Admission {account:99+u64::from(slot),slot})
             }).await?;
+        if let Some(key)=&login {handle.require_ticketed_workers(key.clone());}
         nodes.push(entry);
         handles.push(handle);
     }

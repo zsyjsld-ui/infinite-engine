@@ -233,7 +233,7 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 #balance{padding:17px 21px;border-left:4px solid #099579;line-height:1.6}
 .lane{font-size:13px;color:var(--ink);background:#ecf8f5;padding:10px;border-radius:8px;margin-top:10px}
 
-#releaseBox,#entryBox{margin-bottom:18px}
+#backupBox,#releaseBox,#entryBox{margin-bottom:18px}
 #entryRows p{display:grid;grid-template-columns:185px minmax(0,1fr);align-items:center;gap:12px;line-height:1.6}
 #entryRows p+p{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
 #entryRows .pill{justify-self:start}
