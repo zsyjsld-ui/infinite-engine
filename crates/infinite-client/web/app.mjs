@@ -1206,6 +1206,8 @@ globalThis.infiniteDiagnostics = () => ({
         projection: view.ground ? '3d' : 'classic',
         actorLevels: view.actorBudget?.counts.slice(),
         actorUpdates: view.actorBudget?.updated,
+        actorCulled: view.actorBudget?.culled,
+        actorPostponed: view.actorBudget?.postponed,
         decorCandidates: view.decorCandidates,
         groundCandidates: view.groundCandidates,
         retiredTextures: view.cache?.retired,

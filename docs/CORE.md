@@ -1100,9 +1100,19 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 **固定场景。** `SpriteView` 自动把装饰物和地面大图按 512 逻辑像素建索引，范围覆盖动画所有帧的偏移和逻辑尺寸。候选集合复用原始排列顺序，每帧再检查精确边界。小集合、跨越过多格子的物件和标记为 `dynamic: true` 的移动物件保留逐帧检查。更改静态位置、帧范围或增删物件后调用 `view.refreshSceneGeometry()`。可用 `scene.spatialIndex = false` 在构造前关闭索引做对照。此分区只处理展示，不更改地图碰撞、实体订阅或服务端判定。分区和加载源的思路参考 [Unreal Engine World Partition](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine)。
 
-**角色细节。** 画质正常时全部角色逐帧更新。持续掉帧时，按角色与主角在屏幕上的相对距离分档。分界以半屏为单位，回升留 0.08 的缓冲区。中档最多约每秒 30 次动作采样，远档在两种压力下分别约 20 和 12 次。每个角色有错开的更新时间。主角、选中目标、直接战斗对象、命中闪烁和护盾角色保留逐帧更新。应用可通过 `options.criticalActors` 传入额外的实体 ID 集合，或用 `scene.actorLod = false` 全部关闭角色分级。位置、血量、碰撞、操作和命中检测不降频。策略参考 [Unreal 动画预算](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-budget-allocator-in-unreal-engine) 与 [Godot 的可见距离缓冲](https://docs.godotengine.org/en/stable/tutorials/3d/visibility_ranges.html)。
+**角色细节。** 画质正常时所有可见角色逐帧更新。持续掉帧时，按角色与主角在屏幕上的相对距离分档。分界以半屏为单位，回升留 0.08 的缓冲区。中档最多约每秒 30 次动作采样，远档在两种压力下分别约 20 和 12 次。每个角色有错开的更新时间。主角、选中目标、直接战斗对象、命中闪烁和护盾角色保留逐帧更新。应用可通过 `options.criticalActors` 传入额外的实体 ID 集合，或用 `scene.actorLod = false` 全部关闭角色分级。位置、血量、碰撞、操作和命中检测不降频。策略参考 [Unreal 动画预算](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-budget-allocator-in-unreal-engine) 与 [Godot 的可见距离缓冲](https://docs.godotengine.org/en/stable/tutorials/3d/visibility_ranges.html)。
 
 经典模式在复用动作帧时仍按当前坐标绘制全部装备。三维适配器每帧收到 `actorDetails`，通过 `actorDetails.get(id)` 取得 `level`、`update`、`intervalMs` 和当前 `pose`。该表由引擎复用，请只在当前帧读取。可按档位切换网格，按更新标记采样骨骼，再逐帧设置实体变换。示例用三种网格各自实例化，混合档位会增加批次，接入真实模型后应比较节省的顶点、蒙皮成本和增加的提交成本。
+
+**旋转镜头下的可见性。** 三维模式的 `actorDetails.get(id).screen` 是当前帧地面脚点的 CSS 像素坐标。模型和头顶信息可共用它。适配器可声明 `actorBounds: {radius: 9, minY: 0, maxY: 31}`，不同体型也可实现 `actorBounds(actor)`。三个量均为三维场景单位。圆柱半径覆盖整个水平截面，上下界相对地面，需包含海拔、所有姿势、装备和附属效果。只有 `minY` 可以省略，默认值为 0。无法确定范围时返回 `null`，引擎会保留角色。可见性分组参考 [Unity CullingGroup](https://docs.unity.com/en-us/engine/6000.0/manual/cameras/occlusion-culling/culling-group-api/api)。
+
+- 适配器在 `visible === false` 时可以跳过模型提交和动作采样。主角始终保留。重新进入画面的首帧会收到 `update: true`，请用当前时间采样。裁剪仅检查视口边界，墙体遮挡、楼层和拾取仍由原有逻辑处理。
+- 能跨档复用姿势的适配器可以把 `poseBudget` 设为正整数。比如 18 表示在画质受压时每帧优先更新最多 18 个等待最久的中远景普通姿势。前景、战斗重点、首次出现、换模型、运动状态改变、传送、纪元变化和过期姿势可超出额度。等待达到当前采样间隔的两倍就会强制更新。未设置时维持原来的分档节奏。`scene.actorLod = false` 关闭分档和姿势配额，独立声明的模型边界仍生效。
+- `renderer.actorCulled` 和 `renderer.actorPostponed` 分别记录视口外角色数和本帧延后的姿势数。百人示例使用固定几何体，演示模型裁剪和网格分档。接入骨骼模型时请结合实际动画开销确定配额。
+
+**三维战斗信息。** [WorldHud](../crates/infinite-client/web/world-hud.mjs) 在场景绘制后使用同一 WebGL2 上下文。调用 `begin(ground)` 后依次添加 `rect`、`disc`、`ring` 和 `text`，最后 `flush()` 返回提交次数。每批最多 4096 个实例，按输入顺序绘制。地面圆环跟随镜头，线宽按屏幕像素计算。此通道使用纹理单元 0 和独立顶点数组，结束时启用深度测试、关闭混合。后续绘制应重新绑定自己的程序、缓冲区和纹理，退出时调用 `dispose()`。
+
+文字采用 256 槽单通道纹理，约 2.19 MiB，每帧最多新增 4 项。颜色和透明度逐帧计算，伤害数字按单个字符复用。原理参考 [MDN 的 Canvas 预绘制建议](https://developer.mozilla.org/en-US/docs/Web/API/Canvas_API/Tutorial/Optimizing_canvas)。`text` 返回 `false` 时该标签尚未提交。示例将它和后续标签交给上层 Canvas 2D，保留原有遮盖顺序。场景降低分辨率时，所有文字都按原始 CSS 像素绘制。两种绘制路径的字距和边缘抗锯齿会有少量差异。
 
 **资源优先级。** 启用版本化资源时，网页客户端自动通过 `AssetRelease.warm` 预取移动方向上最近的未显示资源。默认按速度预测最多 850 ms、384 逻辑像素，单次只读第一个校验块，最多 512 KiB。按每秒 128 KiB 折算下一次机会，单次可突发一个块。只使用空闲并发，正式加载可合并同一分块。省流量、2G、隐藏页面、严重掉帧和前景繁忙时暂停。可以设置 `scene.prefetchAhead = false`。未配置版本清单时，默认只加载真实需求，独立宿主也可提供 `cacheOptions.warmAsset(path,{signal})` 并返回本次消耗的字节数。普通视口请求连续两帧不再需要时取消，显式请求与仍被引用的资源保留。已启动的共享分块可完成。
 

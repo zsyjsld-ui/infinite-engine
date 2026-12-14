@@ -53,6 +53,21 @@ export class GroundView {
     return out;
   }
 
+  // A vertical cylinder in scene units, anchored to the projected ground
+  // point. Unknown extents must never discard a model or an attachment.
+  actorVisible(point, bounds) {
+    if (!bounds) return true;
+    const {radius, minY = 0, maxY} = bounds;
+    if (!Number.isFinite(radius) || radius < 0 || !Number.isFinite(minY) ||
+        !Number.isFinite(maxY) || minY > maxY) return true;
+    const scale = this.pixelsPerUnit * this.effectiveZoom;
+    const rx = radius * scale + 1;
+    const ry = radius * scale * this.eye.y + 1;
+    const up = scale * this.cosPitch;
+    return !(point.x < -rx || point.x > this.width + rx ||
+      point.y - minY * up < -ry || point.y - maxY * up > this.height + ry);
+  }
+
   worldPoint(x, y, elevation = 0) {
     const {a,b,c,d,tx,ty} = this.matrix;
     const u = x - tx, v = y - ty + elevation*this.pixelsPerUnit*this.effectiveZoom*this.cosPitch;

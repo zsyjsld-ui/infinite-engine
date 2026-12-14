@@ -106,6 +106,8 @@ export class FrameBudget {
   }
 }
 
+function oldestFirst(a,b) { return a.last-b.last; }
+
 // Presentation scheduling only. Position, targeting and events remain live.
 // Distance is measured from the player in fractions of the projected half-view.
 export class ActorBudget {
@@ -114,22 +116,38 @@ export class ActorBudget {
     this.counts = [0,0,0];
     this.slot = 0;
     this.frame = 0;
+    this.deferred = [];
   }
 
   update(view, position, now, options) {
     const {owner,remotes,combat,worldOverlay,epoch} = options;
     const pressure = view.scene.actorLod === false ? 0 : view.qualityLevel;
-    const center = pressure && view.screenPoint(position.x,position.y);
+    const ground = view.ground, renderer = view.worldRenderer;
+    const bounds = renderer?.actorBounds;
+    const budget = pressure && renderer?.poseBudget;
+    const limited = Number.isSafeInteger(budget) && budget > 0;
+    const center = pressure && !ground && view.screenPoint(position.x,position.y);
     const focus = combat?.pose?.(owner,now);
     const frame = ++this.frame;
     this.counts.fill(0);
     this.updated = 0;
+    this.culled = 0;
+    this.postponed = 0;
+    this.deferred.length = 0;
     const track = (id, actor, pose) => {
       let state = this.actors.get(id);
       if (!state) {
         state = {level:0, last:-Infinity, frames:[], point:{x:0,y:0}, phase:(this.slot++ % 16)/16};
         this.actors.set(id,state);
       }
+      const wasHidden = state.visible === false;
+      if (ground) {
+        state.screen ??= {x:0,y:0};
+        ground.screenPoint(actor.x,actor.y,0,state.screen);
+      }
+      state.visible = !ground || id === owner || ground.actorVisible(state.screen,
+        typeof bounds === 'function' ? renderer.actorBounds(actor) : bounds);
+      if (!state.visible) this.culled++;
       const important = id === owner || id === worldOverlay?.selectedTargetId ||
         id === focus?.target || pose || actor.hitFlash || options.criticalActors?.has(id) ||
         worldOverlay?.shields?.has?.(id) || view.hitFlashes.flashes.has(id) ||
@@ -137,8 +155,9 @@ export class ActorBudget {
           combat?.controlNotice?.(id,now)));
       let level = 0;
       if (pressure && !important) {
-        const q = view.screenPoint(actor.x,actor.y);
-        const d = Math.hypot((q.x-center.x)*2/view.width,(q.y-center.y)*2/view.height);
+        const q = ground ? state.screen : view.screenPoint(actor.x,actor.y);
+        const origin = ground ? this.actors.get(owner).screen : center;
+        const d = Math.hypot((q.x-origin.x)*2/view.width,(q.y-origin.y)*2/view.height);
         const near = (pressure === 1 ? 0.62 : 0.42) - (state.level >= 1 ? 0.08 : 0);
         const far = (pressure === 1 ? 0.94 : 0.76) - (state.level === 2 ? 0.08 : 0);
         level = d >= far ? 2 : d >= near ? 1 : 0;
@@ -147,18 +166,29 @@ export class ActorBudget {
       const moving = !!actor.motion?.moving;
       // Stagger phases so a crowd entering a cheaper tier does not wake up together.
       const period = level ? Math.floor(now/interval + state.phase) : 0;
-      state.update = !level || now < state.last || period !== state.period ||
-        state.level !== level || state.moving !== moving || state.epoch !== epoch ||
+      const model = ground && options.appearances?.get?.(id)?.model;
+      const urgent = !level || wasHidden || now < state.last || state.last === -Infinity ||
+        state.model !== model || state.moving !== moving || state.epoch !== epoch ||
         Math.abs(actor.x-state.x) + Math.abs(actor.y-state.y) > 96;
-      if (state.update) {
-        state.last = now;
-        this.updated++;
+      state.update = false;
+      if (state.visible && (urgent || state.pending || period !== state.period || state.level !== level)) {
+        // The soft cap applies only to reusable background poses. A long
+        // stall, a new model or re-entry must not show an obsolete pose.
+        if (limited && !urgent && now-state.last < 2*interval) {
+          this.deferred.push(state);
+        } else {
+          state.update = true;
+          state.last = now;
+          this.updated++;
+        }
       }
+      state.pending = false;
       if (!level) state.frames.length = 0;
       state.period = period;
       state.x = actor.x;
       state.y = actor.y;
       state.epoch = epoch;
+      state.model = model;
       state.moving = moving;
       // Aim, expression and HUD anchors follow the current simulation point
       // even when a cheaper animation tier is reusing a previous pose.
@@ -172,6 +202,20 @@ export class ActorBudget {
     };
     track(owner,position,focus);
     for (const actor of remotes ?? []) track(actor.id,actor,combat?.pose?.(actor.id,now));
+    const queue = this.deferred;
+    if (limited && queue.length > budget) queue.sort(oldestFirst);
+    for (let i=0; i<queue.length; i++) {
+      const state = queue[i];
+      if (i < budget) {
+        state.update = true;
+        state.last = now;
+        this.updated++;
+      } else {
+        state.pending = true;
+        this.postponed++;
+      }
+    }
+    queue.length = 0;
     this.actors.forEach((state,id) => {
       if (state.frame !== frame) this.actors.delete(id);
     });

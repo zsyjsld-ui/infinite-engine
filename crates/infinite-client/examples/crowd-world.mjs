@@ -1,3 +1,5 @@
+import { WorldHud } from '../web/world-hud.mjs';
+
 // Minimal orthographic WebGL2 adapter. Geometry and shader are self-contained.
 // One instanced draw per active mesh level. All share the same logical feet.
 function mesh(sides) {
@@ -71,9 +73,10 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
   gl.vertexAttribDivisor(1,1);
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.045,0.105,0.145,1);
-  let hud;
+  let hud, batch;
   return {
     canvas,camera,timingContext:gl,chunkCapacity:12,
+    actorBounds:{radius:9,maxY:31},
     // The offline demo builds local floor instances. A host can instead
     // read its own versioned mesh data in this callback.
     async loadChunk(key,signal) {
@@ -103,11 +106,10 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
       main.data[main.used++]=position.x;
       main.data[main.used++]=position.y;
       main.data[main.used++]=2;
-      const pad=34*u*z;
       for (const p of others) {
-        const q=ground.screenPoint(p.x,p.y);
-        if (q.x < -pad || q.x > ground.width+pad || q.y < -pad || q.y > ground.height+pad) continue;
-        const group=groups[actorDetails?.get(p.id)?.level ?? 0];
+        const detail=actorDetails?.get(p.id);
+        if (detail?.visible===false) continue;
+        const group=groups[detail?.level ?? 0];
         group.data[group.used++]=p.x;
         group.data[group.used++]=p.y;
         group.data[group.used++]=p.id===options.worldOverlay?.selectedTargetId?1:0;
@@ -130,19 +132,24 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
         }
         first+=count;
       }
-      if (options.worldOverlay?.bars?.length && canvas.parentElement) {
+      const overlay=options.worldOverlay;
+      if (canvas.parentElement && (overlay?.bars?.length || overlay?.labels?.length ||
+          overlay?.vfx?.length || overlay?.flights?.length)) {
         if (!hud) {
           hud=canvas.ownerDocument.createElement('canvas');
           hud.style.pointerEvents='none';
+          batch=new WorldHud(gl,canvas.ownerDocument);
           canvas.parentElement.append(hud);
         }
-        hud.hidden=false;
-        paintBattle(hud,ground,position,options,now);
+        drawCalls+=paintBattle(hud,ground,actorDetails,options,now,batch);
+        gl.useProgram(program);
+        gl.bindBuffer(gl.ARRAY_BUFFER,instances);
       } else if (hud) hud.hidden=true;
       return {drawCalls,triangles,culledCount:others.length+1-rendered};
     },
     dispose(){
       hud?.remove();
+      batch?.dispose();
       gl.deleteBuffer(instances);
       gl.deleteBuffer(vertices);
       gl.useProgram(null);
@@ -153,71 +160,74 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
 
 // Example adapter only. The engine supplies the shared selection and CSS
 // anchors. The full-detail toggle also works with raw world coordinates.
-function paintBattle(canvas,ground,position,options,now) {
-  const {width,height,effectiveZoom:z,matrix:m}=ground;
+function paintBattle(canvas,ground,actorDetails,options,now,batch) {
+  const {width,height,effectiveZoom:z}=ground;
   if (canvas.width!==width || canvas.height!==height) {
     canvas.width=width;
     canvas.height=height;
   }
-  const ctx=canvas.getContext('2d');
-  ctx.clearRect(0,0,width,height);
-  const {vfx,flights,bars,labels}=options.worldOverlay;
-  const feet=new Map(options.remotes.map(a=>[a.id,a]));
-  feet.set(options.owner,position);
-  const anchor=item=>{
-    if (item.screenX!=null) return {x:item.screenX,y:item.screenY};
-    const foot=feet.get(item.entityId) ?? item;
-    const p=ground.screenPoint(foot.x,foot.y);
-    return {x:p.x+(item.x-foot.x)*z,y:p.y+(item.y-foot.y)*z};
-  };
-  function ring(v,r,color) {
-    const p=ground.screenPoint(v.x,v.y);
-    ctx.beginPath();
-    ctx.save();
-    ctx.transform(m.a,m.b,m.c,m.d,p.x,p.y);
-    ctx.arc(0,0,r,0,Math.PI*2);
-    ctx.restore();
-    ctx.strokeStyle=color;
-    ctx.lineWidth=v.blast || v.danger ? 3 : 1.5;
-    ctx.stroke();
+  const {vfx=[],flights=[],bars=[],labels=[]}=options.worldOverlay;
+  const p={x:0,y:0};
+  function anchor(item) {
+    if (item.screenX!=null) {
+      p.x=item.screenX;
+      p.y=item.screenY;
+    } else {
+      const detail=actorDetails?.get(item.entityId);
+      if (detail?.screen) {
+        p.x=detail.screen.x+(item.x-detail.point.x)*z;
+        p.y=detail.screen.y+(item.y-detail.point.y)*z;
+      } else ground.screenPoint(item.x,item.y,0,p);
+    }
+    return p;
   }
+  batch.begin(ground);
   for (const v of vfx) {
-    const {x,y}=ground.screenPoint(v.x,v.y);
+    const {x,y}=ground.screenPoint(v.x,v.y,0,p);
     const t=(now-(v.startedAt ?? now))/(v.durationMs ?? 600);
-    ctx.globalAlpha=(1-t)*(v.alpha ?? 1);
+    const alpha=(1-t)*(v.alpha ?? 1);
     if (v.circles) {
       for (const c of v.circles) {
-        ctx.fillStyle=c.color===0x5bf298?'#5bf298':'#ffcf68';
-        ctx.fillRect(x+c.x*z,y+c.y*z,2*z,2*z);
+        batch.rect(x+c.x*z,y+c.y*z,2*z,2*z,c.color===0x5bf298?0x5bf298:0xffcf68,alpha);
       }
     } else if (v.kind==='fireball') {
-      ctx.fillStyle='#ff6832';
-      ctx.beginPath();
-      ctx.arc(x,y-14*z,6*z,0,Math.PI*2);
-      ctx.fill();
-    } else if (v.danger) ring(v,v.radius,'#ff4927');
-    else ring(v,(12+54*t)*v.scale,v.kind==='ice-wave'?'#89edff':v.kind==='star-heal'?'#52ffb5':'#ffd175');
+      batch.disc(x,y-14*z,6*z,0xff6832,alpha);
+    } else if (v.danger) batch.ring(x,y,v.radius,0xff4927,alpha,3);
+    else batch.ring(x,y,(12+54*t)*v.scale,v.kind==='ice-wave'?0x89edff:v.kind==='star-heal'?0x52ffb5:0xffd175,alpha);
   }
-  ctx.globalAlpha=1;
-  for (const f of flights) ring(f,f.radius,'#ffad38');
+  for (const f of flights) {
+    ground.screenPoint(f.x,f.y,0,p);
+    batch.ring(p.x,p.y,f.radius,0xffad38,1,f.blast || f.danger ? 3 : 1.5);
+  }
   for (const b of bars) {
     const {x,y}=anchor(b),w=b.widthPx;
-    ctx.fillStyle='#0d1722';
-    ctx.fillRect(x-w/2-1,y-1,w+2,6);
-    ctx.fillStyle=b.entityId===options.owner?'#36ffda':b.entityId===options.worldOverlay.selectedTargetId?'#ffca44':'#f88168';
-    ctx.fillRect(x-w/2,y,w*b.ratio,4);
+    batch.rect(x-w/2-1,y-1,w+2,6,0x0d1722);
+    batch.rect(x-w/2,y,w*b.ratio,4,b.entityId===options.owner?0x36ffda:
+      b.entityId===options.worldOverlay.selectedTargetId?0xffca44:0xf88168);
   }
-  ctx.textAlign='center';
-  ctx.textBaseline='middle';
-  ctx.lineWidth=3;
-  ctx.strokeStyle='#071724';
+  // Preserve label order. Once a native label is needed, draw the entire
+  // remainder at CSS resolution above the batch, including protected text.
+  let native=batch.gl.drawingBufferWidth!==width || batch.gl.drawingBufferHeight!==height;
+  let ctx;
   for (const label of labels) {
     const {x,y}=anchor(label);
+    if (!native && batch.text(label,x,y)) continue;
+    native=true;
+    if (!ctx) {
+      ctx=canvas.getContext('2d');
+      ctx.clearRect(0,0,width,height);
+      ctx.textAlign='center';
+      ctx.textBaseline='middle';
+      ctx.lineWidth=3;
+      ctx.strokeStyle='#071724';
+    }
     ctx.font='bold '+Math.round(12*(label.scale ?? 1))+'px system-ui';
     ctx.globalAlpha=label.alpha ?? 1;
-    ctx.fillStyle='rgb('+[label.r,label.g,label.b].map(c=>Math.round(c*255)).join(',')+')';
+    ctx.fillStyle='rgb('+Math.round(label.r*255)+','+Math.round(label.g*255)+','+Math.round(label.b*255)+')';
     ctx.strokeText(label.text,x,y);
     ctx.fillText(label.text,x,y);
   }
-  ctx.globalAlpha=1;
+  const hideNative=!ctx;
+  if (canvas.hidden!==hideNative) canvas.hidden=hideNative;
+  return batch.flush();
 }

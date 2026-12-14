@@ -273,9 +273,15 @@ function arrange(view,options,position,stats,warnings,actorDetails) {
     const self=matches(id,owner),target=matches(id,selected);
     const named=item.kind==='actor' || item.kind==='owner-vital';
     if (!bar && !named && !floating.has(item.kind)) { outLabels.push(item);return; }
-    const foot=actorDetails?.get(id)?.point ?? feet?.get(id);
+    const detail=actorDetails?.get(id);
+    const foot=detail?.point ?? feet?.get(id);
     const point=foot ?? item;
-    const p=view.screenPoint(point.x,point.y,0,work.point);
+    const projected=view.ground && detail?.screen;
+    const p=projected ? work.point : view.screenPoint(point.x,point.y,0,work.point);
+    if (projected) {
+      p.x=projected.x;
+      p.y=projected.y;
+    }
     if (foot) {
       p.x+=(item.x-foot.x)*zoom;
       p.y+=(item.y-foot.y)*zoom;
@@ -288,7 +294,7 @@ function arrange(view,options,position,stats,warnings,actorDetails) {
       // A visible actor's feedback can rise above the top edge at high zoom.
       if (!protectedItem) return;
       const actor=foot ?? (self ? position : options.remotes?.find(a=>a.id===id));
-      if (!actor || view.screenPoint(actor.x,actor.y).y<0) return;
+      if (!actor || (detail?.screen ?? view.screenPoint(actor.x,actor.y)).y<0) return;
     }
     const order=bar ? 0 : named ? 1 : 2;
     const rank=protectedItem ? order : bar ? (item.ratio<=0.25 || item.shieldRatio>0 ? 3 : 4) :
