@@ -23,7 +23,7 @@ async fn processes_share_the_physical_uplink_and_reclaim_a_lost_peer() {
     timeout(Duration::from_secs(10), async {
         loop {
             let s = machine::status();
-            if s.processes == 2 && s.hosts == 2 && s.bulk_kbps == 660 {
+            if s.processes == 2 && s.hosts == 2 && s.bulk_kbps == 660 && host.egress_health().target_kbps==1320 {
                 eprintln!("two processes {s:?}");
                 break;
             }
@@ -42,7 +42,7 @@ async fn processes_share_the_physical_uplink_and_reclaim_a_lost_peer() {
             }
             loop {
                 let s = machine::status();
-                if s.processes == 1 && s.hosts == 1 && s.bulk_kbps == 1320 {
+                if s.processes == 1 && s.hosts == 1 && s.bulk_kbps == 1320 && host.egress_health().target_kbps==2640 {
                     eprintln!("after peer exit {s:?}");
                     break;
                 }

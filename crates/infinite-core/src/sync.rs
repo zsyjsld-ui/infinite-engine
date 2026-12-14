@@ -632,6 +632,7 @@ pub struct SyncSender {
     visible:VisibleRows,
     compact_v3: bool,
     coordinate_stride: u8,
+    crowd: Option<(EntityId,Option<EntityId>,u8)>,
     lod: Option<MotionLodPolicy>,
     last_outer_tick: Option<Tick>,
     pending_outer_tick: Option<Tick>,
@@ -659,7 +660,7 @@ impl SyncSender {
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
             baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default(),
-            compact_v3:false,coordinate_stride:1,lod:None,last_outer_tick:None,pending_outer_tick:None,
+            compact_v3:false,coordinate_stride:1,crowd:None,lod:None,last_outer_tick:None,pending_outer_tick:None,
             window_capacity:1,in_flight:VecDeque::new(),
             datagram_mode:false,datagram_base_seq:0,last_issued_staged:Vec::new(),sent_states:VecDeque::new() }
     }
@@ -734,6 +735,14 @@ impl SyncSender {
         self.compact_v3 = compact_v3;
         self.lod = lod;
     }
+    pub(crate) fn crowd_focus(&mut self, owner:Option<EntityId>, focus:Option<EntityId>) {
+        self.crowd=owner.map(|id|match (focus,self.crowd) {
+            (Some(target),_) => (id,Some(target),8),
+            (None,Some((prior,target,n))) if prior==id && n>0 => (id,target,n-1),
+            _ => (id,None,0),
+        });
+    }
+
     /// Spread replaceable position updates across streams under node egress pressure.
     /// Lifecycle, motion state, revision changes and already issued packets are unaffected.
     pub fn set_coordinate_stride(&mut self, ticks: u8) {
@@ -798,7 +807,7 @@ impl SyncSender {
         // Use one cadence per entity. Intersecting two schedules could postpone
         // a coordinate until the least common multiple of their periods.
         let separate_outer = self.lod.filter(|lod| u64::from(lod.outer_stride_ticks) > stride);
-        let inner = separate_outer.filter(|_| defer_inner || !allow_outer).map(|lod| lod.inner_rect(view));
+        let inner = separate_outer.filter(|_| self.crowd.is_some() || defer_inner || !allow_outer).map(|lod| lod.inner_rect(view));
         // During a datagram backlog the confirmed base may predate an
         // enter or a movement transition. Thin against the last issued
         // state, then encode against the confirmed base as usual.
@@ -818,13 +827,21 @@ impl SyncSender {
                 }
             }
         }
+        let near = self.crowd.filter(|_|has_baseline && stride<6).map(|(id,target,_)| {
+                let rect=MotionLodPolicy{inner_half_width:128,inner_half_height:128,outer_stride_ticks:4}.inner_rect(view);
+                (id,target,rect)
+            });
         let mut old = 0; let mut new = 0;
         while old < self.baseline.len() || new < self.staged.len() {
             let a = self.baseline.get(old); let b = self.staged.get(new);
             match (a,b) {
                 (Some(a),Some(b)) if key(a.entity) == key(b.entity) => {
                     let outer = inner.is_some_and(|rect| !rect.contains(a.position) && !rect.contains(b.position));
-                    let defer = congested || if outer { !allow_outer } else { defer_inner };
+                    let distant=near.is_some_and(|(owner,target,r)|owner!=a.entity && target!=Some(a.entity)
+                        && !r.contains(a.position) && !r.contains(b.position));
+                    let defer = congested || if outer { !allow_outer }
+                        else if distant { tick.0.wrapping_add(self.stream)%6!=0 }
+                        else { defer_inner };
                     if defer && !(datagram && congested)
                         && a.movement == b.movement && a.motion_revision == b.motion_revision
                     {

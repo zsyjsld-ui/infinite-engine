@@ -187,14 +187,23 @@ mod tests {
         assert_eq!(a.bandwidth_warning(), Some(notice));
         control.remove_shared_egress(1).unwrap();
         a.clear_egress_share();
+        b.clear_egress_share();
         assert!(!a.apply_egress_share(notice.shared.unwrap()));
+        // Both hosts now share this machine's 5 Mbps automatically.
+        // A gets at least its reserve and at most half while idle.
+        timeout(Duration::from_secs(3), async {
+            while !(275..=2200).contains(&a.egress_health().target_kbps) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        b.shutdown().await;
+        // Once the other host leaves, the full local ceiling returns.
         timeout(Duration::from_secs(3), async {
             while a.egress_health().target_kbps != 4400 {
                 sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
         a.shutdown().await;
-        b.shutdown().await;
         drop(control);
         std::fs::remove_dir_all(path).unwrap();
     }

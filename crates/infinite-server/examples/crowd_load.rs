@@ -7,6 +7,11 @@ fn main() {
     let count = std::env::args().nth(1).map_or(128, |s| s.parse().unwrap());
     let egress: f64 = std::env::args().nth(2).map_or(5.0, |s| s.parse().unwrap());
     assert!(egress.is_finite() && egress > 0.0, "positive uplink in Mbps");
+    if std::env::args().nth(3).as_deref() == Some("raid") {
+        assert!((8..=128).contains(&count) && count % 2 == 0);
+        crowd::compare(count,egress);
+        return;
+    }
     if std::env::args().nth(3).as_deref() == Some("split") {
         assert!((8..=128).contains(&count) && count % 4 == 0, "split requires a multiple of 4 from 8 to 128");
         let half = count / 2;

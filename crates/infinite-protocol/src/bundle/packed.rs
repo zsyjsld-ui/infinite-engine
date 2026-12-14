@@ -124,7 +124,50 @@ fn strides(out: &mut Vec<u8>, body: &[u8]) -> usize {
     literal
 }
 
+// Cache only the last small v2 combat body on this encoding thread. A
+// stream's ID, sequence, tick, reset flag and ACK history are encoded by
+// the caller every time. No hash matches, private deltas or cross-frame
+// dictionary references are used on the wire.
+#[derive(Default)]
+struct CombatBody {
+    counts: (usize,usize),
+    source: Vec<u8>,
+    encoded: Vec<u8>,
+}
+thread_local! {
+    static COMBAT: std::cell::RefCell<CombatBody> = std::cell::RefCell::default();
+}
+
 pub(super) fn append(
+    out: &mut Vec<u8>, tag: usize, body: &[u8], packing: RecordPacking, layout: Option<dense::Layout>,
+) -> usize {
+    if let (RecordPacking::V2,Some(dense::Layout::Combat(a,b)))=(packing,layout) {
+        if (DENSE_MIN..=4096).contains(&body.len()) {
+            return COMBAT.with_borrow_mut(|memo| {
+                if memo.counts==(a,b) && memo.source==body {
+                    if memo.encoded.is_empty() {
+                        out.extend_from_slice(body);
+                        return 0;
+                    }
+                    out[tag]|=FLAG;
+                    out.extend_from_slice(&memo.encoded);
+                    return body.len()-memo.encoded.len();
+                }
+                let at=out.len();
+                let saved=append_uncached(out,tag,body,packing,layout);
+                memo.counts=(a,b);
+                memo.source.clear();
+                memo.source.extend_from_slice(body);
+                memo.encoded.clear();
+                if saved!=0 {memo.encoded.extend_from_slice(&out[at..]);}
+                saved
+            });
+        }
+    }
+    append_uncached(out,tag,body,packing,layout)
+}
+
+fn append_uncached(
     out: &mut Vec<u8>, tag: usize, body: &[u8], packing: RecordPacking, layout: Option<dense::Layout>,
 ) -> usize {
     let candidate = layout.filter(|_| packing == RecordPacking::V2);
@@ -353,5 +396,27 @@ mod tests {
         assert_eq!(read(&mut r, MIN, FLAG | 1, None, &mut vec![], &mut budget), Err(BundleError::PayloadTooLarge));
         assert!(decode_prefix(&[128], &mut Vec::new(), 1, false).is_err());
         assert!(decode_prefix(&[0, 0], &mut Vec::new(), 1, true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shared_body_tests {
+    use super::*;
+    #[test]
+    fn combat_reuse_is_byte_exact_for_different_headers_views_and_layouts() {
+        let mut bytes=vec![0u8;512];
+        let mut hit=false;
+        for turn in 0..8 {
+            if turn==3 {bytes[45]=11;}
+            let packing=if turn==7 {RecordPacking::V1} else {RecordPacking::V2};
+            let layout=Some(dense::Layout::Combat(usize::from(turn>4),0));
+            let mut reference=vec![2+turn%2,turn];
+            let mut result=reference.clone();
+            let saved=append_uncached(&mut reference,0,&bytes,packing,layout);
+            let actual=append(&mut result,0,&bytes,packing,layout);
+            assert_eq!((result,actual),(reference,saved));
+            hit |= turn==1 && actual>0;
+        }
+        assert!(hit);
     }
 }

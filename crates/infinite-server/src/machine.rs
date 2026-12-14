@@ -23,6 +23,24 @@ pub struct Status {
     pub waiting_for_peers: bool,
 }
 
+impl Status {
+    fn foreground_limit(self, own: u32) -> u32 {
+        let n = self.hosts.max(1);
+        let cap = self.ceiling_kbps;
+        if n == 1 { return cap; }
+        if self.foreground_kbps == 0 || self.waiting_for_peers {
+            return (cap / n).max(1);
+        }
+        // Reserve an eighth of a fair share for each host. Distribute
+        // the remainder by demand so an idle shard yields its spare link.
+        let base = cap / n / 8;
+        let remaining = cap - base * n;
+        let demand = own.min(self.foreground_kbps);
+        let flexible = u64::from(remaining) * u64::from(demand) / u64::from(self.foreground_kbps);
+        (base + flexible as u32).max(1)
+    }
+}
+
 pub fn status() -> Status { process().status() }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -90,6 +108,15 @@ pub(crate) struct Meter {
 }
 
 impl Meter {
+    /// Share a single physical budget across participating game hosts.
+    /// Use measured foreground bytes only. A low target is never fed back
+    /// into the machine ceiling. The director can still impose a lower cap.
+    pub fn foreground_limit(&self) -> u32 {
+        let s = self.machine.status();
+        let own = self.sample.lock().unwrap().load.foreground;
+        s.foreground_limit(own)
+    }
+
     pub fn new(cap: NodeCapacity) -> Self {
         process().register(cap.safe_egress_ceiling_kbps(), cap.safe_cpu_ceiling_mcpu(), true)
     }
@@ -122,7 +149,6 @@ impl Meter {
         if health.saturated { flags |= CONGESTED; }
         if health.coordinate_stride >= crate::egress::BURST_STRIDE { flags |= BUSY; }
         sample.load.flags = flags;
-        sample.load.ceiling = health.target_kbps;
         sample.bytes = foreground;
         sample.at = Instant::now();
         sample.work_us = 0;

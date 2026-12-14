@@ -228,9 +228,16 @@ struct BattleWriterSlot {
  owner: Option<infinite_core::EntityId>,
 }
 
+mod raid;
+pub use raid::BossDamageRate;
+
 /// Explicit IC v9 + IS subscription. Capture once from a sealed battle world;
 /// a slow connection's failed observation is reported individually for recovery.
 pub struct BattleVisibility{
+ raid:raid::Samples,
+ crowd:Option<bool>,
+ recent_combat:u8,
+ link_busy:bool,
  fanout:(usize,usize),
  frame:Option<infinite_core::CombatFrame>,net:CombatConnections,
  slots:Vec<Option<BattleWriterSlot>>,active_indices:Vec<u32>,dirty_staged:Vec<u32>,
@@ -250,6 +257,7 @@ impl BattleVisibility{
  fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
   let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
   Ok(Self{
+   raid:raid::Samples::default(),crowd:None,recent_combat:0,link_busy:false,
    fanout:(0,0),
    frame:None,
    net,
@@ -287,7 +295,14 @@ impl BattleVisibility{
  }
  pub(crate) fn motion_delayed(&self,id:ConnectionId,now:u64)->bool{self.net.motion_delayed(id,now)}
  pub(crate) fn set_coordinate_stride(&mut self, ticks:u8) {
+  self.link_busy=ticks>1;
   self.net.set_coordinate_stride(ticks);
+ }
+ /// None enables crowd presentation in combat under pressure or with a visible sampled boss.
+ /// The density threshold always applies to reduced motion detail.
+ pub fn set_crowd_mode(&mut self, enabled:Option<bool>) {self.crowd=enabled;}
+ pub(crate) fn full_combat_tour(&self)->bool {
+  self.crowd==Some(true) || (self.recent_combat>0 && (self.under_pressure || self.link_busy || !self.raid.is_empty()))
  }
  pub(crate) fn set_tick_pressure(&mut self, pressured:bool) {
   if self.under_pressure != pressured {
@@ -415,13 +430,28 @@ impl BattleVisibility{
  }
  pub(crate) fn fanout(&self)->(usize,usize){self.fanout}
  pub fn capture(&mut self,battle:&mut infinite_runtime::BattleRuntime)->Result<(),NetworkError>{
+  self.capture_battle(battle,&[])
+ }
+ pub(crate) fn capture_battle(&mut self,battle:&mut infinite_runtime::BattleRuntime,
+    rates:&[(infinite_core::EntityId,BossDamageRate)])->Result<(),NetworkError>{
   self.fanout=(0,0);
   let combat_frame=self.frame.get_or_insert_with(||infinite_core::CombatFrame::new_milliseconds(NonZeroU32::new(4096).unwrap()));
   battle.capture_combat(combat_frame).map_err(infinite_core::CombatSyncError::from)?;self.faults.clear();
+  // Avoid adding a second cadence during movement-only bursts and
+  // re-entry. Hold the mode across short gaps between attack cycles.
+  self.recent_combat=if battle.timeline().iter().any(|event| matches!(event.kind,
+    infinite_core::CombatFeedbackKind::WindupStarted{..} | infinite_core::CombatFeedbackKind::Hit{..}
+    | infinite_core::CombatFeedbackKind::ReflectedHit{..})) {
+   20
+  } else {self.recent_combat.saturating_sub(1)};
+  let busy=self.under_pressure || self.link_busy;
+  let samples=self.raid.advance(battle,rates);
   if let Some(frame)=&mut self.components{battle.publish_components().map_err(|_|NetworkError::InvalidConfig)?;frame.capture_components_only(battle.movement().world())?;}
   for &idx in &self.active_indices{
    if let Some(s)=self.slots[idx as usize].as_ref(){
-    match self.net.observe_counts(s.id,combat_frame,s.view){
+    let crowd=self.crowd.unwrap_or_else(||self.recent_combat>0 && (busy ||
+     samples.iter().any(|&(id,_)|battle.movement().world().position(id).is_ok_and(|p|s.view.contains(p)))));
+    match self.net.observe_battle(s.id,combat_frame,s.view,s.owner,samples,crowd){
      Ok((visible,events))=>{
       self.fanout.0=self.fanout.0.saturating_add(visible);
       self.fanout.1=self.fanout.1.saturating_add(events);

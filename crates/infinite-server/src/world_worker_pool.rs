@@ -1864,7 +1864,7 @@ impl ManagedWorldShard for BattleWorldShard {
         let mut writes = 0usize;
         if !self.players.is_empty() {
             self.visibility
-                .capture(&mut self.runtime)
+                .capture_battle(&mut self.runtime, self.application.boss_damage_rates())
                 .map_err(|e| format!("visibility capture: {e:?}"))?;
             let mut failed: std::collections::HashSet<ConnectionId> =
                 self.visibility.faults().iter().map(|(id, _)| *id).collect();
@@ -1873,7 +1873,10 @@ impl ManagedWorldShard for BattleWorldShard {
                 work: self.players.len() * 8 + 32,
                 bytes: 512 * 1024,
             };
-            for _ in 0..4 {
+            // Each of the three channels can consume a length and a body
+            // write. Allow a full tour without increasing the byte/work caps.
+            let tours = if self.visibility.full_combat_tour() { 6 } else { 4 };
+            for _ in 0..tours {
                 if net_budget.work == 0 || net_budget.bytes == 0 {
                     break;
                 }
@@ -1883,7 +1886,9 @@ impl ManagedWorldShard for BattleWorldShard {
                     .map_err(|e| format!("visibility poll: {e:?}"))?;
                 failed.extend(self.visibility.notices().iter().map(|notice| notice.connection));
                 writes += r.writes;
-                if r.writes == 0 {
+                // A channel may finish preparation with no changes. Let
+                // the other ready channels take their turns in this step.
+                if r.writes == 0 && (tours == 4 || r.prepared == 0) {
                     break;
                 }
             }

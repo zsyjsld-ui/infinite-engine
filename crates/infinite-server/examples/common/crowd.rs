@@ -11,8 +11,15 @@ use infinite_server::{
 use std::{num::NonZeroU32, time::Instant};
 use tokio::sync::mpsc;
 
-struct Arena(RecordPacking);
+use infinite_server::visibility::BossDamageRate;
+use infinite_core::{CombatFeedback, CombatFeedbackKind};
+use std::sync::{Arc,OnceLock};
+type Rates=Arc<OnceLock<Vec<(EntityId,BossDamageRate)>>>;
+struct Arena(RecordPacking,Rates);
 impl BattleApplication for Arena {
+    fn boss_damage_rates(&self)->&[(EntityId,BossDamageRate)] {
+        self.1.get().map_or(&[],Vec::as_slice)
+    }
     fn record_packing(&self, _: u64, _: ControlToken) -> RecordPacking { self.0 }
     fn can_spawn(&self, _: usize) -> bool { true }
     fn born(&mut self, _: &[EntityId]) -> Result<(), String> { Ok(()) }
@@ -33,6 +40,25 @@ pub fn run(count: usize, groups: usize, varied: bool, stalls: bool, packed: Reco
 // second half of a crowd on an independent shard.
 pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: RecordPacking,
     egress: Option<f64>, first: usize) -> (u64, [usize; 2]) {
+    let mut trace = Trace::default();
+    replay(count, groups, varied, stalls, packed, egress, first, &mut trace)
+}
+
+#[derive(Default)]
+struct Trace {
+    boss: bool,
+    stationary:bool,
+    crowd: Option<bool>,
+    rate: Option<BossDamageRate>,
+    stride: u8,
+    events: Vec<Vec<(u64,CombatFeedback)>>,
+    hp: Vec<(u64,u32)>,
+    owners: Vec<EntityId>,
+    target: Option<EntityId>,
+}
+
+fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPacking,
+    egress:Option<f64>,first:usize,trace:&mut Trace)->(u64,[usize;2]) {
     assert!(count > 0 && count % (2 * groups) == 0 && first % 2 == 0);
     let mut bytes = b"IPACKMAP-V1:arena\0".to_vec();
     for value in [1024u32, 128, 256, 0] { bytes.extend_from_slice(&value.to_le_bytes()); }
@@ -43,7 +69,21 @@ pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: 
     attack.timing_ms.cooldown = 300;
     attack.windup_ms = 100;
     attack.range = 8192;
-    let mut shard = BattleWorldShard::from_spec(1, "arena", spec, Box::new(Arena(packed))).unwrap();
+    let rates=Rates::default();
+    let mut shard = BattleWorldShard::from_spec(1, "arena", spec, Box::new(Arena(packed,rates.clone()))).unwrap();
+    // Exercise the automatic path when the egress controller has
+    // requested a slower cadence. Otherwise isolate the policy switch.
+    if trace.stride <= 1 && !(trace.rate.is_some() && trace.crowd==Some(false)) {
+        shard.visibility_mut().set_crowd_mode(trace.crowd);
+    }
+    if trace.crowd.is_some() { trace.events.resize_with(count,Vec::new); }
+    if trace.stride>1 { shard.set_coordinate_stride(trace.stride); }
+    if trace.boss {
+        let boss=shard.runtime_mut().attach(ControlToken{id:10001,epoch:1},GridPosition{x:25000,y:14400},
+            100,1_000_000,NonZeroU32::new(1_000_000).unwrap(),attack).unwrap();
+        trace.target=Some(boss);
+        if let Some(rate)=trace.rate {rates.set(vec![(boss,rate)]).unwrap();}
+    }
     shard.set_worker_coalesce(true);
     let mut clients = Vec::new();
     let mut ids = Vec::new();
@@ -99,9 +139,9 @@ pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: 
                     x: if (tick - 17 + slot) % 32 < 16 { 32767 } else { -32767 }, y: 0,
                 });
                 let input = match offset {
-                    0 => move_input(),
-                    4 if phase == 1 => { controls += 1; BattleInput::Skill(3) }
-                    6 if phase == 1 => BattleInput::Attack(ids[i ^ 1]),
+                    0 if !trace.stationary => move_input(),
+                    4 if phase == 1 && !trace.stationary => { controls += 1; BattleInput::Skill(3) }
+                    6 if phase == 1 => BattleInput::Attack(trace.target.unwrap_or(ids[i ^ 1])),
                     _ => continue,
                 };
                 *sequence += 1;
@@ -110,11 +150,20 @@ pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: 
                 shard.process_client_packet(i as u64 + 1, &cmd, now).unwrap();
             }
         }
+        // Finish with one identical full-rate drain step even when actors
+        // continue their autoattacks after the measured interval.
+        if tick==160 && trace.crowd.is_some() {shard.visibility_mut().set_crowd_mode(Some(false));}
         let start = Instant::now();
         let stats = shard.step_tick(tick, now, 65536).unwrap();
+        if tick==160 && trace.crowd.is_some() {
+            let visibility=shard.visibility_mut();
+            let mut budget=infinite_core::NetworkBudget{work:count*8,bytes:512*1024};
+            for _ in 0..6 {visibility.poll(now,&mut budget).unwrap();}
+            visibility.flush_coalesced();
+        }
         let elapsed = start.elapsed().as_nanos();
         assert_eq!(stats.active_players, count, "tick {tick}");
-        assert_eq!(shard.combat_fanout().0, count * (count / groups), "visibility at tick {tick}");
+        assert_eq!(shard.combat_fanout().0, count * (count / groups + usize::from(trace.boss)), "visibility at tick {tick}");
         let measured = (17..=144).contains(&tick);
         if measured { times[phase].push(elapsed); }
         for (i, (client, rx, _)) in clients.iter_mut().enumerate() {
@@ -135,7 +184,12 @@ pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: 
                 let (updates, ack) = client.receive_coalesced(&packet, now * 1000).unwrap();
                 for update in updates {
                     match update {
-                        Update::Combat(c) => delivered[i] += c.events.len(),
+                        Update::Combat(c) => {
+                            delivered[i] += c.events.len();
+                            if !trace.events.is_empty() {
+                                trace.events[i].extend(c.events.into_iter().map(|e|(tick,e)));
+                            }
+                        }
                         Update::Rejected { reason, .. } => panic!("input rejected {reason}"),
                         _ => {}
                     }
@@ -146,10 +200,19 @@ pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: 
                     else { shard.process_client_packet(account, &ack, now).unwrap(); }
                 }
             }
+            if let Some(target)=trace.target.filter(|_|i==0) {
+                let hp=client.vitals().iter().find(|v|v.entity==target).unwrap().health.unwrap().current;
+                if trace.hp.last().is_none_or(|v|v.1!=hp) {trace.hp.push((tick,hp));}
+            }
         }
     }
+    trace.owners=ids;
     for (i, (client, _, sequence)) in clients.iter().enumerate() {
-        assert_eq!(client.vitals().len(), count / groups);
+        assert_eq!(client.vitals().len(), count / groups+usize::from(trace.boss));
+        if let Some(target)=trace.target {
+            assert_eq!(client.vitals().iter().find(|v|v.entity==target).unwrap().health.unwrap(),
+                shard.runtime().movement().world().health(target).unwrap());
+        }
         assert_eq!(client.metadata().unwrap().received, *sequence);
         assert_eq!(client.movement().authority().unwrap().position,
             shard.runtime().movement().view(i as u64 + 1).unwrap().position);
@@ -170,4 +233,64 @@ pub fn measure(count: usize, groups: usize, varied: bool, stalls: bool, packed: 
     }
     println!("skill_inputs={controls} events={} digest={digest:016x}", delivered.iter().sum::<usize>());
     (digest, total)
+}
+
+// Compare actual ordered feedback (including identity and simulation time)
+// rather than packet bytes, since intentional grouping changes the frames.
+#[allow(dead_code)]
+pub fn compare(count:usize,egress:f64) {
+    use BossDamageRate::*;
+    for (boss,stationary) in [(false,false),(true,false),(true,true)] {
+        let play=|enabled,rate,stride| {
+            let mut trace=Trace{boss,stationary,crowd:Some(enabled),rate,stride,..Default::default()};
+            let (_,bytes)=replay(count,1,true,false,RecordPacking::V2,None,0,&mut trace);
+            let changes=trace.hp.iter().filter(|(t,_)|(65..=144).contains(t)).count();
+            let mode=if stride>1 || (!enabled && rate.is_some()) {"auto"} else if enabled {"on"} else {"off"};
+            println!("players={count} boss={boss} stationary={stationary} crowd={mode} rate={rate:?} stride={stride} movement={:.3} skills={:.3} Mbps hp_updates={changes} last={:?}",
+                bytes[0] as f64/300_000.0,bytes[1] as f64/500_000.0,trace.hp.last());
+            if bytes[1] as f64/500_000.0 > egress*0.88 {
+                println!("WARNING combat payload exceeds {:.3} Mbps target",egress*0.88);
+            }
+            trace
+        };
+        let original=play(false,None,1);
+        for (enabled,stride) in [(false,1),(true,1),(true,6)] {
+            if stationary && stride>1 {continue;}
+            for rate in [None,Some(TwicePerSecond),Some(OncePerSecond)] {
+                if (!enabled && rate.is_none()) || (!boss && rate.is_some()) {continue;}
+                let next=play(enabled,rate,stride);
+                let mut urgent=0;
+                let mut retained=0;
+                let mut delay=0;
+                let mut earlier=0;
+                for (i,events) in original.events.iter().enumerate() {
+                    let owner=original.owners[i];
+                    let mut delivered=next.events[i].iter();
+                    for &(tick,e) in events {
+                        if rate.is_some() && Some(e.target)==original.target && e.attacker!=owner &&
+                            matches!(e.kind,CombatFeedbackKind::Hit{damage:1..,remaining:1..}) {continue;}
+                        let &(at,got)=delivered.next().expect("missing event");
+                        assert_eq!(got,e);
+                        retained+=1;
+                        if e.attacker==owner || e.target==owner {
+                            urgent+=1;
+                            assert!(at<=tick,"personal feedback delayed from {tick} to {at}: {e:?}");
+                            earlier+=usize::from(at<tick);
+                        }
+                        assert!(at<=tick+2,"observer feedback delayed");
+                        delay=delay.max(at.saturating_sub(tick));
+                    }
+                    assert!(delivered.next().is_none());
+                }
+                assert!(urgent>0);
+                if boss {assert!(next.hp.last().unwrap().1<1_000_000);}
+                assert_eq!(original.hp.last().map(|row|row.1),next.hp.last().map(|row|row.1));
+                if let Some(rate)=rate {
+                    let period=if rate==TwicePerSecond {10} else {20};
+                    assert!(next.hp.len()>1 && next.hp.windows(2).all(|p|p[1].0-p[0].0>=period));
+                }
+                println!("ordered={retained} personal={urgent} earlier={earlier} max_extra_ms={}",delay*50);
+            }
+        }
+    }
 }

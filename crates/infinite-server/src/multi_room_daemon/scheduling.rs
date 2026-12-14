@@ -76,7 +76,14 @@ impl Node {
         // first map is busy. Read the cumulative byte counter only once.
         if now >= self.next_sample {
             self.next_sample = now - now % self.period + self.period;
-            self.egress.set_share(host.bandwidth.current_share(), now);
+            let director = host.bandwidth.current_share();
+            self.egress.set_share(director, now);
+            // A director already apportions its shared uplink. Do not
+            // divide its allocation again or feed a local share into it.
+            host.machine.configure(self.egress.health.target_kbps);
+            if director.is_none() {
+                self.egress.health.target_kbps = self.egress.health.target_kbps.min(host.machine.foreground_limit());
+            }
             let bytes = host.bytes_sent_total.load(Ordering::Relaxed);
             self.egress.set_join_burst(host.admission.protecting(now));
             let event = self.egress.sample(now, bytes);

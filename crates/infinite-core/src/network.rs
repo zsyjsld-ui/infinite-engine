@@ -162,9 +162,36 @@ impl CombatConnections {
     /// Visible entities and newly queued events for this recipient. Neither
     /// pending retransmits nor observations rejected by backpressure count.
     pub fn observe_counts(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect)->Result<(usize,usize),NetworkError>{
+        self.observe_battle(id,frame,view,None,&[],false)
+    }
+    const CROWD_THRESHOLD:usize=48;
+
+    /// An application can sample damage to explicitly selected non-player
+    /// entities. The flag on each target releases its current HP this step.
+    /// Existing observe callers retain the full ordinary event stream.
+    pub fn observe_battle(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect,
+        owner:Option<crate::EntityId>,samples:&[(crate::EntityId,bool)],crowd:bool)->Result<(usize,usize),NetworkError>{
         let p=self.peer_mut(id)?;
-        let report=p.sender.observe_with_inflight(frame,view,p.window.as_ref().map_or(0,SendWindow::events))?;
-        p.observed=true;p.dirty=true;
+        let waiting=p.observed && p.dirty && p.sender.has_unpublished_changes();
+        let report=p.sender.observe_view(frame,view,p.window.as_ref().map_or(0,SendWindow::events),owner,samples)?;
+        // Small parties attacking an explicitly sampled boss can batch
+        // public feedback without sacrificing nearby motion detail.
+        let dense=owner.filter(|_|crowd && p.sender.observed_entities()>=Self::CROWD_THRESHOLD);
+        let grouped=dense.or_else(||owner.filter(|_|crowd &&
+            samples.iter().any(|&(id,_)|p.sender.in_view(id))));
+        let mut focus=None;
+        let mut group_buffs=false;
+        p.observed=true;
+        if let Some(entity)=grouped {
+            let (urgent,target,changed_view)=p.sender.crowd_priority(entity,samples);
+            group_buffs=!changed_view;
+            focus=target;
+            // An already due packet remains eligible under backpressure.
+            p.observed=urgent || waiting || frame.serial()%3==0;
+        }
+        if let Some(m)=&mut p.motion {m.sender.crowd_focus(dense,focus);}
+        if let Some(c)=&mut p.components {c.sender.group_buffs=group_buffs;}
+        p.dirty=true;
         Ok((p.sender.observed_entities(),report.queued_events))
     }
     /// Enable/update the replaceable movement channel on the same transport.

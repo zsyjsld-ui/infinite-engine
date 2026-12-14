@@ -24,12 +24,13 @@ pub struct ComponentSender {
     packet: Vec<u8>, pending: Option<SyncHeader>, full: bool,
     version:u8,baseline_definitions:BTreeMap<u32,u32>,staged_definitions:BTreeMap<u32,u32>,
     selection_valid: bool, catalog_revision: u64,
+    pub(crate) group_buffs: bool,
 }
 impl ComponentSender {
     pub fn new(stream: u64, owner: Option<EntityId>) -> Self {
         Self { stream, issued: 0, confirmed: 0, tick: Tick(0), observed_tick: Tick(0), source: None, selector: ComponentSelector::new(owner),
             baseline: Vec::new(), staged: Vec::new(), packet: Vec::new(), pending: None, full: true,
-            version:1,baseline_definitions:BTreeMap::new(),staged_definitions:BTreeMap::new(), selection_valid: false, catalog_revision: 0 }
+            version:1,baseline_definitions:BTreeMap::new(),staged_definitions:BTreeMap::new(), selection_valid: false, catalog_revision: 0, group_buffs:false }
     }
     pub fn new_with_definitions(stream:u64,owner:Option<EntityId>)->Self{let mut sender=Self::new(stream,owner);sender.version=2;sender}
     pub fn retained_payload_capacity_bytes(&self)->usize{self.selector.retained_payload_capacity_bytes()+(self.baseline.capacity()+self.staged.capacity())*std::mem::size_of::<VisibleComponent>()+self.packet.capacity()}
@@ -59,9 +60,26 @@ impl ComponentSender {
         let source = frame.source().ok_or(error(SyncError::NoFrame))?;
         if self.source.as_ref().is_some_and(|s| !Arc::ptr_eq(s, source)) { return Err(ComponentError::WrongWorld); }
         let valid = self.selection_valid; self.selection_valid = false;
+        let owner=self.selector.owner();
         let (selected, reused) = self.selector.select_cached_with_spatial(frame, spatial, view)?;
         if valid && reused && !self.full && self.catalog_revision == frame.catalog_revision() {
             self.selection_valid = true; self.observed_tick = tick; return Ok(None);
+        }
+        if self.group_buffs && !self.full && tick.0%4!=0 && self.catalog_revision==frame.catalog_revision() {
+            // Only presentation snapshots of ordinary nearby enhancements
+            // may wait. Always publish owner data, controls and definitions.
+            let essential=|v:&&VisibleComponent| {
+                let r=v.record;
+                Some(v.entity)==owner || r.key.kind!=ComponentKind::Effect
+                    || r.scope!=ComponentScope::Nearby || r.fields.mask()!=127
+                    || r.fields.get(6)!=Some(0) || r.fields.reference_mask()!=0
+            };
+            if selected.iter().filter(essential).eq(self.baseline.iter().filter(essential)) {
+                // Leave selection_valid false. The selector can reuse these
+                // rows next time even though we have yet to publish them.
+                self.observed_tick=tick;
+                return Ok(None);
+            }
         }
         self.staged_definitions.clear();
         for value in selected{let mut mask=value.record.fields.references;while mask!=0{let i=mask.trailing_zeros()as usize;mask&=mask-1;

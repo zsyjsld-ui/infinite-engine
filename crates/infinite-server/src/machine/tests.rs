@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn foreground_shares_one_ceiling_and_reclaims_an_idle_hosts_share() {
+    let machine = Arc::new(Machine::default());
+    let a = machine.register(4400,1700,true);
+    let b = machine.register(4400,1700,true);
+    assert_eq!((a.foreground_limit(),b.foreground_limit()), (2200,2200));
+    a.sample.lock().unwrap().load.foreground=3000;
+    assert_eq!((a.foreground_limit(),b.foreground_limit()), (4125,275));
+    b.sample.lock().unwrap().load.foreground=1000;
+    let (x,y)=(a.foreground_limit(),b.foreground_limit());
+    assert!(x>y && x+y<=4400);
+    assert_eq!(machine.status().bulk_kbps,200);
+    drop(a);
+    assert_eq!(b.foreground_limit(),4400);
+}
+
+#[test]
 fn sum_demand_limit_repair_and_release_retired_hosts() {
     let machine = Arc::new(Machine::default());
     let a = machine.register(4400, 1700, true);

@@ -1038,6 +1038,13 @@ export class BattlePanel {
         scale: 1.15,
       });
     }
+    const loss = this.presentation.netLoss(entityId, now);
+    if (loss) {
+      labels.push({
+        kind:'damage', entityId, text:`净−${loss}`, x:anchorX, y:anchorY-44,
+        r:0.95, g:0.75, b:0.55, alpha:0.9, scale:1,
+      });
+    }
     const hit = this.presentation.damage(entityId, now);
     if (hit) {
       labels.push({

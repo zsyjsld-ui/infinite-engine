@@ -28,6 +28,9 @@ pub trait BattleApplication:Send{
     fn world_checkpoint(&mut self, _runtime: &BattleRuntime) -> Result<Option<Vec<u8>>,String> {
         Ok(None)
     }
+    /// Opt in by current entity generation. List only non-player targets
+    /// whose public damage numbers may be replaced by periodic HP loss.
+    fn boss_damage_rates(&self) -> &[(EntityId, crate::visibility::BossDamageRate)] { &[] }
     /// Return true only when this session's client and relays can read
     /// packed ITB2 records. Legacy deployments keep the original format.
     fn supports_packed_records(&self, _account: u64, _token: infinite_runtime::ControlToken) -> bool {

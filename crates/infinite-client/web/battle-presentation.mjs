@@ -9,6 +9,18 @@ export class BattlePresentation {
     for(const v of state.vitals){
       let a=this.actors.get(v.id);if(!a){a={dead:false,deadAt:now,windup:null,release:null,damage:null};this.actors.set(v.id,a);}
       const dead=v.health?.current===0;
+      // A sampled target may lose HP without a matching individual public
+      // hit. Report the net bar change separately, never as an attack.
+      if (a.hp && v.health && !dead && a.hp.maximum===v.health.maximum &&
+          v.health.current<a.hp.current && v.id!==state.owner.id &&
+          a.hp.current-v.health.current>(a.reported??0)) {
+        a.netLoss={at:now,amount:a.hp.current-v.health.current};
+      }
+      if (!a.hp || a.hp.current!==v.health?.current || a.hp.maximum!==v.health?.maximum) {
+        a.reported=0;
+        if (!v.health || !a.hp || v.health.current>=a.hp.current || a.hp.maximum!==v.health.maximum || dead) a.netLoss=null;
+      }
+      a.hp=v.health;
       if(dead!==a.dead){a.dead=dead;a.deadAt=now;a.release=null;a.damage=null;a.healing=null;}
       if(dead){a.windup=null;a.controlNotice=null;continue;}
       if(v.windup){if(a.windup?.key!==v.windup.startMs){a.windup={key:v.windup.startMs,target:v.windup.target,at:now,duration:Math.max(1,v.windup.hitMs-v.windup.startMs)};a.aim=v.windup.target;a.release=null;}}
@@ -17,6 +29,10 @@ export class BattlePresentation {
     const batches=new Map();
     for(const e of events){
       const a=this.actors.get(e.attacker),target=this.actors.get(e.target);
+      if (target && (e.kind===3 || e.kind===5)) {
+        if (target.netLoss?.at===now) target.netLoss=null;
+        else if (e.b!==target.hp?.current) target.reported=(target.reported??0)+e.a;
+      }
       if(e.kind===2){if(a&&(!a.windup||a.windup.key===e.a)){a.windup=null;a.release=null;}if(e.attacker===state.owner.id)this.cancelledAt=now;}
       if(e.kind===3){
         if(a&&!a.dead&&a.release?.ms!==e.ms)a.release={at:now,target:a.aim??e.target,ms:e.ms};
@@ -47,6 +63,7 @@ export class BattlePresentation {
     return null;
   }
   damage(id,now){const d=this.actors.get(id)?.damage;return d&&now-d.at<1000?{...d,progress:Math.max(0,now-d.at)/1000}:null;}
+  netLoss(id,now){const d=this.actors.get(id)?.netLoss;return d&&now-d.at<450?d.amount:null;}
   healing(id,now){const h=this.actors.get(id)?.healing;return h&&now-h.at<1000?{...h,progress:Math.max(0,now-h.at)/1000}:null;}
   controlNotice(id,now){const a=this.actors.get(id),n=a?.controlNotice;return !a?.dead&&n&&now-n.at<700?n:null;}
 }

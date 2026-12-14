@@ -240,6 +240,12 @@ impl CombatSyncSender {
         self.observe_with_inflight(frame,view,0)
     }
     pub(crate) fn observe_with_inflight(&mut self,frame:&CombatFrame,view:ViewRect,inflight:usize)->Result<CombatObserveReport,CombatSyncError>{
+        self.observe_view(frame,view,inflight,None,&[])
+    }
+    // The bool says whether this frame releases the sampled health. Keep
+    // the actual frame immutable for spectators and independent recipients.
+    pub(crate) fn observe_view(&mut self,frame:&CombatFrame,view:ViewRect,inflight:usize,
+        owner:Option<EntityId>, samples:&[(EntityId,bool)])->Result<CombatObserveReport,CombatSyncError>{
         if self.milliseconds!=frame.milliseconds{return Err(CombatSyncError::UnsupportedFeedback);}
         let tick=frame.tick.ok_or(SyncError::NoFrame)?;
         if self.observed!=0&&self.observed.checked_add(1)!=Some(frame.serial){return Err(CombatSyncError::FrameGap);}
@@ -263,6 +269,12 @@ impl CombatSyncSender {
                     // Controls/treatments describe the visible target. Their source may
                     // have departed or be hidden; don't leak that identity.
                     if matches!(feedback.kind,CombatFeedbackKind::ControlApplied{..}|CombatFeedbackKind::ControlEnded{..}|CombatFeedbackKind::Treatment{..})&&!event.control_source.is_some_and(|p|view.contains(p)){feedback.attacker=feedback.target;}
+                    // Only the explicit public presentation may omit a
+                    // bystander's ordinary positive, non-terminal hit.
+                    if !samples.is_empty() && owner != Some(feedback.attacker)
+                        && owner != Some(feedback.target) && feedback.attacker != feedback.target
+                        && matches!(feedback.kind,CombatFeedbackKind::Hit {damage:1..,remaining:1..})
+                        && samples.iter().any(|s|s.0==feedback.target) {continue;}
                     self.feedback.push(feedback);
                 }
             }
@@ -273,6 +285,17 @@ impl CombatSyncSender {
             let captured=frame.states[row];let mut state=captured.state;
             debug_assert_eq!(state.entity,entity);
             if !captured.windup_target.is_some_and(|p|view.contains(p)){state.windup=None;}
+            if !samples.is_empty() && owner != Some(entity)
+                && samples.iter().any(|&(id,due)|id==entity && !due) {
+                // Never invent a baseline on first sight or across a generation.
+                if let Ok(i)=self.latest.binary_search_by_key(&key(entity),|v|key(v.entity)) {
+                    if let (Some(old),Some(hp))=(self.latest[i].health,state.health) {
+                        if hp.current > 0 && hp.current < old.current && hp.maximum==old.maximum {
+                            state.health=Some(old);
+                        }
+                    }
+                }
+            }
             self.candidate.push(state);
         }
         // Commit only after view validation and event-capacity preflight.
@@ -280,6 +303,41 @@ impl CombatSyncSender {
         std::mem::swap(&mut self.latest,&mut self.candidate);
         self.observed=frame.serial;self.last_observed=Some(tick);self.tick=tick;
         report.queued_events=self.feedback.len();report.filtered_events=report.captured_events-report.queued_events;Ok(report)
+    }
+    // Called only after a successful observe. Keep all accepted feedback
+    // ordered. Delay packet preparation only for unrelated routine actions.
+    pub(crate) fn crowd_priority(&self,owner:EntityId,samples:&[(EntityId,bool)])->(bool,Option<EntityId>,bool){
+        let mut focus=None;
+        let mut changed_view=self.latest.len()!=self.candidate.len();
+        let mut urgent=!self.initialized || changed_view
+            || self.queued.len() >= self.config.events_per_packet/2;
+        for e in &self.feedback {
+            if e.attacker==owner || e.target==owner {
+                urgent=true;
+                if e.attacker!=e.target {
+                    focus=Some(if e.attacker==owner {e.target} else {e.attacker});
+                }
+            } else if matches!(e.kind,CombatFeedbackKind::ControlApplied{..}|CombatFeedbackKind::ControlEnded{..}
+                |CombatFeedbackKind::Treatment{..}|CombatFeedbackKind::ReflectedHit{..}|CombatFeedbackKind::Hit{remaining:0,..}) {
+                urgent=true;
+            }
+        }
+        for (v,old) in self.latest.iter().zip(&self.candidate) {
+            changed_view |= v.entity!=old.entity;
+            if changed_view || v.health.map(|h|(h.maximum,h.current==0))!=old.health.map(|h|(h.maximum,h.current==0))
+                || v.entity==owner && v!=old {urgent=true;}
+            if v.health!=old.health && samples.iter().any(|&(id,due)|due && id==v.entity) {urgent=true;}
+            if v.entity==owner {
+                if let Some(w)=v.windup {focus=Some(w.target);}
+            }
+        }
+        (urgent,focus,changed_view)
+    }
+    pub(crate) fn in_view(&self,id:EntityId)->bool{
+        self.latest.binary_search_by_key(&key(id),|v|key(v.entity)).is_ok()
+    }
+    pub(crate) fn has_unpublished_changes(&self)->bool{
+        self.observed!=self.baseline_observed || !self.queued.is_empty()
     }
     pub(crate) fn observed_entities(&self)->usize{self.latest.len()}
     pub fn queued_events(&self)->usize{self.queued.len()}
@@ -338,5 +396,49 @@ impl CombatSyncSender {
     pub fn request_full(&mut self)->Result<(),CombatSyncError>{
         if self.pending.is_some(){return Err(SyncError::WaitingForAck.into());}
         self.initialized=false;self.confirmed=0;self.baseline.clear();self.baseline_observed=0;Ok(())
+    }
+}
+
+#[cfg(test)]
+mod raid_tests {
+    use super::*;
+    use CombatFeedbackKind::*;
+    #[test]
+    fn observer_only_projects_nonlethal_hits_and_holds_hp_without_touching_capture() {
+        let mut world=World::default();
+        let a=world.spawn(GridPosition::default()).unwrap();
+        let boss=world.spawn(GridPosition{x:3,y:0}).unwrap();
+        let bystander=world.spawn(GridPosition{x:1,y:0}).unwrap();
+        world.configure_health(boss,100,NonZeroU32::new(100).unwrap()).unwrap();
+        let view=ViewRect{min:GridPosition::default(),max:GridPosition{x:4,y:4}};
+        let mut frame=CombatFrame::new_milliseconds(NonZeroU32::new(16).unwrap());
+        let mut sender=CombatSyncSender::new_treatments_milliseconds(1,CombatSyncConfig::default()).unwrap();
+        world.advance_tick().unwrap();
+        frame.capture_milliseconds(&world,&[],&[]).unwrap();
+        sender.observe(&frame,view).unwrap();
+        let event=|kind|CombatFeedback{tick:Tick(100),attacker:a,target:boss,kind};
+        let hit=event(Hit{damage:30,remaining:70});
+        world.advance_tick().unwrap();
+        frame.capture_milliseconds(&world,&[],&[hit]).unwrap();
+        let hp=|s:&CombatSyncSender|s.latest.iter().find(|v|v.entity==boss).unwrap().health.unwrap().current;
+        let set=|f:&mut CombatFrame,n|f.states.iter_mut().find(|v|v.state.entity==boss)
+            .unwrap().state.health.as_mut().unwrap().current=n;
+        set(&mut frame,70);
+        sender.observe_view(&frame,view,0,Some(bystander),&[(boss,false)]).unwrap();
+        assert_eq!((sender.queued_events(),hp(&sender)),(0,100));
+        for owner in [a,boss] {
+            let mut peer=CombatSyncSender::new_treatments_milliseconds(2,CombatSyncConfig::default()).unwrap();
+            peer.observe_view(&frame,view,0,Some(owner),&[(boss,false)]).unwrap();
+            assert_eq!(hp(&peer),70);
+            assert_eq!(peer.queued.front(),Some(&hit));
+        }
+        world.advance_tick().unwrap();
+        let events=[event(Hit{damage:0,remaining:70}),event(ReflectedHit{damage:10,remaining:60}),
+            event(Treatment{skill:3,amount:10,remaining:70}),event(Hit{damage:70,remaining:0})];
+        frame.capture_milliseconds(&world,&[],&events).unwrap();
+        set(&mut frame,0);
+        sender.observe_view(&frame,view,0,Some(bystander),&[(boss,false)]).unwrap();
+        assert_eq!(hp(&sender),0);
+        assert_eq!(sender.queued,events);
     }
 }
