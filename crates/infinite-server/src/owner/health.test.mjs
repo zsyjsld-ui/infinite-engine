@@ -119,3 +119,15 @@ test('partition totals share one uplink and expose a missing writer',()=>{
   n.setup.partitions[1].epoch='0';
   assert.ok(fleet([n],['host']).issues.some(i=>i.title.includes('分线 2')));
 });
+
+test('replica diagnostics preserve priority and never report a blocked optional port as loss',()=>{
+  const path={id:1,route:'unknown',state:'ready',udp:12,received:0};
+  const report=(p,replicas=[1,1,1])=>assess({id:4,setup:{paths:[{...path,...p}]},replicas});
+  assert.equal(report({}).issues.length,0);
+  assert.equal(report({udp:5,received:1}).issues.length,0);
+  assert.match(report({received:9}).result.title,/UDP 回包/);
+  assert.match(report({state:'slow',route:'derp'}).result.action,/直连/);
+  assert.match(report({state:'recovering'}).result.title,/节点 4 → 副本 1/);
+  assert.match(report({state:'stale'}).result.title,/过期/);
+  assert.match(report({state:'missing'},[1,null,null]).result.title,/不足两份/);
+});

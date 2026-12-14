@@ -160,6 +160,11 @@
         <p>当前为本机演练。多机部署时，在每台服务器运行 <code>launch --setup</code>，输入不同的编号和各自的私网或加密组网 IP，跨云新机可使用上方脚本。登录新服务器生成配对码，回到主控粘贴添加。</p>
       </details>
       <div id="balance" class="panel body" hidden role="status"></div>
+      <details id="replicaPaths" class="panel" hidden>
+        <summary></summary>
+        <div id="pathRows"></div>
+        <p class="muted">仅检查节点到存档副本的连接。往返含副本处理时间，最近 12 次回包供参考。上传为小包估值，受预算限制，繁忙时暂停。路径未知或 UDP 未确认不影响分配。</p>
+      </details>
       <div id="topology"></div>
       <article id="guide" class="panel">
         <div class="head"><h2>开服向导</h2><span id="discovered" class="muted"></span></div>

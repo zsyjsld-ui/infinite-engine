@@ -85,31 +85,11 @@ impl Console {
                 samples.spawn(pair.clone().run(listener));
                 pair
             });
-            for (i,node) in nodes.iter().enumerate() {
-                if matches!(&node.source,Source::Local(l) if l.world) {
-                    let all = nodes[i].clone();
-                    samples.spawn(async move {
-                        let Source::Local(local) = &all.source else {return};
-                        loop {
-                            let groups=local.station.as_ref().map_or_else(||local.group.clone().into_iter().collect(),|s|s.all_groups());
-                            if groups.is_empty() {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                continue;
-                            };
-                            // Report a replica only if every partition responded.
-                            let mut probes=JoinSet::new();
-                            for group in groups {probes.spawn(async move {group.inspect().await});}
-                            let mut data=[Some(u64::MAX);3];
-                            while let Some(reply)=probes.join_next().await {
-                                let Ok(states)=reply else {data=[None;3];break};
-                                for (v,state) in data.iter_mut().zip(states) {
-                                    *v=v.zip(state).map(|(n,s)|n.min(s.mark.sequence));
-                                }
-                            }
-                            *local.replicas.lock().unwrap() = Some((Instant::now(),data));
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                    });
+            if pairing.is_none() {
+                for node in nodes.iter() {
+                    if matches!(&node.source,Source::Local(l) if l.world) {
+                        samples.spawn(launch::paths::monitor(node.clone()));
+                    }
                 }
             }
             let registry=Arc::new(Mutex::new(Arc::new(nodes.clone())));

@@ -223,5 +223,12 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 #seeds select{min-width:0;width:100%}
 #workerNetwork small{display:block;margin-top:6px}
 #seedForm .row,#installer .row{flex-wrap:wrap;align-items:end}
+#replicaPaths summary{cursor:pointer;padding:16px 21px;font-weight:600;color:var(--green)}
+#replicaPaths p{padding:13px 21px;border-top:1px solid var(--line);line-height:1.7}
+#pathRows>div{display:grid;grid-template-columns:1.3fr 90px 1fr 1.55fr 2fr 1.2fr;align-items:center;gap:6px 12px;padding:12px 21px;font-size:13px;border-top:1px solid #edf1f5;overflow-wrap:anywhere}
+#pathRows .pill{justify-self:start}
+@media(max-width:1150px){#pathRows>div{grid-template-columns:1fr 1.35fr 1fr}}
+@media(max-width:660px){#pathRows>div{grid-template-columns:auto auto;justify-content:space-between;padding-inline:16px}
+ #pathRows>div>:nth-child(even){justify-self:end;text-align:right}#pathRows>div>:nth-child(5){grid-column:1/-1;grid-row:3}}
 #balance{padding:17px 21px;border-left:4px solid #099579;line-height:1.6}
 .lane{font-size:13px;color:var(--ink);background:#ecf8f5;padding:10px;border-radius:8px;margin-top:10px}

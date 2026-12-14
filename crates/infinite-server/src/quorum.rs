@@ -22,6 +22,7 @@ use wire::*;
 type Shared = Arc<Mutex<Voter>>;
 const BEAT: Duration = Duration::from_millis(650);
 const RPC: Duration = Duration::from_secs(2);
+pub(crate) const UPLOAD_SAMPLE:usize=12*1024;
 const RECOVERY: Duration = Duration::from_secs(360);
 // Two processes sharing the background half of a 1 Mbps game uplink
 // can need over 25 minutes for an image at the 40 MiB limit.
@@ -131,19 +132,33 @@ impl Group {
     /// Diagnostic samples, never a grant of authority. A missing answer
     /// can be due to transport, authentication or storage failure.
     pub async fn inspect(&self) -> [Option<State>;3] {
+        self.inspect_timed().await.map(|sample|sample.map(|s|s.0))
+    }
+
+    pub(crate) async fn inspect_timed(&self)->[Option<(State,Duration)>;3] {
         let mut samples=[None;3];
         let mut jobs=JoinSet::new();
         for index in 0..3 {
             let group=self.clone();
-            jobs.spawn(async move {
-                let request=Request::new(STATUS,0,JournalMark::initial(group.history).unwrap());
-                (index,timeout(RPC,call(&group,index,&request)).await)
-            });
+            jobs.spawn(async move {(index,timeout(RPC,timed_status(&group,index,0)).await)});
         }
         while let Some(result)=jobs.join_next().await {
-            if let Ok((index,Ok(Ok(reply))))=result { samples[index]=Some(reply.state); }
+            if let Ok((index,Ok(Ok(reply))))=result { samples[index]=Some(reply); }
         }
         samples
+    }
+
+    pub(crate) async fn inspect_one(&self,index:usize)->Option<Duration> {
+        timeout(RPC,timed_status(self,index,0)).await.ok()?.ok().map(|v|v.1)
+    }
+
+    pub(crate) async fn upload_time(&self,index:usize)->Option<Duration> {
+        timeout(RPC,timed_status(self,index,UPLOAD_SAMPLE)).await.ok()?.ok().map(|v|v.1)
+    }
+
+    pub(crate) fn diagnostic_key(&self,index:usize)->[u8;32] {
+        Sha256::new().chain_update(b"owner-datagram-v1").chain_update(self.tag)
+            .chain_update(self.members[index].key).finalize().into()
     }
 
     fn identity(&self,index:usize) -> Result<Identity,Error> {

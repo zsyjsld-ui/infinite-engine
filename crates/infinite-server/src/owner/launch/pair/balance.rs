@@ -12,7 +12,7 @@ struct Load {
 }
 #[derive(Debug)]
 struct Sample {
-    id:u32, cpu:u64, net:u64, accepting:bool,
+    id:u32, cpu:u64, net:u64, accepting:bool, cost:Option<u64>,
     loads:Vec<Load>,
 }
 
@@ -30,8 +30,14 @@ impl Sample {
         (cpu*10000/self.cpu).max(net*10000/self.net)+players.min(400)*3
     }
 
-    fn encode(&self)->String {
-        let mut result=format!("{}/{}/{}",self.cpu,self.net,self.accepting as u8);
+    fn encode(&self,with_paths:bool)->String {
+        // A legacy coordinator still sees the local admission decision.
+        let accepts=self.accepting && self.cost.is_some();
+        let mut result=format!("{}/{}/{}",self.cpu,self.net,accepts as u8);
+        if with_paths {
+            result.push('/');
+            result.push_str(&self.cost.map_or("-".into(),|v|v.to_string()));
+        }
         for l in &self.loads {
             result.push_str(&format!("/{},{},{},{}",l.epoch,l.cpu,l.net,l.players));
         }
@@ -44,6 +50,10 @@ impl Sample {
         let net=parts.next()?.parse().ok()?;
         let accepting=match parts.next()? {"1"=>true,"0"=>false,_=>return None};
         if cpu==0 || net==0 {return None}
+        let cost=match parts.next()? {
+            "-" if !accepting=>None,
+            value=>Some(value.parse::<u64>().ok().filter(|&v|v<=2000)?),
+        };
         let mut loads=Vec::new();
         for part in parts {
             let nums=part.split(',').map(str::parse::<u64>).collect::<Result<Vec<_>,_>>().ok()?;
@@ -51,7 +61,7 @@ impl Sample {
             if cpu>u32::MAX as u64 || net>u32::MAX as u64 || players>u32::MAX as u64 {return None}
             loads.push(Load{epoch,cpu,net,players});
         }
-        (loads.len()==count).then_some(Self{id,cpu,net,accepting,loads})
+        (loads.len()==count).then_some(Self{id,cpu,net,accepting,cost,loads})
     }
 }
 
@@ -84,7 +94,8 @@ impl Station {
             }
             loads.push(l);
         }
-        Some(Sample{id:self.id(),cpu,net,accepting,loads})
+        let cost=self.paths.lock().unwrap().placement(&m.plan.label);
+        Some(Sample{id:self.id(),cpu,net,accepting,cost,loads})
     }
 }
 
@@ -103,12 +114,15 @@ fn choose(nodes:&[Sample])->Option<(Move,u64,u64)> {
             let after=a.pressure(Some(index),Load::default());
             for b in nodes {
                 if !b.accepting || a.id==b.id || b.loads[index].epoch!=0 {continue}
+                let Some(cost)=b.cost else {continue};
                 let target=b.pressure(None,load);
                 if target>8500 {continue}
                 let spread=sources>b.loads.iter().filter(|l|l.epoch!=0).count()+1;
                 let gain=before.saturating_sub(after.max(target));
                 if gain==0 || (!spread && (before<7000 || gain<1000)) {continue}
-                let score=gain+if spread {500}else{0};
+                // Charge the destination for its worst replica path in the
+                // same basis-point units as the projected load improvement.
+                let score=(gain+if spread {500}else{0}).saturating_sub(cost);
                 if score>merit {
                     best=Some((Move{from:a.id,to:b.id,index,epoch:load.epoch},before,after));
                     merit=score;
@@ -138,7 +152,7 @@ impl Local {
         if !valid() {return Err(503)}
         match (task,world) {
             ("hold",None)=>g.defer_election(Duration::from_secs(14)),
-            ("ready",None) if site.sample().is_some_and(|s|s.accepting)=>g.defer_election(Duration::ZERO),
+            ("ready",None) if site.sample().is_some_and(|s|s.accepting && s.cost.is_some())=>g.defer_election(Duration::ZERO),
             ("move",Some(w))=>{
                 if site.sample().is_none() {return Err(CONFLICT)}
                 w.maintenance_mode(true)?;
@@ -166,8 +180,8 @@ impl Local {
 }
 
 impl Pairing {
-    pub(super) fn survey(&self)->Result<String,u16>{
-        self.site.sample().map(|s|s.encode()).ok_or(CONFLICT)
+    pub(super) fn survey(&self,with_paths:bool)->Result<String,u16>{
+        self.site.sample().map(|s|s.encode(with_paths)).ok_or(CONFLICT)
     }
 
     async fn send_hint(self:&Arc<Self>,peers:&BTreeMap<u32,Peer>,id:u32,group:&str,mv:Move,verb:&str)->Result<(),u16>{
@@ -187,7 +201,7 @@ impl Pairing {
         loop {
             tokio::time::sleep(Duration::from_secs(4)).await;
             if !self.expandable() {streak=None;continue}
-            let group=self.site.state.lock().unwrap().mounted.as_ref().unwrap().plan.label.clone();
+            let Some(group)=self.site.state.lock().unwrap().mounted.as_ref().map(|m|m.plan.label.clone()) else {streak=None;continue};
             let peers:BTreeMap<_,_>={
                 let a=self.access.lock().unwrap();
                 a.links.iter().chain(&a.workers).map(|p|(p.id,p.clone())).collect()
@@ -196,7 +210,7 @@ impl Pairing {
             let mut nodes=self.site.sample().into_iter().collect::<Vec<_>>();
             let mut jobs=tokio::task::JoinSet::new();
             for peer in peers.values().cloned() {
-                jobs.spawn(async move {Sample::parse(peer.id,&peer.call("survey","").await.ok()?,count)});
+                jobs.spawn(async move {Sample::parse(peer.id,&peer.call("survey","2").await.ok()?,count)});
             }
             while let Some(result)=jobs.join_next().await {
                 if let Ok(Some(s))=result {nodes.push(s)}
@@ -216,7 +230,7 @@ impl Pairing {
             }
             let Some((mv,before,after))=choose(&nodes) else {
                 streak=None;
-                status(if nodes.len()<2 {"等待至少两台健康宿主".into()}else{"自动均衡中，保留在线玩家所在分线".into()});
+                status(if nodes.len()<2 {"等待至少两台健康宿主".into()}else if nodes.iter().any(|n|n.cost.is_none()) {"部分节点线路待确认，暂停向其自动分配".into()}else{"自动均衡中，保留在线玩家所在分线".into()});
                 continue
             };
             let sampled=match streak {Some((prev,n)) if prev==mv=>n+1,_=>1};
@@ -244,10 +258,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefer_healthier_path_and_check_admission_at_the_receiver() {
+        let idle=Load{epoch:5,cpu:150,net:500,players:0};
+        let node=|id,cost|Sample{id,cost,cpu:1500,net:4000,accepting:true,
+            loads:if id==1 {vec![idle,idle]} else {vec![Load::default();2]}};
+        let blocked=node(2,None);
+        assert!(choose(&[node(1,Some(10)),node(2,None)]).is_none());
+        assert!(blocked.encode(false).starts_with("1500/4000/0/"));
+        assert!(Sample::parse(2,&blocked.encode(false),2).is_none());
+        let held=Sample::parse(2,&blocked.encode(true),2).unwrap();
+        assert!(!held.accepting && held.cost.is_none());
+        let fast=node(3,Some(45));
+        assert!(Sample::parse(3,&node(3,Some(2001)).encode(true),2).is_none());
+        let best=choose(&[node(1,None),node(2,Some(230)),held,Sample::parse(3,&fast.encode(true),2).unwrap()]).unwrap();
+        assert_eq!(best.0.to,3);
+        assert!(choose(&[node(1,Some(1)),node(2,Some(1900))]).is_none());
+    }
+
+    #[test]
     fn no_occupied_channel_or_saturated_receiver_and_no_ping_pong(){
         let busy=Load{epoch:7,cpu:200,net:750,players:31};
         let idle=Load{epoch:5,cpu:200,net:750,players:0};
-        let node=|id,loads|Sample{id,loads,cpu:1500,net:4000,accepting:true};
+        let node=|id,loads|Sample{id,loads,cpu:1500,net:4000,accepting:true,cost:Some(0)};
         let mut a=node(1,vec![busy,idle]);
         a.accepting=false; // A pressured node can still shed idle work.
         let mut b=node(2,vec![Load::default();2]);

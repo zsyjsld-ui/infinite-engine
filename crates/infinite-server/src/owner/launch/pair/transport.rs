@@ -169,7 +169,7 @@ impl Pairing {
                 self.control_request(sender,action,input).await
             } else {
                 match action {
-                    "survey" if input.is_empty()=>self.survey(),
+                    "survey" if matches!(input,""|"2")=>self.survey(input=="2"),
                     "unlink-host"=>self.detach_worker(credential,input).await,
                     "control-check"|"control-stage"|"control-probe"|"control-arm"=>
                         self.install(action,input,Some(credential)).await,
@@ -187,13 +187,15 @@ impl Pairing {
     pub(in crate::owner) async fn run(self:Arc<Self>,listener:TcpListener) {
         let mut work=JoinSet::new();
         work.spawn(self.clone().heartbeat());
+        work.spawn(paths::monitor(self.node.clone()));
+        work.spawn(paths::listen(self.site.clone()));
         if self.site.split {work.spawn(self.clone().balance());}
         loop {
             tokio::select! {
                 _=work.join_next(), if !work.is_empty()=>{},
                 conn=listener.accept()=>{
                     let Ok((socket,_))=conn else {break};
-                    if work.len()>=17 {continue}
+                    if work.len()>=19 {continue}
                     let this=self.clone();
                     work.spawn(async move {let _=timeout(Duration::from_secs(22),this.connection(socket)).await;});
                 }

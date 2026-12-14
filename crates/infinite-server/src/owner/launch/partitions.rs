@@ -55,10 +55,6 @@ impl Station {
         Ok(())
     }
 
-    pub(in crate::owner) fn all_groups(&self)->Vec<Group> {
-        self.state.lock().unwrap().mounted.as_ref().map(|m|m.groups.clone()).unwrap_or_default()
-    }
-
     pub(super) fn partition_json(&self,state:&State)->String {
         if !self.split {return "[]".into()}
         let service=state.mounted.as_ref().and_then(|m|m.service.as_ref());

@@ -2,6 +2,32 @@
 // event timeline. The issuer is authoritative for expiry and consumption.
 // Device enrollment belongs only in the local download. Never pass a
 // tailnet key to the engine, a resource URL or an activity message.
+import {pathsOf} from './health.mjs';
+
+function showPaths(nodes) {
+  const rows=nodes.flatMap(pathsOf).sort((a,b)=>(b.issue?.rank??0)-(a.issue?.rank??0));
+  const box=document.getElementById('replicaPaths');
+  box.hidden=!rows.length;
+  const ready=rows.filter(({p})=>p.state==='ready').length;
+  const title=rows.find(r=>r.issue)?.issue.title;
+  box.querySelector('summary').textContent='跨云线路 · '+ready+'/'+rows.length+' 条通过检查'+(title?' · '+title:'');
+  const make=(tag,text,style)=>{
+    const element=document.createElement(tag);
+    element.textContent=text;
+    if(style) element.className=style;
+    return element;
+  };
+  document.getElementById('pathRows').replaceChildren(...rows.map(({p,name,route,label,color})=>{
+    const item=document.createElement('div');
+    const rtt=p.rtt==null?'耗时待测':'平均 '+p.rtt+' ms · 抖动 '+p.jitter+' ms';
+    const echo=p.received?'UDP 回包 '+p.received+'/'+p.udp:'UDP 未确认';
+    item.append(make('strong',name),make('span',label,'pill '+color),make('span',route),
+      make('span',rtt),make('span','检查成功 '+(p.checked-p.failed)+'/'+p.checked+' · '+echo),
+      make('span',p.upload==null?'上传待测':'上传约 '+p.upload+' kbps'));
+    return item;
+  }));
+}
+
 const validDeviceKey=auth=>!auth || /^tskey-auth-[a-zA-Z0-9_-]{12,180}$/.test(auth);
 export function installationScript(template,auth='') {
   if(!template.startsWith('#!/usr/bin/python3') || !template.includes('\nMESH_KEY = ""\n'))
@@ -190,6 +216,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
   };
   function render(info,nodes) {
     portalView(info);
+    showPaths(nodes);
     if(!info?.overlay || !info.expandable) $('workerKey').value='';
     if(info && (!info.fresh || info.hub)) $('seedKey').value='';
     $('balance').hidden=!info?.balance;

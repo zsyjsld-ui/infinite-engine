@@ -85,6 +85,11 @@ pub(crate) async fn read(socket:&mut TcpStream,key:&[u8;32],aad:&[u8],max:usize,
 }
 
 pub(super) async fn begin(group:&Group,index:usize,q:&Request) -> Result<(TcpStream,Vec<u8>),Error> {
+    let (socket,aad,_)=timed_begin(group,index,q).await?;
+    Ok((socket,aad))
+}
+
+async fn timed_begin(group:&Group,index:usize,q:&Request) -> Result<(TcpStream,Vec<u8>,std::time::Instant),Error> {
     let member=&group.members[index];
     let mut socket=TcpStream::connect(member.address).await?;
     socket.set_nodelay(true)?;
@@ -99,9 +104,19 @@ pub(super) async fn begin(group:&Group,index:usize,q:&Request) -> Result<(TcpStr
     bytes.extend(q.mark.sequence.to_le_bytes());
     bytes.extend(q.mark.digest);
     bytes.extend_from_slice(&q.body);
+    let at=std::time::Instant::now();
     let n=write(&mut socket,&member.key,&aad,bytes).await?;
     aad.extend(n);
-    Ok((socket,aad))
+    Ok((socket,aad,at))
+}
+
+// Measure only the authenticated request/reply, after connect and challenge.
+// STATUS ignores its body. A bounded padded request carries no journal data.
+pub(super) async fn timed_status(group:&Group,index:usize,padding:usize)->Result<(State,Duration),Error>{
+    let request=Request::new(STATUS,0,JournalMark::initial(group.history).unwrap()).data(vec![0;padding]);
+    let (mut socket,aad,at)=timed_begin(group,index,&request).await?;
+    let reply=response(group,index,&mut socket,&aad,0,RPC).await?;
+    Ok((reply.state,at.elapsed()))
 }
 
 pub(super) async fn call(group:&Group,index:usize,q:&Request) -> Result<Response,Error> {

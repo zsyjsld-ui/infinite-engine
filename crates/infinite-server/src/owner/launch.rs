@@ -8,6 +8,7 @@ use std::{fs, io::Write, net::SocketAddr, path::{Path,PathBuf}};
 use tokio::net::TcpListener;
 mod plan;
 mod partitions;
+pub(super) mod paths;
 use partitions::Services;
 mod lifecycle;
 use lifecycle::Phase;
@@ -46,6 +47,7 @@ pub(super) struct Station {
     address: SocketAddr,
     start: Box<Start>,
     workers:Mutex<Vec<u32>>,
+    paths:Mutex<paths::History>,
     changes: Arc<AsyncMutex<()>>,
     state: Mutex<State>,
 }
@@ -144,7 +146,7 @@ impl Launch {
                 let (a,b)=(load.clone(),auth.clone());
                 group.worlds(config,move |m|a(m),move |r|b(r)).map_err(|_|422)
             }),
-            workers:Default::default(),changes:Default::default(),
+            workers:Default::default(),paths:Default::default(),changes:Default::default(),
             state:Mutex::new(State {error:0,detached:false,revision:getrandom::u64().map_err(|_|io::Error::other("random"))?,socket:Some(ready),reserved,mounted:None}),
         });
         pair::restore(&site)?;
@@ -264,7 +266,8 @@ impl Station {
         let epoch=state.mounted.as_ref().map_or(0,Mounted::epoch);
         let workers=self.workers.lock().unwrap().clone();
         let partitions=self.partition_json(&state);
-        format!(r#"{{"phase":"{phase}","partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
+        let paths=self.paths.lock().unwrap().json(group);
+        format!(r#"{{"phase":"{phase}","paths":{paths},"partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
             &self.manifest_tag()[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
     }
 

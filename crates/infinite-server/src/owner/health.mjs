@@ -13,6 +13,27 @@ const idle = state('未运行','grey','等待开服','请在开服组网中检�
 const standby = state('待命','grey','候选节点待命','当前未承载玩家，无需调整。');
 const order = (a,b) => b.rank-a.rank;
 
+// A blocked optional UDP echo or unavailable overlay metadata is inconclusive.
+// Only the replica check can suspend automatic placement on this host.
+export function pathsOf(n) {
+  if(!Array.isArray(n?.setup?.paths)) return [];
+  return n.setup.paths.filter(p=>Number.isInteger(p?.id)).map(p=>{
+    const name='节点 '+n.id+' → 副本 '+p.id;
+    const relay=p.route==='derp'||p.route==='peer';
+    const route=p.route==='direct'?'直连':p.route==='derp'?'DERP 中继':p.route==='peer'?'节点中继':'路径未知';
+    const unstable=p.udp>=6 && p.received>0 && p.received*4<=p.udp*3;
+    const check=relay?'检查两端组网直连条件和出口拥塞。':'检查两端出口占用与副本负载。';
+    const issue=p.state==='missing'?finding(68,name+' 未响应','暂停向该节点自动分配分线。检查副本进程、磁盘和组网连接。')
+      :p.state==='slow'?finding(55,name+' 延迟或抖动偏高','已暂停向该节点自动分配分线。'+check)
+      :p.state==='stale'?finding(46,name+' 检测已过期','检查节点负载与组网连接，采样恢复后自动重评。')
+      :p.state==='recovering'?finding(23,name+' 正在恢复','等待连续三次平稳响应，再自动评估分线分配。')
+      :unstable?finding(41,name+' UDP 回包不稳定',check+'这是副本间探测，玩家网络需单独核实。'):null;
+    const label=p.state==='ready'?(unstable?'UDP 波动':'正常'):p.state==='slow'?'偏慢':p.state==='missing'?'未响应'
+      :p.state==='recovering'?'恢复中':p.state==='stale'?'过期':'采样中';
+    return {p,name,route,issue,label,color:issue?.color??(p.state==='ready'?'green':'grey')};
+  });
+}
+
 export function assess(n) {
   const issues = [];
   const add = (...args) => issues.push(finding(...args));
@@ -24,6 +45,7 @@ export function assess(n) {
     if(copies<2) add(100,'存档副本响应不足两份','优先恢复至少两台副本的连接和磁盘服务，暂缓开新服。');
     else if(copies<3) add(69,'一份存档副本未响应','检查离线副本的磁盘和连接，确认恢复到三份响应。');
   }
+  for(const {issue} of pathsOf(n)) if(issue) issues.push(issue);
   if(n?.setup?.hostError && n.setup.phase!=='retry') {
     const reason=({423:'游戏端口被占用。请释放端口后重新加入。',422:'请核对已保存的资源预算和地图配置。',500:'无法保存接管设置，请检查磁盘和权限。'})[n.setup.hostError];
     add(82,n.setup.phase==='parked'?'加入未完成':'退出未完成',reason || '请检查存档多数派和当前主用状态，刷新后重试。');
