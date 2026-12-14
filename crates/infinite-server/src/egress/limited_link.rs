@@ -444,7 +444,7 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
             let health = meter.effective_health();
             if share { shard.set_tick_pressure(pacer.health.under_pressure); }
             if auto {
-                controllers[h].observe(&counters[h], now / 1000, bytes[h], health, pacer.defer_packing());
+                controllers[h].observe(&counters[h], now / 1000, bytes[h], health, pacer.packing_effort());
             }
             protected |= health.saturated && health.payload_kbps < health.target_kbps;
             shard.set_coordinate_stride(health.coordinate_stride);
@@ -501,8 +501,8 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
                 let peer = &mut peers[i];
                 let mut enqueue = |peer: &Peer, packet: Vec<u8>, lossy: bool| {
                     let meter = &counters[i % HOSTS];
-                    let mode = peer.packing.mode(meter, now / 1000, &packet);
-                    let packet = if mode != infinite_protocol::bundle::RecordPacking::Off {
+                    let mode = peer.packing.plan(meter, now / 1000, &packet);
+                    let packet = if mode.version != infinite_protocol::bundle::RecordPacking::Off {
                         let (out, saved) = crate::guard_session::SessionGuardContext::Plaintext
                             .prepare_edge_outbound_mode(packet, now / 1000, lossy, mode).unwrap();
                         meter.record(saved);

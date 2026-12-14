@@ -23,6 +23,22 @@ impl From<bool> for RecordPacking {
     }
 }
 
+/// Local encoder effort, independent of the negotiated wire version.
+/// Reduced effort limits predictor searches but retains byte-exact fallbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackingPlan {
+    pub version: RecordPacking,
+    pub reduced: bool,
+}
+
+impl From<RecordPacking> for PackingPlan {
+    fn from(version: RecordPacking) -> Self { Self { version, reduced: false } }
+}
+
+impl From<bool> for PackingPlan {
+    fn from(enabled: bool) -> Self { RecordPacking::from(enabled).into() }
+}
+
 pub const BUNDLE_MAGIC: [u8; 4] = *b"ITB1";
 pub const BUNDLE_V2_MAGIC: [u8; 4] = *b"ITB2";
 pub const COMBINED_ACK_MAGIC: [u8; 4] = *b"IACK";
@@ -195,13 +211,13 @@ fn encode_itb2<S: AsRef<[u8]>>(subframes: &[S], pack: RecordPacking) -> Result<V
     }
 
     for s in subframes {
-        append_subframe(&mut out, shared_stream, s.as_ref(), pack);
+        append_subframe(&mut out, shared_stream, s.as_ref(), pack.into());
     }
     Ok(out)
 }
 
 // Return the byte savings so rewrites can check the expanded bundle limit.
-fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack: RecordPacking) -> usize {
+fn append_subframe(out: &mut Vec<u8>, shared_stream: Option<u64>, f: &[u8], pack: PackingPlan) -> usize {
     let tag = out.len();
     if f.len() >= 22 && &f[..3] == b"IS\x03" && Some(u64_at(f, 4)) == shared_stream {
         out.push(1);
@@ -294,7 +310,18 @@ where
 
 /// Like `rewrite_bundle_for_peer_into`, with an explicit negotiated version.
 pub fn rewrite_bundle_with_packing_into<E, F>(
-    bytes: &[u8], out: &mut Vec<u8>, packing: RecordPacking, mut transform: F,
+    bytes: &[u8], out: &mut Vec<u8>, packing: RecordPacking, transform: F,
+) -> Result<usize, E>
+where
+    E: From<BundleError>,
+    F: for<'a> FnMut(&'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, E>,
+{
+    rewrite_bundle_with_plan_into(bytes, out, packing.into(), transform)
+}
+
+/// Select encoding effort without adding wire tags or changing the peer's version.
+pub fn rewrite_bundle_with_plan_into<E, F>(
+    bytes: &[u8], out: &mut Vec<u8>, packing: PackingPlan, mut transform: F,
 ) -> Result<usize, E>
 where
     E: From<BundleError>,
@@ -321,7 +348,13 @@ where
     visit_with_ranges::<E, _>(bytes, |frame, start, _| {
         let frame = transform(frame)?;
         let packed = bytes.starts_with(&BUNDLE_V2_MAGIC) && bytes[start] & packed::FLAG != 0;
-        let mode = if packed && packing == RecordPacking::Off { RecordPacking::V1 } else { packing };
+        // A worker's pre-packed body still uses the original rewrite path.
+        let mode = if packed {
+            match packing.version {
+                RecordPacking::Off => RecordPacking::V1,
+                version => version,
+            }.into()
+        } else { packing };
         let saved = append_subframe(out, shared, &frame, mode);
         savings += saved;
         if !packed { additional += saved; }
@@ -368,6 +401,28 @@ pub fn encode_coalesced_or_single<S: AsRef<[u8]>>(
         return Ok(single.to_vec());
     }
     encode_itb2(subframes, RecordPacking::Off)
+}
+
+/// Worker coalescing can forward one raw record without allocating. At a
+/// negotiated edge, let that record use the same headers and codebooks as
+/// a multi-frame batch. Never wrap an arbitrary control or private message.
+pub fn packable_record(frame: &[u8], version: RecordPacking) -> bool {
+    version != RecordPacking::Off && packed::eligible(frame, version) && detect_stream_subframe(frame).is_some()
+}
+
+/// Called after per-connection transforms. Use the scratch output only on
+/// success. Only body savings count towards the packing meter, not headers.
+pub fn pack_single_into(frame: &[u8], out: &mut Vec<u8>, plan: PackingPlan) -> Option<usize> {
+    if !packable_record(frame, plan.version) {
+        return None;
+    }
+    let stream = u64_at(frame, 4);
+    out.clear();
+    out.extend_from_slice(&BUNDLE_V2_MAGIC);
+    out.push(0x81);
+    put_var_u64(out, stream);
+    let saved = append_subframe(out, Some(stream), frame, plan);
+    (out.len() < frame.len()).then_some(saved)
 }
 
 /// Worker-local owned coalescing helper (`G17`):

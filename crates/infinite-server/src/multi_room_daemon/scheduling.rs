@@ -11,7 +11,7 @@ struct Lane {
     health: TickHealth,
     active: usize,
     delayed: usize,
-    defer: bool,
+    effort: PackingEffort,
 }
 
 #[derive(Default)]
@@ -66,12 +66,14 @@ struct Node {
     pending: Pending,
     egress: EgressController,
     packing: packing::Controller,
+    work: crate::adaptive::WorkBudget,
+    safe_mcpu: u32,
     monitor: Monitor,
 }
 
 impl Node {
-    fn prepare(&mut self, host: &EdgeDaemonShared, index: usize, now: u64, defer: bool) -> (u8, bool, crate::MotionQuality) {
-        self.lanes[index].defer = defer;
+    fn prepare(&mut self, host: &EdgeDaemonShared, index: usize, now: u64, effort: PackingEffort) -> (u8, bool, crate::MotionQuality) {
+        self.lanes[index].effort = effort;
         // Any live coordinator can advance the node clock, even if the
         // first map is busy. Read the cumulative byte counter only once.
         if now >= self.next_sample {
@@ -86,11 +88,13 @@ impl Node {
             }
             let bytes = host.bytes_sent_total.load(Ordering::Relaxed);
             self.egress.set_join_burst(host.admission.protecting(now));
-            self.egress.set_cpu_busy(self.lanes.iter().any(|l| l.health.under_pressure));
+            let total = self.work.sample(now, host.edge_transform_ns.load(Ordering::Relaxed), self.safe_mcpu);
+            let effort = self.lanes.iter().fold(total, |level, lane| level.max(lane.effort));
+            self.egress.set_cpu_busy(effort != PackingEffort::Full || self.lanes.iter().any(|l| l.health.under_pressure));
             let event = self.egress.sample(now, bytes);
             let snapshot = self.egress.snapshot();
             let health = snapshot.effective;
-            self.packing.observe(&host.packing, now, bytes, health, self.lanes.iter().any(|l| l.defer));
+            self.packing.observe(&host.packing, now, bytes, health, effort);
             *host.egress_health.lock().expect("egress health") = snapshot;
             if let Some(state) = event {
                 host.bandwidth.publish(crate::BandwidthNotice {
@@ -107,6 +111,7 @@ impl Node {
         let p = &mut self.pending;
         let health = step.health;
         self.lanes[index].completed(&step, now, self.period, p);
+        self.work.completed(step.work_ns);
         p.work_ns = p.work_ns.saturating_add(step.work_ns);
         p.longest_us = p.longest_us.max(health.last_work_us);
         p.late_ms = p.late_ms.max(health.last_lateness_ms);
@@ -171,7 +176,7 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         if *host.stopping.borrow() { break; }
         let start = host.now_ms();
         let wake = pacer.wake(start);
-        let (stride, headroom, quality) = node.lock().expect("node budget").prepare(&host, index, start, pacer.defer_packing());
+        let (stride, headroom, quality) = node.lock().expect("node budget").prepare(&host, index, start, pacer.packing_effort());
         if index == 0 { host.retire_migrations(); }
         let (active, delayed);
         let mut work_ns;
@@ -197,12 +202,13 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
     }
 }
 
-pub(super) fn start(host: &Arc<EdgeDaemonShared>, period: u64, monitor: Monitor, egress: EgressController)
+pub(super) fn start(host: &Arc<EdgeDaemonShared>, period: u64, monitor: Monitor, egress: EgressController, safe_mcpu: u32)
     -> Result<Vec<std::thread::JoinHandle<()>>, String>
 {
     let count = host.pool.len();
     let node = Arc::new(Mutex::new(Node {
         lanes: vec![Lane::default(); count], period, monitor, egress,
+        work: Default::default(), safe_mcpu,
         packing: Default::default(), next_sample: 0, next_report: 0, pending: Default::default(),
     }));
     let mut tasks: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(count);

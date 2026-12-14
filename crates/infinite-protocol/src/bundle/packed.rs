@@ -1,7 +1,7 @@
 //! Optional, packet-local compression for regular IS / IC / IP record sequences.
 //! Two previous records predict a constant byte or a monotonically changing
 //! field. Only verified, byte-exact runs are emitted. No cross-frame history.
-use super::{BundleError, RecordPacking, SliceReader, dense};
+use super::{BundleError, PackingPlan, RecordPacking, SliceReader, dense};
 
 pub(super) const FLAG: u8 = 0x80;
 const MIN: usize = 128;
@@ -97,10 +97,13 @@ fn literals(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 // Try the v1 stride predictor first. Return the start of the literal tail.
-fn strides(out: &mut Vec<u8>, body: &[u8]) -> usize {
+fn strides(out: &mut Vec<u8>, body: &[u8], reduced: bool) -> usize {
     let (mut literal, mut i) = (0, 2);
     // Bound the cost of searching noisy data for record strides.
-    while i + MIN_RUN <= body.len() && i - literal < 96 {
+    // Keep early runs on highly regular snapshots. With no match, short
+    // searches examine 36 candidate strides instead of 512 on a long body.
+    let search = if reduced { 24 } else { 96 };
+    while i + MIN_RUN <= body.len() && i - literal < search {
         let mut matched = false;
         for stride in 1..=MAX_STRIDE.min(i / 2) {
             if body[i] != predict(body, i, stride) { continue; }
@@ -131,6 +134,7 @@ fn strides(out: &mut Vec<u8>, body: &[u8]) -> usize {
 #[derive(Default)]
 struct CombatBody {
     counts: (usize,usize),
+    reduced: bool,
     source: Vec<u8>,
     encoded: Vec<u8>,
 }
@@ -156,13 +160,13 @@ thread_local! {
 }
 
 pub(super) fn append(
-    out: &mut Vec<u8>, tag: usize, body: &[u8], packing: RecordPacking, layout: Option<dense::Layout>,
+    out: &mut Vec<u8>, tag: usize, body: &[u8], plan: PackingPlan, layout: Option<dense::Layout>,
 ) -> usize {
-    if let (RecordPacking::V2,Some(dense::Layout::Combat(a,b)))=(packing,layout) {
+    if let (RecordPacking::V2,Some(dense::Layout::Combat(a,b)))=(plan.version,layout) {
         if (DENSE_MIN..=4096).contains(&body.len()) {
             return COMBAT.with_borrow_mut(|cache| {
                 let (memo,matched)=cache.lookup((a,b),body);
-                if matched {
+                if matched && memo.reduced == plan.reduced {
                     if memo.encoded.is_empty() {
                         out.extend_from_slice(body);
                         return 0;
@@ -172,8 +176,9 @@ pub(super) fn append(
                     return body.len()-memo.encoded.len();
                 }
                 let at=out.len();
-                let saved=append_uncached(out,tag,body,packing,layout);
+                let saved=append_uncached(out,tag,body,plan,layout);
                 memo.counts=(a,b);
+                memo.reduced=plan.reduced;
                 memo.source.clear();
                 memo.source.extend_from_slice(body);
                 memo.encoded.clear();
@@ -182,12 +187,13 @@ pub(super) fn append(
             });
         }
     }
-    append_uncached(out,tag,body,packing,layout)
+    append_uncached(out,tag,body,plan,layout)
 }
 
 fn append_uncached(
-    out: &mut Vec<u8>, tag: usize, body: &[u8], packing: RecordPacking, layout: Option<dense::Layout>,
+    out: &mut Vec<u8>, tag: usize, body: &[u8], plan: PackingPlan, layout: Option<dense::Layout>,
 ) -> usize {
+    let packing = plan.version;
     let candidate = layout.filter(|_| packing == RecordPacking::V2);
     let min = if candidate.is_some() { DENSE_MIN } else { MIN };
     if packing == RecordPacking::Off || !(min..=MAX).contains(&body.len()) {
@@ -196,7 +202,7 @@ fn append_uncached(
     }
     let start = out.len();
     out.extend_from_slice(&[0, 0]);
-    let tail = if body.len() >= MIN { strides(out, body) } else { 0 };
+    let tail = if body.len() >= MIN { strides(out, body, plan.reduced) } else { 0 };
     let mut mode = 0;
     if out.len() - start + body.len() - tail > body.len() / 2 {
         out.truncate(start + 2);
@@ -353,6 +359,15 @@ mod tests {
                     let original = frame(kind, &body);
                     let wire = encode(vec![original.clone()], true);
                     assert!(wire.len() <= original.len());
+                    for version in [RecordPacking::V1, RecordPacking::V2] {
+                        let plan = PackingPlan { version, reduced: true };
+                        let mut out = Vec::new();
+                        if let Some(saved) = crate::bundle::pack_single_into(&original, &mut out, plan) {
+                            assert!(out.len() < original.len());
+                            assert!(saved <= original.len());
+                            assert_eq!(frames(&out).unwrap(), [original.clone()]);
+                        }
+                    }
                     assert_eq!(frames(&wire).unwrap(), [original]);
                 }
             }
@@ -430,8 +445,8 @@ mod shared_body_tests {
             let layout=Some(dense::Layout::Combat(usize::from(turn>4),0));
             let mut reference=vec![2+turn%2,turn];
             let mut result=reference.clone();
-            let saved=append_uncached(&mut reference,0,&bytes,packing,layout);
-            let actual=append(&mut result,0,&bytes,packing,layout);
+            let saved=append_uncached(&mut reference,0,&bytes,packing.into(),layout);
+            let actual=append(&mut result,0,&bytes,packing.into(),layout);
             assert_eq!((result,actual),(reference,saved));
             hit |= turn==1 && actual>0;
         }

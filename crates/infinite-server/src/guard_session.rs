@@ -25,7 +25,7 @@ use infinite_guard::{
 use infinite_protocol::{
     battle,
     bundle::{
-        BundleError, CombinedAck, is_coalesced_bundle, rewrite_bundle_with_packing_into, RecordPacking,
+        BundleError, CombinedAck, is_coalesced_bundle, pack_single_into, rewrite_bundle_with_plan_into, PackingPlan, RecordPacking,
     },
     state_delta::StateHistory,
 };
@@ -617,16 +617,23 @@ impl SessionGuardContext {
         wire_pkt: Vec<u8>,
         now_ms: u64,
         as_datagram: bool,
-        pack: impl Into<RecordPacking>,
+        pack: impl Into<PackingPlan>,
     ) -> Result<(Vec<u8>, usize), &'static str> {
         let pack = pack.into();
         match self {
-            Self::Plaintext if pack != RecordPacking::Off && is_coalesced_bundle(&wire_pkt) => {
+            Self::Plaintext if pack.version != RecordPacking::Off && is_coalesced_bundle(&wire_pkt) => {
                 let mut out = Vec::with_capacity(wire_pkt.len());
-                let saved = rewrite_bundle_with_packing_into::<BundleError, _>(
+                let saved = rewrite_bundle_with_plan_into::<BundleError, _>(
                     &wire_pkt, &mut out, pack, |sub| Ok(std::borrow::Cow::Borrowed(sub)),
                 ).map_err(|_| "edge bundle packing")?;
                 if out.len() < wire_pkt.len() { Ok((out, saved)) } else { Ok((wire_pkt, 0)) }
+            }
+            Self::Plaintext if pack.version != RecordPacking::Off => {
+                let mut out = Vec::with_capacity(wire_pkt.len());
+                match pack_single_into(&wire_pkt, &mut out, pack) {
+                    Some(saved) => Ok((out, saved)),
+                    None => Ok((wire_pkt, 0)),
+                }
             }
             Self::Plaintext => Ok((wire_pkt, 0)),
             Self::Secured {
@@ -657,7 +664,7 @@ impl SessionGuardContext {
                 }
 
                 if is_coalesced_bundle(&wire_pkt) {
-                    let saved = rewrite_bundle_with_packing_into::<BundleError, _>(&wire_pkt, bundle_scratch, pack, |sub| {
+                    let saved = rewrite_bundle_with_plan_into::<BundleError, _>(&wire_pkt, bundle_scratch, pack, |sub| {
                         observe_edge_subframe(
                             sub,
                             config,
@@ -702,6 +709,9 @@ impl SessionGuardContext {
                         ip_scramble_state,
                     )
                     .map_err(|_| "edge subframe scramble")?;
+                    if let Some(saved) = pack_single_into(&plain, bundle_scratch, pack) {
+                        return seal_fn(cipher, bundle_scratch).map(|p| (p, saved));
+                    }
                     seal_fn(cipher, &plain).map(|p| (p, 0))
                 }
             }

@@ -46,7 +46,7 @@ fn packing_versions_are_bound_to_one_welcome_and_preserve_event_replay() {
     for session in [&mut old, &mut new] {
         session.bind(&welcome(7));
         session.consume(&bundle::packed_records_v2_ack(7, 6).unwrap(), &meter);
-        assert_eq!(session.mode(&meter, 10, &raw), bundle::RecordPacking::Off);
+        assert_eq!(session.plan(&meter, 10, &raw).version, bundle::RecordPacking::Off);
     }
     for (peer, offer, later) in [(&mut old, v1, v2), (&mut new, v2, v1)] {
         assert!(peer.consume(&offer, &meter));
@@ -54,11 +54,11 @@ fn packing_versions_are_bound_to_one_welcome_and_preserve_event_replay() {
     }
     assert_eq!(meter.stats().negotiated_sessions, 2);
     assert_eq!(meter.v2_sessions(), 1);
-    assert_eq!(old.mode(&meter, 10, &raw), bundle::RecordPacking::V1);
-    assert_eq!(new.mode(&meter, 10, &raw), bundle::RecordPacking::V2);
+    assert_eq!(old.plan(&meter, 10, &raw).version, bundle::RecordPacking::V1);
+    assert_eq!(new.plan(&meter, 10, &raw).version, bundle::RecordPacking::V2);
     let wire = |p: &Session| {
         let (out, saved) = SessionGuardContext::Plaintext
-            .prepare_edge_outbound_mode(raw.clone(), 10, false, p.mode(&meter, 10, &raw)).unwrap();
+            .prepare_edge_outbound_mode(raw.clone(), 10, false, p.plan(&meter, 10, &raw)).unwrap();
         assert_eq!(out.len() + saved, raw.len());
         out
     };
@@ -85,7 +85,7 @@ fn packing_versions_are_bound_to_one_welcome_and_preserve_event_replay() {
     }
     new.bind(&welcome(8));
     new.consume(&v2, &meter);
-    assert_eq!(new.mode(&meter, 10, &raw), bundle::RecordPacking::Off);
+    assert_eq!(new.plan(&meter, 10, &raw).version, bundle::RecordPacking::Off);
 }
 
 fn welcome(epoch: u64) -> Vec<u8> {
@@ -130,21 +130,21 @@ fn demand_includes_savings_and_cpu_pause_overrides_both_link_signals() {
     peer.bind(&welcome(7));
     peer.consume(&bundle::packed_records_ack(7, 5).unwrap(), &meter);
     let packet = encode_coalesced_or_single(&[hits(5)]).unwrap();
-    let enabled = |p: &Session, now| p.should_pack(&meter, now, &packet);
-    controller.observe(&meter, 500, 45_000, health(), false);
+    let enabled = |p: &Session, now| p.plan(&meter, now, &packet).version != bundle::RecordPacking::Off;
+    controller.observe(&meter, 500, 45_000, health(), PackingEffort::Full);
     assert!(!enabled(&peer, 500));
     peer.slow_path(500);
     assert!(enabled(&peer, 500));
     assert!(!meter.stats().egress_pressure);
-    controller.observe(&meter, 1000, 95_000, health(), false);
+    controller.observe(&meter, 1000, 95_000, health(), PackingEffort::Full);
     assert!(meter.stats().egress_pressure);
-    controller.observe(&meter, 1050, 95_000, health(), true);
+    controller.observe(&meter, 1050, 95_000, health(), PackingEffort::Paused);
     assert!(!enabled(&peer, 1050));
-    controller.observe(&meter, 1100, 95_000, health(), false);
+    controller.observe(&meter, 1100, 95_000, health(), PackingEffort::Full);
     assert!(!enabled(&peer, 1100));
     for i in 1..=8 {
         meter.record(40_000);
-        controller.observe(&meter, 1000 + 500 * i, 95_000 + 10_000 * i, health(), false);
+        controller.observe(&meter, 1000 + 500 * i, 95_000 + 10_000 * i, health(), PackingEffort::Full);
     }
     assert!(enabled(&peer, 5000));
     assert_eq!(meter.stats().saved_body_bytes, 320_000);
@@ -152,13 +152,13 @@ fn demand_includes_savings_and_cpu_pause_overrides_both_link_signals() {
     meter.set_enabled(false);
     assert!(!enabled(&peer, 5000));
     meter.set_enabled(true);
-    controller.observe(&meter, 7500, 175_000, health(), false);
+    controller.observe(&meter, 7500, 175_000, health(), PackingEffort::Full);
     assert!(enabled(&peer, 7500));
-    controller.observe(&meter, 8000, 175_000, health(), false);
+    controller.observe(&meter, 8000, 175_000, health(), PackingEffort::Full);
     assert!(!enabled(&peer, 8000));
     let mut burst = health();
     burst.coordinate_stride = 12;
-    controller.observe(&meter, 8050, 175_000, burst, false);
+    controller.observe(&meter, 8050, 175_000, burst, PackingEffort::Full);
     assert!(enabled(&peer, 8050));
 }
 
@@ -172,9 +172,14 @@ fn sealed_edge_packs_after_transform_and_preserves_combat_receipts() {
     client.open(&hello).unwrap();
     let batch = encode_coalesced_or_single(&[hits(5)]).unwrap();
     let mut reference = Vec::new();
-    for mode in [bundle::RecordPacking::Off, bundle::RecordPacking::V1, bundle::RecordPacking::V2] {
-        let pack = mode != bundle::RecordPacking::Off;
-        let (sealed, saved) = guard.prepare_edge_outbound_mode(batch.clone(), 50, false, mode).unwrap();
+    use bundle::RecordPacking::*;
+    for (input, version, reduced) in [
+        (batch.clone(), Off, false), (batch.clone(), V1, false), (batch.clone(), V2, false),
+        (hits(5), V1, true), (hits(5), V2, true), (batch, V2, true),
+    ] {
+        let pack = version != Off;
+        let plan = bundle::PackingPlan { version, reduced };
+        let (sealed, saved) = guard.prepare_edge_outbound_mode(input, 50, false, plan).unwrap();
         assert_eq!(saved > 0, pack);
         let payload = client.open(&sealed).unwrap().payload;
         visit_coalesced_subframes::<BundleError, _>(&payload, |sub| {
@@ -247,7 +252,7 @@ async fn live_ws_uses_the_negotiated_format_only_under_pressure() {
     for (now, bytes, cpu, pack) in [(500, 0, false, false), (1000, 60_000, false, true),
         (1050, 60_000, true, false), (2100, 60_000, false, true), (4500, 60_000, false, false)]
     {
-        control.observe(&host.shared.packing, now, bytes, health(), cpu);
+        control.observe(&host.shared.packing, now, bytes, health(), if cpu { PackingEffort::Paused } else { PackingEffort::Full });
         tx.try_send(raw.clone()).unwrap();
         let size = timeout(Duration::from_secs(2), async {
             loop {
@@ -267,4 +272,50 @@ async fn live_ws_uses_the_negotiated_format_only_under_pressure() {
     drop(turn);
     drop(ws);
     host.shutdown().await;
+}
+
+#[test]
+fn shared_ack_delay_with_spare_bytes_and_cpu_holds_selects_exactly_one_plan() {
+    use crate::egress::EgressController;
+    use bundle::RecordPacking::*;
+    use PackingEffort::*;
+    let mut link = EgressController::new(5000);
+    let mut policy = Controller::default();
+    let meter = Meter::default();
+    let mut peer = Session::default();
+    peer.bind(&welcome(7));
+    let record = varied_hits(5);
+    let plan = |peer: &Session, now| peer.plan(&meter, now, &record);
+    // One slow player never heats the entire node. A slow session may opt in
+    // locally. Two congested ACK windows affect other negotiated sessions.
+    for turn in 1..=30 {
+        link.record_motion(64, if turn <= 10 { 1 } else { 40 });
+        link.sample(turn * 50, 0);
+        policy.observe(&meter, turn * 50, 0, link.effective_health(), Reduced);
+        assert_eq!(meter.stats().egress_pressure, turn == 30);
+        if turn < 30 { assert_eq!(plan(&peer, turn * 50).version, Off); }
+        if turn == 10 {
+            peer.consume(&bundle::packed_records_v2_ack(7, 5).unwrap(), &meter);
+            let mut local = Session::default();
+            local.bind(&welcome(7));
+            local.consume(&bundle::packed_records_ack(7, 5).unwrap(), &meter);
+            local.slow_path(500);
+            assert_eq!(plan(&local, 501), bundle::PackingPlan { version: V1, reduced: true });
+        }
+    }
+    assert_eq!(plan(&peer, 1500), bundle::PackingPlan { version: V2, reduced: true });
+    for tag in [b"IS\x03", b"IB0", b"NB0", b"NA0"] {
+        let mut other = vec![0; 256];
+        other[..3].copy_from_slice(tag);
+        assert_eq!(peer.plan(&meter, 1500, &other).version, Off);
+    }
+    for (now, input, expected) in [(1600, Paused, Paused), (2599, Full, Paused),
+        (2600, Full, Reduced), (3599, Full, Reduced), (3600, Full, Full)] {
+        policy.observe(&meter, now, 0, link.effective_health(), input);
+        assert_eq!(meter.effort(), expected);
+        assert_eq!(plan(&peer, now).version == Off, expected == Paused);
+        assert_eq!(plan(&peer, now).reduced, expected == Reduced);
+    }
+    meter.set_enabled(false);
+    assert_eq!(plan(&peer, 3600).version, Off);
 }

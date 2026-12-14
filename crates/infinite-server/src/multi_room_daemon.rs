@@ -84,6 +84,7 @@ mod groups;
 mod scheduling;
 pub(crate) mod packing;
 pub use packing::PackingStats;
+pub use crate::adaptive::PackingEffort;
 
 const WS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -554,8 +555,9 @@ impl EdgeDaemonShared {
         self.prepare_batch(guard, packet, true, infinite_protocol::bundle::RecordPacking::Off)
     }
 
-    fn prepare_batch(&self, guard: &mut SessionGuardContext, packet: Vec<u8>, datagram: bool, pack: infinite_protocol::bundle::RecordPacking) -> Result<Vec<u8>, &'static str> {
-        if pack == infinite_protocol::bundle::RecordPacking::Off && matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
+    fn prepare_batch(&self, guard: &mut SessionGuardContext, packet: Vec<u8>, datagram: bool, pack: impl Into<infinite_protocol::bundle::PackingPlan>) -> Result<Vec<u8>, &'static str> {
+        let pack = pack.into();
+        if pack.version == infinite_protocol::bundle::RecordPacking::Off && matches!(guard, SessionGuardContext::Plaintext) { return Ok(packet); }
         let start = Instant::now();
         let result = guard.prepare_edge_outbound_mode(packet, self.now_ms(), datagram, pack);
         self.edge_transform_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -898,7 +900,7 @@ impl MultiRoomEdgeServer {
         let monitor = crate::capacity::Monitor::new(
             config.node_id, tick_ms, config.capacity, config.max_connections,
         );
-        let tick_tasks = scheduling::start(&shared, tick_ms, monitor, egress)?;
+        let tick_tasks = scheduling::start(&shared, tick_ms, monitor, egress, config.capacity.safe_cpu_ceiling_mcpu())?;
 
         // Keep HTTP waiters off the pool for established WS/WT sessions.
         // Classify only a bounded number of pending TCP connections.
@@ -2091,6 +2093,12 @@ impl MultiRoomEdgeServer {
         self.shared.packing.set_enabled(enabled);
     }
 
+    /// Current CPU ceiling, including recovery holds. Actual packing still
+    /// requires a negotiated peer, automatic packing and network pressure.
+    pub fn packing_effort(&self) -> PackingEffort {
+        self.shared.packing.effort()
+    }
+
     pub fn packing_stats(&self) -> PackingStats {
         self.shared.packing.stats()
     }
@@ -2521,7 +2529,7 @@ async fn handle_edge_ws_connection(
                 let Some(Ok(wire_pkt)) = maybe_out else { break };
                 let now = shared.now_ms();
                 if pkt_rx.len() >= 4 { packing.slow_path(now); }
-                let pack = packing.mode(&shared.packing, now, &wire_pkt);
+                let pack = packing.plan(&shared.packing, now, &wire_pkt);
                 let Ok(sealed_pkt) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack)
                 else {
                     break;
@@ -3013,7 +3021,7 @@ async fn handle_edge_wt_connection(
                 };
 
                 if let Some(wire_pkt) = reliable {
-                    let pack = packing.mode(&shared.packing, now, &wire_pkt);
+                    let pack = packing.plan(&shared.packing, now, &wire_pkt);
                     let Ok(sealed) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack) else { break };
                     let out_len = sealed.len() as u64;
                     if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
@@ -3026,7 +3034,7 @@ async fn handle_edge_wt_connection(
                 }
 
                 if let Some(unrel_pkt) = datagram {
-                    let pack = packing.mode(&shared.packing, now, &unrel_pkt);
+                    let pack = packing.plan(&shared.packing, now, &unrel_pkt);
                     let Ok(sealed_dgram) = shared.prepare_batch(&mut session_guard, unrel_pkt, true, pack) else {
                         break;
                     };

@@ -12,6 +12,53 @@ pub struct TickHealth {
     pub last_work_us: u64,
 }
 
+/// Per-node ceiling on optional encoding work, in order of severity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PackingEffort {
+    #[default]
+    Full,
+    Reduced,
+    Paused,
+}
+
+/// Count completed worker time plus edge transforms exactly once across
+/// simulation groups. Wall time includes preemption and is only a load proxy.
+#[derive(Default)]
+pub(crate) struct WorkBudget {
+    last_ms: u64,
+    edge_ns: u64,
+    worker_ns: u64,
+    effort: PackingEffort,
+}
+
+impl WorkBudget {
+    pub fn completed(&mut self, ns: u64) {
+        self.worker_ns = self.worker_ns.saturating_add(ns);
+    }
+
+    pub fn sample(&mut self, now: u64, edge_ns: u64, safe_mcpu: u32) -> PackingEffort {
+        use PackingEffort::*;
+        let elapsed = now.saturating_sub(self.last_ms);
+        if elapsed >= 500 {
+            let used = u128::from(self.worker_ns) + u128::from(edge_ns.wrapping_sub(self.edge_ns));
+            let budget = u128::from(elapsed) * u128::from(safe_mcpu) * 1000;
+            self.last_ms = now;
+            self.edge_ns = edge_ns;
+            self.worker_ns = 0;
+            self.effort = if budget == 0 {
+                Full // no aggregate limit configured, still subject to tick deadlines
+            } else if used >= budget {
+                Paused
+            } else if used * 5 >= budget * 4 || (self.effort != Full && used * 5 > budget * 3) {
+                Reduced
+            } else {
+                Full
+            };
+        }
+        self.effort
+    }
+}
+
 pub(crate) struct TickPacer {
     period: u64,
     pub next_ms: u64,
@@ -64,14 +111,31 @@ impl TickPacer {
         Some(second)
     }
 
-    /// One late wake after a light turn need not inflate every packet during
-    /// a reconnect burst. Repeated delays or costly work still pause packing.
+    /// Prior all-or-nothing policy used as a baseline in load tests.
+    #[cfg(test)]
     pub fn defer_packing(&self) -> bool {
         let work_limit = if self.health.under_pressure { 400 } else { 850 };
         let late = self.health.last_lateness_ms >= self.period / 2;
         let spare = self.health.last_work_us > 0 && self.health.last_work_us < self.period * 400;
         (late && (self.score != 0 || self.health.under_pressure || !spare))
             || self.health.last_work_us >= self.period * work_limit
+    }
+
+    pub fn packing_effort(&self) -> PackingEffort {
+        use PackingEffort::*;
+        let work = self.health.last_work_us;
+        let late = self.health.last_lateness_ms >= self.period / 2;
+        let spare = work > 0 && work < self.period * 400;
+        let missed_again = self.health.last_lateness_ms >= self.period && self.score >= 6;
+        // A late wake with no recent cheap turn, or repeated missed deadlines,
+        // takes precedence even when confirmed ACK delay calls for packing.
+        if work >= self.period * 850 || missed_again || (late && !spare) {
+            Paused
+        } else if self.health.under_pressure || work >= self.period * 600 || (late && self.score != 0) {
+            Reduced
+        } else {
+            Full
+        }
     }
 
     pub fn finish(&mut self, now_ms: u64, work_us: u64) {
@@ -119,7 +183,45 @@ mod tests {
     }
 
     #[test]
-    fn one_late_wake_with_headroom_keeps_packing_but_a_second_one_pauses_it() {
+    fn work_budget_charges_each_group_and_edge_once_and_holds_the_middle_band() {
+        use PackingEffort::*;
+        let mut w = WorkBudget::default();
+        // 1.6 safe cores for 500 ms = 800 ms. Two groups consume 540 ms.
+        w.completed(300_000_000);
+        w.completed(240_000_000);
+        assert_eq!(w.sample(499, 100_000_000, 1600), Full);
+        assert_eq!(w.sample(500, 100_000_000, 1600), Reduced);
+        assert_eq!(w.sample(1000, 900_000_000, 1600), Paused);
+        assert_eq!(w.sample(1500, 1_400_000_000, 1600), Reduced);
+        assert_eq!(w.sample(2000, 1_880_000_000, 1600), Full);
+        assert_eq!(w.sample(2500, 1_880_000_000, 1600), Full);
+        w.completed(900_000_000);
+        assert_eq!(w.sample(3500, 1_880_000_000, 1600), Full);
+        assert_eq!(w.sample(4000, u64::MAX - 20, 0), Full);
+        assert_eq!(w.sample(4500, 20, 1600), Full);
+    }
+
+    #[test]
+    fn moderate_load_limits_search_but_repeated_misses_stop_optional_work() {
+        use PackingEffort::*;
+        let mut p = TickPacer::new(50, 0);
+        for (cost, effort) in [(29_999, Full), (30_000, Reduced), (42_499, Reduced), (42_500, Paused)] {
+            p.health.last_work_us = cost;
+            assert_eq!(p.packing_effort(), effort);
+        }
+        p.health.last_work_us = 5_000;
+        for effort in [Full, Reduced, Paused] {
+            let now = p.next_ms + 150;
+            p.wake(now);
+            assert_eq!(p.packing_effort(), effort);
+            p.finish(now + 5, 5_000);
+        }
+        p.wake(p.next_ms);
+        assert_eq!(p.packing_effort(), Reduced);
+    }
+
+    #[test]
+    fn previous_cutoff_after_a_second_late_wake() {
         for (cost, defer) in [(0, true), (5_000, false), (20_000, true), (44_000, true)] {
             let mut p = TickPacer::new(50, 0);
             p.wake(0);
@@ -133,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn packing_reacts_to_current_work_even_while_motion_protection_is_latched() {
+    fn previous_cutoff_during_latched_motion_protection() {
         let mut p = TickPacer::new(50, 0);
         assert!(!p.defer_packing());
         p.wake(25);

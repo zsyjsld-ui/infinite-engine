@@ -2,6 +2,8 @@
 //! Keep the reference independent of what the server admitted for each viewer.
 use super::EgressController;
 use crate::{
+    adaptive::{PackingEffort, TickPacer},
+    multi_room_daemon::packing,
     battle_application::{BattleApplication, OwnerProjection},
     datagram_health::DatagramHealth,
     world_worker_pool::{BattleWorldShard, ManagedWorldShard, WorldShardSpec},
@@ -25,6 +27,7 @@ type Timeline = Arc<Mutex<Vec<CombatFeedback>>>;
 struct Arena {
     events: Timeline,
     players: Vec<EntityId>,
+    worker: RecordPacking,
 }
 
 impl InteractionPolicy for Arena {
@@ -42,7 +45,7 @@ impl BattleApplication for Arena {
     fn treatment_skills(&self, _: u64) -> &[TreatmentSkill] {
         &[TreatmentSkill { id: 16, resource_cost: 1, timing_ms: CadenceTiming { cooldown: 300, recovery: None } }]
     }
-    fn record_packing(&self, _: u64, _: ControlToken) -> RecordPacking { RecordPacking::V2 }
+    fn record_packing(&self, _: u64, _: ControlToken) -> RecordPacking { self.worker }
     fn can_spawn(&self, _: usize) -> bool { true }
     fn born(&mut self, _: &[EntityId]) -> Result<(), String> { Ok(()) }
     fn joined(&mut self, _: u64, id: EntityId) -> Result<(), String> {
@@ -142,18 +145,24 @@ struct Player {
     acks: VecDeque<(u64, Vec<u8>, bool)>,
     expected: VecDeque<(CombatFeedback, u64, bool)>,
     path: DatagramHealth,
+    packing: packing::Session,
     last_owner: Option<u64>,
 }
 
 struct Zone {
     shard: BattleWorldShard,
     meter: EgressController,
+    packing: packing::Controller,
+    counters: packing::Meter,
     submitted: u64,
     events: Timeline,
     players: Vec<Player>,
 }
 
-fn zone(n: usize, target: u32, datagrams: bool) -> Zone {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding { Worker, Previous, Joint }
+
+fn zone(n: usize, target: u32, datagrams: bool, encoding: Encoding) -> Zone {
     let mut bytes = b"IPACKMAP-V1:arena\0".to_vec();
     for value in [128u32, 128, 256, 0] { bytes.extend_from_slice(&value.to_le_bytes()); }
     let map = || MapAsset::decode(&bytes).unwrap();
@@ -162,7 +171,9 @@ fn zone(n: usize, target: u32, datagrams: bool) -> Zone {
     let mut atk = spec.default_attack;
     atk.range = 8192;
     let events = Timeline::default();
-    let app = Arena { events: events.clone(), players: vec![] };
+    let worker = if encoding == Encoding::Worker { RecordPacking::V2 } else { RecordPacking::Off };
+    let app = Arena { events: events.clone(), players: vec![], worker };
+    let counters = packing::Meter::default();
     let mut shard = BattleWorldShard::from_spec(1, "mixed", spec, Box::new(app)).unwrap();
     shard.set_worker_coalesce(true);
     let players = (0..n).map(|i| {
@@ -185,11 +196,18 @@ fn zone(n: usize, target: u32, datagrams: bool) -> Zone {
         }
         let mut client = BattleClient::new(map());
         client.set_datagram_mode(datagrams);
-        client.receive(&shard.build_welcome_frame(account, 1).unwrap(), 0).unwrap();
+        let welcome = shard.build_welcome_frame(account, 1).unwrap();
+        client.receive(&welcome, 0).unwrap();
+        let mut packing = packing::Session::default();
+        if encoding != Encoding::Worker {
+            packing.bind(&welcome);
+            assert!(packing.consume(&client.edge_packed_records_ack().unwrap(), &counters));
+        }
         let probe = Probe::new(client.stream_id(), datagrams, n);
-        Player { probe, id, client, rx, acks: VecDeque::new(), expected: VecDeque::new(), path: Default::default(), last_owner: None }
+        Player { probe, id, client, rx, packing, acks: VecDeque::new(), expected: VecDeque::new(), path: Default::default(), last_owner: None }
     }).collect();
-    Zone { shard, meter: EgressController::new(target), submitted: 0, events, players }
+    if encoding != Encoding::Worker { assert_eq!(counters.v2_sessions(), n as u64); }
+    Zone { shard, counters, packing: Default::default(), meter: EgressController::new(target), submitted: 0, events, players }
 }
 
 fn input(t: u64, i: usize, ids: &[EntityId]) -> Option<BattleInput> {
@@ -226,6 +244,8 @@ struct Stats {
     focus: usize,
     controlled: usize,
     alerts: usize,
+    reduced: usize,
+    saved: u64,
 }
 
 fn quantile(values: &[u64], p: usize) -> u64 {
@@ -237,8 +257,13 @@ fn run(hosts: usize, kbps: u64, paced: bool, datagrams: bool) -> Stats {
 }
 
 fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize: bool) -> Stats {
+    replay(hosts, kbps, paced, datagrams, prioritize, Encoding::Worker)
+}
+
+fn replay(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize: bool, encoding: Encoding) -> Stats {
+    let mut pacer = TickPacer::new(50, 50);
     let n = 100 / hosts;
-    let mut zones: Vec<_> = (0..hosts).map(|_| zone(n, (kbps * 88 / 100 / hosts as u64) as u32, datagrams)).collect();
+    let mut zones: Vec<_> = (0..hosts).map(|_| zone(n, (kbps * 88 / 100 / hosts as u64) as u32, datagrams, encoding)).collect();
     if !paced {
         for z in &mut zones { z.shard.visibility_mut().set_crowd_motion_pacing(false); }
     }
@@ -247,6 +272,7 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
     }
     let mut times = vec![0];
     let mut stats = Stats::default();
+    let mut samples = Vec::new();
     let mut wire = VecDeque::<(u64, usize, usize, Vec<u8>, bool)>::new();
     let (mut now, mut depart, mut arrival) = (0u64, 0u64, 0u64);
     // Include stalls in the wall-clock rate. Continue processing ACKs
@@ -255,6 +281,7 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
     for t in 1..=END + 800 {
         let pause = matches!(t, 65 | 66 | 121 | 161);
         now += if pause { 200_000 } else { 50_000 };
+        pacer.wake(now / 1000);
         times.push(now);
         let measuring = (FIRST..END).contains(&t);
         if measuring { elapsed += (now - times[t as usize - 1]) / 1000; }
@@ -308,16 +335,28 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
                     z.shard.process_client_packet(account, &cmd, now / 1000).unwrap();
                 }
             }
-            z.meter.set_cpu_busy(pause);
+            // The worker control keeps the historical fixed compression and
+            // pressure trace. Both negotiated runs see the same simulated work.
+            let pressure = if encoding == Encoding::Worker { pause } else { pacer.health.under_pressure };
+            let effort = match encoding {
+                Encoding::Previous if pacer.defer_packing() => PackingEffort::Paused,
+                Encoding::Joint => pacer.packing_effort(),
+                _ => PackingEffort::Full,
+            };
+            z.meter.set_cpu_busy(pressure || (encoding == Encoding::Joint && effort != PackingEffort::Full));
             if z.meter.sample(now / 1000, z.submitted).is_some_and(|s| s != super::BandwidthState::Healthy) {
                 stats.alerts += 1;
             }
-            let stride = z.meter.effective_health().coordinate_stride;
+            let health = z.meter.effective_health();
+            if encoding != Encoding::Worker {
+                z.packing.observe(&z.counters, now / 1000, z.submitted, health, effort);
+            }
+            let stride = health.coordinate_stride;
             if measuring && stride > 1 { stats.controlled += 1; }
             z.shard.set_coordinate_stride(stride);
             z.shard.set_motion_headroom(z.meter.motion_headroom());
             z.shard.set_motion_quality(z.meter.motion_quality());
-            z.shard.set_tick_pressure(pause);
+            z.shard.set_tick_pressure(pressure);
         }
         // Advance the two independent simulations concurrently. Join before
         // charging bytes to keep the order at the shared bottleneck stable.
@@ -359,6 +398,9 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
             }
         }
 
+        // Three expensive turns, then moderately busy work during recovery.
+        let cost = match t { 75..=77 => 44_000, 78..=140 => 28_000, _ => 5_000 };
+        pacer.finish(now / 1000 + cost / 1000, cost);
         for offset in 0..100 {
             let slot = (offset + t as usize) % 100;
             let (h, i) = (slot % hosts, slot / hosts);
@@ -366,13 +408,33 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
             let p = &mut z.players[i];
             while let Ok(packet) = p.rx.try_recv() {
                 let (reliable, datagram) = if datagrams {
-                    let (parts, _) = p.path.split(packet, 1100, now / 1000).unwrap();
+                    let (parts, fallback) = p.path.split(packet, 1100, now / 1000).unwrap();
+                    if fallback { p.packing.slow_path(now / 1000); }
                     (parts.reliable, parts.datagram)
                 } else {
                     (Some(packet), None)
                 };
                 for (part, lossy) in [(reliable, false), (datagram, true)] {
                     let Some(packet) = part else { continue; };
+                    let mut plan = p.packing.plan(&z.counters, now / 1000, &packet);
+                    // Before the joint controller, pauses returned directly to full effort.
+                    if encoding == Encoding::Previous {
+                        plan.reduced = false;
+                        if !packet.starts_with(b"ITB2") { plan.version = RecordPacking::Off; }
+                    }
+                    if measuring && plan.reduced && hosts == 1 && kbps == 5000 && datagrams {
+                        samples.push(packet.clone());
+                    }
+                    let packet = if plan.version == RecordPacking::Off { packet } else {
+                        let (out, saved) = crate::guard_session::SessionGuardContext::Plaintext
+                            .prepare_edge_outbound_mode(packet, now / 1000, lossy, plan).unwrap();
+                        z.counters.record(saved);
+                        if measuring {
+                            stats.reduced += usize::from(plan.reduced);
+                            stats.saved += saved as u64;
+                        }
+                        out
+                    };
                     // Budget a session envelope and a transport header for each
                     // segment. Even dropped datagrams consume link capacity.
                     let payload = packet.len() as u64 + 36;
@@ -398,6 +460,10 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
             break;
         }
         assert!(t < END + 800, "backlog or pressure did not clear");
+    }
+    if !samples.is_empty() { compare_efforts(&samples); }
+    if encoding != Encoding::Worker {
+        eprintln!("policy={encoding:?} zones={hosts} link={kbps} datagrams={datagrams} reduced={} saved={}", stats.reduced, stats.saved);
     }
     stats.positions.finish();
     let m = &stats.positions;
@@ -499,6 +565,64 @@ fn mixed_ordered_profiles() {
             if cap == 3000 {
                 assert!(quantile(&paced.delays, 99) < quantile(&original.delays, 99));
                 assert!(paced.wire < original.wire);
+            }
+        }
+    }
+}
+
+// Compare exactly the same frames. Elapsed time is diagnostic only: never
+// turn host scheduling noise into a correctness assertion.
+fn compare_efforts(samples: &[Vec<u8>]) {
+    use crate::guard_session::SessionGuardContext;
+    use infinite_protocol::bundle::PackingPlan;
+    let mut times = [vec![], vec![]];
+    let mut sizes = [0; 2];
+    for i in 0..10 {
+        for index in [i % 2, 1 - i % 2] {
+            let plan = PackingPlan { version: RecordPacking::V2, reduced: index == 1 };
+            let start = std::time::Instant::now();
+            let bytes: usize = samples.iter().map(|packet| {
+                let (wire, _) = SessionGuardContext::Plaintext
+                    .prepare_edge_outbound_mode(packet.clone(), 0, false, plan).unwrap();
+                std::hint::black_box(wire).len()
+            }).sum();
+            if i != 0 { times[index].push(start.elapsed().as_micros()); }
+            sizes[index] = bytes;
+        }
+    }
+    // This fixture has no profitable long-distance stride search. In
+    // particular a rejected dense candidate must still try the prefix code.
+    assert_eq!(sizes[0], sizes[1]);
+    for t in &mut times { t.sort_unstable(); }
+    eprintln!("reencode packets={} full_us={} reduced_us={} full_bytes={} reduced_bytes={}",
+        samples.len(), times[0][4], times[1][4], sizes[0], sizes[1]);
+}
+
+#[test]
+#[ignore = "negotiated packing with injected CPU load, shared egress and delayed ACKs"]
+fn joint_profiles() {
+    for hosts in [1, 2] {
+        for cap in [5000, 4000, 3000, 2000] {
+            for datagrams in [true, false] {
+                let run = |mode| replay(hosts, cap, true, datagrams, true, mode);
+                let old = run(Encoding::Previous);
+                let new = run(Encoding::Joint);
+                assert_eq!(new.delays.len(), old.delays.len());
+                assert_eq!(old.reduced, 0);
+                assert!(new.reduced > 0);
+                assert!(new.saved > old.saved);
+                if cap >= 4000 {
+                    assert!(quantile(&new.delays, 99) <= 350);
+                    assert!(quantile(&new.ages, 99) <= 200);
+                }
+                if cap <= 3000 {
+                    assert!(new.wire < old.wire);
+                    assert!(quantile(&new.delays, 99) <= quantile(&old.delays, 99));
+                }
+                if cap == 2000 {
+                    assert!(new.alerts > 0);
+                    assert!(quantile(&new.ages, 99) < quantile(&old.ages, 99));
+                }
             }
         }
     }
