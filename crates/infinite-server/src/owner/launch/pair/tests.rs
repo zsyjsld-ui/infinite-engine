@@ -18,6 +18,27 @@ impl Agent {
 }
 impl Drop for Agent {fn drop(&mut self) {self.task.abort();}}
 
+#[test]
+fn cross_cloud_seed_has_no_authority_and_overlay_is_not_a_public_listener() {
+    let release=format!("https://assets.example.org/launch\n{}\n5","a".repeat(64));
+    let input=format!("2\n1\n{release}");
+    let template=seed(&input).unwrap();
+    assert!(template.contains("\nMESH_KEY = \"\"\n"));
+    let parcel=template.lines().find(|l|l.starts_with("PARCEL = ")).unwrap().split('"').nth(1).unwrap();
+    let spec=String::from_utf8(Base64UrlUnpadded::decode_vec(parcel).unwrap()).unwrap();
+    assert!(spec.ends_with("\n2\nseed\n1\n5\n-"));
+    assert!(!spec.contains("IEA1-"));
+    for bad in [format!("4\n0\n{release}"),format!("{input}\nextra"),input.replace("https://","http://")] {
+        assert_eq!(seed(&bad),Err(400));
+    }
+    let (_,addr)=endpoint("3@[fd7a:115c:a1e0::3]:8911").unwrap();
+    assert!(bootstrap::overlay(addr));
+    assert!(!bootstrap::overlay("[fd00::1]:8911".parse().unwrap()));
+    for invalid in ["3@100.64.0.1:8911","3@203.0.113.1:8911","3@[2001:db8::3]:8911","3@[::]:8911"] {
+        assert!(endpoint(invalid).is_err());
+    }
+}
+
 #[tokio::test]
 async fn expiring_cancelled_replaced_and_replayed_codes_do_not_authorize() {
     let lab=Lab::new();

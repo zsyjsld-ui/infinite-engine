@@ -216,6 +216,9 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
             }
         }
     }
+    if r.path=="/api/seed" && r.method=="POST" {
+        return Ok(Response::text(200,pair::seed(r.body_utf8().map_err(|_|400u16)?)?));
+    }
     if r.path=="/api/pair/info" && r.method=="GET" {
         return Ok(Response::json(200,pairing.map_or_else(||"null".to_owned(),|p|p.info())));
     }

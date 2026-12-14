@@ -86,6 +86,23 @@
           <p id="portalResult" role="status" hidden></p>
         </div>
       </article>
+      <details id="seeds" class="panel body" hidden>
+        <summary>跨云开服 · 准备前三台服务器</summary>
+        <form id="seedForm" autocomplete="off">
+          <small>三台游戏机可以分属不同云。逐台生成脚本，填入各自的云主机用户数据。资源服只提供公网 HTTPS 下载，无需加入组网。</small>
+          <div class="row">
+            <label>节点编号<select id="seedId"><option value="1">01 · 配对发起</option><option value="2">02</option><option value="3">03</option></select></label>
+            <label>部署方式<select id="seedMode"><option value="0">整区接管</option><option value="1">独立分线</option></select></label>
+            <label>独立出口（Mbps）<input type="number" id="seedRate" min="1" max="100000" step="1" value="5" required></label>
+          </div>
+          <label>资源服上的服务端程序<input type="url" id="seedUrl" required maxlength="1024" placeholder="https://assets.example.org/assets/server-linux-x64"></label>
+          <label>构建时得到的 SHA-256<input id="seedHash" required pattern="[a-fA-F0-9]{64}" maxlength="64" placeholder="三台机器使用同一版本和部署方式" spellcheck="false"></label>
+          <label>Tailscale 一次性设备授权密钥<input id="seedKey" type="password" maxlength="191" autocomplete="off" spellcheck="false" placeholder="本机已连接本组的 Tailscale 网络时可留空"></label>
+          <small>使用 Ubuntu 22.04 或 24.04 x86-64 新机。填入密钥会安装并连接 Tailscale。每台使用独立的单次密钥，只在浏览器内写入脚本，请妥善保管。勿使用可重复密钥或复制已入网的系统盘。</small>
+          <div class="row"><button class="primary" type="submit">下载节点脚本</button><span id="seedResult" role="status"></span></div>
+          <small>启动后分别登录本机管理台，在 01 添加 02、03 的配对码，再核对并部署。只允许组内节点访问配对和副本端口，管理网页无需公开。</small>
+        </form>
+      </details>
       <article id="pairing" class="panel" hidden>
         <div class="head"><h2>服务器配对</h2><span id="pairRole"></span></div>
         <div class="body">
@@ -121,7 +138,11 @@
           <details id="autoHost" hidden>
             <summary>全新云服务器 · 自动安装并入组</summary>
             <form id="installer" autocomplete="off">
-              <small>适用于已连通私网的 Ubuntu 22.04 / 24.04 x86-64 新机，需要 Python 3、systemd 和 cloud-init。</small>
+              <small id="networkHelp">Ubuntu 22.04 / 24.04 x86-64 新机，需要 Python 3、systemd 和 cloud-init。资源服可在任意网络。</small>
+              <div id="workerNetwork" hidden>
+                <label>Tailscale 一次性设备授权密钥<input id="workerKey" type="password" maxlength="191" autocomplete="off" spellcheck="false" placeholder="新机已连接本组的 Tailscale 网络时可留空"></label>
+                <small>填入后自动安装并连接 Tailscale。仅在浏览器内写入脚本。使用单次密钥，撤销游戏入组授权不会撤销设备授权。</small>
+              </div>
               <label>资源服上的服务端程序<input id="releaseUrl" type="url" required maxlength="1024" placeholder="https://assets.example.org/assets/server-linux-x64"></label>
               <label>构建时得到的 SHA-256<input id="releaseHash" required pattern="[a-fA-F0-9]{64}" maxlength="64" placeholder="64 位十六进制校验值" spellcheck="false"></label>
               <div class="row"><label>独立出口（Mbps）<input id="releaseMbps" type="number" min="1" max="100000" step="1" value="5" required></label>
@@ -136,7 +157,7 @@
       </article>
       <details id="pairHelp" class="panel" hidden>
         <summary>如何使用一次性配对码添加其他机器？</summary>
-        <p>当前为本机演练。多机部署时，在每台服务器运行 <code>launch --setup</code>，输入不同的编号和各自的私网 IP，确保组内 TCP 9100、8911 互通。登录新服务器生成配对码，回到主控粘贴添加。</p>
+        <p>当前为本机演练。多机部署时，在每台服务器运行 <code>launch --setup</code>，输入不同的编号和各自的私网或加密组网 IP，跨云新机可使用上方脚本。登录新服务器生成配对码，回到主控粘贴添加。</p>
       </details>
       <div id="balance" class="panel body" hidden role="status"></div>
       <div id="topology"></div>

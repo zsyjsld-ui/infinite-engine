@@ -56,6 +56,7 @@ async function api(path, body) {
       if(path==='pair/portal-revoke' && !r.ok) throw Error('撤销未全部确认，请恢复三台连接后在当前主控再次撤销。');
       if(path==='pair/enable' && r.status===423) throw Error('请先在另外两台的开服组网页面允许管理接管。');
       if(path==='pair/enable' && [502,504].includes(r.status)) throw Error('请检查三台配对端口双向互通、版本和授权，恢复后再次启用。');
+      if(path==='pair/provision' && r.status===422) throw Error('配对发起节点与三个副本的组网地址不一致。请检查原登记地址和跨云路由。');
       if(path==='pair/provision' && r.status===400) throw Error('请核对 HTTPS 下载地址、SHA-256 和出口额度。');
       const errors={400:'配对码格式错误',409:'节点已绑定或状态有变，请刷新后核对原主控和编号',410:'配对码无效、已过期或已被使用，请重新生成',422:'节点身份或地图清单不匹配',500:'无法保存配对记录，请检查磁盘和目录权限',502:'配对端口不可达，请检查私网地址和防火墙',504:'请求超时，请刷新核对结果'};
       if(errors[r.status]) throw Error(errors[r.status]);

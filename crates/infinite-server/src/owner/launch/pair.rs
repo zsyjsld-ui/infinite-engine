@@ -7,6 +7,7 @@ pub(in crate::owner) use control::portal::Portal;
 mod disk;
 mod workers;
 mod bootstrap;
+pub(in crate::owner) use bootstrap::seed;
 mod balance;
 pub(super) use workers::{read_mark,write_mark,restore_worker};
 mod transport;
@@ -157,8 +158,9 @@ impl Pairing {
         let extra=self.site.state.lock().unwrap().mounted.as_ref().is_some_and(Mounted::extra);
         let expandable=self.expandable();
         let provisioning=self.provision_key().is_ok();
+        let overlay=bootstrap::overlay(self.addr);
         let status=json_quote(&self.balance.lock().unwrap());
-        format!(r#"{{"workers":{workers:?},"extra":{extra},"expandable":{expandable},"provisioning":{provisioning},"balance":{status},"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
+        format!(r#"{{"workers":{workers:?},"extra":{extra},"expandable":{expandable},"overlay":{overlay},"provisioning":{provisioning},"balance":{status},"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
             s.id(),self.addr,s.fresh(),access.remote.is_some())
     }
 

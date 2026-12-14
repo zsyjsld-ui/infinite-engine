@@ -214,10 +214,14 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 .branches .branch:nth-child(n+4):before,.branches .branch:nth-child(n+4):after{display:none}
 
 #autoHost{margin-top:15px;border:1px solid var(--line);border-radius:10px;padding:14px}
-#autoHost summary{cursor:pointer;color:var(--ink);font-weight:600}
-#installer{display:grid;gap:12px;margin-top:13px;min-width:0}
-#installer label{display:grid;gap:6px;min-width:0}
-#installer input{width:100%;min-width:0}
-#installer .row{flex-wrap:wrap;align-items:end}
+#seeds{margin-bottom:18px}
+#seeds summary,#autoHost summary{cursor:pointer;color:var(--ink);font-weight:600}
+#seedForm,#installer{display:grid;gap:12px;margin-top:13px;min-width:0}
+#seedForm label,#installer label{display:grid;gap:6px;min-width:0}
+#seedForm input,#installer input{width:100%;min-width:0}
+#seeds .row label{flex:1 1 135px}
+#seeds select{min-width:0;width:100%}
+#workerNetwork small{display:block;margin-top:6px}
+#seedForm .row,#installer .row{flex-wrap:wrap;align-items:end}
 #balance{padding:17px 21px;border-left:4px solid #099579;line-height:1.6}
 .lane{font-size:13px;color:var(--ink);background:#ecf8f5;padding:10px;border-radius:8px;margin-top:10px}

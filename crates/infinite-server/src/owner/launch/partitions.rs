@@ -38,8 +38,19 @@ impl Station {
 
     pub(super) async fn verify_groups(&self,needed:usize)->Result<(),u16>{
         let groups=self.state.lock().unwrap().mounted.as_ref().ok_or(409u16)?.groups.clone();
+        Self::verify_replicas(groups,needed).await
+    }
+
+    // At most eight channels with three voters each. Avoid adding up WAN
+    // round trips across channels while keeping the quorum check per lane.
+    pub(super) async fn verify_replicas(groups:Vec<Group>,needed:usize)->Result<(),u16> {
+        if groups.is_empty() {return Err(503)}
+        let mut probes=JoinSet::new();
         for group in groups {
-            if group.inspect().await.iter().flatten().count()<needed {return Err(503)}
+            probes.spawn(async move {group.inspect().await.iter().flatten().count()});
+        }
+        while let Some(reply)=probes.join_next().await {
+            if reply.map_err(|_|503u16)?<needed {return Err(503)}
         }
         Ok(())
     }

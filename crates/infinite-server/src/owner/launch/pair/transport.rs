@@ -79,8 +79,9 @@ impl Peer {
             } else if state.socket.is_none() {return Err(CONFLICT)}
         }
         stream.send(body).await?;
-        let reply=if mode==7 {
-            // The hub connects back and verifies all replicas before replying.
+        let reply=if matches!(mode,5|7) {
+            // Both bootstrap and its callback wait for voter checks.
+            // Each is bounded by its own outer timeout and a small reply.
             stream.receive_slow().await?
         } else {stream.receive(32768).await?};
         let (code,data)=reply.split_once('/').ok_or(502u16)?;

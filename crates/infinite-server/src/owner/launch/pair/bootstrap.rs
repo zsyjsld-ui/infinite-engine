@@ -6,18 +6,45 @@ pub(super) struct Provision {
     pub id:u32, pub key:Secret, pub expires:Instant,
 }
 
+// Only a deployment hint. The overlay's local identity and route must be checked
+// on the machine itself. Never authorize a connection by IP prefix.
+pub(super) fn overlay(addr:SocketAddr)->bool {
+    matches!(addr.ip(),std::net::IpAddr::V6(ip) if ip.segments()[..3]==[0xfd7a,0x115c,0xa1e0])
+}
+
+fn release(body:&str)->Result<(&str,String,u32),u16>{
+    let mut fields=body.lines();
+    let (Some(url),Some(hash),Some(rate),None)=(fields.next(),fields.next(),fields.next(),fields.next()) else {return Err(400)};
+    let rate=rate.parse::<u32>().map_err(|_|400u16)?;
+    let host=url.strip_prefix("https://").and_then(|u|u.split_once('/')).ok_or(400u16)?;
+    if host.0.is_empty() || host.1.is_empty() || url.len()>1024 || url.contains(['@','?','#','\\']) ||
+        !url.bytes().all(|b|b.is_ascii_graphic()) || hash.len()!=64 || !hash.bytes().all(|b|b.is_ascii_hexdigit())
+        || !(1..=100000).contains(&rate) {return Err(400)}
+    Ok((url,hash.to_ascii_lowercase(),rate))
+}
+
+fn script(spec:&str)->String {
+    include_str!("install.py").replace("__PARCEL__",&encode(spec.as_bytes()))
+}
+
+// Generates a standalone, unpaired machine, without granting membership.
+// No overlay credential is ever requested by the HTTP API.
+pub(in crate::owner) fn seed(body:&str)->Result<String,u16>{
+    let (id,rest)=body.split_once('\n').ok_or(400u16)?;
+    let (mode,data)=rest.split_once('\n').ok_or(400u16)?;
+    if !matches!(id,"1"|"2"|"3") || !matches!(mode,"0"|"1") {return Err(400)}
+    let (url,hash,rate)=release(data)?;
+    Ok(script(&format!("{url}\n{hash}\n{id}\nseed\n{mode}\n{rate}\n-")))
+}
+
 impl Pairing {
     pub(super) fn provision(&self,body:&str)->Result<String,u16>{
-        let mut fields=body.lines();
-        let (Some(url),Some(hash),Some(rate),None)=(fields.next(),fields.next(),fields.next(),fields.next()) else {return Err(400)};
-        let rate=rate.parse::<u32>().map_err(|_|400u16)?;
-        if !url.starts_with("https://") || url.len()>1024 || url.contains(['@','?','#','\\']) ||
-            !url.bytes().all(|b|b.is_ascii_graphic()) || hash.len()!=64 || !hash.bytes().all(|b|b.is_ascii_hexdigit())
-            || !(1..=100000).contains(&rate) {return Err(400)}
+        let (url,hash,rate)=release(body)?;
         if !self.expandable() {return Err(CONFLICT)}
         let state=self.site.state.lock().unwrap();
         let m=state.mounted.as_ref().ok_or(CONFLICT)?;
         let mut ids=m.plan.ids.clone();
+        if overlay(self.addr) && !m.plan.addresses.iter().all(|a|overlay(*a)) {return Err(422)}
         drop(state);
         let workers=self.site.workers.lock().unwrap();
         if workers.len()>=workers::MAX {return Err(CONFLICT)}
@@ -26,8 +53,8 @@ impl Pairing {
         let key=random()?;
         let addr=self.addr;
         let token=format!("IEA1-{}@{addr}/{}",self.site.id(),encode(&key));
-        let spec=format!("{url}\n{}\n{id}\n{}\n{}\n{rate}\n{token}",hash.to_ascii_lowercase(),addr.ip(),self.site.split as u8);
-        let script=include_str!("install.py").replace("__PARCEL__",&encode(spec.as_bytes()));
+        let spec=format!("{url}\n{hash}\n{id}\n{}\n{}\n{rate}\n{token}",addr.ip(),self.site.split as u8);
+        let script=script(&spec);
         *self.provision.lock().unwrap()=Some(Provision{id,key,expires:Instant::now()+Duration::from_secs(1800)});
         Ok(script)
     }

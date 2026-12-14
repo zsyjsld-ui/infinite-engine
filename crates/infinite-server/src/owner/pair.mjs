@@ -1,5 +1,26 @@
 // Pairing codes never enter URLs, browser storage, diagnostic logs or the
 // event timeline. The issuer is authoritative for expiry and consumption.
+// Device enrollment belongs only in the local download. Never pass a
+// tailnet key to the engine, a resource URL or an activity message.
+const validDeviceKey=auth=>!auth || /^tskey-auth-[a-zA-Z0-9_-]{12,180}$/.test(auth);
+export function installationScript(template,auth='') {
+  if(!template.startsWith('#!/usr/bin/python3') || !template.includes('\nMESH_KEY = ""\n'))
+    throw Error('请刷新并检查组网节点版本。');
+  if(!validDeviceKey(auth))
+    throw Error('请使用 Tailscale 一次性设备授权密钥。');
+  const script=template.replace('\nMESH_KEY = ""\n','\nMESH_KEY = "'+auth+'"\n');
+  if(new TextEncoder().encode(script).length>16384) throw Error('脚本过长，请缩短资源地址。');
+  return script;
+}
+
+function download(template,auth,filename) {
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([installationScript(template,auth)],{type:'application/octet-stream'}));
+  link.download=filename;
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+}
+
 export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
   let current=null, generation='', until=0, changing=false;
   function result(text,error=false) {
@@ -169,8 +190,15 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
   };
   function render(info,nodes) {
     portalView(info);
+    if(!info?.overlay || !info.expandable) $('workerKey').value='';
+    if(info && (!info.fresh || info.hub)) $('seedKey').value='';
     $('balance').hidden=!info?.balance;
     $('balance').textContent=info?.balance?'分线调度 · '+info.balance:'';
+    $('seeds').hidden=!!info && (!info.fresh || !!info.hub || !!info.portal);
+    $('workerNetwork').hidden=!info?.overlay;
+    $('networkHelp').textContent=info?.overlay?
+      '跨云加机 · 资源服走公网 HTTPS，游戏节点使用 Tailscale 虚拟 IPv6。支持 Ubuntu 22.04 / 24.04 x86-64 新机。':
+      '资源服可在任意网络。新机须能通过私网或加密隧道直达原登记地址。请勿公开配对或副本端口。';
     $('autoHost').hidden=!info?.expandable;
     $('cancelInstall').hidden=!info?.provisioning;
     $('pairing').hidden=!info || !!info.portal;
@@ -188,7 +216,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     const installed=info.control.installed;
     control(info,root);
     current=info;
-    $('pairSelf').textContent='节点 '+id+' · '+addr;
+    $('pairSelf').textContent='节点 '+id+' · '+addr+(info.overlay?' · 跨云组网地址':'');
     $('pairRole').innerHTML=installed?pill(root?'配对发起节点':'组成员','blue'):!enabled?pill('已有部署','grey'):root?pill('主控 · 已配对 '+links.length+' / 2','blue'):
       member?pill(authorized?'已授权给节点 '+hub:'已撤销授权',authorized?'green':'grey'):pill('待配对','blue');
     $('pairHint').textContent=installed?'固定管理组 · 配对发起节点 '+hub:!enabled?'原组继续沿用已有管理方式。':member?
@@ -248,7 +276,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     }
     $('pairLinks').replaceChildren(...buttons);
   }
-  async function change(action,body,title,lines) {
+  async function change(action,body,title,lines,auth='') {
     if(changing || busy()) return;
     changing=true;
     $('pairing').setAttribute('aria-busy','true');
@@ -256,12 +284,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
       if(title && !await confirmChange(title,lines)) return;
       const reply=await api('pair/'+action,body);
       if(action==='provision') {
-        if(!reply.startsWith('#!/usr/bin/python3')) throw Error('服务端不支持自动安装。');
-        const link=document.createElement('a');
-        link.href=URL.createObjectURL(new Blob([reply],{type:'application/octet-stream'}));
-        link.download='infinite-user-data.py';
-        link.click();
-        setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+        download(reply,auth,'infinite-user-data.py');
       }
       if(action==='issue' || action==='issue-host') {
         const [stamp,code]=reply.split('\n');
@@ -281,13 +304,42 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
       $('pairing').removeAttribute('aria-busy');
     }
   }
+  function deviceKey(id) {
+    const auth=$(id).value.trim();
+    $(id).value='';
+    if(!validDeviceKey(auth))
+      throw Error('请使用 Tailscale 一次性设备授权密钥。');
+    return auth;
+  }
+  $('seedForm').onsubmit=async e=>{
+    e.preventDefault();
+    if(changing || busy()) return;
+    changing=true;
+    const note=$('seedResult');
+    note.textContent='';
+    try {
+      const id=$('seedId').value, mode=$('seedMode').value;
+      const auth=deviceKey('seedKey');
+      const body=[id,mode,$('seedUrl').value.trim(),$('seedHash').value.trim(),$('seedRate').value].join('\n');
+      if(!await confirmChange('准备跨云节点 0'+id+'？',[
+        auth?'新机将通过官方软件源安装 Tailscale 并使用单次密钥入网。':'请确认此机器已安装 Tailscale 并连接本组网络。',
+        '下载的脚本仅交给这台可信新机。节点启动后仍需在管理页配对。'])) return;
+      download(await api('seed',body),auth,'infinite-seed-'+id+'.py');
+      note.textContent='已生成节点 0'+id+' 的脚本。'+(id==='3'?'请在节点 01 配对。':'请为下一台准备独立密钥。');
+      if(id!=='3') $('seedId').value=String(Number(id)+1);
+    } catch(e) {note.textContent=e.message}
+    finally {changing=false}
+  };
   $('installer').onsubmit=e=>{
     e.preventDefault();
     const url=$('releaseUrl').value.trim(), hash=$('releaseHash').value.trim(), rate=$('releaseMbps').value;
     if(!/^https:\/\/[^@?#\s]+$/.test(url) || !/^[0-9a-f]{64}$/i.test(hash)) return result('请使用无查询参数的 HTTPS 文件地址和构建方提供的 SHA-256。',true);
+    let auth='';
+    try {if(current?.overlay) auth=deviceKey('workerKey')} catch(e) {return result(e.message,true)}
     change('provision',[url,hash,rate].join('\n'),'为一台新服务器授权自动部署？',[
       '将自动分配编号，新机独立出口 '+rate+' Mbps。只使用已核验的同版本 Linux 服务端文件。',
-      '脚本包含一次性入组授权。新机器可读写本组存档，请仅交给自己管理的可信机器。']);
+      ...(auth?['新机将自动安装并连接 Tailscale，设备授权独立于游戏入组授权。']:[]),
+      '脚本包含一次性入组授权。新机器可读写本组存档，请仅交给自己管理的可信机器。'],auth);
   };
   $('cancelInstall').onclick=()=>change('cancel-provision','','撤销未使用的自动入组授权？',['已加入的机器继续工作。']);
   $('issueHost').onclick=()=>change('issue-host','','允许本机加入运行中的组？',['持码人可以把这台机器加入其接管池并管理它。只交给可信组，5 分钟内单次有效。']);

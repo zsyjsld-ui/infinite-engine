@@ -2,6 +2,19 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {assess,fleet,freshness} from './health.mjs';
 
+import {installationScript} from './pair.mjs';
+
+test('only a local single device field is substituted in the cloud-init download',()=>{
+  const template='#!/usr/bin/python3\nMESH_KEY = ""\n';
+  const key='tskey-auth-'+'z'.repeat(32);
+  assert.equal(installationScript(template),template);
+  assert.equal(installationScript(template,key),template.replace('""','"'+key+'"'));
+  for(const invalid of ['not-a-key',key+'\nprint(1)',key+'"','x'.repeat(44)])
+    assert.throws(()=>installationScript(template,invalid));
+  assert.throws(()=>installationScript('#!/usr/bin/python3\n',key));
+  assert.throws(()=>installationScript(template+'x'.repeat(16384),key));
+});
+
 const host = live=>({world:false,live:{storage:'Healthy',players:50,compute:4000,...live}});
 const state = live=>assess(host(live)).result;
 

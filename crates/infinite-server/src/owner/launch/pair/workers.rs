@@ -157,9 +157,7 @@ impl Pairing {
         saved.launch(&mut config.edge,false)?;
         config.check().map_err(|_|422u16)?;
         s.check_ports(config.edge.bind_addr).await?;
-        for group in &m.groups {
-            if group.inspect().await.iter().any(Option::is_none) {return Err(503)}
-        }
+        Station::verify_replicas(m.groups.clone(),3).await?;
         if self.credential(5)?!=credential {return Err(410)}
         self.access.lock().unwrap().code=None;
         let mut state=s.state.lock().unwrap();
