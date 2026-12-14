@@ -1,3 +1,4 @@
+import { createSkinBatch } from '../web/skin-batch.mjs';
 import { WorldHud } from '../web/world-hud.mjs';
 
 // Minimal orthographic WebGL2 adapter. Geometry and shader are self-contained.
@@ -73,10 +74,30 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
   gl.vertexAttribDivisor(1,1);
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.045,0.105,0.145,1);
-  let hud, batch;
+  let hud, batch, skin, loading;
   return {
     canvas,camera,timingContext:gl,chunkCapacity:12,
     actorBounds:{radius:9,maxY:31},
+    async setSkin(asset,direct=false) {
+      loading?.abort();
+      const request=loading=new AbortController();
+      // Coalesce same-turn changes before allocating driver resources.
+      if (asset) {
+        await Promise.resolve();
+        request.signal.throwIfAborted();
+      }
+      const next=asset ? await createSkinBatch(gl,asset,{direct,signal:request.signal}) : null;
+      if (request.signal.aborted) {
+        next?.dispose();
+        request.signal.throwIfAborted();
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER,instances);
+      skin?.dispose();
+      skin=next;
+      this.actorBounds=skin?.bounds ?? {radius:9,maxY:31};
+      this.poseBudget=skin ? 18 : undefined;
+      this.skinStats=skin?.stats;
+    },
     // The offline demo builds local floor instances. A host can instead
     // read its own versioned mesh data in this callback.
     async loadChunk(key,signal) {
@@ -102,17 +123,19 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
           floor.used+=3;
         }
       }
-      const main=groups[0];
-      main.data[main.used++]=position.x;
-      main.data[main.used++]=position.y;
-      main.data[main.used++]=2;
-      for (const p of others) {
-        const detail=actorDetails?.get(p.id);
-        if (detail?.visible===false) continue;
-        const group=groups[detail?.level ?? 0];
-        group.data[group.used++]=p.x;
-        group.data[group.used++]=p.y;
-        group.data[group.used++]=p.id===options.worldOverlay?.selectedTargetId?1:0;
+      if (!skin) {
+        const main=groups[0];
+        main.data[main.used++]=position.x;
+        main.data[main.used++]=position.y;
+        main.data[main.used++]=2;
+        for (const p of others) {
+          const detail=actorDetails?.get(p.id);
+          if (detail?.visible===false) continue;
+          const group=groups[detail?.level ?? 0];
+          group.data[group.used++]=p.x;
+          group.data[group.used++]=p.y;
+          group.data[group.used++]=p.id===options.worldOverlay?.selectedTargetId?1:0;
+        }
       }
       gl.viewport(0,0,canvas.width,canvas.height);
       gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
@@ -132,6 +155,14 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
         }
         first+=count;
       }
+      if (skin) {
+        const result=skin.draw(ground,position,options,actorDetails,now);
+        rendered=result.rendered;
+        drawCalls+=result.drawCalls;
+        triangles+=result.triangles;
+        gl.useProgram(program);
+        gl.bindBuffer(gl.ARRAY_BUFFER,instances);
+      }
       const overlay=options.worldOverlay;
       if (canvas.parentElement && (overlay?.bars?.length || overlay?.labels?.length ||
           overlay?.vfx?.length || overlay?.flights?.length)) {
@@ -150,6 +181,8 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
     dispose(){
       hud?.remove();
       batch?.dispose();
+      loading?.abort();
+      skin?.dispose();
       gl.deleteBuffer(instances);
       gl.deleteBuffer(vertices);
       gl.useProgram(null);

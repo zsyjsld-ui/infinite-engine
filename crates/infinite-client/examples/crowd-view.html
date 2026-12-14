@@ -27,6 +27,7 @@
     <button id="orbit" aria-pressed="false">自由视角 3D</button>
     <label>旋转 <input id="yaw" type="range" min="-180" max="180" value="0"></label>
     <label>俯角 <input id="pitch" type="range" min="10" max="90" value="30"></label>
+    <label>缩放 <input id="zoom" type="range" min="1" max="6" step=".05" value="1.25"></label>
   </nav>
   <nav>
     <label><input id="map" type="checkbox"> 大地图</label>
@@ -42,15 +43,27 @@
     <label><input id="budget" type="checkbox" checked disabled> 限制次要特效与重叠文字</label>
     <output id="combat"></output>
   </nav>
+  <nav aria-label="骨骼动画">
+    <input type="file" id="model" accept=".glb" hidden>
+    <button id="choose">载入骨骼 GLB</button>
+    <select id="skin" aria-label="模型绘制方式" disabled>
+      <option value="shared">共享姿势 · 实例绘制</option>
+      <option value="direct">逐人计算 · 对照</option>
+      <option value="off">简单几何体</option>
+    </select>
+    <small id="asset" role="status">本地文件不上传。支持含动画的单网格 GLB，使用统一材质。</small>
+  </nav>
   <section><canvas id="base"></canvas><canvas id="world" hidden></canvas></section>
   <footer><output id="stats"></output><output id="point"></output></footer>
   <output id="details"></output><br>
+  <output id="skin-stats"></output><br>
   <small>大地图由本机生成，三维分区异步就绪。模拟档位只改变绘制预算。帧率受屏幕刷新率、浏览器限速和窗口可见性影响。示例不加载游戏素材。</small>
 </main>
 <script type="module">
   import {attachHealth} from '../web/health-panel.mjs';
   import {SpriteView} from '../web/renderer.mjs';
   import {crowdScene,landscape,battleFrame} from './crowd-view.mjs';
+  import {loadSkin} from '../web/skin-loader.mjs';
   import {crowdWorld} from './crowd-world.mjs';
   const get=id=>document.getElementById(id);
   const small=crowdScene(100,true);
@@ -59,7 +72,51 @@
   const refreshHealth=attachHealth(get('health-check'),view);
   document.addEventListener('visibilitychange',()=>view.pauseMeasurements());
   const camera={yaw:0,pitch:30};
-  let message='';
+  let message='',asset,reading;
+  const selector=get('skin');
+  async function applySkin() {
+    const world=view.worldRenderer;
+    if (!world || !asset) return;
+    const off=selector.value==='off';
+    for (let i=0;i<options.remotes.length;i++) {
+      options.remotes[i].skinPhase=(.137*i)%1;
+      options.remotes[i].skinHeading=.8+.5*Math.sin(i);
+    }
+    get('asset').textContent=off?'切换中…':'准备绘制，原场景保持运行…';
+    try {
+      await world.setSkin(off?null:asset,selector.value==='direct');
+      if (world!==view.worldRenderer) return;
+      get('asset').textContent=off ? '已保留模型，可随时切回' :
+        asset.clip.count+' 关节 · 每人 '+asset.clip.indices.length/3+' 三角形 · '+asset.frames+' 帧动作';
+    } catch(e) {
+      if (e.name!=='AbortError' && world===view.worldRenderer) get('asset').textContent=e.message;
+    }
+  }
+  get('choose').onclick=()=>get('model').click();
+  get('model').onchange=async e=>{
+    const file=e.target.files[0];
+    if (!file) return;
+    e.target.value='';
+    reading?.abort();
+    const request=reading=new AbortController();
+    get('asset').textContent='后台读取骨骼与动作…';
+    try {
+      if (file.size>32*1024*1024) throw Error('请使用 32 MiB 以内的 GLB');
+      const next=await loadSkin(await file.arrayBuffer(),{signal:request.signal});
+      if (request!==reading) return;
+      asset=next;
+      selector.disabled=false;
+      selector.value='shared';
+      if (view.worldRenderer) applySkin();
+      else mode(true);
+    } catch (error) {
+      if (request===reading) get('asset').textContent=error.message;
+    }
+  };
+  selector.onchange=()=>{
+    if (view.worldRenderer) applySkin();
+    else mode(true);
+  };
   function mode(active) {
     if (Boolean(view.worldRenderer)!==active) {
       try {
@@ -67,6 +124,8 @@
         const renderer=active ? crowdWorld(get('world'),camera) : null;
         if (renderer) renderer.onError=e=>{ message=e.message; mode(false); };
         view.setWorldRenderer(renderer);
+        if (renderer) applySkin();
+        else if (asset) get('asset').textContent='模型已保留，切换到自由视角可查看';
       } catch (e) { message=e.message; active=false; }
     }
     get('point').value=message;
@@ -82,6 +141,7 @@
     mode(orbit);
   };
   get('travel').oninput=e=>large.move(Number(e.target.value),8192);
+  get('zoom').oninput=e=>{view.zoom=Number(e.target.value);};
   get('flat').onclick=()=>mode(false);
   get('orbit').onclick=()=>mode(true);
   for (const key of ['yaw','pitch']) get(key).oninput=e=>{
@@ -119,6 +179,10 @@
       const workload=view.ground ? view.triangles+' 三角形'+(chunks?.wanted.size?' · 可见分区就绪 '+ready+'/'+chunks.wanted.size:'')
         : '场景候选 '+(view.decorCandidates+view.groundCandidates)+' / '+((scene.decor?.length ?? 0)+(scene.groundImages?.length ?? 0));
       get('details').value='角色 全 / 中 / 低  '+view.actorBudget.counts.join(' / ')+'　'+workload;
+      const rig=view.worldRenderer?.skinStats;
+      get('skin-stats').value=rig ? '骨骼模型 '+rig.rendered+' 人 · '+rig.drawCalls+' 批 · 每帧采样 '+
+        rig.samples+' 次 · 每帧提交 '+(rig.uploadBytes/1024).toFixed(1)+' KiB · 矩阵纹理 '+
+        (rig.textureBytes/1024).toFixed(1)+' KiB' : '';
       start=now;
       frames=0;
     }

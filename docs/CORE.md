@@ -1070,7 +1070,7 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 ### 百人同屏与低配设备
 
-从仓库根目录执行 `python -m http.server 8700 --bind 127.0.0.1 --directory crates/infinite-client`，打开 [百人同屏示例](http://127.0.0.1:8700/examples/crowd-view.html)。两种视角共用 100 个逻辑位置。经典模式每人四层，覆盖 RGBA、单通道索引和带透明度的语义索引。三维示例用 WebGL2 实例化绘制带深度的几何体，支持旋转、俯仰和地面点选。可在目标设备观察帧率、绘制批数和当前分辨率。合成负载只用于回归，完整地图、特效和骨骼蒙皮需要另测。
+从仓库根目录执行 `python -m http.server 8700 --bind 127.0.0.1 --directory crates/infinite-client`，打开 [百人同屏示例](http://127.0.0.1:8700/examples/crowd-view.html)。两种视角共用 100 个逻辑位置。经典模式每人四层，覆盖 RGBA、单通道索引和带透明度的语义索引。三维示例用 WebGL2 实例化绘制带深度的几何体，支持旋转、俯仰和地面点选。可在目标设备观察帧率、绘制批数和当前分辨率。示例可另行载入骨骼 GLB。合成负载只用于回归，完整地图和游戏素材需要另测。
 
 `SpriteView` 保持原有深度和透明混合顺序，每批最多使用八张图集，另留一个纹理单元给调色板。换调色板、图集超限或顶点缓冲写满时提交。只有所有装备层都离开视口才裁剪远端角色。外部角色画布更新时，同尺寸复用已有纹理存储。批量绘制和缩放后备缓冲的依据见 [MDN WebGL 性能建议](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices#batch_draw_calls)。
 
@@ -1108,7 +1108,7 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 - 适配器在 `visible === false` 时可以跳过模型提交和动作采样。主角始终保留。重新进入画面的首帧会收到 `update: true`，请用当前时间采样。裁剪仅检查视口边界，墙体遮挡、楼层和拾取仍由原有逻辑处理。
 - 能跨档复用姿势的适配器可以把 `poseBudget` 设为正整数。比如 18 表示在画质受压时每帧优先更新最多 18 个等待最久的中远景普通姿势。前景、战斗重点、首次出现、换模型、运动状态改变、传送、纪元变化和过期姿势可超出额度。等待达到当前采样间隔的两倍就会强制更新。未设置时维持原来的分档节奏。`scene.actorLod = false` 关闭分档和姿势配额，独立声明的模型边界仍生效。
-- `renderer.actorCulled` 和 `renderer.actorPostponed` 分别记录视口外角色数和本帧延后的姿势数。百人示例使用固定几何体，演示模型裁剪和网格分档。接入骨骼模型时请结合实际动画开销确定配额。
+- `renderer.actorCulled` 和 `renderer.actorPostponed` 分别记录视口外角色数和本帧延后的姿势数。百人示例默认使用固定几何体，载入骨骼模型后启用姿势配额。接入自己的模型时请结合实际动画开销确定配额。
 
 **三维战斗信息。** [WorldHud](../crates/infinite-client/web/world-hud.mjs) 在场景绘制后使用同一 WebGL2 上下文。调用 `begin(ground)` 后依次添加 `rect`、`disc`、`ring` 和 `text`，最后 `flush()` 返回提交次数。每批最多 4096 个实例，按输入顺序绘制。地面圆环跟随镜头，线宽按屏幕像素计算。此通道使用纹理单元 0 和独立顶点数组，结束时启用深度测试、关闭混合。后续绘制应重新绑定自己的程序、缓冲区和纹理，退出时调用 `dispose()`。
 
@@ -1119,6 +1119,32 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 **三维地块。** 在 `scene.visualChunks` 提供 `{key,x,y,w,h,assets}` 数组。每个 `key` 应标明内容版本，坐标是该地块投影到逻辑平面的保守包围框，`assets` 是可选的版本清单路径列表。适配器实现 `loadChunk(key,signal)`、`releaseChunk(value)`，可用 `onChunkError(key,error)` 收集失败。通过 `render` 的 `chunks.wanted` 遍历视口覆盖的键，以 `chunks.get(key)` 取已就绪内容。尚未就绪时可显示低精度替代物。当前视口始终保留，默认软上限 `chunkCapacity` 为 32，最多同时加载两块。连续失败在 1、4、16 秒后重试，可将 `chunkRetries` 调为 0 至 3。切图或更换渲染器后，过期结果只释放，不发布。渲染分区与逻辑地表相互独立。
 
 诊断导出的 `renderer` 中可查看地面和装饰候选数、各档角色数、本帧计划更新数、三角形数量、取消的纹理请求及预取统计。
+
+### 百人骨骼动画与 GPU 蒙皮
+
+打开[百人同屏示例](../crates/infinite-client/examples/crowd-view.html)，选择“载入骨骼 GLB”。文件只在浏览器本地解析，准备好后自动切到三维视角。拖动缩放、旋转和俯角，开启百人团战，在“逐人计算”和“共享姿势”之间切换。对照时选“原始画质”，核对人数、三角形、模型批次、每帧采样和上传量。可用 [Khronos 示例库的 Cesium Man](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CesiumMan) 复现，模型版权及许可见原页面。仓库不附带该模型。
+
+**输入范围。** 读取一个自包含的 glTF 2.0 二进制文件，最多 32 MiB。当前支持一个带皮肤的网格节点、单个有索引的三角形图元、位置、法线、最多 128 个关节和每顶点最多 4 个权重。支持交错顶点数据、归一化的整数权重、逆绑定矩阵及平移、旋转、缩放的 LINEAR 或 STEP 轨道。示例默认循环首段动画，统一使用队伍颜色和方向光。材质、图片和外部资源不参与绘制。不支持稀疏访问器、压缩几何体、形态目标和动作混合。未能加载的新模型不会替换原场景。
+
+```js
+import {loadSkin} from './skin-loader.mjs';
+import {createSkinBatch} from './skin-batch.mjs';
+
+const asset = await loadSkin(buffer, {animation: 0, fps: 60, signal});
+const batch = await createSkinBatch(gl, asset, {height: 34, signal});
+adapter.actorBounds = batch.bounds;
+adapter.poseBudget = 18;
+// 在同一上下文的 render 中，绘制地形后、绘制信息层前执行
+const stats = batch.draw(ground, position, options, actorDetails, now);
+// 适配器卸载后调用 batch.dispose()
+```
+
+- `loadSkin` 把输入 ArrayBuffer 的所有权转交给 Worker。若还需使用原始资源，请传入副本。GLB 解析、姿势计算和索引排序在后台完成，取消请求会终止对应的 Worker。部署时需同时提供 `skin-loader.mjs`、`skin-worker.mjs`、`skin-clip.mjs` 与 `skin-batch.mjs`。浏览器支持 [KHR_parallel_shader_compile](https://developer.mozilla.org/en-US/docs/Web/API/KHR_parallel_shader_compile) 时，着色器准备期间可继续绘制旧场景。模型缓冲和纹理仍由主线程上传。
+- 一个批次绑定同一网格、骨架和动作。每个实例可传 `skinPhase` 指定起始相位，单位为周期，`skinHeading` 指定绕竖轴的水平转角，单位为弧度。传入毫秒时钟。镜头移动、脚点和朝向每帧更新。角色位于屏幕外时不提交，降低画质时按 `actorDetails` 的信号复用旧姿势。示例不改变骨骼网格的三角形数量。
+- `createSkinBatch` 默认创建共享矩阵纹理。每个关节每帧占三个 RGBA32F 像素，即 48 字节，单段动作最多 2048 帧和 8 MiB。以 19 个关节、2 秒、60 Hz 为例，矩阵纹理为 109440 字节。每帧只需提交每人 24 字节的实例数据，每 128 人拆一批。纹理、顶点和索引在创建批次时一次性上传。姿势时间取所在采样帧，两条路径都使用同样的时间量化。传入 `direct: true` 可逐人计算、上传矩阵并使用原始索引，需足够的顶点 uniform 空间。
+- 共享路径只调整不透明三角形的顺序。保持每个三角形的绕序和所有权重，按相邻三角形优先遍历，用 24 项 FIFO 估算复用收益，估算无收益时保留原序。统计对象由批次复用，`uploadBytes` 是矩阵及实例参数的逻辑字节数，不含驱动对齐和静态资源。绘制结束时顶点数组解绑，后续通道需重新绑定自己的程序、数组缓冲和纹理。上下文丢失或模型切换时释放旧批次，恢复后可复用准备好的 CPU 数据。
+
+蒙皮变换参考 [Khronos glTF 蒙皮说明](https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_020_Skins.html)。共享动画矩阵与实例化参考 [GPU Gems 3 的人群渲染](https://developer.nvidia.com/gpugems/gpugems3/part-i-geometry/chapter-2-animated-crowd-rendering)，索引局部性参考 [meshoptimizer 的顶点缓存优化](https://github.com/zeux/meshoptimizer#vertex-cache-optimization)。
 
 ### 一键体检与自动调优
 
