@@ -63,9 +63,16 @@ impl Station {
             let world=service.and_then(|s|s.lanes.get(i)?.active()).map(|a|a.client);
             let epoch=world.as_ref().map_or(0,World::epoch);
             let host=world.as_ref().and_then(World::host);
-            let (online,out,cpu,socket,paused)=host.map_or((0,0,0,String::new(),false),|h|(
-                h.online_sessions(),h.egress_health().payload_kbps,h.owner_capacity().0.map_or(0,|a|a.compute_bps),
-                h.local_addr().to_string(),h.in_maintenance()));
+            let entry=host.as_ref().map_or_else(||"null".to_owned(),|h|h.entry_json());
+            let assessment=host.as_ref().and_then(|h|h.owner_capacity().0);
+            let cpu=assessment.map_or(0,|a|a.compute_bps);
+            let (online,out,socket,paused)=host.map_or((0,0,String::new(),false),|h|(
+                h.online_sessions(),h.egress_health().payload_kbps,h.local_addr().to_string(),h.in_maintenance()));
+            // Only publish a comparable estimate. Connections admitted since
+            // the last window already consume part of the headroom.
+            let spare=assessment.filter(|a|!paused && !a.motion_thinned && a.pressure.is_none() && a.players>=8)
+                .and_then(|a|a.recommended_players.map(|n|(n as usize).saturating_sub(online.max(a.players as usize))))
+                .map_or_else(||"null".to_owned(),|n|n.to_string());
             let archive=world.as_ref().and_then(World::host).map_or("null".into(),|h|{
                 let a=h.storage_health();
                 let stats=world.as_ref().unwrap().reconnect_stats();
@@ -73,7 +80,7 @@ impl Station {
                     a.pending,a.oldest_pending_ms,a.checkpoint_overdue(),a.memory.blocked,a.failed_archives,a.phase,
                     stats.waiting,stats.grants_per_second,stats.deferred)
             });
-            format!(r#"{{"archive":{archive},"slot":{},"map":{},"channel":{},"epoch":"{epoch}","players":{online},"out":{out},"cpu":{cpu},"socket":"{socket}","maintenance":{paused}}}"#,spec.slot,spec.map.0,spec.channel.0)
+            format!(r#"{{"archive":{archive},"entry":{entry},"spare":{spare},"slot":{},"map":{},"channel":{},"epoch":"{epoch}","players":{online},"out":{out},"cpu":{cpu},"socket":"{socket}","maintenance":{paused}}}"#,spec.slot,spec.map.0,spec.channel.0)
         }).collect::<Vec<_>>();
         format!("[{}]",rows.join(","))
     }
@@ -193,8 +200,22 @@ pub(super) async fn reserve(bind:SocketAddr,count:usize,reopen:bool)->io::Result
 }
 
 async fn bind_range(bind:SocketAddr,count:usize)->io::Result<(TcpListener,Vec<TcpListener>)> {
-    for _ in 0..32 {
-        let first=TcpListener::bind(bind).await?;
+    // On Windows outgoing test connections can fragment the ephemeral
+    // range for minutes. Try the OS first, then a bounded set of exclusive
+    // loopback ranges below the usual ephemeral pool. Never move a signed
+    // or explicitly requested endpoint.
+    let fallback=cfg!(windows) && bind.ip().is_loopback() && bind.port()==0 && count>1;
+    for attempt in 0..if fallback {64} else {32} {
+        let mut candidate=bind;
+        if fallback && attempt>=8 {
+            let random=getrandom::u32().map_err(|_|io::Error::other("loopback port allocation"))?;
+            candidate.set_port(20000+(random%28000) as u16);
+        }
+        let first=match TcpListener::bind(candidate).await {
+            Ok(listener)=>listener,
+            Err(e) if fallback && matches!(e.kind(),io::ErrorKind::AddrInUse|io::ErrorKind::PermissionDenied)=>continue,
+            Err(e)=>return Err(e),
+        };
         let mut rest=Vec::new();
         for i in 1..count {
             let Ok(addr)=offset(first.local_addr()?,i) else {break};
@@ -207,4 +228,20 @@ async fn bind_range(bind:SocketAddr,count:usize)->io::Result<(TcpListener,Vec<Tc
         if rest.len()+1==count {return Ok((first,rest))}
     }
     Err(io::Error::other("consecutive voter ports unavailable"))
+}
+
+#[tokio::test]
+async fn dynamic_loopback_ranges_are_contiguous_and_never_relocated_on_reopen() {
+    let bind="127.0.0.1:0".parse().unwrap();
+    let (first,rest)=bind_range(bind,20).await.unwrap();
+    let original=first.local_addr().unwrap();
+    assert_eq!(rest.len(),19);
+    for (i,socket) in rest.iter().enumerate() {
+        assert_eq!(socket.local_addr().unwrap(),offset(original,i+1).unwrap());
+    }
+    assert!(bind_range(original,20).await.is_err());
+    drop(first);
+    // Even if the first port is available, neighbours cannot be taken over.
+    assert!(bind_range(original,20).await.is_err());
+    drop(rest);
 }

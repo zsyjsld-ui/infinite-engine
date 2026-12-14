@@ -127,7 +127,7 @@ class Node:
                 for name in ("compute","used"):
                     if type(data.get(name)) is int and 0 <= data[name] <= 100:
                         status[name] = data[name]
-                for name in ("pressure","closed"):
+                for name in ("pressure","closed","slow"):
                     if type(data.get(name)) is bool:
                         status[name] = data[name]
                 return 200, {}, status
@@ -177,6 +177,9 @@ class Broker:
         self.pool = ThreadPoolExecutor(max_workers=16)
         self.locks = {i:threading.Lock() for i in range(1,9)}
         self.cache = {}
+        self.pick_lock = threading.Lock()
+        self.next_node = 0
+        self.next_slot = {node.id:0 for node in self.nodes}
 
     def enrollment(self, node, address, challenge):
         if not self.starter or not self.group or node==str(self.starter) or not re.fullmatch("[a-f0-9]{64}",challenge):
@@ -252,8 +255,31 @@ class Broker:
                     continue
                 rows.append(dict(slot=slot, node=node.id, paths=node.paths if self.probe else [],
                                  compute=state.get("compute"), used=state.get("used"),
-                                 pressure=state.get("pressure",False)))
+                                 pressure=state.get("pressure",False), slow=state.get("slow",False)))
+        if rows:
+            # Break ties by machine first. Hosting three eligible lines must
+            # not attract three times the load of a peer with one line.
+            def rank(row):
+                load = max(v if v is not None else 50 for v in (row["compute"],row["used"]))
+                return row["slow"], row["pressure"], load//5
+            best = min(map(rank,rows))
+            peers = sorted({r["node"] for r in rows if rank(r)==best})
+            with self.pick_lock:
+                host = peers[self.next_node % len(peers)]
+                self.next_node = (self.next_node+1) % len(peers)
+                lanes = [r for r in rows if r["node"]==host and rank(r)==best]
+                first = lanes[self.next_slot[host] % len(lanes)]
+                self.next_slot[host] = (self.next_slot[host]+1) % len(lanes)
+            rows.sort(key=lambda r:(rank(r),r is not first))
         return 200, {}, {"choices":rows}
+
+    def select_slot(self, slots):
+        """Trusted account service only, before binding a new role.
+        This is a hint, never a reservation or a login capability.
+        """
+        _, _, result = self.compare(issue_choices(self.secret, slots))
+        rows = result.get("choices", [])
+        return rows[0]["slot"] if rows else None
 
     def handle(self, token, path):
         if path == CHOICES:

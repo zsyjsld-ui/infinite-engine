@@ -151,3 +151,75 @@ fn retry_hints_follow_headroom_without_loosening_actual_dispatch() {
     s.sample(250,free(),TickHealth {under_pressure:true,..Default::default()},Default::default(),false,0);
     assert_eq!((s.stats.grants_per_second,s.retry_rate,s.retry_ms),(4,4,8000));
 }
+
+fn observation(cpu:u32,tx:u32)->Signal {
+    Signal::measure(system::Reading{cpu:Some(cpu),tx:Some(tx)},
+        crate::machine::Status{ceiling_kbps:4400,..Default::default()},None,Pressure::Healthy)
+}
+
+#[test]
+fn limits_protect_multiple_lanes_and_reopen_in_stages() {
+    let mut s=State::new(&setup(1));
+    let (normal,warn,hard)=(observation(65,3200),observation(75,4100),observation(70,4410));
+    assert_eq!(observation(96,100).mode,Mode::Returning);
+    s.regulate(0,hard);
+    s.regulate(3000,hard);
+    assert_eq!(s.policy.current.mode,Mode::Open);
+    for i in 0..=4 {s.regulate(3250+i*250,warn);}
+    assert_eq!(s.policy.current.mode,Mode::Slow);
+    assert_eq!(s.stats.grants_per_second,2);
+    for i in 0..=8 {s.regulate(4500+i*250,hard);}
+    assert_eq!(s.policy.current.mode,Mode::Returning);
+    assert_eq!(s.stats.grants_per_second,1);
+    assert!(matches!(s.enqueue(0,account(88,1),oneshot::channel().0),Err(Error::Reconnecting(_))));
+    s.history.finish(Instant::now(),Some(89),End::Read);
+    s.enqueue(0,account(89,1),oneshot::channel().0).unwrap();
+    for i in 0..=16 {s.regulate(6750+i*250,normal);}
+    assert_eq!(s.policy.current.mode,Mode::Slow);
+    for i in 0..=22 {s.regulate(11000+i*250,observation(72,3700));}
+    assert_eq!(s.policy.current.mode,Mode::Slow);
+    for i in 0..=16 {s.regulate(17000+i*250,normal);}
+    assert_eq!(s.policy.current.mode,Mode::Open);
+}
+
+#[test]
+fn disconnect_summary_is_bounded_and_does_not_grant_policy_or_guest_reentry() {
+    let mut h=History::default();
+    let now=Instant::now();
+    h.finish(now,Some(4),End::Policy);
+    h.finish(now,None,End::Read);
+    assert!(!h.permits(now,4));
+    for i in 1..=4097 { h.finish(now,Some(i),End::Timeout); }
+    assert!(!h.permits(now,1));
+    assert!(h.permits(now,4097));
+    assert!(!h.permits(now+Duration::from_secs(90),4097));
+    let counts=h.counts(now);
+    assert_eq!(counts[End::Timeout as usize],4097);
+    assert_eq!(counts[End::Policy as usize],1);
+    assert_eq!(h.counts(now+Duration::from_secs(120)),[0;10]);
+}
+
+#[tokio::test]
+async fn queued_newcomer_is_checked_again_when_a_machine_fills() {
+    let gate=Gate::new(&setup(1));
+    let task=tokio::spawn({let g=gate.clone();async move{g.enter(0,account(88,1)).await}});
+    gate.wake.notified().await;
+    gate.protect_for_test();
+    let w=gate.state.lock().unwrap().dispatch(4000).unwrap();
+    w.ready.send(()).unwrap();
+    assert!(matches!(task.await.unwrap(),Err(Error::Reconnecting(_))));
+    assert_eq!((gate.stats().waiting,gate.stats().signing),(0,0));
+}
+
+#[test]
+fn intermittent_hard_samples_still_slow_admission_and_disk_cannot_mask_a_full_link() {
+    let mut policy=Policy::default();
+    for i in 0..=16 {
+        policy.observe(i*250,observation(70,if i%2==0 {4410} else {4140}));
+    }
+    assert_eq!(policy.current.mode,Mode::Slow);
+    let crowded=Signal::measure(system::Reading{cpu:None,tx:Some(4550)},
+        crate::machine::Status{ceiling_kbps:4400,disk_pressure:true,..Default::default()},None,Pressure::Storage);
+    assert_eq!(crowded.mode,Mode::Returning);
+    assert_eq!(crowded.cause,limits::Cause::Egress);
+}

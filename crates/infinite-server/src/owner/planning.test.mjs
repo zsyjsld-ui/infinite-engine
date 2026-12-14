@@ -60,3 +60,20 @@ test('simple budget uses actual allocation, preserves margins and enforces map m
     assert.ok(resources(n,cpu,net).error);
   }
 });
+
+test('machine headroom limits single and partitioned estimates without counting a shared uplink twice',()=>{
+  const entry={mode:'Open',used:70,hostCpu:58,tx:3080};
+  const node=host({entry});
+  assert.equal(plan(node).spare,4);
+  node.live.multi=true;
+  node.live.sizing=null;
+  node.setup={partitions:[1,2].map(slot=>({slot,players:30,epoch:'3',entry,spare:3}))};
+  assert.equal(plan(node).spare,3);
+  entry.hostCpu=82;
+  assert.equal(plan(node).spare,0);
+  entry.hostCpu=null;
+  assert.equal(plan(node).spare,null);
+  entry.hostCpu=60;
+  for(const l of node.setup.partitions) l.spare=null;
+  assert.equal(plan(node).spare,null);
+});

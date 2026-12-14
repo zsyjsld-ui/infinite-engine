@@ -45,6 +45,16 @@ export function aggregate(node) {
   live.maps=lanes.length;
   live.out=total('out');
   live.maintenance=lanes.every(s=>s.maintenance);
+  // Per-line counters are disjoint. Host CPU and TX are shared gauges.
+  const monitored=lanes.filter(l=>l.entry);
+  if(monitored.length) {
+    const rank={Open:0,Slow:1,Returning:2};
+    const worst=monitored.reduce((a,b)=>rank[b.entry.mode]>rank[a.entry.mode]?b:a);
+    const ends={};
+    for(const {entry} of monitored) for(const [k,v] of Object.entries(entry.ends??{}))
+      if(Number.isSafeInteger(v)) ends[k]=(ends[k]??0)+v;
+    live.entry={...worst.entry,ends,lanes:monitored.filter(l=>l.entry.mode===worst.entry.mode).map(l=>l.slot)};
+  }
   if(lanes.length<2) return;
   live.multi=true;
   live.sizing=null;

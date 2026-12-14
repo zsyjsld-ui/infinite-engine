@@ -248,3 +248,15 @@ test('cancellation during edge probes never delivers a superseded ticket',async 
   });
   await assert.rejects(pool.fresh());
 });
+
+test('new role avoids paced lines, keeps a single eligible line and never selects a closed slot',async t=>{
+  const pool=new SessionPool([],page);
+  const permission='IEPICK1.12345.123.'+'a'.repeat(64);
+  const choices=[{slot:1,slow:true,used:5,compute:1},{slot:2,compute:70,used:67},{slot:3,closed:true}];
+  t.mock.method(globalThis,'fetch',async ()=>({ok:true,json:()=>({choices})}));
+  assert.equal((await pool.recommend(permission)).slot,2);
+  choices[1].maintenance=true;
+  assert.equal((await pool.recommend(permission)).slot,1);
+  choices[0].closed=true;
+  assert.equal(await pool.recommend(permission),null);
+});

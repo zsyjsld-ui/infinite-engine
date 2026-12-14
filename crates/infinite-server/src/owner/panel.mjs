@@ -2,7 +2,7 @@ import {aggregate} from './host.mjs';
 import {hostAction} from './host.mjs';
 import {quickPanel} from './quick.mjs';
 import {capacity,planningSignal} from './planning.mjs';
-import {fleet,freshness} from './health.mjs';
+import {fleet,freshness,entrySummary} from './health.mjs';
 import {pairing} from './pair.mjs';
 import {releases} from './releases.mjs';
 import {wizard} from './wizard.mjs';
@@ -260,7 +260,7 @@ function details() {
   snapshotTransfers(n?.transfers);
   machineBudget(n?.machine);
   $('about').innerHTML=[['当前状态',role(n)],['地图代次',n?.setup?.partitions?.length?'见开服组网':r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
-    ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],['存档状态',r?.failed>0?'写入失败':r?.overdue?'检查点超时':r?.blocked?'内存不足':phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>detailPair(...row)).join('');
+    ['签票目标',r?.recovery?num(r.recovery.rate)+' 人/秒':'—'],['暂缓签票',num(r?.recovery?.deferred)],...entrySummary(r?.entry),['存档状态',r?.failed>0?'写入失败':r?.overdue?'检查点超时':r?.blocked?'内存不足':phases[r?.storage]??'—'],['错过步数',num(r?.missed)]].map(row=>detailPair(...row)).join('');
   switches.forEach((box,i)=>{box.disabled=!r || r.multi || saving || pair.readonly();box.checked=r?.switches[i]??false});
   for(const el of $('profile').elements) el.disabled=!valid || saving || (pair.readonly() && el.type==='submit');
   if(!edit && n) {draft=n; fill(n.next)}

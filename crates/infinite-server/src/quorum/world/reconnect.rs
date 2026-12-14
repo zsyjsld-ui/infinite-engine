@@ -5,6 +5,11 @@ use crate::{EgressHealth,StorageHealth,StoragePhase,TickHealth};
 use std::{collections::{BTreeMap,BTreeSet,VecDeque},sync::atomic::AtomicU64,time::Instant};
 use tokio::sync::{Mutex as AsyncMutex,Notify};
 
+mod system;
+mod limits;
+pub(crate) use limits::{End,Mode};
+use limits::{History,Policy,Signal};
+
 const SAMPLE_MS:u64=250;
 const WAIT:Duration=Duration::from_millis(1200);
 const BASE_BYTES:u64=8192;
@@ -42,6 +47,8 @@ struct Waiter {
 
 struct State {
     stats:Stats,
+    policy:Policy,
+    history:History,
     // Only nonempty lanes participate in rotation. FIFO within each map.
     lanes:BTreeMap<u16,VecDeque<Waiter>>,
     turn:VecDeque<u16>,
@@ -65,6 +72,7 @@ impl State {
         let max_rate=(u64::from(edge.capacity.safe_cpu_ceiling_mcpu())/20).clamp(1,120);
         let sign_limit=edge.worker_threads.get().saturating_mul(2).clamp(2,16);
         Self {
+            policy:Policy::default(),history:History::default(),
             stats:Stats {
                 pressure:Pressure::Healthy,open_maps:n.div_ceil(4),total_maps:n,
                 grants_per_second:max_rate.min(8),estimated_start_bytes:BASE_BYTES,
@@ -129,6 +137,18 @@ impl State {
         self.retry_ms=(self.retry_ms*3/4).max(burst.saturating_mul(1000)/self.retry_rate).clamp(1000,8000);
     }
 
+    fn regulate(&mut self,now:u64,signal:Signal) {
+        self.history.expire(Instant::now());
+        self.policy.observe(now,signal);
+        let cap=match self.policy.current.mode { Mode::Open=>return,Mode::Slow=>2,Mode::Returning=>1 };
+        self.stats.grants_per_second=self.stats.grants_per_second.min(cap);
+        self.retry_rate=self.retry_rate.min(cap);
+    }
+
+    fn blocked(&self,account:u64)->bool {
+        self.policy.current.mode==Mode::Returning && !self.history.permits(Instant::now(),account)
+    }
+
     fn defer(&mut self)->Error {
         let s=&mut self.stats;
         s.deferred=s.deferred.saturating_add(1);
@@ -145,7 +165,7 @@ impl State {
         // Avoid accepting a long queue that cannot drain within WAIT.
         let capacity=s.queue_limit.min(s.grants_per_second as usize+1);
         let limit=if s.total_maps>1 { capacity.div_ceil(2) } else { capacity };
-        if index>=s.open_maps || s.pressure==Pressure::Full || s.waiting>=capacity ||
+        if self.blocked(player.account) || index>=s.open_maps || s.pressure==Pressure::Full || s.waiting>=capacity ||
             self.lanes.get(&player.slot).is_some_and(|lane|lane.len()>=limit) ||
             !self.accounts.insert(player.account) { return Err(self.defer()); }
         let lane=self.lanes.entry(player.slot).or_default();
@@ -217,6 +237,17 @@ impl Gate {
     }
     pub(super) fn stats(&self)->Stats { self.state.lock().unwrap().stats }
     pub(super) fn defer(&self)->Error { self.state.lock().unwrap().defer() }
+    pub(super) fn signal(&self)->Signal { self.state.lock().unwrap().policy.current }
+    pub(crate) fn entry_json(&self)->String {
+        let (policy,counts)={
+            let s=self.state.lock().unwrap();
+            (s.policy.current,s.history.counts(Instant::now()))
+        };
+        policy.json(counts)
+    }
+    pub(crate) fn finished(&self,account:Option<u64>,end:End) {
+        self.state.lock().unwrap().history.finish(Instant::now(),account,end);
+    }
     pub(super) fn issued(&self) { self.state.lock().unwrap().stats.issued+=1; }
 
     pub(super) async fn enter(self:&Arc<Self>,index:usize,player:Admission)->Result<Pass,Error> {
@@ -225,7 +256,11 @@ impl Gate {
         let pass=Pass {gate:self.clone(),player};
         self.wake.notify_one();
         match timeout(WAIT,rx).await {
-            Ok(Ok(()))=>Ok(pass),
+            // Pressure can change while a request waits in the FIFO.
+            Ok(Ok(()))=>{
+                let mut state=self.state.lock().unwrap();
+                if state.blocked(player.account) {Err(state.defer())} else {Ok(pass)}
+            },
             Ok(Err(_))=>Err(Error::Stopped),
             Err(_)=>Err(self.state.lock().unwrap().defer()),
         }
@@ -241,7 +276,11 @@ impl Gate {
                 let (egress,full)=host.recovery_load();
                 let (tick,storage)=(host.tick_health(),host.storage_health());
                 flow.observe(egress, tick.under_pressure || storage.protecting() || full);
-                self.state.lock().unwrap().sample(now,egress,tick,storage,full,self.peak.swap(0,Ordering::Relaxed));
+                let (reading,machine,capacity)=(system::read(),host.machine_load(),host.capacity_assessment());
+                let mut state=self.state.lock().unwrap();
+                state.sample(now,egress,tick,storage,full,self.peak.swap(0,Ordering::Relaxed));
+                let signal=Signal::measure(reading,machine,capacity,state.stats.pressure);
+                state.regulate(now,signal);
                 sample=now+SAMPLE_MS;
             }
             let next=self.state.lock().unwrap().dispatch(now);
@@ -290,3 +329,12 @@ impl StartBytes {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl Gate {
+    pub(super) fn protect_for_test(&self) {
+        let mut s=self.state.lock().unwrap();
+        let hard=Signal{mode:Mode::Returning,cause:limits::Cause::Egress,used:100,..Default::default()};
+        for i in 0..=8 { s.regulate(i*250,hard); }
+    }
+}

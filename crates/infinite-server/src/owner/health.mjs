@@ -13,6 +13,22 @@ const idle = state('未运行','grey','等待开服','请在开服组网中检�
 const standby = state('待命','grey','候选节点待命','当前未承载玩家，无需调整。');
 const order = (a,b) => b.rank-a.rank;
 
+const endLabels={read:'读端中断',send:'发送失败',timeout:'首次确认超时',queue:'消息通道中断',
+  route:'分线路由关闭',policy:'接入策略拒绝',other:'其他',peer:'对端关闭',replaced:'会话替换',shutdown:'停服'};
+export function entrySummary(entry) {
+  if(!entry) return [];
+  const causes={Egress:'出口紧张',Cpu:'计算繁忙',Storage:'存档承压',Latency:'多人确认变慢',Connections:'连接紧张'};
+  const mode=entry.mode==='Returning'?'仅限近期重连':entry.mode==='Slow'?'放慢接入':'正常接入';
+  const reason=causes[entry.cause];
+  const ends=Object.entries(endLabels).filter(([k])=>entry.ends?.[k]>0);
+  const summary=ends.map(([k,label])=>label+' '+entry.ends[k]).join('，');
+  const rows=[['自动接入',mode+(reason?' · '+reason:'')]];
+  if(Number.isFinite(entry.tx)) rows.push(['整机出口',(entry.tx/1000).toFixed(2)+' Mbps']);
+  if(Number.isFinite(entry.hostCpu)) rows.push(['整机 CPU 占用及等待',entry.hostCpu+'%']);
+  rows.push(['近两分钟连接结束',summary||'无']);
+  return rows;
+}
+
 // A blocked optional UDP echo or unavailable overlay metadata is inconclusive.
 // Only the replica check can suspend automatic placement on this host.
 export function pathsOf(n) {
@@ -60,6 +76,18 @@ export function assess(n) {
   if(live) {
     const r=live, pressure=[r.pressure,r.recovery?.pressure];
     const has = code=>pressure.includes(code);
+    const e=r.entry;
+    if(e?.mode==='Returning' || e?.mode==='Slow') {
+      const scope=e.lanes?.length?'分线 '+e.lanes.join('、')+' ':'';
+      const reason=({Egress:'核对整机出口，优先分流到其他机器。',Cpu:'检查同机负载与 CPU 抢占。',
+        Latency:'检查多名玩家的确认延迟和线路。',Storage:'检查存档积压和磁盘响应。',
+        Connections:'检查现有连接和人数上限。'})[e.cause]??'检查节点余量。';
+      if(e.mode==='Returning') add(73,scope+'已暂停新增',reason+'近期断线玩家仍可重试，压力回落后自动恢复。');
+      else add(38,scope+'正在放慢接入',reason+'新角色优先使用其他可用分线。');
+    }
+    const errors=['read','send','timeout','queue'].reduce((v,k)=>v+(e?.ends?.[k]??0),0);
+    if(errors>=Math.max(3,Math.ceil((r.players??0)/10)))
+      add(60,'近期连接中断较多','近两分钟记录 '+errors+' 次。查看连接结束分类，核对线路和服务器排队。');
     if(r.failed>0) add(99,'存档写入失败','暂缓新增玩家，优先检查磁盘空间、写权限和存档服务。');
     else if(r.overdue) add(96,'存档检查点超时','检查磁盘延迟和待写队列，确认积压开始下降。');
     else if(r.storage==='Paused') add(83,'存档积压，已暂停新增','优先恢复磁盘写入，等存档保护解除后再接入。');

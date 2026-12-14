@@ -404,6 +404,31 @@ class LoginTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             login.Broker(self.cfg)
 
+    def test_new_roles_rotate_machines_then_slots_and_bound_accounts_stay_put(self):
+        b=self.b
+        self.assertGreaterEqual(len(b.nodes),2)
+        slots=[1,2,3,4]
+        status={i:dict(maintenance=False,closed=False,epoch="3",used=20,compute=40) for i in slots}
+        b.route=lambda slot:(b.nodes[int(slot==4)],status[slot])
+        self.assertEqual([b.select_slot(slots) for _ in range(6)],[1,4,2,4,3,4])
+        status[4]["slow"]=True
+        self.assertNotIn(4,[b.select_slot(slots) for _ in range(4)])
+        for i in slots[:3]:
+            status[i]["closed"]=True
+        self.assertEqual(b.select_slot(slots),4)
+        status[4]["maintenance"]=True
+        self.assertIsNone(b.select_slot(slots))
+        seen=[]
+        def grant(slot,account,path):
+            seen.append((slot,account,path))
+            return 429,{"X-Reconnect-Ms":"3000"},{}
+        b.nodes[0].request=grant
+        self.assertEqual(b.handle(self.token,login.SESSION)[0],429)
+        self.assertEqual(seen,[(2,77,login.SESSION)])
+        self.assertEqual(b.select_slot([2]),None)
+        status[2]["closed"]=False
+        self.assertEqual(b.select_slot([2]),2)
+
     def test_udp_requires_config_and_a_pin_from_the_current_issuer(self):
         from unittest.mock import MagicMock
         pin=login.base64.b64encode(bytes(range(32))).decode()

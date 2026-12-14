@@ -146,3 +146,21 @@ test('relocating a vote distinguishes an expected handoff from majority loss',()
   assert.equal(fleet([n,other(2),other(4)],['a','b','c']).result.title,'部分节点不可见');
   assert.equal(fleet([n,other(2),other(3)],['a','b','c']).result.color,'green');
 });
+
+import {entrySummary} from './health.mjs';
+
+test('shared entry pressure identifies affected slots without summing host counters',()=>{
+  const make=(slot,mode)=>({slot,epoch:'3',players:10,out:400,cpu:100,
+    entry:{mode,cause:'Egress',tx:4280,hostCpu:82,ends:{read:2,peer:8}}});
+  const n={setup:{partitions:[make(1,'Slow'),make(3,'Returning'),{...make(4,'Returning'),epoch:'0'}]},live:{}};
+  aggregate(n);
+  assert.deepEqual(n.live.entry.ends,{read:4,peer:16});
+  assert.deepEqual(n.live.entry.lanes,[3]);
+  assert.match(assess(n).result.title,/分线 3 已暂停新增/);
+  const summary=entrySummary(n.live.entry).flat().join(' ');
+  assert.match(summary,/4.28 Mbps/);
+  assert.match(summary,/读端中断 4/);
+  assert.equal(assess(n).issues.filter(i=>i.title.includes('中断')).length,1);
+  assert.equal(state({entry:{mode:'Open',ends:{peer:200,replaced:125}}}).rank,0);
+  assert.deepEqual(entrySummary(null),[]);
+});

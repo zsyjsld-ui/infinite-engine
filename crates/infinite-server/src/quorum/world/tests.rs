@@ -426,3 +426,23 @@ async fn stale_local_world_reuses_map_blocks_and_repairs_a_returning_peer() {
     local.shutdown().await;
     lab.stop().await;
 }
+
+#[tokio::test]
+async fn connected_player_can_return_under_load_but_new_grants_wait() {
+    let mut lab=Lab::new(Layout::World).await;
+    let mut first=candidate(&lab.group,config(1,lab.dir.clone()),Default::default());
+    let world=first.wait_active(LIMIT).await.unwrap().client;
+    let mut ws=socket(&world,world.grant(PLAYER).await.unwrap().token_bytes,true).await;
+    ws.close(None).await.unwrap();
+    timeout(Duration::from_secs(5),async {
+        while world.host().unwrap().online_sessions()!=0 {sleep(Duration::from_millis(10)).await;}
+    }).await.unwrap();
+    assert!(world.queue.entry_json().contains(r#""peer":1"#));
+    world.queue.protect_for_test();
+    assert!(world.entry_hint().contains(r#""closed":true"#));
+    assert_eq!(world.session(Admission{account:79,..PLAYER}).await.status,429);
+    let ticket=world.grant(PLAYER).await.unwrap();
+    let _restored=socket(&world,ticket.token_bytes,true).await;
+    first.shutdown().await;
+    lab.stop().await;
+}

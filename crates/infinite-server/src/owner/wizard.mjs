@@ -52,7 +52,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
           !preview && expected===2 && position===0?'本机两副本':'副本 0'+(position+1);
         return `<div class="branch"><div class="machine"><div class="stat"><strong>${label(i)}</strong>${status(i)}</div>
           <small>${preview?'计划挂载':'配置'} ${+s.maps} 张地图 · 节点 ${+nodes[i].id}</small>
-          ${preview?'':(s.partitions||[]).filter(l=>l.epoch!=='0').map(l=>'<div class="lane"><b>地图 '+(+l.map)+' · 线 '+(+l.channel)+'</b>　'+(+l.players)+' 人 · '+(+l.out)+' kbps<small>'+esc(l.socket)+' · 代次 '+esc(l.epoch)+'</small></div>').join('')}
+          ${preview?'':(s.partitions||[]).filter(l=>l.epoch!=='0').map(l=>'<div class="lane"><b>地图 '+(+l.map)+' · 线 '+(+l.channel)+'</b>　'+(+l.players)+' 人 · '+(+l.out)+' kbps'+(l.entry?.mode==='Returning'?' · 仅限近期重连':l.entry?.mode==='Slow'?' · 放慢接入':'')+'<small>'+esc(l.socket)+' · 代次 '+esc(l.epoch)+'</small></div>').join('')}
           <div class="disk">${icon('disk')}${disk}<span>${position<0?(active(i)?esc(active(i).socket):s.port?'游戏端口 '+(+s.port):'接管时分配端口'):esc(s.address)}</span></div>
           ${preview || pair.readonly()?'':'<div class="row hostControls">'+hostButtons(nodes[i],i)+'</div>'}</div></div>`;
       }).join('')}</div><p class="note">${tip}</p>${preview?'':'<div class="row end"><button type="button" class="link" data-page="home">查看运行总览 ›</button></div>'}</div></article>`;

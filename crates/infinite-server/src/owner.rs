@@ -126,7 +126,7 @@ impl Local {
                 r#""warningKind":"{}","motionQuality":"{:?}","effort":"{:?}","packingPressure":{},"delayed":{},"late":{},"thinned":{},"#,
                 r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
                 r#""sizing":{},"maintenance":{},"paceSeconds":{},"batch":{},"#,
-                r#""accepted":{},"timeouts":{},"recovery":{}}}"#),
+                r#""accepted":{},"timeouts":{},"entry":{},"recovery":{}}}"#),
                 host.local_addr(),a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
                 number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
                 number(assessment.map(|s|s.compute_bps)),json_quote(&pressure),
@@ -137,7 +137,7 @@ impl Local {
                 assessment.is_some_and(|v| v.motion_thinned),
                 storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
                 storage.checkpoint_overdue(),storage.memory.blocked,
-                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,recovery)
+                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,host.entry_json(),recovery)
         } else { "null".into() };
         let setup=self.station.as_ref().map(|s|s.status()).unwrap_or_else(||"null".into());
         let transfers=self.group.clone().or_else(||self.station.as_ref().and_then(|s|s.group()))

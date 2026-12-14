@@ -153,18 +153,23 @@ export class SessionPool {
     if (!r.ok) throw Error('无法获取可选分线');
     const data = await r.json();
     if (!Array.isArray(data.choices) || data.choices.length>4) throw Error('无效分线');
-    const rows = data.choices.filter(x=>Number.isInteger(x.slot) && x.slot>0 && x.slot<=8 && permission.split('.')[2].includes(String(x.slot)));
+    const rows = data.choices.filter(x=>x && !x.closed && !x.maintenance && Number.isInteger(x.slot) && x.slot>0 && x.slot<=8 && permission.split('.')[2].includes(String(x.slot)));
     // Compare primary routes first. Alternate ingress is tested at admission.
     const paths = rows.map(x=>origins(x.paths)[0]);
     const samples = await this.survey(paths.filter(Boolean),signal);
     const load = v=>Number.isInteger(v) && v>=0 && v<=100 ? v : 50;
-    return rows.map((r,i)=>{
+    const ranked = rows.map((r,i)=>{
       const net = samples.find(s=>s.origin===paths[i]);
       const cost = Math.max(load(r.compute),load(r.used));
       const score = (net?.score??1200) + Math.round(cost*cost/100) +
         Math.max(0,cost-80)*6 + (r.pressure?250:0);
-      return {slot:r.slot, score, ms:net && net.miss<3?net.ms:null};
-    }).sort((a,b)=>a.score-b.score)[0] ?? null;
+      return {slow:r.slow===true, failed:net?.miss===3,
+        choice:{slot:r.slot, score, ms:net && net.miss<3?net.ms:null}};
+    });
+    // Prefer a responsive route over a failed probe, then shield hosts
+    // that are already pacing new arrivals. Keep broker order for ties.
+    return ranked.sort((a,b)=>Number(a.failed)-Number(b.failed) ||
+      Number(a.slow)-Number(b.slow) || a.choice.score-b.choice.score)[0]?.choice ?? null;
   }
 
   failedPath(grant) {

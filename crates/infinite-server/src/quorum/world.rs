@@ -136,13 +136,16 @@ impl World {
         };
         let (out, full) = host.recovery_load();
         let capacity = host.capacity_assessment();
-        let compute = capacity.map_or(0, |c| c.compute_bps / 100).min(100);
+        let admission=self.queue.signal();
+        let compute = capacity.map_or(0, |c| c.compute_bps / 100).min(100).max(admission.cpu);
         let used = (u64::from(out.payload_kbps) * 100).checked_div(u64::from(out.target_kbps))
-            .unwrap_or(0).min(100);
-        let closed = full || host.storage_health().phase == crate::StoragePhase::Paused;
-        let pressure = out.saturated || capacity.is_some_and(|c| c.pressure.is_some()
+            .unwrap_or(0).min(100).max(u64::from(admission.used));
+        let closed = full || host.storage_health().phase == crate::StoragePhase::Paused
+            || admission.mode==reconnect::Mode::Returning;
+        let slow=admission.mode==reconnect::Mode::Slow;
+        let pressure = slow || out.saturated || capacity.is_some_and(|c| c.pressure.is_some()
             || c.motion_thinned || c.additional_players() == Some(0));
-        format!(r#","compute":{compute},"used":{used},"pressure":{pressure},"closed":{closed}"#)
+        format!(r#","compute":{compute},"used":{used},"pressure":{pressure},"closed":{closed},"slow":{slow}"#)
     }
 
     pub(crate) fn maintenance_mode(&self, paused:bool)->Result<(),u16> {

@@ -17,6 +17,21 @@ export function capacity(n, signal) {
   if(signal?.rank>=40 && !signal.capacityLimit) return unknown('暂缓新增',signal.action);
   if(r.paceSeconds>0) return unknown('接入限速中','临时限速期间先观察队列，恢复自动接入后再试算。');
   if(signal?.rank && !signal.capacityLimit) return unknown('暂缓新增',signal.action);
+  // Do not add per-line estimates: they already compete for a common
+  // uplink. Show one sampled line at a time and re-evaluate after each batch.
+  const e=r.entry;
+  const hostBound=e && count(e.tx) && count(e.hostCpu) && count(e.used) && count(r.players)
+    ? Math.floor(r.players*Math.sqrt(80/Math.max(1,e.used,e.hostCpu))) : null;
+  if(r.multi && count(hostBound) && !r.thinned && !signal?.rank && !r.recovery?.waiting) {
+    const lanes=(n.setup?.partitions??[]).filter(l=>l.epoch!=='0' && !l.maintenance &&
+      l.entry?.mode==='Open' && count(l.spare) && l.players>=8);
+    const best=lanes.sort((a,b)=>b.spare-a.spare)[0];
+    if(best) {
+      const spare=Math.max(0,Math.min(best.spare,hostBound-r.players,Math.floor(best.players/2)));
+      return {label:spare?'约可再接 '+people(spare):'暂缓新增',spare,
+        action:spare?'按分线 '+best.slot+' 的近期负载估算。先小批接入，分线余量不可相加。':'先观察整机负载和分线余量。'};
+    }
+  }
   if(!p || ![r.players,r.recommended,p.worker,p.primary,p.egress,p.connections,p.free].every(count)
     || r.players<8 || !(r.target>0) || typeof p.shared!=='boolean' || typeof p.dense!=='boolean')
     return unknown('样本不足',signal?.rank ? signal.action :
@@ -29,6 +44,7 @@ export function capacity(n, signal) {
       '先把下载移到资源服。若仍不足，优先增加独立带宽或把新玩家分到另一出口。'],
     ['连接名额',Math.min(p.connections,r.players+p.free),'检查连接数上限与未完成的登录，必要时将新玩家分到其他节点。']
   ];
+  if(count(hostBound)) lines.push(['整机余量',hostBound,'检查同机 CPU 与实际网卡出口。建议分批接入并观察负载变化。']);
   const bound = Math.min(...lines.map(x=>x[1]),r.recommended,r.players+Math.floor(r.players/2));
   const hold = !!signal?.rank || r.thinned || r.recovery?.waiting>0;
   const spare = hold ? 0 : Math.max(0,bound-r.players);

@@ -2154,6 +2154,12 @@ impl MultiRoomEdgeServer {
         [self.shared.bandwidth.logging(), self.shared.assessment.logging(), self.packing_stats().automatic]
     }
 
+    pub(crate) fn machine_load(&self)->crate::machine::Status { self.shared.machine.machine.status() }
+
+    pub(crate) fn entry_json(&self)->String {
+        self.shared.recovery.as_ref().map_or_else(||"null".into(),|g|g.entry_json())
+    }
+
     pub(crate) fn recovery_load(&self) -> (crate::EgressHealth,bool) {
         // Don't feed the temporary thinning of motion back into admission.
         (self.shared.egress_health.lock().expect("egress health").measured,
@@ -2527,29 +2533,30 @@ async fn handle_edge_ws_connection(
         .map(|cfg| TokenBucketLimiter::new(cfg, Instant::now()));
     let mut outbox = crate::edge_outbox::EdgeOutbox::default();
 
-    loop {
+    use crate::quorum::world::reconnect::End;
+    let end = loop {
         if *stop.borrow() {
-            break;
+            break End::Shutdown;
         }
         tokio::select! {
-            _ = wait_shutdown(&mut stop) => break,
+            _ = wait_shutdown(&mut stop) => break End::Shutdown,
             _ = tokio::time::sleep_until(owner_ack_deadline),
                 if !matches!(&inbound_route, InboundRoute::None) && session_guard.requires_owner_ack() =>
             {
                 session_guard.emit_owner_ack_timeout(shared.now_ms());
                 let _ = timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
-                break;
+                break End::Timeout;
             }
             changed = control_rx.changed(), if gateway.slot.is_some() => {
-                if changed.is_err(){break;}
-                let Some(raw)=control_rx.borrow_and_update().clone() else {break;};
-                let Ok(packet)=shared.prepare_outbound(&mut session_guard,raw) else {break;};
+                if changed.is_err(){break End::Route;}
+                let Some(raw)=control_rx.borrow_and_update().clone() else {break End::Route;};
+                let Ok(packet)=shared.prepare_outbound(&mut session_guard,raw) else {break End::Other;};
                 let len=packet.len() as u64;
-                if !matches!(timeout(WS_SEND_TIMEOUT,ws.send(Message::Binary(packet.into()))).await,Ok(Ok(()))){break;}
+                if !matches!(timeout(WS_SEND_TIMEOUT,ws.send(Message::Binary(packet.into()))).await,Ok(Ok(()))){break End::Send;}
                 shared.bytes_sent_total.fetch_add(len,Ordering::Relaxed);
                 shared.ws_excess.fetch_add(crate::egress::ws_excess(len), Ordering::Relaxed);
             }
-            _ = &mut superseded => break,
+            _ = &mut superseded => break End::Replaced,
             _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
                 while let Some(pending_pkt) = outbox.drain_one(&mut pkt_rx) {
                     if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
@@ -2563,21 +2570,21 @@ async fn handle_edge_ws_connection(
                     }
                 }
                 let _ = timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
-                break;
+                break End::Route;
             }
             maybe_out = outbox.recv(&mut pkt_rx) => {
-                let Some(Ok(wire_pkt)) = maybe_out else { break };
+                let Some(Ok(wire_pkt)) = maybe_out else { break End::Queue };
                 let now = shared.now_ms();
                 if pkt_rx.len() >= 4 { packing.slow_path(now); }
                 let pack = packing.plan(&shared.packing, now, &wire_pkt);
                 let Ok(sealed_pkt) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack)
                 else {
-                    break;
+                    break End::Other;
                 };
                 let out_len = sealed_pkt.len() as u64;
                 if !matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed_pkt.into()))).await, Ok(Ok(())))
                 {
-                    break;
+                    break End::Send;
                 }
                 startup.record(shared.recovery.as_ref(),out_len);
                 shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
@@ -2599,7 +2606,7 @@ async fn handle_edge_ws_connection(
                                     }))),
                                 )
                                 .await;
-                                break;
+                                break End::Policy;
                             }
                         }
                         match session_guard.open_inbound(&bin, shared.now_ms()) {
@@ -2614,14 +2621,14 @@ async fn handle_edge_ws_connection(
                                         let now_us = shared.start_instant.elapsed().as_micros() as u64;
                                         let raw_pong = infinite_protocol::wire::pong(sent_us, now_us);
                                         let Ok(pong) = session_guard.prepare_pong(raw_pong) else {
-                                            break;
+                                            break End::Other;
                                         };
                                         let out_len = pong.len() as u64;
                                         if !matches!(
                                             timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(pong.into()))).await,
                                             Ok(Ok(()))
                                         ) {
-                                            break;
+                                            break End::Send;
                                         }
                                         shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                                         shared.ws_excess.fetch_add(crate::egress::ws_excess(out_len), Ordering::Relaxed);
@@ -2633,10 +2640,10 @@ async fn handle_edge_ws_connection(
                                         inbound_tx,
                                         ..
                                     } => {
-                                        if inbound_tx.try_send(plain).is_err() { break; }
+                                        if inbound_tx.try_send(plain).is_err() { break End::Queue; }
                                     }
                                     InboundRoute::VpcTrunk { trunk, tunnel_id } => {
-                                        if !trunk.send_client_to_authority(*tunnel_id, plain) { break; }
+                                        if !trunk.send_client_to_authority(*tunnel_id, plain) { break End::Queue; }
                                     }
                                     InboundRoute::None => {}
                                 }
@@ -2644,18 +2651,23 @@ async fn handle_edge_ws_connection(
                             Ok(InboundFrameOutcome::DroppedDecoyTrap) => {
                                 // Phantom HoneypotDecoy aimbot trap triggered: dropped at the edge!
                             }
-                            Err(_) => break,
+                            Err(_) => break End::Policy,
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
                         let _ = timeout(WS_SEND_TIMEOUT, ws.send(Message::Pong(p))).await;
                     }
                     Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Close(_))) => break End::Peer,
+                    None | Some(Err(_)) => break End::Read,
                     _ => {}
                 }
             }
         }
+    };
+    if let Some(gate)=&shared.recovery {
+        let local=pub_acc.home_realm().is_none().then(||pub_acc.account_id());
+        gate.finished(local,end);
     }
 
     if *stop.borrow() {
@@ -2997,30 +3009,31 @@ async fn handle_edge_wt_connection(
     let mut consecutive_dgram_bad_mac: u8 = 0;
     let mut invalid_dgram_channel_probes: u8 = 0;
 
-    loop {
+    use crate::quorum::world::reconnect::End;
+    let end = loop {
         if *stop.borrow() {
-            break;
+            break End::Shutdown;
         }
         tokio::select! {
-            _ = wait_shutdown(&mut stop) => break,
+            _ = wait_shutdown(&mut stop) => break End::Shutdown,
             _ = tokio::time::sleep_until(owner_ack_deadline),
                 if !matches!(&inbound_route, InboundRoute::None) && session_guard.requires_owner_ack() =>
             {
                 session_guard.emit_owner_ack_timeout(shared.now_ms());
                 quinn_conn.close(4008u32.into(), b"owner ack timeout");
-                break;
+                break End::Timeout;
             }
             changed = control_rx.changed(), if gateway.slot.is_some() => {
-                if changed.is_err() { break; }
-                let Some(raw) = control_rx.borrow_and_update().clone() else { break; };
-                let Ok(packet) = shared.prepare_outbound(&mut session_guard, raw) else { break; };
+                if changed.is_err() { break End::Route; }
+                let Some(raw) = control_rx.borrow_and_update().clone() else { break End::Route; };
+                let Ok(packet) = shared.prepare_outbound(&mut session_guard, raw) else { break End::Other; };
                 let len = packet.len() as u64;
                 if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &packet)).await, Ok(Ok(()))) {
-                    break;
+                    break End::Send;
                 }
                 shared.bytes_sent_total.fetch_add(len, Ordering::Relaxed);
             }
-            _ = &mut superseded => break,
+            _ = &mut superseded => break End::Replaced,
             _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
                 while let Some(pending_pkt) = outbox.drain_one(&mut pkt_rx) {
                     if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
@@ -3033,16 +3046,16 @@ async fn handle_edge_wt_connection(
                     }
                 }
                 quinn_conn.close(0u32.into(), b"route closed");
-                break;
+                break End::Route;
             }
             // Drive HTTP/3 control stream & keep `wt_session.connect_stream` alive!
             uni_res = wt_session.accept_uni() => {
                 if !matches!(uni_res, Ok(Some(_))) {
-                    break;
+                    break End::Read;
                 }
             }
             maybe_out = outbox.recv(&mut pkt_rx) => {
-                let Some(Ok(packet)) = maybe_out else { break };
+                let Some(Ok(packet)) = maybe_out else { break End::Queue };
                 let now = shared.now_ms();
                 if pkt_rx.len() >= 4 { packing.slow_path(now); }
                 if sampler.due(now) && matches!(inbound_route, InboundRoute::LocalShard { .. }) {
@@ -3054,7 +3067,7 @@ async fn handle_edge_wt_connection(
                 {
                     let max_dgram = quinn_conn.max_datagram_size().unwrap_or(0)
                         .saturating_sub(16).min(SAFE_WT_DATAGRAM_PAYLOAD_BYTES);
-                    let Ok((parts, fallback)) = datagram_health.split(packet, max_dgram, now) else { break };
+                    let Ok((parts, fallback)) = datagram_health.split(packet, max_dgram, now) else { break End::Other };
                     if fallback {
                         packing.slow_path(now);
                         shared.motion_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -3066,10 +3079,10 @@ async fn handle_edge_wt_connection(
 
                 if let Some(wire_pkt) = reliable {
                     let pack = packing.plan(&shared.packing, now, &wire_pkt);
-                    let Ok(sealed) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack) else { break };
+                    let Ok(sealed) = shared.prepare_batch(&mut session_guard, wire_pkt, false, pack) else { break End::Other };
                     let out_len = sealed.len() as u64;
                     if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &sealed)).await, Ok(Ok(()))) {
-                        break;
+                        break End::Send;
                     }
                     startup.record(shared.recovery.as_ref(),out_len);
                     shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
@@ -3080,7 +3093,7 @@ async fn handle_edge_wt_connection(
                 if let Some(unrel_pkt) = datagram {
                     let pack = packing.plan(&shared.packing, now, &unrel_pkt);
                     let Ok(sealed_dgram) = shared.prepare_batch(&mut session_guard, unrel_pkt, true, pack) else {
-                        break;
+                        break End::Other;
                     };
                     let framed = encode_h3_datagram(quarter_stream_id, &sealed_dgram);
                     let out_len = framed.len() as u64;
@@ -3094,12 +3107,12 @@ async fn handle_edge_wt_connection(
                 }
             }
             bi_in = bi_frames.next() => {
-                let Some(Ok(bin)) = bi_in else { break };
+                let Some(Ok(bin)) = bi_in else { break End::Read };
                 shared.bytes_rcvd_delta.fetch_add(bin.len() as u64, Ordering::Relaxed);
                 if let Some(limiter) = rate_limiter.as_mut() {
                     if !limiter.allow(bin.len(), Instant::now()) {
                         quinn_conn.close(4029u32.into(), b"inbound rate limit exceeded");
-                        break;
+                        break End::Policy;
                     }
                 }
                 match session_guard.open_inbound(&bin, shared.now_ms()) {
@@ -3112,10 +3125,10 @@ async fn handle_edge_wt_connection(
                             {
                                 let now_us = shared.start_instant.elapsed().as_micros() as u64;
                                 let raw_pong = infinite_protocol::wire::pong(sent_us, now_us);
-                                let Ok(pong) = session_guard.prepare_pong(raw_pong) else { break; };
+                                let Ok(pong) = session_guard.prepare_pong(raw_pong) else { break End::Other; };
                                 let out_len = pong.len() as u64;
                                 if !matches!(timeout(WS_SEND_TIMEOUT, write_wt_bistream_frame(&mut bi_tx, &pong)).await, Ok(Ok(()))) {
-                                    break;
+                                    break End::Send;
                                 }
                                 shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
                                 continue;
@@ -3123,20 +3136,20 @@ async fn handle_edge_wt_connection(
                         }
                         match &inbound_route {
                             InboundRoute::LocalShard { inbound_tx, .. } => {
-                                if inbound_tx.try_send(plain).is_err() { break; }
+                                if inbound_tx.try_send(plain).is_err() { break End::Queue; }
                             }
                             InboundRoute::VpcTrunk { trunk, tunnel_id } => {
-                                if !trunk.send_client_to_authority(*tunnel_id, plain) { break; }
+                                if !trunk.send_client_to_authority(*tunnel_id, plain) { break End::Queue; }
                             }
                             InboundRoute::None => {}
                         }
                     }
                     Ok(InboundFrameOutcome::DroppedDecoyTrap) => {}
-                    Err(_) => break,
+                    Err(_) => break End::Policy,
                 }
             }
             dgram_in = quinn_conn.read_datagram() => {
-                let Ok(raw_dgram) = dgram_in else { break };
+                let Ok(raw_dgram) = dgram_in else { break End::Read };
                 shared.bytes_rcvd_delta.fetch_add(raw_dgram.len() as u64, Ordering::Relaxed);
                 let Some((qid, payload)) = decode_h3_datagram(&raw_dgram) else {
                     invalid_dgram_channel_probes = invalid_dgram_channel_probes.saturating_add(1);
@@ -3146,7 +3159,7 @@ async fn handle_edge_wt_connection(
                             shared.now_ms(),
                         );
                         quinn_conn.close(4009u32.into(), b"protocol probe detected");
-                        break;
+                        break End::Policy;
                     }
                     continue;
                 };
@@ -3158,7 +3171,7 @@ async fn handle_edge_wt_connection(
                             shared.now_ms(),
                         );
                         quinn_conn.close(4009u32.into(), b"protocol probe detected");
-                        break;
+                        break End::Policy;
                     }
                     continue;
                 }
@@ -3218,12 +3231,16 @@ async fn handle_edge_wt_connection(
                                 );
                             }
                             quinn_conn.close(4009u32.into(), b"datagram tamper threshold");
-                            break;
+                            break End::Policy;
                         }
                     }
                 }
             }
         }
+    };
+    if let Some(gate)=&shared.recovery {
+        let local=pub_acc.home_realm().is_none().then(||pub_acc.account_id());
+        gate.finished(local,end);
     }
 
     if *stop.borrow() {
