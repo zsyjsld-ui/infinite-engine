@@ -5,6 +5,8 @@ use base64ct::{Base64UrlUnpadded,Encoding};
 mod control;
 pub(in crate::owner) use control::portal::Portal;
 mod disk;
+mod workers;
+pub(super) use workers::{read_mark,write_mark,restore_worker};
 mod transport;
 
 type Secret=[u8;32];
@@ -26,6 +28,7 @@ pub(in crate::owner) struct Peer {
 }
 
 struct Code {
+    worker:bool,
     key:Secret,
     generation:u64,
     expires:Instant,
@@ -37,6 +40,7 @@ struct Access {
     permit:bool,
     portal:control::portal::Gate,
     links:Vec<Peer>,
+    workers:Vec<Peer>,
 }
 
 pub(in crate::owner) struct Pairing {
@@ -101,8 +105,9 @@ impl Pairing {
             }
             _=>return Err(invalid()),
         };
+        let remote=workers::worker_key(&site)?.or(remote);
         let portal=control::portal::Gate::open(&site)?;
-        let access=Mutex::new(Access {remote,permit,portal,links:disk::load_links(&site)?,code:None});
+        let access=Mutex::new(Access {remote,permit,portal,links:disk::load_links(&site)?,workers:workers::load(&site)?,code:None});
         let pair=Arc::new(Self {site,node,addr,access,edit:Default::default(),control:Default::default()});
         pair.restore_control()?;
         Ok((pair,listener))
@@ -116,17 +121,22 @@ impl Pairing {
     fn credential(&self,mode:u8)->Result<Secret,u16> {
         let access=self.access.lock().unwrap();
         match mode {
-            1=>access.code.as_ref().filter(|c|c.expires>Instant::now()).map(|c|c.key).ok_or(410),
+            1|5=>access.code.as_ref().filter(|c|c.worker==(mode==5) && c.expires>Instant::now()).map(|c|c.key).ok_or(410),
             0=>access.remote.ok_or(403),
             _=>Err(400),
         }
     }
 
     pub(in crate::owner) fn nodes(&self)->Vec<Node> {
-        if let Some(list)=self.managed_nodes() {return list}
-        self.access.lock().unwrap().links.iter().map(|p|Node {
+        let managed=self.managed_nodes();
+        let access=self.access.lock().unwrap();
+        let mut list=managed.unwrap_or_else(||access.links.iter().map(|p|Node {
             name:format!("配对节点 {:02}",p.id),source:Source::Paired(p.clone()),
-        }).collect()
+        }).collect());
+        list.extend(access.workers.iter().map(|p|Node {
+            name:format!("接管宿主 {:02}",p.id),source:Source::Paired(p.clone()),
+        }));
+        list
     }
 
     pub(in crate::owner) fn info(&self)->String {
@@ -139,17 +149,25 @@ impl Pairing {
         let seconds=code.map_or(0,|c|c.expires.saturating_duration_since(Instant::now()).as_secs()+1);
         let generation=code.map_or(0,|c|c.generation);
         let links=access.links.iter().map(|p|p.id).collect::<Vec<_>>();
-        format!(r#"{{"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
+        let workers=access.workers.iter().map(|p|p.id).collect::<Vec<_>>();
+        let extra=self.site.state.lock().unwrap().mounted.as_ref().is_some_and(Mounted::extra);
+        let expandable=self.expandable();
+        format!(r#"{{"workers":{workers:?},"extra":{extra},"expandable":{expandable},"control":{control},"grant":{grant},"id":{},"addr":"{}","hub":{hub},"fresh":{},"authorized":{},"links":{links:?},"seconds":{seconds},"generation":"{generation}"}}"#,
             s.id(),self.addr,s.fresh(),access.remote.is_some())
     }
 
-    fn issue(&self)->Result<String,u16> {
+    fn issue(&self,worker:bool)->Result<String,u16> {
         let s=&self.site;
-        if s.binding.get().map_or(!s.fresh(),|b|b.hub==s.id()) {return Err(CONFLICT)}
+        if worker {
+            let state=s.state.lock().unwrap();
+            if s.binding.get().is_some() || state.mounted.as_ref().is_some_and(|m|!m.extra() || m.phase!=Phase::Parked)
+                || (state.socket.is_none() && state.mounted.is_none()) { return Err(CONFLICT) }
+        } else if s.binding.get().map_or(!s.fresh(),|b|b.hub==s.id()) {return Err(CONFLICT)}
         let key=random()?;
         let generation=getrandom::u64().map_err(|_|500u16)?;
-        self.access.lock().unwrap().code=Some(Code {key,generation,expires:Instant::now()+TTL});
-        Ok(format!("{generation}\nIE1-{}@{}/{}",s.id(),self.addr,encode(&key)))
+        self.access.lock().unwrap().code=Some(Code {worker,key,generation,expires:Instant::now()+TTL});
+        let prefix=if worker {"IEH1"} else {"IE1"};
+        Ok(format!("{generation}\n{prefix}-{}@{}/{}",s.id(),self.addr,encode(&key)))
     }
 
     fn bind(&self,hub:u32,key:Secret)->Result<(),u16> {
@@ -190,6 +208,9 @@ impl Pairing {
     }
 
     pub(in crate::owner) async fn change(self:&Arc<Self>,action:&str,input:&str)->Result<String,u16> {
+        if action=="extend" {return self.extend(input).await}
+        if action=="unlink" {return self.unlink(input).await}
+        if action=="detach" {return self.detach_worker(self.credential(0)?,input).await}
         if action.starts_with("portal-") {return self.grant_change(action,input).await}
         if input.is_empty() {
             match action {
@@ -202,7 +223,7 @@ impl Pairing {
         let mut saved=self.local().saved.clone().try_lock_owned().map_err(|_|CONFLICT)?;
         let mut links=self.access.lock().unwrap().links.clone();
         match action {
-            "issue" if input.is_empty()=>return self.issue(),
+            "issue"|"issue-host" if input.is_empty()=>return self.issue(action=="issue-host"),
             "cancel"=>{
                 let mut access=self.access.lock().unwrap();
                 if access.code.as_ref().is_some_and(|c|c.generation.to_string()!=input) {return Err(CONFLICT)}

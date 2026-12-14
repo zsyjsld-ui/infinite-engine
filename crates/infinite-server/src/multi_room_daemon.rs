@@ -2114,6 +2114,17 @@ impl MultiRoomEdgeServer {
         self.shared.admission.stats(&self.shared)
     }
 
+    pub(crate) fn in_maintenance(&self) -> bool {
+        self.shared.admission.maintenance.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn toggle_maintenance(&self, paused:bool) -> Result<(),u16> {
+        // Serialize with final ticket validation, including queued connections.
+        let _lock=self.shared.topology.lock().map_err(|_|503u16)?;
+        self.shared.admission.maintenance.compare_exchange(!paused,paused,Ordering::AcqRel,Ordering::Acquire)
+            .map(|_|()).map_err(|_|409)
+    }
+
     pub(crate) fn owner_pacing(&self) -> u64 {
         self.shared.admission.remaining(self.now_ms()).div_ceil(1000)
     }
@@ -3257,6 +3268,7 @@ async fn admit_handshake(
     pkt_tx: mpsc::Sender<Vec<u8>>,
     datagram_mode: bool,
 ) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
+    if shared.admission.maintenance.load(Ordering::Acquire) { return Err(EdgeAdmissionError::UnknownLease); }
     let image = shared.prefetch_hello(hello).await?;
     shared.admission.run(shared, |now_ms| {
         admit_ready(gateway, shared, hello, now_ms, pkt_tx, datagram_mode, image)

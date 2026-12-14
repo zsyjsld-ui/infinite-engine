@@ -109,6 +109,14 @@ pub struct World {
 
 impl World {
     pub fn epoch(&self)->u64 { self.epoch }
+    /// Stop issuing public tickets while existing connections finish playing.
+    pub fn maintenance(&self)->bool {
+        self.host.upgrade().is_some_and(|h|h.in_maintenance())
+    }
+    pub(crate) fn maintenance_mode(&self, paused:bool)->Result<(),u16> {
+        let host=self.host.upgrade().filter(|h|self.fence.ready() && !h.world_stopping()).ok_or(409u16)?;
+        host.toggle_maintenance(paused)
+    }
     /// Current generation only. Does not retain any role images.
     pub fn archive_recovery(&self) -> ArchiveRecoveryStats { self.recovery.stats() }
     pub fn reconnect_stats(&self)->ReconnectStats { self.queue.stats() }
@@ -130,12 +138,12 @@ impl World {
 
     /// Only after authenticating the caller and resolving its authoritative location.
     pub async fn grant(&self,player:Admission)->Result<crate::DirectMapSessionGrant,Error> {
-        if player.account==0 || !self.fence.ready() { return Err(Error::Stopped); }
+        if player.account==0 || self.maintenance() || !self.fence.ready() { return Err(Error::Stopped); }
         let index=self.slots.binary_search_by_key(&player.slot,|slot|slot.slot).map_err(|_|Error::Configuration)?;
         let slot=self.slots[index];
         let pass=self.queue.enter(index,player).await?;
         let host=self.host.upgrade().ok_or(Error::Stopped)?;
-        if !self.fence.ready() || host.world_stopping() { return Err(Error::Stopped); }
+        if !self.fence.ready() || host.world_stopping() || host.in_maintenance() { return Err(Error::Stopped); }
         let result=tokio::task::spawn_blocking(move || {
             let id=getrandom::u64().map_err(|_|Error::Stopped)?.max(1);
             let ticket=host.issue_direct_map_entry_session(player.account,id,slot.map,slot.channel,10_000)
@@ -150,7 +158,7 @@ impl World {
         // Cross a fresh barrier *after* admission, including any wait for the pool.
         let row=self.db.read(CONTROL).await.map_err(Error::Storage)?;
         let data=row.value.ok_or(Error::Stopped)?;
-        if !self.fence.ready() || ticket.map_epoch!=self.epoch || data.len()!=60
+        if self.maintenance() || !self.fence.ready() || ticket.map_epoch!=self.epoch || data.len()!=60
             || data[32..40]!=self.epoch.to_le_bytes() || data[40..44]!=self.node.0.to_le_bytes() {
             return Err(Error::Stopped);
         }
@@ -169,7 +177,7 @@ impl World {
                 .with_header("Cache-Control","no-store"),
             Err(_)=>return unavailable(),
         };
-        let mut fields=format!(r#""ws":{},"token":"{}","mapId":{},"channelId":{},"mapEpoch":"{}","nodeId":{}"#,
+        let mut fields=format!(r#""ws":{},"token":"{}","mapId":{},"channelId":{},"mapEpoch":"{}","maintenanceCheck":true,"nodeId":{}"#,
             crate::edge_http::json_quote(&ticket.ws_endpoint),Base64::encode_string(&ticket.token_bytes),
             ticket.map_id.0,ticket.channel_id.0,ticket.map_epoch,self.node.0);
         if let Some(keys)=ticket.bootstrap_keys {
@@ -206,6 +214,26 @@ impl Failover<World> {
             if !world.fence.ready() { return Ok(None); }
             Ok(world.host.upgrade().map(|h|(h,world.epoch(),world.reconnect_stats(),world.archive_recovery())))
         }
+    }
+
+    // A standby may be restoring its first session when the operator asks
+    // it to leave. Let acquisition settle. Never abort a newly live session.
+    pub(crate) async fn retire(&mut self, epoch:u64, limit:Duration)->Result<(),Error> {
+        self.retiring.store(true,Ordering::Release);
+        if epoch!=0 {
+            if self.active().is_none_or(|s|s.client.epoch()!=epoch) {return Err(Error::Stopped)}
+            return self.drain_world(limit).await;
+        }
+        let started=tokio::time::Instant::now();
+        while !self.task.is_finished() {
+            if self.active().is_some() {
+                self.retiring.store(false,Ordering::Release);
+                return Err(Error::Stopped);
+            }
+            if started.elapsed()>=limit {return Err(Error::Stopped)}
+            sleep(Duration::from_millis(30)).await;
+        }
+        Ok(())
     }
 
     /// Use this for planned stops. Retain the supervisor and retry on timeout.
@@ -297,7 +325,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     host.set_http_handler(Some(async_http_handler(move |request| {
         let (service,auth,other,origins)=(service.clone(),authorize.clone(),fallback.clone(),origins.clone());
         async move {
-            if request.path!="/session" {
+            if request.path!="/session" && request.path!="/session/maintenance" {
                 return match other {
                     Some(handler)=>handler.handle(request).await,
                     None=>EdgeHttpResponse::not_found(),
@@ -309,6 +337,13 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
                 return EdgeHttpResponse::forbidden("unexpected origin");
             }
             let response=match auth(&request) {
+                Some(_) if request.path=="/session/maintenance"=>
+                    EdgeHttpResponse::json(200,format!(r#"{{"maintenance":{},"epoch":"{}"}}"#,service.maintenance(),service.epoch()))
+                        .with_header("Cache-Control","no-store"),
+                Some(_) if service.maintenance()=>EdgeHttpResponse::new(503)
+                    .with_header("X-World-Maintenance","1").with_header("Retry-After","15")
+                    .with_header("Access-Control-Expose-Headers","X-World-Maintenance, Retry-After")
+                    .with_header("Cache-Control","no-store"),
                 Some(player)=>service.session(player).await,
                 None=>EdgeHttpResponse::unauthorized("authentication required").with_header("Cache-Control","no-store"),
             }.with_header("Connection","close");

@@ -79,7 +79,7 @@ impl Pairing {
                 let key=random()?;
                 let generation=getrandom::u64().map_err(|_|500u16)?;
                 let group=self.fingerprint()?;
-                let code=Code {key,generation,expires:Instant::now()+TTL};
+                let code=Code {worker:false,key,generation,expires:Instant::now()+TTL};
                 self.access.lock().unwrap().portal.code=Some((code,t));
                 Ok(format!("{generation}\nIEP1-{}@{}/{group}/{}",t.id,self.addr,encode(&key)))
             }

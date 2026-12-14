@@ -1,3 +1,4 @@
+import {hostButtons} from './host.mjs';
 import {forecast,resources} from './planning.mjs';
 
 // One selected node, no writes on open or refresh. A changed target invalidates
@@ -64,6 +65,9 @@ export function quickPanel({$,read,update,navigate,serialize,labels,units}) {
       $('operations').hidden=true;
       return;
     }
+    const controls=locked?'':hostButtons(ctx.node,index);
+    $('quickHost').hidden=!controls;
+    $('quickHost').innerHTML=controls;
     trial(ctx.plan);
     const n=ctx.node,r=n.live, current=r.paceSeconds;
     $('quickNote').textContent=(ctx.plan.spare>0?ctx.plan.label+'。':'')+ctx.plan.action;

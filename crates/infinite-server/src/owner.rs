@@ -121,7 +121,7 @@ impl Local {
                 r#""out":{},"target":{},"saturated":{},"warning":{},"missed":{},"busy":{},"tickUs":{},"#,
                 r#""warningKind":"{}","motionQuality":"{:?}","effort":"{:?}","packingPressure":{},"delayed":{},"late":{},"thinned":{},"#,
                 r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
-                r#""sizing":{},"paceSeconds":{},"batch":{},"#,
+                r#""sizing":{},"maintenance":{},"paceSeconds":{},"batch":{},"#,
                 r#""accepted":{},"timeouts":{},"recovery":{}}}"#),
                 host.local_addr(),a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
                 number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
@@ -133,7 +133,7 @@ impl Local {
                 assessment.is_some_and(|v| v.motion_thinned),
                 storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
                 storage.checkpoint_overdue(),storage.memory.blocked,
-                sizing,host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,recovery)
+                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,recovery)
         } else { "null".into() };
         let setup=self.station.as_ref().map(|s|s.status()).unwrap_or_else(||"null".into());
         let transfers=self.group.clone().or_else(||self.station.as_ref().and_then(|s|s.group()))
@@ -197,6 +197,7 @@ impl Local {
     async fn checked(&self, action:&str, body:&str, valid:impl FnOnce()->bool+Send+'static)->Result<String,u16> {
         match action {
             "state" => self.snapshot(),
+            "live" if body.starts_with("host/") => self.host_change(body,valid).await,
             "live" => self.switches(body,valid),
             "preview" | "save" => {
                 let mut saved = self.saved.clone().try_lock_owned().map_err(|_|409u16)?;

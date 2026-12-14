@@ -170,6 +170,7 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
             "/pair.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("pair.mjs").as_slice())),
             "/wizard.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("wizard.mjs").as_slice())),
             "/planning.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("planning.mjs").as_slice())),
+            "/host.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("host.mjs").as_slice())),
             "/quick.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("quick.mjs").as_slice())),
             "/health.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("health.mjs").as_slice())),
             "/panel.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("panel.mjs").as_slice())),

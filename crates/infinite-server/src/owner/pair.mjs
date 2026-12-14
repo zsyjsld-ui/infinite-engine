@@ -175,7 +175,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     if(!info) return;
     const {id,hub,addr,fresh,authorized,links,seconds}=info;
     const member=hub!==0 && hub!==id, root=hub===id;
-    const enabled=fresh || !!hub;
+    const enabled=fresh || !!hub || info.extra;
     const pending=!!seconds && enabled && !root;
     if(generation && info.generation!==generation) clearCode();
     if(current?.seconds && !pending && !changing) {
@@ -190,11 +190,18 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     $('pairHint').textContent=installed?'固定管理组 · 配对发起节点 '+hub:!enabled?'原组继续沿用已有管理方式。':member?
       '配对后仍保留本机管理权限。重新授权仅限原主控。':
       links.length===2?'已添加两台服务器，可在下方检查组网。':'仅在受保护的私网配对。每台服务器保留独立的管理密钥。';
-    $('addPeer').hidden=!enabled || member || (installed?nodes.slice(1,3).every(Boolean):links.length>=2);
+    if(info.extra) {
+      $('pairRole').innerHTML=pill('接管宿主','blue');
+      $('pairHint').textContent='本机不保存投票副本。退出接管后可由原发起节点移除。';
+    }
+    $('extendPeer').hidden=!info.expandable;
+    $('issueHost').hidden=!fresh && !(info.extra && nodes[0]?.setup?.phase==='parked');
+    $('issue').hidden=!!info.extra;
+    $('addPeer').hidden=info.extra || !enabled || member || (installed?nodes.slice(1,3).every(Boolean):links.length>=2);
     $('addPeer').querySelector('label').textContent=installed?'恢复已有节点的配对授权':'在主控添加服务器';
     $('addPeer').querySelector('small').textContent=installed?'撤销后仅可重新配对原编号、原地址，之后需重新允许接管。':'每组可添加两台服务器。请先核对编号和私网地址。';
     $('addPeer').querySelector('button').textContent=installed?'恢复授权':'添加服务器';
-    $('sendCode').hidden=!enabled || root || (installed && authorized);
+    $('sendCode').hidden=info.extra && nodes[0]?.setup?.phase!=='parked' || !enabled || root || (installed && authorized);
     $('pairPending').hidden=!pending;
     $('pairCreate').hidden=pending;
     $('issued').parentElement.hidden=!generation;
@@ -203,11 +210,33 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     tick();
     const buttons=(installed?[]:links).map(id=>{
       const b=document.createElement('button');
-      b.className='btn'; b.textContent='移除节点 '+id;
+      b.className='btn'; b.textContent='断开节点 '+id+' 的管理连接';
       b.onclick=()=>change('forget',String(id),'从主控移除节点 '+id+'？',['仅移除管理连接，保留部署、存档和组成员。重新连接需要新码。']);
       return b;
     });
-    if(authorized) {
+    for(const n of nodes.filter(n=>n?.setup?.extra && n.setup.phase==='parked' && info.workers?.includes(n.id))) {
+      const b=document.createElement('button');
+      b.className='btn'; b.textContent='移除已退出的宿主 '+n.id;
+      b.onclick=()=>change('unlink',n.id+'/'+n.setup.revision,'从组中移除宿主 '+n.id+'？',
+        ['只解除已停用宿主的关联，不删除原组存档。','再次配对前需重新启动这台机器的启动器。']);
+      buttons.push(b);
+    }
+    for(const id of info.workers||[]) {
+      if(nodes.some(n=>n?.setup?.extra && n.id===id)) continue;
+      const b=document.createElement('button');
+      b.className='btn'; b.textContent='核对宿主 '+id+' 的移除回执';
+      b.onclick=()=>change('unlink',id+'/receipt','核对宿主 '+id+' 是否已经移除？',
+        ['仅在目标机确认曾解除本次配对后清除记录。若只是离线，仍保留关联。']);
+      buttons.push(b);
+    }
+    if(info.extra && nodes[0]?.setup?.phase==='parked') {
+      const b=document.createElement('button');
+      b.className='btn'; b.textContent='解除本机与原组的关联';
+      b.onclick=()=>change('detach',nodes[0].setup.revision,'本机退出原组？',
+        ['解除本机对原主控的授权，重启后可重新登记。请在原配对发起节点核对移除回执。']);
+      buttons.push(b);
+    }
+    if(authorized && !info.extra) {
       const b=document.createElement('button');
       b.className='btn'; b.textContent=installed?'撤销配对与接管授权':'撤销主控授权';
       b.onclick=()=>change('revoke','','撤销主控管理权限？',[installed?'同时停止本机管理接管。恢复时需向原配对节点重新发码并允许接管。':'停止接受主控的新管理请求。副本与已部署的服务继续运行。']);
@@ -222,13 +251,13 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     try {
       if(title && !await confirmChange(title,lines)) return;
       const reply=await api('pair/'+action,body);
-      if(action==='issue') {
+      if(action==='issue' || action==='issue-host') {
         const [stamp,code]=reply.split('\n');
         generation=stamp;
         $('issued').value=code;
         until=Date.now()+300000;
       } else if(action!=='forget') clearCode();
-      const text=({permit:'已允许管理接管。',withdraw:'本机已暂停参与。',enable:'已启用自动接管。',issue:'请复制配对码，在主控的“添加服务器”中使用。',cancel:'配对码已作废。',add:current?.control.installed?'已恢复配对，请在该节点重新允许接管。':'已添加服务器，主控可继续部署。',revoke:'已撤销主控授权。',forget:'已从主控移除管理连接。'})[action];
+      const text=({'issue-host':'把加入码交给原配对发起节点，仅用于可信私网。',extend:'宿主已登记，正在核对启动条件。请查看下方组网状态。',unlink:'已从组内移除。',detach:'本机已移除，请在原发起节点核对回执。重启后可重新登记。',permit:'已允许管理接管。',withdraw:'本机已暂停参与。',enable:'已启用自动接管。',issue:'请复制配对码，在主控的“添加服务器”中使用。',cancel:'配对码已作废。',add:current?.control.installed?'已恢复配对，请在该节点重新允许接管。':'已添加服务器，主控可继续部署。',revoke:'已撤销主控授权。',forget:'已从主控移除管理连接。'})[action];
       result(text);
       record([text]);
       await refresh();
@@ -240,6 +269,16 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
       $('pairing').removeAttribute('aria-busy');
     }
   }
+  $('issueHost').onclick=()=>change('issue-host','','允许本机加入运行中的组？',['持码人可以把这台机器加入其接管池并管理它。只交给可信组，5 分钟内单次有效。']);
+  $('extendPeer').onsubmit=e=>{
+    e.preventDefault();
+    const code=$('hostCode').value.trim();
+    $('hostCode').value='';
+    const match=/^IEH1-(\d+)@([a-fA-F0-9.:\[\]]+)\/[A-Za-z0-9_-]{43}$/.exec(code);
+    if(!match) return result('请使用完整的 IEH1 运行组加入码。',true);
+    change('extend',code,'添加接管宿主 '+match[1]+'？',['请核对新机器私网地址 '+match[2],
+      '新机器将获得读写本组存档所需的凭据。只添加自己控制的可信服务器。','不改变三份投票副本，不会立即搬迁在线玩家。']);
+  };
   $('issue').onclick=()=>change('issue','');
   $('cancelCode').onclick=()=>change('cancel',current.generation);
   $('copyCode').onclick=async()=>{
@@ -264,7 +303,7 @@ export function pairing({$,api,confirmChange,pill,refresh,record,busy}) {
     if(+id===current.id || (!current.control.installed && current.links.includes(+id))) return result('编号已存在。重新授权前请先移除旧管理连接。',true);
     change('add',code,(current.control.installed?'恢复节点 ':'添加节点 ')+id+'？',['请与新服务器页面核对私网地址 '+addr,'首次配对将绑定此主控。请只使用可信服务器生成的配对码。']);
   };
-  return {render,portal:()=>!!current?.portal,busy:()=>changing,member:()=>current?.hub && current.hub!==current.id &&
+  return {render,portal:()=>!!current?.portal,busy:()=>changing,member:()=>current?.extra || current?.hub && current.hub!==current.id &&
       !(current.control.installed && current.control.permitted),
     disconnected:()=>{
       if(!current?.control.installed) return;

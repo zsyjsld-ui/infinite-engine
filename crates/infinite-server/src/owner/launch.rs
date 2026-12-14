@@ -7,6 +7,8 @@ use infinite_cluster::durable::MapImage;
 use std::{fs, io::Write, net::SocketAddr, path::{Path,PathBuf}};
 use tokio::net::TcpListener;
 mod plan;
+mod lifecycle;
+use lifecycle::Phase;
 mod ready;
 pub(super) mod pair;
 use plan::Plan;
@@ -17,9 +19,13 @@ struct Mounted {
     group: Group,
     _voters: Vec<Replica>,
     service: Option<Failover<World>>,
+    phase: Phase,
 }
 
 struct State {
+    error:u16,
+    detached:bool,
+    revision:u64,
     socket: Option<ready::Ready>,
     mounted: Option<Mounted>,
 }
@@ -34,6 +40,8 @@ pub(super) struct Station {
     offer: String,
     address: SocketAddr,
     start: Box<Start>,
+    workers:Mutex<Vec<u32>>,
+    changes: Arc<AsyncMutex<()>>,
     state: Mutex<State>,
 }
 
@@ -115,22 +123,47 @@ impl Launch {
                 let (a,b)=(load.clone(),auth.clone());
                 group.worlds(config,move |m|a(m),move |r|b(r)).map_err(|_|422)
             }),
-            state:Mutex::new(State {socket:Some(ready),mounted:None}),
+            workers:Default::default(),changes:Default::default(),
+            state:Mutex::new(State {error:0,detached:false,revision:getrandom::u64().map_err(|_|io::Error::other("random"))?,socket:Some(ready),mounted:None}),
         });
         pair::restore(&site)?;
         let enabled=existing(&site.dir.join("enabled"))?;
-        if let Some(text)=existing(&site.dir.join("plan"))? {
+        let original=existing(&site.dir.join("plan"))?;
+        let worker=pair::restore_worker(&site)?;
+        let parked=pair::read_mark(&site)?;
+        if let Some(m)=worker {
+            if original.is_some() || enabled.is_some() || site.binding.get().is_some()
+                || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
+                return Err(io::Error::other("conflicting host identity"))
+            }
+            let resume=parked.as_deref()==Some(&format!("run/{}",m.plan.label));
+            if parked.is_some() && !resume && parked.as_deref()!=Some(&format!("park/{}",m.plan.label)) {
+                return Err(io::Error::other("invalid host intent"))
+            }
+            {
+                let mut state=site.state.lock().unwrap();
+                state.socket.take();
+                state.mounted=Some(m);
+            }
+            if resume { site.activate(&mut prepared.saved,true).map_err(|_|io::Error::other("cannot resume candidate"))?; }
+        } else if let Some(text)=original {
             let plan=Plan::check(&site,&text).map_err(|_|io::Error::other("invalid world membership"))?;
             if enabled.as_ref().is_some_and(|s|s!=&plan.label) {return Err(io::Error::other("invalid activation"))}
+            let pause=parked.as_deref()==Some(&format!("park/{}",plan.label));
+            if parked.is_some() && (enabled.is_none() || (!pause && parked.as_deref()!=Some(&format!("run/{}",plan.label)))) {
+                return Err(io::Error::other("invalid host intent"))
+            }
             site.mount(plan,true).await.map_err(|_|io::Error::other("cannot reopen original replica"))?;
-            if enabled.is_some() {
+            if pause {
+                site.state.lock().unwrap().mounted.as_mut().unwrap().phase=Phase::Parked;
+            } else if enabled.is_some() {
                 let station=site.clone();
                 prepared=tokio::task::spawn_blocking(move || {
                     station.activate(&mut prepared.saved,true).map_err(|_|io::Error::other("cannot resume world"))?;
                     Ok::<_,io::Error>(prepared)
                 }).await??;
             }
-        } else if enabled.is_some() || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
+        } else if parked.is_some() || enabled.is_some() || (0..3).any(|i|site.dir.join(format!("voter-{i}")).exists()) {
             return Err(io::Error::other("missing membership, refusing to initialize"));
         }
         let observer=site.clone();
@@ -145,14 +178,16 @@ impl Launch {
     /// After stopping the console, stop standby candidates first and
     /// drain the leader while all voters are still running. Retry on error.
     pub async fn stop_candidate(&self, limit:Duration) -> Result<(),crate::quorum::Error> {
-        let service=self.0.state.lock().unwrap().mounted.as_mut().and_then(|m|m.service.take());
-        if let Some(mut service)=service {
-            if service.active().is_some() {
-                if let Err(e)=service.drain_world(limit).await {
-                    self.0.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
-                    return Err(e);
-                }
-            } else {service.shutdown().await;}
+        let _change=self.0.changes.lock().await;
+        let service=self.0.state.lock().unwrap().mounted.as_mut().and_then(|m|{
+            let epoch=m.epoch();
+            m.service.take().map(|s|(s,epoch))
+        });
+        if let Some((mut service,epoch))=service {
+            if let Err(e)=service.retire(epoch,limit).await {
+                self.0.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -187,10 +222,15 @@ impl Station {
     pub(super) fn status(&self)->String {
         let state=self.state.lock().unwrap();
         let (phase,group,ids)=match &state.mounted {
-            Some(m)=>(if m.service.is_some() {"running"} else {"staged"},m.plan.label.as_str(),m.plan.ids.as_slice()),
-            None=>(if state.socket.is_some() {"ready"} else {"blocked"},"",&[][..]),
+            Some(m)=>(m.phase.name(),m.plan.label.as_str(),m.plan.ids.as_slice()),
+            None=>(if state.detached {"detached"} else if state.socket.is_some() {"ready"} else {"blocked"},"",&[][..]),
         };
-        format!(r#"{{"phase":"{phase}","group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
+        let rev=state.revision;
+        let error=state.error;
+        let extra=state.mounted.as_ref().is_some_and(|m|m.extra());
+        let epoch=state.mounted.as_ref().map_or(0,Mounted::epoch);
+        let workers=self.workers.lock().unwrap().clone();
+        format!(r#"{{"phase":"{phase}","hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
             &self.manifest_tag()[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
     }
 
@@ -221,7 +261,7 @@ impl Station {
             };
             voters.push(voter.map_err(|_|500u16)?);
         }
-        self.state.lock().unwrap().mounted=Some(Mounted {plan,group,_voters:voters,service:None});
+        self.state.lock().unwrap().mounted=Some(Mounted {plan,group,_voters:voters,service:None,phase:Phase::Staged});
         Ok(())
     }
 
@@ -237,7 +277,10 @@ impl Station {
         config.check().map_err(|_|422u16)?;
         if !reopen {create(&self.dir.join("enabled"),&label).map_err(|_|500u16)?}
         let service=(self.start)(&group,config)?;
-        self.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
+        let mut state=self.state.lock().unwrap();
+        let m=state.mounted.as_mut().unwrap();
+        m.service=Some(service);
+        m.phase=Phase::Running;
         Ok(())
     }
 }
@@ -251,7 +294,7 @@ impl Station {
         let (mounted,running)={
             let state=self.state.lock().unwrap();
             match &state.mounted {
-                Some(m) if m.plan.text==input => (true,m.service.is_some()),
+                Some(m) if !m.extra() && matches!(m.phase,Phase::Staged|Phase::Running) && m.plan.text==input => (true,m.service.is_some()),
                 None if state.socket.is_some() => (false,false),
                 _=>return Err(409),
             }

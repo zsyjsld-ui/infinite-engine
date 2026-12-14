@@ -133,3 +133,33 @@ test('single origin transport failures also disperse retries before HTTP becomes
   assert.equal(pool.retryDelay({}, 0), 2100);
   assert.equal(pool.delay(8), 32400);
 });
+
+test('planned maintenance pauses the pool without probing standbys',async t=>{
+  const pool=new SessionPool(paths,page);
+  const fetch=t.mock.method(globalThis,'fetch',async()=>({ok:false,status:503,
+    headers:new Headers({'X-World-Maintenance':'1','Retry-After':'1'})}));
+  await assert.rejects(pool.fresh(),e=>e.maintenance && e.busy && pool.retryDelay(e,0)>=15000);
+  assert.equal(fetch.mock.callCount(),1);
+  assert.equal(pool.index,0);
+});
+
+test('maintenance checks follow only the active session and discard stale or cancelled results',async t=>{
+  const pool=new SessionPool(paths,page), changes=[], calls=[];
+  const replies=[['9',true],['10',true],['10',true],['10',false],['10',true]];
+  let tick;
+  t.mock.method(globalThis,'setTimeout',fn=>{tick=fn});
+  t.mock.method(globalThis,'fetch',async(url,opts)=>{
+    calls.push([url,opts.redirect]);
+    const [epoch,maintenance]=replies.shift();
+    return {ok:true,json:async()=>({epoch,maintenance})};
+  });
+  assert.equal(pool.watchMaintenance({},()=>{}),undefined);
+  const stop=pool.watchMaintenance({mapEpoch:'10',maintenanceCheck:true},v=>changes.push(v));
+  for(let i=0;i<4;i++) await tick();
+  const pending=tick();
+  stop();
+  await pending;
+  assert.deepEqual(changes,[true,false]);
+  assert.equal(calls.length,5);
+  assert.ok(calls.every(([url,redirect])=>url==='https://play.test/session/maintenance' && redirect==='error'));
+});

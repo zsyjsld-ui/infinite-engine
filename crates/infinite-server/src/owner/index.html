@@ -105,7 +105,7 @@
             </form>
             <div id="sendCode">
               <b>让主控管理此服务器</b>
-              <div id="pairCreate" class="row"><button class="btn" id="issue" type="button">生成配对码</button><small>单次有效 · 5 分钟</small></div>
+              <div id="pairCreate" class="row"><button class="btn" id="issue" type="button">生成配对码</button><button class="btn" id="issueHost" type="button">生成运行组加入码</button><small>单次有效 · 5 分钟</small></div>
               <div id="pairPending" hidden>
                 <div class="pairInput"><input id="issued" type="password" aria-label="本机配对码" readonly autocomplete="off"><button class="btn" id="copyCode" type="button">复制</button></div>
                 <div class="row"><small id="ttl"></small><button class="link" id="cancelCode" type="button">作废</button></div>
@@ -113,6 +113,11 @@
               <small>仅通过可信通道交给主控。持码人可管理此节点并发起部署。</small>
             </div>
           </div>
+          <form id="extendPeer" autocomplete="off" hidden>
+            <label for="hostCode">加入运行中的服务器组</label>
+            <div class="pairInput"><input id="hostCode" type="password" placeholder="粘贴新机器生成的 IEH1 加入码" required autocomplete="off" maxlength="160"><button class="primary">加入接管池</button></div>
+            <small>仅添加可信游戏宿主。原有三份存档和管理席位保持不变，新增宿主待命，故障时参与接管。</small>
+          </form>
           <div id="pairLinks" class="row"></div>
           <p id="pairResult" role="status" hidden></p>
         </div>
@@ -207,6 +212,7 @@
   </div>
   <div id="operations" hidden>
     <p id="quickNote" class="muted"></p>
+    <div class="row" id="quickHost" hidden></div>
     <div class="operation"><div><b>临时放慢登录</b><small id="paceNote"></small></div><button class="btn" id="pace"></button></div>
     <div class="operation"><div><b>自动优化与告警</b><small>一起开启自适应封包、带宽和容量告警日志。</small></div><button class="btn" id="defaults">全部开启</button></div>
     <details id="budget"><summary>调整已购资源额度</summary>

@@ -146,3 +146,34 @@ async fn wrong_listener_fails_preflight_before_any_membership_is_written() {
     assert_eq!(deploy(&nodes,&selection,false).await.unwrap_err(),503);
     for id in 1..=3 {assert!(!lab.0.join(format!("{id}/membership/plan")).exists());}
 }
+
+#[tokio::test]
+async fn parked_single_keeps_voters_and_needs_a_fresh_revision_after_restart() {
+    let lab=Lab::new();
+    let (site,node)=lab.enroll(1,2).await.unwrap();
+    let all=[Arc::new(node)];
+    deploy(&all,&request_list(&all).await,false).await.unwrap();
+    let (_,world)=leader(std::slice::from_ref(&site)).await;
+    let epoch=world.epoch();
+    let revision=||site.0.state.lock().unwrap().revision;
+    for action in ["maintain","leave"] {
+        let request=format!("host/1/{}/{epoch}/{action}",revision());
+        local(&all[0]).handle("live",&request).await.unwrap();
+    }
+    tokio::time::timeout(LIMIT,async {
+        while !site.0.status().contains(r#""phase":"parked""#) {tokio::time::sleep(Duration::from_millis(50)).await;}
+    }).await.unwrap();
+    let stale=format!("host/1/{}/0/join",revision());
+    drop((all,world,site));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let (site,node)=lab.enroll(1,2).await.unwrap();
+    assert!(site.0.status().contains(r#""phase":"parked""#));
+    assert!(site.active().is_none());
+    assert_eq!(site.0.group().unwrap().inspect().await.iter().flatten().count(),3);
+    assert_eq!(local(&node).handle("live",&stale).await,Err(409));
+    let request=format!("host/1/{}/0/join",site.0.state.lock().unwrap().revision);
+    local(&node).handle("live",&request).await.unwrap();
+    let (_,world)=leader(std::slice::from_ref(&site)).await;
+    assert!(world.epoch()>epoch);
+    site.stop_candidate(LIMIT).await.unwrap();
+}

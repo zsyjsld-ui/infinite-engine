@@ -90,7 +90,7 @@ main{padding-top:17px}.toolbar{margin-bottom:14px}h1{font-size:22px}.actions{gap
 .branches:before,.branch:before{content:"";position:absolute;top:0;left:50%;height:24px;border-left:1px solid #94b8bd}
 .branches.solo{grid-template-columns:minmax(0,370px)}
 .branch{position:relative;padding:24px 9px 0}.branch:after{content:"";position:absolute;top:0;left:0;right:0;border-top:1px solid #94b8bd}
-.branch:first-child:after{left:50%}.branch:last-child:after{right:50%}
+.branch:first-child:after{left:50%}.branch:last-child:after,.branch:nth-child(3):after{right:50%}
 .machine{background:white;padding:15px}.machine .stat{gap:6px;color:var(--ink);flex-wrap:wrap}
 .disk{border-top:1px solid var(--line);gap:6px;margin-top:13px;padding-top:11px;font-size:12px;color:var(--muted);flex-wrap:wrap}.disk span{margin-left:auto}
 .note{font-size:13px;text-align:center;margin:19px auto 0;color:var(--muted)}
@@ -205,3 +205,10 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
  #limits div{font-size:12px}
  #shortcuts{padding-inline:14px}
 }
+
+.hostControls:not(:empty),#quickHost{margin-top:12px;gap:8px;flex-wrap:wrap}
+#extendPeer{border-top:1px solid #dce4ed;margin-top:16px;padding-top:16px}
+#extendPeer label{display:block;font-weight:600}
+#stage>.btn{margin-top:14px}
+.branches .branch:nth-child(n+4){padding-top:24px}
+.branches .branch:nth-child(n+4):before,.branches .branch:nth-child(n+4):after{display:none}

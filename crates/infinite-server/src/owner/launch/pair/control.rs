@@ -22,7 +22,7 @@ impl Control {
         let seed=decode(seed)?;
         let entries=roster.split(',').map(endpoint).collect::<io::Result<Vec<_>>>()?;
         let state=site.state.lock().unwrap();
-        let m=state.mounted.as_ref().filter(|m|m.service.is_some()).ok_or_else(invalid)?;
+        let m=state.mounted.as_ref().filter(|m|!m.extra() && (restart || m.service.is_some())).ok_or_else(invalid)?;
         let plan=&m.plan;
         let id=site.id();
         if entries.len()!=3 || plan.ids.len()!=3 || !plan.ids.contains(&binding.hub)
@@ -78,7 +78,7 @@ impl Pairing {
 
     fn eligible(&self)->bool {
         self.site.binding.get().is_some_and(|b|self.site.state.lock().unwrap().mounted.as_ref()
-            .is_some_and(|m|m.service.is_some() && m.plan.ids.len()==3 && m.plan.ids.contains(&b.hub)))
+            .is_some_and(|m|!m.extra() && (self.installed() || m.service.is_some()) && m.plan.ids.len()==3 && m.plan.ids.contains(&b.hub)))
     }
 
     fn allowed(&self,access:&Access)->bool {

@@ -54,7 +54,7 @@ impl Peer {
         // The issuer proves possession of the current code before receiving
         // any group material. An unrelated service cannot elicit credentials.
         let challenge=encode(&stream.context);
-        let proof=stream.receive(180).await.map_err(|_|if matches!(mode,1|3) {410u16} else {502})?;
+        let proof=stream.receive(180).await.map_err(|_|if matches!(mode,1|3|5) {410u16} else {502})?;
         let (id,fields)=proof.split_once('/').ok_or(502u16)?;
         if id!=self.id.to_string() {return Err(422)}
         if let Some(site)=site {
@@ -63,10 +63,14 @@ impl Peer {
             // A replacement invitation may only reconnect to the original
             // management group. Never disclose its key to a new site once
             // immutable membership has been committed.
-            let expected=encode(&plan::derive(&site.link_key(),b"rejoin",&challenge));
+            let expected=if mode==5 {workers::proof(body,&challenge)?}
+                else {encode(&plan::derive(&site.link_key(),b"rejoin",&challenge))};
             if binding!="-" && binding!=expected {return Err(CONFLICT)}
             let state=site.state.lock().unwrap();
-            if let Some(m)=&state.mounted {
+            if mode==5 {
+                let m=state.mounted.as_ref().ok_or(CONFLICT)?;
+                if m.extra() || m.plan.ids.contains(&self.id) || m.plan.ids.len()!=3 {return Err(CONFLICT)}
+            } else if let Some(m)=&state.mounted {
                 if binding!=expected || !m.plan.ids.contains(&self.id) {return Err(CONFLICT)}
             } else if state.socket.is_none() {return Err(CONFLICT)}
         }
@@ -78,6 +82,10 @@ impl Peer {
             Ok(e @ (400|409|410|422|423|500|503))=>Err(e),
             _=>Err(502),
         }
+    }
+
+    pub(super) async fn enroll_host(&self,site:&Station,data:&str)->Result<String,u16> {
+        timeout(Duration::from_secs(10),self.exchange(5,data,Some(site),0)).await.map_err(|_|504u16)?
     }
 
     pub(in crate::owner) async fn call(&self,action:&str,body:&str)->Result<String,u16> {
@@ -112,6 +120,7 @@ impl Pairing {
         let sender=u32::from_be_bytes(request[1..5].try_into().unwrap());
         let key=||match request[0] {
             2=>self.control_key(sender),
+            6=>workers::receipt_key(&self.site),
             mode @ (3|4)=>self.grant_key(mode),
             mode=>self.credential(mode),
         };
@@ -119,12 +128,23 @@ impl Pairing {
         let mut stream=Exchange::new(socket,&credential,self.addr,random,request[1..].try_into().unwrap(),request[0]);
         let binding=if request[0]==1 {
             self.site.binding.get().map(|b|encode(&plan::derive(&b.key,b"rejoin",&encode(&stream.context))))
+        } else if request[0]==5 {
+            match disk::read(&self.site,"game-host").map_err(|_|500u16)?.as_deref() {
+                None=>None,
+                Some(value) if value.starts_with("off/")=>None,
+                Some(data)=>Some(workers::proof(data,&encode(&stream.context))?),
+            }
         } else {None};
         stream.send(&format!("{}/{}/{}",self.site.id(),encode(&self.site.manifest),binding.as_deref().unwrap_or("-"))).await?;
         // A relayed 16 KiB preview also carries a grant tag and RPC name.
         let limit=if request[0]==2 {16512} else {16432};
         let body=timeout(HELLO,stream.receive(limit)).await.map_err(|_|504u16)??;
-        let result=if request[0]==3 {
+        let result=if request[0]==6 {
+            if body!="receipt" || key()?!=credential {return Err(403)}
+            Ok("removed".into())
+        } else if request[0]==5 {
+            self.receive_worker(credential,&body).await
+        } else if request[0]==3 {
             self.redeem(credential,&body).await
         } else if request[0]==1 {
             self.accept(credential,&body).await
@@ -137,6 +157,7 @@ impl Pairing {
                 self.control_request(sender,action,input).await
             } else {
                 match action {
+                    "unlink-host"=>self.detach_worker(credential,input).await,
                     "control-check"|"control-stage"|"control-probe"|"control-arm"=>
                         self.install(action,input,Some(credential)).await,
                     "state"|"preview"=>self.local().handle(action,input).await,

@@ -23,7 +23,7 @@ let applyMapDeltaFn = null;
 let client, view, scene, socket, session, heartbeat, ping, reconnectTimer;
 const transport = new AdaptiveTransport();
 const sessions = SessionPool.fromPage();
-let socketWatch;
+let socketWatch, stopMaintenance, maintenance = false;
 let capacityRetries = 0, sessionRetries = 0, connection = 0;
 let showBlocked = false, diagnostics = false, goal = null, lastSample;
 let dragGoal = null, pendingRoute = null, lastTime = performance.now();
@@ -320,6 +320,8 @@ function navigate(point, radiusUnits, trigger = point) {
 async function connect(handover = null) {
   const generation = ++connection;
   sessions.cancel();
+  stopMaintenance?.();
+  maintenance = false;
   socketWatch?.stop();
   gestures?.pointerCancel();
   joystick?.pointerCancel();
@@ -346,7 +348,7 @@ async function connect(handover = null) {
       if (generation !== connection) return;
       if (e.terminal) throw e;
       const delay = sessions.retryDelay(e, sessionRetries++);
-      const message = e.busy
+      const message = e.maintenance ? '服务器维护中，恢复接入后将自动重连…' : e.busy
         ? `服务器正在分批接入${e.waiting ? '，排队中 ' + e.waiting + ' 人' : ''}，约 ${Math.ceil(delay / 1000)} 秒后自动重试…`
         : '会话暂时不可用，正在重试…';
       $('status').textContent = lastStatusText = message;
@@ -426,6 +428,9 @@ async function connect(handover = null) {
     const packet = client.hello(token);
     ws.send(packet);
     metrics.sentBytes += packet.length;
+    if (!handover) stopMaintenance = sessions.watchMaintenance(session, paused => {
+      if (generation === connection) maintenance = paused;
+    });
   };
 
   ws.onmessage = event => {
@@ -542,6 +547,8 @@ async function connect(handover = null) {
   ws.onclose = event => {
     if (generation !== connection) return;
     socketWatch?.stop();
+    stopMaintenance?.();
+    maintenance = false;
     ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
     if (!ws.retryViaWebSocket && event.code !== 1013) sessions.rotate();
     clearInterval(heartbeat);
@@ -673,7 +680,7 @@ function draw(now) {
         );
       }
 
-      const nextStatus =
+      const nextStatus = maintenance ? '服务器即将维护，已暂停新登录和重连，请提前下线。' :
         s.frozen && (s.pending || s.phase === 1 || s.phase === 2)
           ? '等待服务器确认…'
           : s.pending

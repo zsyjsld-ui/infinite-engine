@@ -1,3 +1,4 @@
+import {hostAction} from './host.mjs';
 import {quickPanel} from './quick.mjs';
 import {capacity,planningSignal} from './planning.mjs';
 import {fleet,freshness} from './health.mjs';
@@ -44,7 +45,7 @@ function hint(msg) {
 async function api(path, body) {
   const r=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',body,
     headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',credentials:'omit',
-    signal:AbortSignal.timeout(['check','deploy','pair/enable','pair/join'].includes(path)?35000:path.startsWith('pair/')?16000:10000)});
+    signal:AbortSignal.timeout(['check','deploy','pair/enable','pair/join','pair/extend'].includes(path)?35000:path.startsWith('pair/')?16000:10000)});
   if(!r.ok) {
     if(r.status===401 && !$('console').hidden) location.reload();
     if(path.startsWith('pair/')) {
@@ -65,7 +66,7 @@ let snapshot, failed=false, expiry;
 const outdated=()=>freshness(history.at(-1)?.at,Date.now(),failed,auto);
 const subject=e=>(e.scope ? e.scope+' · ' : '')+e.title;
 const phases={Healthy:'正常',Limited:'限流',Paused:'暂停新增',Recovering:'恢复中'};
-function role(n) {return !n?'不可达':n.live?(n.world?'主用':'运行中'):n.stopped?'已停止':({ready:'待部署',staged:'已准备',blocked:'需检修',running:'候选'})[n.setup?.phase]??'未接管'}
+function role(n) {return !n?'不可达':n.live?.maintenance?'维护中':n.live?(n.world?'主用':'运行中'):n.stopped?'已停止':({ready:'待部署',staged:'已准备',blocked:'需检修',running:'候选',detached:'已移除',parked:'已退出',retry:'退出待确认',draining:'正在退出',joining:'正在加入'})[n.setup?.phase]??'未接管'}
 function record(events) {
   const at=time();
   timeline.unshift(...events.map(text=>({at,text})));
@@ -294,10 +295,10 @@ async function update(action,payload,title,lines,index=current,valid=()=>true){
   if(page==='settings') details();
   quick.render();
   try {
-    await api(index+'/'+action,payload);
+    const reply=await api(index+'/'+action,payload);
     if(action==='save') {edit=false;draft=null}
     record([names[index]+' · '+title]);
-    hint(action==='save'?'已保存，节点下次启动时读取。':'已更新，请查看当前节点状态。');
+    hint(reply==='accepted'?'已受理，请查看组网状态。退出确认前请勿关机。':action==='save'?'已保存，节点下次启动时读取。':'已更新，请查看当前节点状态。');
   } catch(e) {
     hint(pair.portal()?e.message+'。请刷新核对结果，入口不会自动重复提交。':e.message);
   }
@@ -410,6 +411,14 @@ function sample() {
 }
 document.addEventListener('click',e=>{
   const b=e.target.closest('button');
+  if(b?.dataset.host) {
+    const i=+b.dataset.index;
+    if(edit || setup.busy() || pair.busy()) return hint('请先完成正在进行的配置。');
+    const a=hostAction(nodes,i,b.dataset.host);
+    if($('quick').open) $('quick').close();
+    update('live',a.payload,a.title,[names[i]+' · 节点 '+nodes[i].id,...a.lines],i,()=>a.valid(nodes[i]));
+    return;
+  }
   if(b?.dataset.quick!==undefined) quick.open(+b.dataset.quick,true);
   if(b?.dataset.trial!==undefined) quick.open(+b.dataset.trial,false);
   if(b?.dataset.page) navigate(b.dataset.page);

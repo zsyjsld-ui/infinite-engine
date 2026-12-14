@@ -251,3 +251,138 @@ async fn portal_code_rotation_storage_revocation_and_fixed_targets() {
     assert!(portal.request(0,"state","").await.is_err());
     for site in [&a,&b,&c] {assert!(site.pair.grant_key(4).is_err())}
 }
+
+fn operation(agent:&Agent,verb:&str)->String {
+    let site=&agent.pair.site;
+    let state=site.state.lock().unwrap();
+    let m=state.mounted.as_ref().unwrap();
+    format!("host/{}/{}/{}/{verb}",site.id(),state.revision,m.epoch())
+}
+
+async fn wait_for(check:impl Fn()->bool) {
+    tokio::time::timeout(Duration::from_secs(30),async {
+        while !check() {tokio::time::sleep(Duration::from_millis(40)).await;}
+    }).await.unwrap()
+}
+
+async fn participate(agent:&Agent,verb:&str) {
+    let name=operation(agent,verb);
+    agent.pair.local().handle("live",&name).await.unwrap();
+    assert_eq!(agent.pair.local().handle("live",&name).await,Err(409));
+    if matches!(verb,"leave"|"join") {
+        let phase=if verb=="leave" {"parked"} else {"running"};
+        wait_for(||agent.pair.site.status().contains(&format!(r#""phase":"{phase}""#))).await;
+    }
+}
+
+#[tokio::test]
+async fn add_fourth_game_host_drain_elect_return_and_remove_without_changing_voters() {
+    let lab=Lab::new();
+    let agents=deployed(&lab).await;
+    let a=&agents[0].pair;
+    let fourth=Agent::new(&lab,4).await;
+    let active=|p:&Agent|Launch(p.pair.site.clone()).active();
+    wait_for(||agents.iter().any(|p|active(p).is_some())).await;
+    let primary=agents.iter().find(|p|active(p).is_some()).unwrap();
+    let initial=active(primary).unwrap();
+    let code=fourth.pair.change("issue-host","").await.unwrap();
+    let code=code.split_once('\n').unwrap().1;
+    assert_eq!(a.change("add",code).await,Err(400));
+    a.change("extend",code).await.unwrap();
+    assert!(a.change("extend",code).await.is_err());
+    wait_for(||fourth.pair.site.status().contains(r#""phase":"running""#)).await;
+    assert_eq!(a.nodes().len(),3);
+    let peer=a.access.lock().unwrap().workers[0].clone();
+    assert!(peer.call("state","").await.unwrap().contains(r#""extra":true"#));
+    assert!(fourth.pair.site.binding.get().is_none());
+    assert!(!fourth.pair.site.dir.join("voter-0").exists());
+    assert!(fourth.pair.change("permit","").await.is_err());
+    assert_eq!(active(primary).unwrap().epoch(),initial.epoch());
+    let remove=||format!("4/{}",fourth.pair.site.state.lock().unwrap().revision);
+    assert!(a.change("unlink",&remove()).await.is_err());
+    let local=primary.pair.local();
+    assert_eq!(local.handle("live",&operation(primary,"leave")).await,Err(409));
+    assert_eq!(local.checked("live",&operation(primary,"maintain"),||false).await,Err(503));
+    participate(primary,"maintain").await;
+    assert!(initial.maintenance());
+    assert!(initial.grant(Admission {account:8,slot:1}).await.is_err());
+    participate(primary,"cancel").await;
+    assert!(!initial.maintenance());
+    for p in &agents {
+        if p.pair.site.id()!=primary.pair.site.id() {participate(p,"leave").await;}
+    }
+    participate(primary,"maintain").await;
+    participate(primary,"leave").await;
+    wait_for(||active(&fourth).is_some()).await;
+    let next=active(&fourth).unwrap();
+    assert!(next.epoch()>initial.epoch());
+    next.checkpoint().await.unwrap();
+    assert_eq!(a.site.group().unwrap().inspect().await.iter().flatten().count(),3);
+    participate(primary,"join").await;
+    for verb in ["maintain","leave"] {
+        peer.call("live",&operation(&fourth,verb)).await.unwrap();
+    }
+    wait_for(||active(primary).is_some()).await;
+    assert!(active(primary).unwrap().epoch()>next.epoch());
+    wait_for(||fourth.pair.site.status().contains(r#""phase":"parked""#)).await;
+    drop(fourth);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fourth=Agent::new(&lab,4).await;
+    assert!(fourth.pair.site.status().contains(r#""phase":"parked""#));
+    assert!(active(&fourth).is_none());
+    let rev=fourth.pair.site.state.lock().unwrap().revision;
+    a.change("unlink",&format!("4/{rev}")).await.unwrap();
+    assert!(peer.call("state","").await.is_err());
+    assert_eq!(a.nodes().len(),2);
+    assert_eq!(a.site.group().unwrap().inspect().await.iter().flatten().count(),3);
+}
+
+#[tokio::test]
+async fn host_invitations_are_isolated_and_require_a_running_three_replica_group() {
+    let lab=Lab::new();
+    let a=Agent::new(&lab,1).await;
+    let b=Agent::new(&lab,2).await;
+    let code=b.pair.change("issue-host","").await.unwrap();
+    let code=code.split_once('\n').unwrap().1;
+    assert_eq!(a.pair.change("extend",code).await,Err(409));
+    assert!(a.pair.change("add",&code.replace("IEH1-","IE1-")).await.is_err());
+    assert!(b.pair.site.binding.get().is_none());
+}
+
+#[tokio::test]
+async fn managed_group_can_park_restart_and_verify_removal_without_giving_a_worker_a_vote() {
+    let lab=Lab::new();
+    let [hub,b,c]=deployed(&lab).await;
+    for p in [&b,&c] {p.pair.change("permit","").await.unwrap();}
+    hub.pair.change("enable","").await.unwrap();
+    await_primary(&[&hub,&b,&c],&[3]).await;
+    wait_for(||[&hub,&b,&c].iter().any(|p|Launch(p.pair.site.clone()).active().is_some())).await;
+    let worker=Agent::new(&lab,7).await;
+    let issued=worker.pair.change("issue-host","").await.unwrap();
+    hub.pair.change("extend",issued.split_once('\n').unwrap().1).await.unwrap();
+    wait_for(||worker.pair.site.status().contains(r#""phase":"running""#)).await;
+    assert!(hub.pair.change("unlink","7/receipt").await.is_err());
+    let revision=worker.pair.site.state.lock().unwrap().revision;
+    assert_eq!(worker.pair.change("detach",&revision.to_string()).await,Err(409));
+    assert_eq!(b.pair.nodes().len(),2);
+    assert_eq!(hub.pair.nodes().len(),3);
+    assert!(!worker.pair.installed());
+    participate(&worker,"leave").await;
+    let backup=[&b,&c].into_iter().find(|p|Launch(p.pair.site.clone()).active().is_none()).unwrap();
+    let id=backup.pair.site.id();
+    hub.pair.manage(id,"live",&operation(backup,"leave")).await.unwrap();
+    wait_for(||backup.pair.site.status().contains(r#""phase":"parked""#)).await;
+    hub.pair.manage(id,"live",&operation(backup,"join")).await.unwrap();
+    wait_for(||backup.pair.site.status().contains(r#""phase":"running""#)).await;
+    let revision=worker.pair.site.state.lock().unwrap().revision;
+    worker.pair.change("detach",&revision.to_string()).await.unwrap();
+    assert!(worker.pair.site.status().contains(r#""phase":"detached""#));
+    drop(worker);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let worker=Agent::new(&lab,7).await;
+    assert!(worker.pair.site.fresh());
+    assert!(worker.pair.credential(0).is_err());
+    hub.pair.change("unlink","7/receipt").await.unwrap();
+    assert_eq!(hub.pair.nodes().len(),2);
+    assert_eq!(hub.pair.site.group().unwrap().inspect().await.iter().flatten().count(),3);
+}

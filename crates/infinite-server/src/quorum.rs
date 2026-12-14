@@ -441,6 +441,7 @@ pub struct Session<C> {
 }
 
 pub struct Failover<C> {
+    retiring: Arc<AtomicBool>,
     state:watch::Receiver<Option<Session<C>>>,
     task:JoinHandle<()>,
 }
@@ -479,9 +480,12 @@ impl Group {
     {
         let (tx,state)=watch::channel(None);
         let group=self.clone();
+        let retiring=Arc::new(AtomicBool::new(false));
+        let leave=retiring.clone();
         let task=tokio::spawn(async move {
-            loop {
+            while !leave.load(Ordering::Acquire) {
                 match group.acquire().await {
+                    Ok(_) if leave.load(Ordering::Acquire)=>break,
                     Ok(mirror)=>{
                         let (term,alive)=(mirror.term,mirror.alive.clone());
                         let Ok(log)=CriticalJournal::from_backend(mirror,group.layout.domain()) else { break };
@@ -505,7 +509,7 @@ impl Group {
                 sleep(Duration::from_millis(700+delay)).await;
             }
         });
-        Failover { state,task }
+        Failover { state,task,retiring }
     }
 
     pub fn critical(&self) -> Result<Failover<CriticalClient>,Error> {

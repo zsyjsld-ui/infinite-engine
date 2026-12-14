@@ -1,3 +1,4 @@
+import {hostButtons} from './host.mjs';
 // Only operator-registered sites are eligible. Submit stable configuration
 // revisions, never browser-supplied node addresses, keys or filesystem paths.
 export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,record,pair}) {
@@ -10,24 +11,28 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
   const active = i => nodes[i]?.live;
   const matches = (i,j) => nodes[i]?.setup?.match===nodes[j]?.setup?.match;
   const help = text => $('feedback').textContent=text;
-  const status = i => active(i)?pill('主用'):!nodes[i]?pill('不可达','red'):
+  const status = i => active(i)?.maintenance?pill('维护中','amber'):active(i)?pill('主用'):!nodes[i]?pill('不可达','red'):
     nodes[i].stopped?pill('已停止','red'):({
       ready:pill('可部署','blue'),staged:pill('已准备','amber'),
-      running:pill('候选','grey'),blocked:pill('检查存档','red')
+      detached:pill('已移除','grey'),parked:pill(nodes[i].setup.hostError?'加入失败':'已退出',nodes[i].setup.hostError?'red':'grey'),
+      draining:pill('正在退出','amber'),joining:pill('正在加入','blue'),retry:pill('退出待确认','red'),running:pill('候选','grey'),blocked:pill('检查存档','red')
     })[nodes[i].setup.phase];
   function diagram(list,preview=false) {
     const single=list.length===1 && (preview||nodes[list[0]].setup.members.length===1);
     const primary=list.find(active);
     const ok=primary!==undefined;
     const staged=list.some(i=>nodes[i].setup.phase==='staged');
-    const title=pair.member() && !ok && !staged?'本机为候选节点':preview?(single?'单机部署':'三节点组网'):ok?'服务已接管':staged?'等待完成部署':'等待主节点就绪';
+    const paused=list.every(i=>nodes[i].setup.phase==='parked');
+    const title=paused?'所示宿主均已退出':pair.member() && !ok && !staged?'本机为候选节点':preview?(single?'单机部署':'三节点组网'):ok?'服务已接管':staged?'等待完成部署':'等待主节点就绪';
     const root=preview?'部署预览':ok?'游戏入口 · '+esc(active(primary).socket):pair.member()?'当前未在本机接管':'暂无活动入口';
     const local=list.every(i=>/^(127\.|\[::1\])/.test(nodes[i].setup.address));
     let tip=single?'三份副本保存在同一节点，无法防护整机故障。':
       local?'这些副本使用回环地址，适合本机演练。整机容灾需要三个独立故障域。':'需要三个独立故障域和互通的副本端口。请确认节点不共用同一主机或磁盘。';
     const expected=nodes[list[0]].setup.members.length;
+    const visible=list.filter(i=>!nodes[i].setup.extra).length;
     if(pair.member()) tip='请到主控管理台查看全部成员和当前游戏入口。';
-    else if(!preview && expected>list.length) tip='当前只能观测 '+list.length+' / '+expected+' 个节点，请检查配对连接或管理隧道。';
+    else if(!preview && expected>visible) tip='当前只能观测 '+visible+' / '+expected+' 个副本节点，请检查配对连接或管理隧道。';
+    if(!preview && !single) tip+=' 计划整组停服时，先退出所有候选，再维护并保存退出主用。退出接管仍保留存档副本。';
     return `<article class="panel diagram"><div class="head"><h2>${title}</h2>${preview?pill('待确认','blue'):pill('组 '+nodes[list[0]].setup.group,ok?'green':'amber')}</div>
       <div class="body"><div class="hub">${icon('network')}${root}</div>
       <div class="branches ${list.length===1?'solo':''}">${list.map((i,k)=>{
@@ -35,7 +40,8 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
         const position=preview?k:s.members.indexOf(nodes[i].id);
         return `<div class="branch"><div class="machine"><div class="stat"><strong>${label(i)}</strong>${status(i)}</div>
           <small>${preview?'计划挂载':'配置'} ${+s.maps} 张地图 · 节点 ${+nodes[i].id}</small>
-          <div class="disk">${icon('disk')}${single?'本机三副本':'副本 0'+(position+1)}<span>${esc(s.address)}</span></div></div></div>`;
+          <div class="disk">${icon('disk')}${s.extra?'接管宿主 · 无投票副本':single?'本机三副本':'副本 0'+(position+1)}<span>${s.extra?(active(i)?esc(active(i).socket):s.port?'游戏端口 '+(+s.port):'接管时分配端口'):esc(s.address)}</span></div>
+          ${preview || pair.readonly()?'':'<div class="row hostControls">'+hostButtons(nodes[i],i)+'</div>'}</div></div>`;
       }).join('')}</div><p class="note">${tip}</p>${preview?'':'<div class="row end"><button type="button" class="link" data-page="home">查看运行总览 ›</button></div>'}</div></article>`;
   }
   function drawGroups() {
@@ -46,7 +52,7 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
       if(!groups.has(s.group)) groups.set(s.group,[]);
       groups.get(s.group).push(i);
     }
-    $('topology').innerHTML=[...groups.values()].map(list=>diagram(list.sort((a,b)=>nodes[a].id-nodes[b].id))).join('');
+    $('topology').innerHTML=[...groups.values()].map(list=>diagram(list.sort((a,b)=>Number(!!nodes[a].setup.extra)-Number(!!nodes[b].setup.extra) || nodes[a].id-nodes[b].id))).join('');
   }
   function choose() {
     const available=sites().filter(idle);
@@ -76,6 +82,31 @@ export function wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,reco
       }).join('')}</div>`;
     const ready=picked.length===size && picked.every(i=>matches(i,picked[0])) &&
       new Set(picked.map(i=>nodes[i].id)).size===size;
+    if(ready && size===1 && !resume && !pair.group()) {
+      const start=document.createElement('button');
+      start.type='button'; start.className='btn'; start.textContent='按当前配置一键开区';
+      start.onclick=async()=>{
+        if(submitting || pair.busy()) return;
+        const i=picked[0], expected=revision([i]), n=nodes[i];
+        submitting=true;
+        let error='';
+        try {
+          if(!await confirmChange('在 '+names[i]+' 单机开区？',[
+            n.next[1]/1000+' 核 · '+n.next[2]/1000+' Mbps · '+n.setup.maps+' 张地图',
+            '将自动检查端口和配置。三份存档固定在本机，无法抵御整机故障。'])) return;
+          if(!idle(i) || nodes[i].id!==n.id || revision([i])!==expected) throw Error('节点已变化，请刷新核对。');
+          await api('check',expected);
+          await api('deploy',expected);
+          record([names[i]+' · 已提交单机开区']);
+        } catch(e) {error=e.message+' 请核对下方部署状态。'}
+        finally {
+          await refresh().catch(()=>{error='请刷新确认部署结果。'});
+          submitting=false; done=true; render(nodes,names);
+          if(error) help(error);
+        }
+      };
+      $('stage').append(start);
+    }
     $('proceed').disabled=!ready;
     help(!ready?'请选择编号不同、地图清单与组密钥一致的节点。其他机器需要先配对。':resume?
       '上次部署未全部完成。只会继续已确认的组合，保留已创建的副本。':

@@ -60,3 +60,31 @@ test('no green verdict survives a failed, paused, expired or rolled-back refresh
     assert.equal(freshness(...args).color,'grey');
   }
 });
+
+import {hostButtons,hostAction} from './host.mjs';
+
+test('host controls require maintenance for a primary and reject changes to the observed instance',()=>{
+  const setup={phase:'running',group:'a',members:[1],epoch:'9',revision:'1'};
+  const n={...host({epoch:'9',players:2}),id:1,setup};
+  assert.match(hostButtons(n,0),/开始维护/);
+  assert.doesNotMatch(hostButtons(n,0),/退出/);
+  n.live.maintenance=true;
+  assert.match(hostButtons(n,0),/保存并退出/);
+  assert.equal(assess(n).result.title,'维护中');
+  const a=hostAction([n],0,'leave');
+  assert.equal(a.payload,'host/1/1/9/leave');
+  assert.match(a.lines.join(''),/可能停服/);
+  assert.ok(!a.valid({...n,setup:{...setup,epoch:'10'}}));
+  assert.ok(!a.valid({...n,setup:{...setup,revision:'2'}}));
+  assert.equal(hostButtons({...n,live:null},0),'');
+});
+
+test('parked, joining and unconfirmed stops are never presented as active or simply missing',()=>{
+  const site=(phase,hostError=0)=>({id:2,setup:{phase,group:'a',members:[2],revision:'1',epoch:'0',hostError}});
+  assert.match(hostButtons(site('parked'),1),/重新加入/);
+  assert.equal(fleet([site('parked')],['B']).result.label,'已暂停');
+  assert.equal(assess(site('retry')).result.color,'red');
+  assert.match(assess(site('parked',423)).result.action,/端口/);
+  assert.match(assess(site('joining')).result.title,/正在加入/);
+  assert.match(fleet([site('draining')],['B']).result.title,/存档/);
+});

@@ -62,6 +62,7 @@ pub(super) struct Gate {
     queue: AsyncMutex<Window>,
     protect_until: AtomicU64,
     owner_until: AtomicU64,
+    pub(super) maintenance: std::sync::atomic::AtomicBool,
     accepted: AtomicU64,
     timed_out: AtomicU64,
     peak_wait_ms: AtomicU64,
@@ -142,6 +143,7 @@ impl Gate {
         }
         // Validate on the admission clock, after all waits. A denied or
         // cancelled hello consumes neither a rolling slot nor future credit.
+        if self.maintenance.load(Ordering::Acquire) { return Err(UnknownLease); }
         let accepted = admit(now)?;
         if let Some(until) = window.record(host.now_ms(), limit) {
             self.protect_until.store(until, Ordering::Relaxed);

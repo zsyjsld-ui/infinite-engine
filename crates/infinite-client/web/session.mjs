@@ -53,6 +53,36 @@ export class SessionPool {
     return base + Math.floor(Math.random() * Math.max(500, base / 2));
   }
 
+  // Poll only the trusted entry that issued this session. No new ticket,
+  // no redirect and no change to the failover cursor on a failed check.
+  watchMaintenance(grant, notify) {
+    const entry = this.entries[this.index], round = this.round;
+    if (grant.maintenanceCheck !== true || !grant.mapEpoch) return;
+    const controller = new AbortController();
+    let timer, last = false;
+    const schedule = () => { timer = setTimeout(check, 15000 + Math.random() * 10000); };
+    const current = () => round === this.round && !controller.signal.aborted;
+    const check = async () => {
+      if (!current()) return;
+      try {
+        const response = await fetch(entry.href.replace(/\/$/, '') + '/maintenance', {
+          cache:'no-store', credentials:'include', redirect:'error', referrerPolicy:'no-referrer',
+          signal:AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]),
+        });
+        if (response.status === 401 || response.status === 403 || response.status === 404) return;
+        const info = response.ok && await response.json();
+        if (current() && info && info.epoch === grant.mapEpoch &&
+            typeof info.maintenance === 'boolean' && info.maintenance !== last) {
+          last = info.maintenance;
+          notify(last);
+        }
+      } catch { /* A failed status read does not invalidate the game connection. */ }
+      if (current()) schedule();
+    };
+    schedule();
+    return () => { clearTimeout(timer); controller.abort(); };
+  }
+
   async fresh(search = '') {
     this.cancel();
     const current = this.round;
@@ -70,7 +100,8 @@ export class SessionPool {
           const error = Error('获取会话失败（HTTP ' + response.status + '）');
           error.terminal = response.status >= 400 && response.status < 500 &&
             ![408, 429].includes(response.status);
-          error.busy = response.status === 429;
+          error.maintenance = response.status === 503 && response.headers?.get('X-World-Maintenance') === '1';
+          error.busy = response.status === 429 || error.maintenance;
           if (error.busy) {
             const read = name => {
               const value = response.headers?.get(name);
@@ -79,6 +110,7 @@ export class SessionPool {
             const seconds = read('Retry-After') ?? 0;
             const ms = read('X-Reconnect-Ms') ?? 0;
             error.retryMs = Math.min(60000, Math.max(seconds * 1000, ms));
+            if (error.maintenance) error.retryMs = Math.max(15000, error.retryMs);
             error.waiting = read('X-Reconnect-Queue');
           }
           throw error;
