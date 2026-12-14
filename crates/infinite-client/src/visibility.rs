@@ -2,10 +2,9 @@ use std::collections::{BTreeMap, VecDeque};
 use infinite_core::{CollisionMap,EntityId,GridPosition,MovementStatus,Replica,SyncError,slide_integer};
 use crate::display::DisplayTrack;
 
+use crate::playback::{Playout, MAX_EXTRAPOLATION_US, MAX_STRIDE_US};
+
 const MAX_TIMELINE_KEYFRAMES: usize = 6;
-const MIN_INTERP_DELAY_US: u64 = 75_000;
-const MAX_INTERP_DELAY_US: u64 = 220_000;
-const MAX_DEAD_RECKONING_US: u64 = 120_000;
 
 /// IC v9 receiver shared by native and WASM clients. Event/windup timestamps
 /// are elapsed simulation milliseconds; they are not multiplied by tick size.
@@ -32,9 +31,7 @@ struct Track{
  raw_target:GridPosition,
  target:GridPosition,
  speed:u16,
- span_us:u64,
- jitter_us:u64,
- interp_delay_us:u64,
+ playout:Playout,
  play_sim_us:u64,
  last_sample_us:Option<u64>,
  vel_x_per_s:i32,
@@ -58,9 +55,7 @@ impl Track {
    raw_target: raw,
    target: safe,
    speed: 3200,
-   span_us: 50_000,
-   jitter_us: 0,
-   interp_delay_us: MIN_INTERP_DELAY_US,
+   playout: Playout::default(),
    play_sim_us: sim_us,
    last_sample_us: None,
    vel_x_per_s: 0,
@@ -80,9 +75,8 @@ impl Track {
   self.motion_revision = rev;
   self.raw_target = raw;
   self.target = safe;
-  self.span_us = 50_000;
-  self.jitter_us = 0;
-  self.interp_delay_us = MIN_INTERP_DELAY_US;
+  self.playout = Playout::default();
+  self.speed = 3200;
   self.play_sim_us = sim_us;
   self.last_sample_us = None;
   self.vel_x_per_s = 0;
@@ -117,28 +111,10 @@ impl Track {
   }
   let latest = *self.timeline.back().unwrap();
   let since_latest_us = now.saturating_sub(latest.recv_us);
-  let live_sim_us = latest.sim_us.saturating_add(since_latest_us);
-  let target_sim_us = if latest.moving {
-   live_sim_us.saturating_sub(self.interp_delay_us)
-  } else {
-   live_sim_us.saturating_sub(self.interp_delay_us).min(latest.sim_us)
-  };
-
-  if dt_us > 0 {
-   let drift = i128::from(target_sim_us) - i128::from(self.play_sim_us);
-   if drift.abs() > 350_000 {
-    self.play_sim_us = target_sim_us;
-   } else {
-    let max_slow = (dt_us / 10) as i128;
-    let max_fast = (dt_us / 6) as i128;
-    let adj = (drift / 6).clamp(-max_slow, max_fast);
-    let step = (i128::from(dt_us) + adj).max(0) as u64;
-    self.play_sim_us = self.play_sim_us.saturating_add(step);
-   }
-  }
-  if !latest.moving && self.play_sim_us > latest.sim_us {
-   self.play_sim_us = latest.sim_us;
-  }
+  self.play_sim_us = self.playout.advance(
+   self.play_sim_us.max(self.timeline[0].sim_us), dt_us,
+   latest.sim_us, since_latest_us, latest.moving,
+  );
 
   let t = self.play_sim_us;
   while self.timeline.len() > 2 && self.timeline[1].sim_us <= t {
@@ -169,11 +145,11 @@ impl Track {
   }
 
   // `t > latest.sim_us`: packet delayed or lost in flight.
-  // Extrapolate up to `MAX_DEAD_RECKONING_US` (120ms) with collision-safe `slide_integer`.
+  // Extrapolate up to `MAX_EXTRAPOLATION_US` (120ms) with collision-safe `slide_integer`.
   if !latest.moving || (self.vel_x_per_s == 0 && self.vel_y_per_s == 0) {
    return latest.pos;
   }
-  let over_us = (t - latest.sim_us).min(MAX_DEAD_RECKONING_US);
+  let over_us = (t - latest.sim_us).min(MAX_EXTRAPOLATION_US);
   let dx = ((i64::from(self.vel_x_per_s) * over_us as i64) / 1_000_000).clamp(-16_384, 16_384) as i32;
   let dy = ((i64::from(self.vel_y_per_s) * over_us as i64) / 1_000_000).clamp(-16_384, 16_384) as i32;
   if dx == 0 && dy == 0 {
@@ -254,42 +230,49 @@ impl RemoteSet{
    if distance>0{
     let prev_target=track.target;
     let tick_dt_us=r.tick.0.saturating_sub(track.last_move_tick).max(1).saturating_mul(50_000);
-    let wall_dt_us=now.saturating_sub(track.last_move_us).max(50_000);
-    let dt_us=if track.was_moving{if r.tick.0>track.last_move_tick{tick_dt_us}else{wall_dt_us}}else{50_000};
-    if track.was_moving && r.tick.0 > track.last_move_tick {
-     let sample_jitter = wall_dt_us.abs_diff(tick_dt_us).min(60_000);
-     track.jitter_us = (track.jitter_us * 3 + sample_jitter) / 4;
-    }
-    track.span_us=dt_us;
-    track.interp_delay_us=(dt_us.max(50_000) + track.jitter_us + 25_000).clamp(MIN_INTERP_DELAY_US, MAX_INTERP_DELAY_US);
-    track.speed=(distance*1_000_000/u128::from(dt_us)).clamp(160,u128::from(u16::MAX))as u16;
+    let wall_dt_us=now.saturating_sub(track.last_move_us);
+    let dt_us=if !track.was_moving {
+     // A merged start can cover several ticks. Do not treat the whole idle
+     // period as motion, or assume the entire displacement happened in 50 ms.
+     let estimate = (distance * 1_000_000 / u128::from(track.speed)).min(u128::from(MAX_STRIDE_US)) as u64;
+     estimate.clamp(50_000, tick_dt_us)
+    } else if r.tick.0>track.last_move_tick {
+     if is_moving { track.playout.observe(tick_dt_us, wall_dt_us); }
+     tick_dt_us
+    } else { wall_dt_us.max(50_000) };
+    let measured=(distance*1_000_000/u128::from(dt_us)).clamp(160,u128::from(u16::MAX))as u16;
+    // A partial last step can be arbitrarily small compared to the
+    // previous stride. Drain queued motion at its prior rate on stop.
+    track.speed=if !is_moving && track.was_moving { track.speed.max(measured) } else { measured };
     if !track.was_moving {
-     let depart_sim = sim_us.saturating_sub(50_000);
+     let depart_sim = sim_us.saturating_sub(dt_us);
      track.push_keyframe(RemoteKeyframe {
       sim_us: depart_sim,
-      recv_us: now.saturating_sub(50_000),
+      recv_us: now.saturating_sub(dt_us),
       pos: prev_target,
       moving: true,
      });
-     if track.play_sim_us < depart_sim {
-      track.play_sim_us = depart_sim;
-     }
+     track.play_sim_us = depart_sim;
     }
     track.push_keyframe(RemoteKeyframe { sim_us, recv_us: now, pos: safe, moving: is_moving });
     if is_moving {
+     track.motion_from=prev_target;track.motion_to=safe;
+    }
+    // Wait for a measured interval after a stop before extrapolating.
+    if is_moving && track.was_moving {
      track.vel_x_per_s = ((dx * 1_000_000) / i128::from(dt_us)).clamp(-65_535, 65_535) as i32;
      track.vel_y_per_s = ((dy * 1_000_000) / i128::from(dt_us)).clamp(-65_535, 65_535) as i32;
-     track.motion_from=prev_target;track.motion_to=safe;
     } else {
      track.vel_x_per_s = 0;
      track.vel_y_per_s = 0;
     }
+    if !is_moving { track.playout=Playout::default(); }
     track.target=safe;track.raw_target=s.position;
     track.last_move_us=now;track.last_move_tick=r.tick.0;track.was_moving=is_moving;
    }else{
     track.raw_target=s.position;
     if !is_moving{
-     track.was_moving=false;track.last_move_us=now;track.last_move_tick=r.tick.0;track.span_us=50_000;
+     track.was_moving=false;track.last_move_us=now;track.last_move_tick=r.tick.0;track.playout=Playout::default();
      track.vel_x_per_s=0;track.vel_y_per_s=0;
      if let Some(back)=track.timeline.back_mut(){back.moving=false;}
     }

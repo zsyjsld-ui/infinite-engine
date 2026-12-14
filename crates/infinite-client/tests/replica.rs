@@ -416,3 +416,80 @@ fn first_clock_sample_corrects_movement_stamps_between_sparse_owner_updates() {
     // The owner is stationary, so no further state packet is required.
     assert_eq!(client.movement_stamp16(900_000), 901);
 }
+
+#[test]
+fn owner_prediction_before_clock_sync() {
+    let (mut runtime, mut client) = setup(3200);
+    // Start beyond the fixture wall so this trace measures only network jitter.
+    runtime.relocate(token(), P { x: 12_000, y: 2000 }).unwrap();
+    runtime.step().unwrap();
+    receive(&runtime, &mut client, 0);
+    client.set_catchup_mode(true);
+    send(&mut runtime, &mut client, 1, Input::Direction { x: 32767, y: 0 }, 0);
+    let start = client.sample(0).unwrap();
+    let first = client.sample(16_667).unwrap();
+    assert!(first.presentation.x > start.presentation.x);
+    assert_eq!(first.authoritative, start.authoritative);
+    let mut errors = Vec::new();
+    let mut previous = first.presentation.x;
+    let mut swings = Vec::new();
+    let mut time = 16_667;
+    for i in 1..=80 {
+        runtime.step().unwrap();
+        runtime.step().unwrap();
+        let now = i * 100_000 + [0, 0, 40_000, 10_000, 80_000, 5_000][i as usize % 6];
+        while time + 16_667 < now {
+            time += 16_667;
+            let pos = client.sample(time).unwrap().presentation.x;
+            swings.push((pos - previous - 53).abs());
+            previous = pos;
+        }
+        receive(&runtime, &mut client, now);
+        time += 16_667;
+        let sample = client.sample(time).unwrap();
+        assert_eq!(sample.authoritative, runtime.view(1).unwrap().position);
+        assert_eq!(sample.authoritative.x, 12_000 + i as i32 * 320);
+        swings.push((sample.presentation.x - previous - 53).abs());
+        previous = sample.presentation.x;
+        errors.push(sample.replay_error_squared.isqrt());
+    }
+    errors.sort_unstable();
+    swings.sort_unstable();
+    let replay = errors[75];
+    let step = swings[swings.len() * 95 / 100];
+    println!("owner_replay_p95={replay} owner_step_error_p95={step}");
+    assert_eq!(replay, 0);
+    assert!(step <= 2);
+}
+
+#[test]
+fn calibrated_owner_absorbs_a_server_scheduling_pause_while_running() {
+    let (mut runtime, mut client) = setup(3200);
+    client.set_catchup_mode(true);
+    client.ping(0).unwrap();
+    client.receive(&wire::pong(0, 0), 0).unwrap();
+    send(&mut runtime, &mut client, 1, Input::Direction { x: 32767, y: 0 }, 0);
+    let mut last = client.sample(0).unwrap().presentation.x;
+    let mut backsteps = 0;
+    let mut residual = 0;
+    for i in 1..=72 {
+        let now = i * 16_667;
+        // 200 ms of CPU starvation after tick one. Packets are fresh, but
+        // simulation is behind. Never add the clock-free jitter estimate here.
+        if i % 3 == 0 && !(6..18).contains(&i) {
+            runtime.step().unwrap();
+            let view = runtime.view(1).unwrap();
+            client.receive(&wire::state(view, None, now), now).unwrap();
+        }
+        let sample = client.sample(now).unwrap();
+        if i % 3 == 0 && !(6..18).contains(&i) {
+            assert_eq!(sample.predicted_presentation, runtime.view(1).unwrap().position);
+        }
+        backsteps += usize::from(sample.presentation.x < last);
+        residual = sample.presentation.x.abs_diff(sample.predicted_presentation.x);
+        last = sample.presentation.x;
+    }
+    println!("owner_backsteps={backsteps} residual={residual}");
+    assert_eq!(backsteps, 0);
+    assert!(residual <= 2);
+}

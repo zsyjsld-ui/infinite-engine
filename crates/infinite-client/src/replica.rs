@@ -3,6 +3,7 @@ use infinite_core::{World,WorldError,EntityId,GridPosition,DirectionRemainder,DE
 use infinite_runtime::{Input,Phase};
 use infinite_protocol::{asset::MapAsset,wire::{self,Authority,ServerFrame}};
 use crate::display::DisplayTrack;
+use crate::playback::DeliveryWindow;
 use infinite_protocol::state_delta::StateHistory;
 
 pub const PREDICTION_US:u64=200_000;
@@ -66,9 +67,11 @@ impl Clock{
         self.refresh_best();
         Ok(())
     }
+    fn calibrated(&self,now:u64)->bool{
+        self.best_rtt.is_some() && self.samples.back().is_some_and(|s|now.saturating_sub(s.at)<=CLOCK_MAX_AGE_US)
+    }
     fn age(&self,sample:u64,now:u64)->u64{
-        if self.best_rtt.is_none(){return 0;}
-        if self.samples.back().is_some_and(|last|now.saturating_sub(last.at)>CLOCK_MAX_AGE_US){return 0;}
+        if !self.calibrated(now){return 0;}
         (i128::from(now)+self.offset-i128::from(sample)).clamp(0,i128::from(u64::MAX))as u64
     }
 }
@@ -86,6 +89,7 @@ pub struct Client{
     budget_slot:Option<u64>,work_in_slot:u32,total_work:u64,
     raw_error:u128,replay_error:u128,
     display:DisplayTrack,
+    delivery:DeliveryWindow,
     catchup_mode:bool,
     datagram_mode:bool,
     state_history:StateHistory,
@@ -96,7 +100,7 @@ impl Client{
     pub fn new(mut map:MapAsset)->Self{let initial_blocked_bitset=map.map.blocked_bitset().to_vec();map.map.prepare_target_selection();Self{world:World::with_motion_map(DEFAULT_TICK_MS,map.map),map_hash:map.hash,initial_blocked_bitset,local_geometry_epoch:1,confirmed:None,predicted:None,
         epoch:0,actor:0,instance:0,connected:false,auth:None,sent_seq:0,retired_seq:0,history:VecDeque::new(),clock:Clock::default(),last_now:0,
         auth_received:0,auth_age:0,anchor:0,anchor_age:0,advanced:0,waiting_for_walkable_owner:false,input:Input::Stop,phase:Phase::Idle,speed:0,carry:DirectionRemainder::default(),
-        budget_slot:None,work_in_slot:0,total_work:0,raw_error:0,replay_error:0,display:DisplayTrack::default(),catchup_mode:false,datagram_mode:false,state_history:StateHistory::default(),remotes:None,remote_ack:None}}
+        budget_slot:None,work_in_slot:0,total_work:0,raw_error:0,replay_error:0,display:DisplayTrack::default(),delivery:DeliveryWindow::default(),catchup_mode:false,datagram_mode:false,state_history:StateHistory::default(),remotes:None,remote_ack:None}}
     pub fn set_catchup_mode(&mut self,enabled:bool){
         self.catchup_mode=enabled;
         self.display.set_damped_mode(enabled);
@@ -269,6 +273,18 @@ impl Client{
         let id=match self.predicted{Some(id)=>id,None=>{let id=self.world.spawn(state.position)?;self.predicted=Some(id);id}};
         self.retired_seq=retired;
         while self.history.front().is_some_and(|s|s.seq<=state.processed_seq.max(retired)){self.history.pop_front();}
+        // During clock warm-up, compensate variable delivery only within one
+        // continuous confirmed run. Do not count a server stall as network age
+        // or stack this estimate on top of clock or server catch-up replay.
+        let continuous = !relocated && self.history.is_empty()
+            && state.phase == Phase::Running && state.catchup_backlog_us == 0
+            && now.saturating_sub(self.auth_received) <= 1_000_000
+            && self.auth.as_ref().is_some_and(|old| {
+                old.phase == Phase::Running && old.catchup_backlog_us == 0
+                    && old.input.same_motion(state.input) && old.speed == state.speed
+                    && state.sample_us > old.sample_us && state.sample_us - old.sample_us <= 1_000_000
+            });
+        let excess = self.delivery.observe(now, state.sample_us, continuous);
         self.auth_received=now;self.auth_age=self.clock.age(state.sample_us,now);self.raw_error=squared(previous,state.position);self.speed=state.speed;
         let preserve=!self.history.is_empty();
         if self.waiting_for_walkable_owner && preserve {
@@ -296,7 +312,9 @@ impl Client{
         if !preserve&&!held_catchup_prediction{
             if state.cursor.is_some(){self.world.copy_route_checkpoint(confirmed,id)?;}else{self.restore(id,&state)?;}
             self.input=state.input;self.phase=state.phase;self.carry=state.direction_remainder;
-            self.anchor=now;self.anchor_age=self.auth_age;self.advanced=0;
+            self.anchor=now;
+            self.anchor_age=if self.clock.calibrated(now){self.auth_age}else{excess};
+            self.advanced=0;
             if self.catchup_mode&&!relocated&&state.catchup_backlog_us>0&&state.speed>0&&state.phase!=Phase::Paused{
                 let mut left=state.catchup_backlog_us;
                 while left>0{
@@ -338,7 +356,7 @@ impl Client{
             if self.catchup_mode{
                 // ShardOwnerGate elides stationary heartbeats for up to 20 ticks (1,000ms),
                 // so `auth_received` may legitimately be up to 1s old when the first key is pressed;
-                // `history.front().at + horizon` still enforces the strict 750ms unconfirmed budget.
+                // `history.front().at + horizon` still enforces the same unconfirmed budget.
                 let auth_silence_cap=1_100_000u64.saturating_add(horizon);
                 let deadline=self.history.front().unwrap().at.saturating_add(horizon)
                     .min(self.auth_received.saturating_add(auth_silence_cap));

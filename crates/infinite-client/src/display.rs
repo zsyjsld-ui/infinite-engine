@@ -33,7 +33,7 @@ impl DisplayTrack{
     pub(crate) fn settle_stationary(&mut self,map:&CollisionMap,prediction:GridPosition,confirmed:GridPosition,now:u64,speed:u16,allowance:u32)->DisplaySample{
         self.prediction_reference=Some((i64::from(prediction.x),i64::from(prediction.y)));
         let before=self.position;
-        let shown=self.follow(map,confirmed,now,speed,allowance,true,0,None);
+        let shown=self.follow_paced(map,confirmed,now,speed,allowance,true,0,None,50_000,None);
         self.stationary_recovering=before.is_some()&&shown.position!=confirmed;
         shown
     }
@@ -115,7 +115,8 @@ impl DisplayTrack{
                 self.stationary_recovering=true;
             }
         }
-        let mut shown=self.follow(map,target,now,speed,allowance,true,blocked_motion,confirmed_continuation);
+        let mut shown=self.follow_paced(map,target,now,speed,allowance,true,blocked_motion,
+            confirmed_continuation,50_000,original.filter(|_| original!=translated));
         // Two clear subsegments can still form a blocked rendered chord at a
         // corner. Keep the safe normal-motion endpoint and resume next frame.
         if original.is_some_and(|from|!map.segment_is_clear(from,shown.position)){
@@ -127,13 +128,13 @@ impl DisplayTrack{
         shown
     }
     pub fn update(&mut self,map:&CollisionMap,target:GridPosition,now:u64,speed:u16,allowance:u32)->DisplaySample{
-        self.follow_paced(map,target,now,speed,allowance,false,0,None,50_000)
+        self.follow_paced(map,target,now,speed,allowance,false,0,None,50_000,None)
     }
     /// Smoothly interpolate a remote snapshot across its authoritative update
     /// interval `span_us` (e.g. `200_000` us for 5 Hz outer-ring LOD actors)
     /// without lunging at 2x-4x speed and freezing between stride ticks.
     pub fn update_paced(&mut self,map:&CollisionMap,target:GridPosition,now:u64,speed:u16,span_us:u64,allowance:u32)->DisplaySample{
-        self.follow_paced(map,target,now,speed,allowance,false,0,None,span_us)
+        self.follow_paced(map,target,now,speed,allowance,false,0,None,span_us,None)
     }
     /// Follow a continuous timeline-interpolated / dead-reckoned remote target:
     /// tracks 1:1 during normal 1.0x timeline motion while smoothly damping
@@ -202,10 +203,7 @@ impl DisplayTrack{
         self.position=Some(position);
         DisplaySample{position,work,waiting:self.task.is_some(),failures:self.failures,normal_motion:false}
     }
-    fn follow(&mut self,map:&CollisionMap,target:GridPosition,now:u64,speed:u16,allowance:u32,soft:bool,normal_budget:u64,normal_heading:Option<(i64,i64)>)->DisplaySample{
-        self.follow_paced(map,target,now,speed,allowance,soft,normal_budget,normal_heading,50_000)
-    }
-    fn follow_paced(&mut self,map:&CollisionMap,target:GridPosition,now:u64,speed:u16,allowance:u32,soft:bool,normal_budget:u64,normal_heading:Option<(i64,i64)>,span_us:u64)->DisplaySample{
+    fn follow_paced(&mut self,map:&CollisionMap,target:GridPosition,now:u64,speed:u16,allowance:u32,soft:bool,normal_budget:u64,normal_heading:Option<(i64,i64)>,span_us:u64,motion_start:Option<GridPosition>)->DisplaySample{
         let Some(mut position)=self.position else{self.position=Some(target);self.last_us=now;return DisplaySample{position:target,work:0,waiting:false,failures:self.failures,normal_motion:false};};
         let dt=now.saturating_sub(self.last_us).min(50_000);self.last_us=now;
         if dt==0{return DisplaySample{position,work:0,waiting:self.task.is_some(),failures:self.failures,normal_motion:false};}
@@ -240,7 +238,21 @@ impl DisplayTrack{
                     let rate_numerator=rate*dt+self.rate_credit;
                     self.rate_credit=rate_numerator%1_000_000;
                     self.credit=(fractional%1_000_000)as u64;
-                    (fractional/1_000_000).min(u128::from(rate_numerator/1_000_000))
+                    let mut amount = (fractional/1_000_000).min(u128::from(rate_numerator/1_000_000));
+                    // A delayed acknowledgement can put the replay behind a
+                    // still-running player. Spend at most 3/4 of this frame's
+                    // forward travel on opposing correction. Leave lateral
+                    // recovery, stationary actors and path detours untouched.
+                    if let Some(start) = motion_start.filter(|_| next == target) {
+                        let vx = i128::from(position.x) - i128::from(start.x);
+                        let vy = i128::from(position.y) - i128::from(start.y);
+                        let opposing = -(vx * dx + vy * dy);
+                        if opposing > 0 {
+                            let cap = 3 * (vx * vx + vy * vy) * i128::from(length) / (4 * opposing);
+                            amount = amount.min(cap as u128);
+                        }
+                    }
+                    amount
                 }
             }else{
                 let recovery_us=if soft{250_000}else{25_000};
