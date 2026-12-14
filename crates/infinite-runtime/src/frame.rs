@@ -92,7 +92,7 @@ impl<'a> MovementFrame<'a>{
                 done
             };
             if settle{
-                self.runtime.remove_moving_controller(id);
+                self.runtime.settle_motion(id);
             }else{
                 cursor+=1;
             }

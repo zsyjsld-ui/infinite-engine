@@ -57,7 +57,8 @@ impl CombatQueryBudget {
     pub(crate) fn cell(&mut self) -> Result<(), CombatQueryError> {
         self.charge()?; self.work.cells += 1; Ok(())
     }
-    pub(crate) fn candidate(&mut self) -> Result<(), CombatQueryError> {
+    /// Charge a candidate from an external index, e.g. recent motion history.
+    pub fn candidate(&mut self) -> Result<(), CombatQueryError> {
         self.charge()?; self.work.candidates += 1; Ok(())
     }
     fn sight_step(&mut self) -> Result<(), CombatQueryError> {

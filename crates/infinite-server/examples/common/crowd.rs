@@ -133,6 +133,7 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
     let mut link=infinite_server::EgressReplay::new(trace.budget_kbps);
     let mut emitted=0u64;
     let mut interval=1;
+    let mut last_limited=0;
     let mut stale=if trace.interest {vec![vec![0u64;count];count]} else { Vec::new() };
     for tick in 1..=160u64 {
         // Advance the wall clock without inventing extra simulation steps.
@@ -172,6 +173,10 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
             );
             interval=health.coordinate_stride;
             shard.set_motion_headroom(headroom);
+            shard.set_motion_quality(link.motion_quality());
+            if !headroom && link.motion_quality()==infinite_server::MotionQuality::Economy {
+                last_limited=tick;
+            }
             if (65..=144).contains(&tick) && interval>1 {trace.controlled_steps+=1;}
             shard.set_coordinate_stride(interval);
         }
@@ -239,11 +244,15 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
                     if v.health==Some(actual) {*row=0;} else {
                         *row+=1;
                         trace.hp_lag=trace.hp_lag.max(*row);
-                        if (trace.boss || count>=48) && (trace.budget_kbps==0 || interval>1 || trace.rate.is_some()) {
+                        // Only an unrelated HP change that actually crossed
+                        // a limited slot can wait past the usual four steps.
+                        let limited = last_limited > tick.saturating_sub(*row);
+                        let deadline = if limited {12} else {4};
+                        if (trace.boss || count>=48) && (trace.budget_kbps==0 || interval>1 || trace.rate.is_some() || limited) {
                             assert!(v.entity!=ids[i] && (trace.boss || v.entity!=ids[i^1]),
                                 "outdated personal HP at step {tick}");
                         }
-                        assert!(*row<=4 && tick!=160, "stale HP at tick {tick} client {i} entity {j}, stale steps {row}, interval {interval}, actual {actual:?}, got {:?}",v.health);
+                        assert!(*row<=deadline && tick!=160, "stale HP at tick {tick} client {i} entity {j}, stale steps {row}, interval {interval}, actual {actual:?}, got {:?}",v.health);
                     }
                 }
             }

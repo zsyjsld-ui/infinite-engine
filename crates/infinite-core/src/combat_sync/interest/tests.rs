@@ -129,3 +129,27 @@ fn only_exact_unrelated_basic_starts_are_replaced_and_pins_cannot_expand_visibil
     for i in [3,5,6] {assert!(s.latest[i].windup.is_some());}
     assert!(s.crowd_priority(f.ids[0],&[]).0);
 }
+
+#[test]
+fn scarce_observer_slots_preserve_personal_hits_pins_and_low_health() {
+    let mut f = Fixture::new();
+    let mut s = sender();
+    s.conserve_observers = true;
+    f.capture(&[]);
+    f.send(&mut s, &[]);
+    for step in 2..=8 {
+        f.capture(&[(2,3,88), (4,5,19), (6,7,90), (1,0,92)]);
+        f.send(&mut s, &[f.ids[6]]);
+        let hp = |i:usize| s.latest[i].health.unwrap().current;
+        assert_eq!((hp(0), hp(5), hp(7)), (92, 19, 90));
+        assert_eq!(hp(3), if step == 8 { 88 } else { 100 });
+        assert!(s.feedback.iter().any(|e| e.target == f.ids[0]));
+        assert!(s.feedback.iter().any(|e| e.attacker == f.ids[6]));
+    }
+    s.conserve_observers = false;
+    for step in 9..=12 {
+        f.capture(&[(2,3,80)]);
+        f.send(&mut s, &[]);
+        assert_eq!(s.latest[3].health.unwrap().current, if step == 12 { 80 } else { 88 });
+    }
+}

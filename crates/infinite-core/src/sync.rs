@@ -635,6 +635,7 @@ pub struct SyncSender {
     compact_v3: bool,
     coordinate_stride: u8,
     pub(crate) pace_crowd: bool,
+    pub(crate) conserve_crowd: bool,
     pub(crate) combat_waiting: bool,
     crowd: Option<(EntityId,Option<EntityId>,u8)>,
     opponents: opponents::Opponents,
@@ -670,7 +671,7 @@ impl SyncSender {
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
             baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default(),
-            compact_v3:false,coordinate_stride:1,pace_crowd:false,combat_waiting:false,crowd:None,opponents:Default::default(),lod:None,last_outer_tick:None,pending_outer_tick:None,
+            compact_v3:false,coordinate_stride:1,pace_crowd:false,conserve_crowd:false,combat_waiting:false,crowd:None,opponents:Default::default(),lod:None,last_outer_tick:None,pending_outer_tick:None,
             window_capacity:1,in_flight:VecDeque::new(),
             datagram_mode:false,datagram_base_seq:0,last_issued_staged:Vec::new(),sent_states:VecDeque::new() }
     }
@@ -738,7 +739,10 @@ impl SyncSender {
         self.in_flight.iter().find(|(h, _)| h.sequence == sequence).map(|(_, b)| b.as_slice())
     }
     pub fn configure_bandwidth_v2(&mut self, compact_v3: bool, lod: Option<MotionLodPolicy>) {
-        if self.lod != lod {
+        // Changing only cadence must not force a full outer-ring refresh on
+        // every connection in the same turn that the uplink lost capacity.
+        let geometry = |p: MotionLodPolicy| (p.inner_half_width, p.inner_half_height);
+        if self.lod.map(geometry) != lod.map(geometry) {
             self.last_outer_tick = None;
             self.pending_outer_tick = None;
         }
@@ -802,7 +806,12 @@ impl SyncSender {
         };
         // Continue sampling under persistent ACK delay. Unrelated enters
         // and stops must not reset the interval for moving entities.
-        let stride = if datagram && congested {
+        // Avoid paying for both an 8/10-turn queue schedule and a separate
+        // 12-turn refresh. Keep the existing upper bound on the sample gap.
+        let conserve = self.pacing_datagrams() && self.conserve_crowd;
+        let stride = if conserve {
+            self.coordinate_stride.max(12)
+        } else if datagram && congested {
             self.coordinate_stride.max(DELAYED_DATAGRAM_STRIDE)
         } else {
             self.coordinate_stride
@@ -821,7 +830,7 @@ impl SyncSender {
             // offer a sample at least once per 12 turns. Use the halfway
             // slot too unless movement or combat confirmations are late.
             let phase = tick.0.wrapping_add(self.stream);
-            let interval = if congested || self.combat_waiting { 12 } else { 6 };
+            let interval = if conserve || congested || self.combat_waiting { 12 } else { 6 };
             let issued = if datagram { &self.last_issued_staged } else { &self.baseline };
             if phase % interval != 0
                 && self.staged.len() == issued.len()
@@ -1406,6 +1415,28 @@ mod crowd_motion {
         v.sender.acknowledge_packet(&ack).unwrap();
         assert_eq!(v.sender.in_flight_count(), 0);
         assert_eq!(client.states()[1].position.x, 7);
+    }
+
+    #[test]
+    fn limited_crowd_aligns_overlapping_slots_without_holding_relocations() {
+        let mut v = View::new();
+        v.sender.conserve_crowd = true;
+        v.move_to(2, MovementStatus::Moving);
+        for tick in 2..12 {
+            v.sender.set_coordinate_stride(if tick == 8 { 8 } else { 10 });
+            assert!(v.step().is_none());
+        }
+        v.deliver();
+        assert_eq!(v.client.states()[1].position.x, 2);
+        v.world.relocate(v.actor, GridPosition { x: 6, y: 0 }).unwrap();
+        v.deliver();
+        assert_eq!(v.client.states()[1].position.x, 6);
+        v.sender.conserve_crowd = false;
+        v.sender.set_coordinate_stride(6);
+        v.move_to(7, MovementStatus::Stopped);
+        for _ in 14..18 { assert!(v.step().is_none()); }
+        v.deliver();
+        assert_eq!(v.client.states()[1].position.x, 7);
     }
 
     #[test]

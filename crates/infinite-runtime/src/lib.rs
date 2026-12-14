@@ -21,6 +21,7 @@ mod area_bench;
 pub use area_attack::{AreaRule,AreaShape,AreaError};
 pub use attack_actions::{AttackActions,AttackActionError,AttackAdmission,AttackReceipt,AttackResolution,TargetedAttack};
 mod battle;
+mod rewind;
 pub use battle::{OfflinePlayer,BattleRuntime,BattleError,BattleInput,BattleReceipt,BattlePhase,BattleView,ChasePolicy,CastWaitPolicy,
     CastCommand,ChargeStage,ChargeRule,ChargeState};
 
@@ -141,7 +142,7 @@ struct Controller {
     pub(crate) history_len:u8,
     pub(crate) vel_x_per_s:i32,
     pub(crate) vel_y_per_s:i32,
-    pub(crate) observed_lag_ms:u16,
+    ack_rtt:Option<(u16,u64)>,
     pub(crate) is_autonomous:bool,
 }
 #[derive(Clone,Copy)]
@@ -325,6 +326,7 @@ pub struct MovementRuntime {
     config:Config, world:World, actors:BTreeMap<ControllerId,Controller>,
     commands:VecDeque<ControllerId>, navigation:VecDeque<ControllerId>,
     entity_controls:Vec<Option<EntityControl>>,
+    recent_stops:BTreeMap<ControllerId,u64>,
     pub(crate) moving_controllers:Vec<ControllerId>,
     pub(crate) catchup_enabled:bool,
     pub(crate) pending_sawtooth_penalties:Vec<ControllerId>,
@@ -334,7 +336,7 @@ impl MovementRuntime {
         if config.max_controllers==0||config.max_controllers>65536||config.commands_per_tick==0
             ||config.commands_per_tick>config.max_controllers||config.navigation_work<8192
             ||config.navigation_work>65536||config.lease_ticks==0 { return Err(RuntimeError::Configuration); }
-        Ok(Self {config,world:World::with_map(DEFAULT_TICK_MS,map),actors:BTreeMap::new(),commands:VecDeque::new(),navigation:VecDeque::new(),entity_controls:Vec::new(),moving_controllers:Vec::new(),catchup_enabled:false,pending_sawtooth_penalties:Vec::new()})
+        Ok(Self {config,world:World::with_map(DEFAULT_TICK_MS,map),actors:BTreeMap::new(),commands:VecDeque::new(),navigation:VecDeque::new(),entity_controls:Vec::new(),moving_controllers:Vec::new(),recent_stops:BTreeMap::new(),catchup_enabled:false,pending_sawtooth_penalties:Vec::new()})
     }
     pub fn new_with_navigation_config(
         map: CollisionMap,
@@ -361,6 +363,7 @@ impl MovementRuntime {
             navigation: VecDeque::new(),
             entity_controls: Vec::new(),
             moving_controllers: Vec::new(),
+            recent_stops: BTreeMap::new(),
             catchup_enabled: false,
             pending_sawtooth_penalties: Vec::new(),
         })
@@ -368,8 +371,10 @@ impl MovementRuntime {
     pub fn set_catchup_enabled(&mut self, enabled: bool) {
         self.catchup_enabled = enabled;
         if !enabled {
+            self.recent_stops.clear();
             let now = self.world.tick().0;
             for a in self.actors.values_mut() {
+                a.ack_rtt = None;
                 a.reset_catchup(0, Some(now));
             }
         }
@@ -399,86 +404,13 @@ impl MovementRuntime {
         let a = self.actors.get(&tok.id)?;
         Some((a.vel_x_per_s, a.vel_y_per_s))
     }
-    pub(crate) fn rewind_budget_ms(&self, attacker_id: ControllerId, target_id: Option<ControllerId>, now_ms: u64) -> u64 {
-        if !self.catchup_enabled {
-            return 0;
-        }
-        let Some(att) = self.actors.get(&attacker_id) else {
-            return 0;
-        };
-        if att.is_autonomous || (now_ms / 50) < att.lag_penalty_until_tick {
-            return 0;
-        }
-        let is_pvp = target_id
-            .and_then(|tid| self.actors.get(&tid))
-            .is_some_and(|t| !t.is_autonomous);
-        let cap = if is_pvp { LAG_COMP_PVP_REWIND_MS } else { LAG_COMP_PVE_REWIND_MS };
-        if att.observed_lag_ms > 0 {
-            (u64::from(att.observed_lag_ms) + 95).min(cap)
-        } else {
-            cap
-        }
-    }
-    /// Bounded historical target trajectory lookup within `[now_ms - rewind_budget, now_ms]`.
-    /// Strictly enforces `sample.motion_revision == current_motion_revision` so teleported/blinked
-    /// targets can never be hit at their pre-discontinuity coordinates.
-    pub(crate) fn historical_target_matches(
-        &self,
-        attacker_id: ControllerId,
-        target_entity: EntityId,
-        now_ms: u64,
-        mut predicate: impl FnMut(GridPosition) -> bool,
-    ) -> Option<GridPosition> {
-        let target_tok = self.control_for(target_entity)?;
-        let target_actor = self.actors.get(&target_tok.id)?;
-        if target_actor.history_len == 0 {
-            return None;
-        }
-        let budget_ms = self.rewind_budget_ms(attacker_id, Some(target_tok.id), now_ms);
-        if budget_ms == 0 {
-            return None;
-        }
-        let current_rev = self.world.motion_revision(target_entity).ok()?;
-        let min_ms = now_ms.saturating_sub(budget_ms);
-        let len = target_actor.history_len as usize;
-        let head = target_actor.history_head as usize;
-        let mut prev_valid: Option<HistorySample> = None;
-        for step in 0..len {
-            let idx = (head + LAG_COMP_HISTORY_SLOTS - step) % LAG_COMP_HISTORY_SLOTS;
-            let s = target_actor.history[idx];
-            if s.motion_revision != current_rev {
-                break;
-            }
-            if s.at_ms > now_ms {
-                continue;
-            }
-            if let Some(newer) = prev_valid {
-                if s.at_ms >= min_ms || newer.at_ms >= min_ms {
-                    let mid = GridPosition {
-                        x: ((i64::from(newer.pos.x) + i64::from(s.pos.x)) / 2) as i32,
-                        y: ((i64::from(newer.pos.y) + i64::from(s.pos.y)) / 2) as i32,
-                    };
-                    if s.at_ms >= min_ms && predicate(mid) {
-                        return Some(mid);
-                    }
-                }
-            }
-            if s.at_ms < min_ms {
-                break;
-            }
-            if predicate(s.pos) {
-                return Some(s.pos);
-            }
-            prev_valid = Some(s);
-        }
-        None
-    }
     pub fn active_moving_controllers(&self) -> usize {
         self.moving_controllers.len()
     }
     pub(crate) fn ensure_moving_controller(&mut self, id: ControllerId) {
         if let Some(a) = self.actors.get_mut(&id) {
             if a.moving_slot.is_none() {
+                self.recent_stops.remove(&id);
                 a.moving_slot = Some(self.moving_controllers.len());
                 self.moving_controllers.push(id);
             }
@@ -631,7 +563,7 @@ impl MovementRuntime {
             received:0,processed:0,intent_seq:0,last_input:None,last_tick:now_tick,
             queued:false,nav_queued:false,pending:None,intent:Input::Stop,phase:Phase::Idle,remainder:DirectionRemainder::default(),integrated_tick:0,integrated_micros:0,interval_moved:false,moving_slot:None,route_radius:self.config.arrival_radius,
             pending_burst:VecDeque::new(),prefix_legs:VecDeque::new(),bank_us:CATCHUP_IDLE_SLACK_US,bank_loaned_us:0,catchup_backlog_us:0,leg_integrated_us:0,active_stamp16:0,idle_since_tick:Some(now_tick),last_packet_tick:now_tick,last_stall_tick:0,sawtooth_strikes:0,sawtooth_window_tick:0,lag_penalty_until_tick:0,
-            history:[HistorySample::default();LAG_COMP_HISTORY_SLOTS],history_head:0,history_len:0,vel_x_per_s:0,vel_y_per_s:0,observed_lag_ms:0,is_autonomous:false};
+            history:[HistorySample::default();LAG_COMP_HISTORY_SLOTS],history_head:0,history_len:0,vel_x_per_s:0,vel_y_per_s:0,ack_rtt:None,is_autonomous:false};
         ctrl.reset_history(now_tick*50,init_rev,init_pos);
         self.actors.insert(token.id,ctrl);
         Ok(())
@@ -639,6 +571,7 @@ impl MovementRuntime {
     pub(crate) fn forget_despawned(&mut self,token:ControlToken,entity:EntityId)->Result<(),RuntimeError>{
         if self.control_for(entity)!=Some(token)||self.world.position(entity).is_ok(){return Err(RuntimeError::Epoch);}
         self.remove_moving_controller(token.id);
+        self.recent_stops.remove(&token.id);
         self.entity_controls[entity.index as usize]=None;self.actors.remove(&token.id);
         self.commands.retain(|&id|id!=token.id);self.navigation.retain(|&id|id!=token.id);Ok(())
     }
@@ -646,6 +579,7 @@ impl MovementRuntime {
         let a=self.actors.get(&id).ok_or(RuntimeError::UnknownController)?;
         let entity=a.entity;self.world.despawn(entity)?;
         self.remove_moving_controller(id);
+        self.recent_stops.remove(&id);
         self.entity_controls[entity.index as usize]=None;self.actors.remove(&id);
         // Lifecycle operations are cold; remove the old queue slot so a reused
         // application ID cannot inherit a former controller's scheduling entry.
@@ -656,6 +590,9 @@ impl MovementRuntime {
         if token.epoch<=a.epoch {return Err(RuntimeError::Epoch);}
         self.world.stop_moving(a.entity)?;
         let now_tick=self.world.tick().0;
+        self.recent_stops.remove(&token.id);
+        a.ack_rtt=None;
+        a.reset_history(now_tick*50,self.world.motion_revision(a.entity)?,self.world.position(a.entity)?);
         a.epoch=token.epoch;a.received=0;a.processed=0;a.intent_seq=0;a.last_input=None;
         self.entity_controls[a.entity.index as usize]=Some(EntityControl{generation:a.entity.generation,token});
         a.pending=None;a.intent=Input::Stop;a.phase=Phase::Cancelled;
@@ -801,10 +738,6 @@ impl MovementRuntime {
             if !cur_moving&&tail_backlog_us==0{
                 if qm_moving&&qm.stamp16>0&&a.enabled&&a.effective_speed()>0{
                     let lag_ms=mod_diff_ms(server_mod_ms,i32::from(qm.stamp16-1));
-                    if lag_ms>=0{
-                        let sample_lag=lag_ms.min(250)as u16;
-                        a.observed_lag_ms=if a.observed_lag_ms==0{sample_lag}else{((u32::from(a.observed_lag_ms)*3+u32::from(sample_lag))/4)as u16};
-                    }
                     if lag_ms>CATCHUP_JITTER_DEADBAND_MS{
                         let req_us=(lag_ms.max(0)as u32).saturating_mul(1_000);
                         let credit_us=req_us.min(a.bank_us);
@@ -816,13 +749,6 @@ impl MovementRuntime {
             }else if cur_moving&&!a.intent.same_motion(qm.input){
                 let raw_after_ms=if qm.stamp16>0{mod_diff_ms(server_mod_ms,i32::from(qm.stamp16-1)).max(0)as u32}else{0};
                 let raw_after_us=raw_after_ms.saturating_mul(1_000);
-                if qm.stamp16>0{
-                    let lag_ms=mod_diff_ms(server_mod_ms,i32::from(qm.stamp16-1));
-                    if lag_ms>=0{
-                        let sample_lag=lag_ms.min(250)as u16;
-                        a.observed_lag_ms=if a.observed_lag_ms==0{sample_lag}else{((u32::from(a.observed_lag_ms)*3+u32::from(sample_lag))/4)as u16};
-                    }
-                }
                 if tail_backlog_us>=raw_after_us{
                     let after_qm_us=raw_after_us;
                     let prev_leg_us=tail_backlog_us-after_qm_us;
@@ -1033,6 +959,7 @@ impl MovementRuntime {
             if became_active { self.ensure_moving_controller(id); }
         }
         // Scan only active moving controllers; stationary monsters take zero work.
+        self.recent_stops.retain(|_, until| *until >= now*50);
         let target_tick=now+1;
         let mut cursor=0;
         while cursor<self.moving_controllers.len() {
@@ -1062,7 +989,7 @@ impl MovementRuntime {
                 if let Some(a)=self.actors.get_mut(&id){
                     if a.idle_since_tick.is_none(){a.idle_since_tick=Some(now);}
                 }
-                self.remove_moving_controller(id);
+                self.settle_motion(id);
             } else {
                 cursor+=1;
             }

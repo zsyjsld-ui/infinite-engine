@@ -144,14 +144,15 @@ impl MovementFrame<'_>{
         let map=self.runtime.world.collision_map().expect("runtime map");
         let live_range=within_attack_range(from,to,hit.range);
         let live_sight=!hit.require_sight||map.segment_is_clear(from,to);
-        if !(live_range&&live_sight){
+        if !live_sight{return Err(ImpactError::Occluded);}
+        if !live_range{
             let now_ms=(tick.0-1)*50+u64::from(offset/1000);
             let rewound=self.runtime.historical_target_matches(hit.attacker.id,hit.target,now_ms,|hist_pos|{
                 within_attack_range(from,hist_pos,hit.range)
                     &&(!hit.require_sight||map.segment_is_clear(from,hist_pos))
             });
             if rewound.is_none(){
-                return Err(if !live_range{ImpactError::OutOfRange}else{ImpactError::Occluded});
+                return Err(ImpactError::OutOfRange);
             }
         }
         let interaction=self.interaction(attacker,hit.target,InteractionKind::Direct{skill});

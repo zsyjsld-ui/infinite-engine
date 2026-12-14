@@ -242,6 +242,7 @@ pub struct BattleVisibility{
  sample_observers:bool,
  motion_priority:bool,
  motion_headroom:bool,
+ motion_quality:crate::MotionQuality,
  recent_combat:u8,
  pressure_combat:bool,
  link_busy:bool,
@@ -264,7 +265,7 @@ impl BattleVisibility{
  fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
   let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
   Ok(Self{
-   raid:raid::Samples::default(),crowd:None,sample_observers:true,motion_priority:false,motion_headroom:true,recent_combat:0,pressure_combat:false,link_busy:false,
+   raid:raid::Samples::default(),crowd:None,sample_observers:true,motion_priority:false,motion_headroom:true,motion_quality:crate::MotionQuality::Balanced,recent_combat:0,pressure_combat:false,link_busy:false,
    fanout:(0,0),
    frame:None,
    net,
@@ -292,6 +293,12 @@ impl BattleVisibility{
   self.motion_config.1.map(|mut policy| {
    if self.under_pressure {
     policy.outer_stride_ticks = policy.outer_stride_ticks.max(1).saturating_mul(2);
+   } else if policy == infinite_core::MotionLodPolicy::default() {
+    policy.outer_stride_ticks = match self.motion_quality {
+     crate::MotionQuality::Economy => 8,
+     crate::MotionQuality::Balanced => 4,
+     crate::MotionQuality::Detail => 2,
+    };
    }
    policy
   })
@@ -312,8 +319,16 @@ impl BattleVisibility{
   self.motion_priority=enabled;
   self.net.configure_combat_motion(enabled && self.motion_headroom);
  }
+ pub(crate) fn set_motion_quality(&mut self, quality:crate::MotionQuality) {
+  if self.motion_quality != quality {
+   self.motion_quality=quality;
+   self.net.set_crowd_bandwidth_pressure(quality==crate::MotionQuality::Economy && !self.motion_headroom);
+   self.net.configure_motion_bandwidth_v2(self.motion_config.0, self.effective_lod());
+  }
+ }
  pub(crate) fn set_motion_headroom(&mut self, allowed:bool) {
   self.motion_headroom=allowed;
+  self.net.set_crowd_bandwidth_pressure(self.motion_quality==crate::MotionQuality::Economy && !allowed);
   self.net.configure_combat_motion(self.motion_priority && allowed);
  }
  pub(crate) fn motion_delayed(&self,id:ConnectionId,now:u64)->bool{self.net.motion_delayed(id,now)}
@@ -483,10 +498,11 @@ impl BattleVisibility{
     | infinite_core::CombatFeedbackKind::ReflectedHit{..})) {
    20
   } else {self.recent_combat.saturating_sub(1)};
-  // Restoring the coordinate cadence must not interrupt the combat
-  // channel mid-fight. Release after the last attack cycle goes quiet.
+  // Keep the pressure latch through brief dips. A sustained detail upgrade
+  // may release it during the fight. Explicit crowd and raid settings still win.
   self.pressure_combat=self.recent_combat>0 &&
-   (self.under_pressure || self.link_busy || self.pressure_combat);
+   (self.under_pressure || self.link_busy || self.motion_quality==crate::MotionQuality::Economy
+    || (self.pressure_combat && self.motion_quality!=crate::MotionQuality::Detail));
   let busy=self.pressure_combat;
   let samples=self.raid.advance(battle,rates);
   if let Some(frame)=&mut self.components{battle.publish_components().map_err(|_|NetworkError::InvalidConfig)?;frame.capture_components_only(battle.movement().world())?;}
@@ -601,10 +617,70 @@ mod split_tests {
  use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
 
  #[test]
+ fn adaptive_quality_changes_encoded_outer_traffic_without_thinning_inner_motion() {
+  use crate::{EgressReplay, MotionQuality::*};
+  use infinite_core::{GridPosition, MovementStatus, Replica, SpatialFrame, SyncSender, ViewRect, World};
+  let pos = |x| GridPosition { x, y: 1000 };
+  let view = ViewRect { min: pos(0), max: pos(50_000) };
+  let mut visibility = BattleVisibility::new(1, 4).unwrap();
+  visibility.configure_bandwidth_v2(true, Some(Default::default()));
+  let mut world = World::default();
+  let mut ids = Vec::new();
+  for x in std::iter::once(25_000).chain(4000..4064) {
+   let id = world.spawn(pos(x)).unwrap();
+   world.set_directional_position(id, pos(x), MovementStatus::Moving).unwrap();
+   ids.push(id);
+  }
+  let mut frame = SpatialFrame::new(std::num::NonZeroU32::new(2048).unwrap());
+  let mut sender = SyncSender::new_compact_v3(12, visibility.effective_lod());
+  let mut replica = Replica::new_windowed(12);
+  frame.capture(&world).unwrap();
+  let packet = sender.prepare(&frame, view).unwrap().unwrap();
+  let ack = replica.apply(packet).unwrap().acknowledgement();
+  sender.acknowledge_packet(&ack).unwrap();
+  let mut sizes = Vec::new();
+  for (kbps, players, mode, expected) in [(4400, 50, Detail, 40), (1800, 100, Economy, 10), (4400, 100, Balanced, 20)] {
+   let mut meter = EgressReplay::new(kbps);
+   for w in 1..=4 { meter.sample_motion(w*500, w*62_500, players, 0); }
+   assert_eq!(meter.motion_quality(), mode);
+   visibility.set_motion_quality(meter.motion_quality());
+   sender.configure_bandwidth_v2(true, visibility.effective_lod());
+   let (mut bytes, mut outer_updates) = (0, 0);
+   let mut last = replica.states()[1].position;
+   for tick in 1..=80 {
+    world.advance_tick().unwrap();
+    for &id in &ids {
+     let x = world.position(id).unwrap().x;
+     world.set_directional_position(id, pos(x+1), MovementStatus::Moving).unwrap();
+    }
+    frame.capture(&world).unwrap();
+    let packet = sender.prepare(&frame, view).unwrap().unwrap();
+    bytes += packet.len();
+    let ack = replica.apply(packet).unwrap().acknowledgement();
+    sender.acknowledge_packet(&ack).unwrap();
+    assert_eq!(replica.states()[0].position, world.position(ids[0]).unwrap());
+    let next = replica.states()[1].position;
+    if next != last {
+     assert_eq!(tick % (80 / expected), 0);
+     outer_updates += 1;
+     last = next;
+    }
+   }
+   assert_eq!(outer_updates, expected);
+   assert_eq!(last, world.position(ids[1]).unwrap());
+   eprintln!("quality={mode:?} bytes={bytes} inner=80 outer={outer_updates}");
+   sizes.push(bytes);
+  }
+  assert!(sizes[1] < sizes[2] && sizes[2] < sizes[0]);
+ }
+
+ #[test]
  fn pressure_only_decimates_optional_outer_motion_and_restores_custom_lod() {
   let mut visibility = BattleVisibility::new(1, 4).unwrap();
   let custom = infinite_core::MotionLodPolicy { outer_stride_ticks: 6, ..Default::default() };
   visibility.configure_bandwidth_v2(true, Some(custom));
+  visibility.set_motion_quality(crate::MotionQuality::Detail);
+  assert_eq!(visibility.effective_lod(), Some(custom));
   visibility.set_tick_pressure(true);
   visibility.set_tick_pressure(true);
   assert_eq!(visibility.effective_lod(), Some(infinite_core::MotionLodPolicy {

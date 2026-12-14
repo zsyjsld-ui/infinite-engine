@@ -70,7 +70,7 @@ struct Node {
 }
 
 impl Node {
-    fn prepare(&mut self, host: &EdgeDaemonShared, index: usize, now: u64, defer: bool) -> (u8, bool) {
+    fn prepare(&mut self, host: &EdgeDaemonShared, index: usize, now: u64, defer: bool) -> (u8, bool, crate::MotionQuality) {
         self.lanes[index].defer = defer;
         // Any live coordinator can advance the node clock, even if the
         // first map is busy. Read the cumulative byte counter only once.
@@ -86,6 +86,7 @@ impl Node {
             }
             let bytes = host.bytes_sent_total.load(Ordering::Relaxed);
             self.egress.set_join_burst(host.admission.protecting(now));
+            self.egress.set_cpu_busy(self.lanes.iter().any(|l| l.health.under_pressure));
             let event = self.egress.sample(now, bytes);
             let snapshot = self.egress.snapshot();
             let health = snapshot.effective;
@@ -97,7 +98,7 @@ impl Node {
                 });
             }
         }
-        (self.egress.effective_health().coordinate_stride, self.egress.motion_headroom())
+        (self.egress.effective_health().coordinate_stride, self.egress.motion_headroom(), self.egress.motion_quality())
     }
 
     fn finish(&mut self, host: &EdgeDaemonShared, index: usize, step: Step) {
@@ -170,7 +171,7 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         if *host.stopping.borrow() { break; }
         let start = host.now_ms();
         let wake = pacer.wake(start);
-        let (stride, headroom) = node.lock().expect("node budget").prepare(&host, index, start, pacer.defer_packing());
+        let (stride, headroom, quality) = node.lock().expect("node budget").prepare(&host, index, start, pacer.defer_packing());
         if index == 0 { host.retire_migrations(); }
         let (active, delayed);
         let mut work_ns;
@@ -178,7 +179,7 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         {
             let Ok(mut pool) = host.pool.pools[index].lock() else { break };
             pool.set_tick_pressure(pacer.health.under_pressure);
-            pool.set_motion_schedule(stride, headroom);
+            pool.set_motion_schedule(stride, headroom, quality);
             work_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
             peaks = pool.step_peaks;
             (active, delayed) = pool.motion_feedback();

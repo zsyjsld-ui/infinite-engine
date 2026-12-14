@@ -247,6 +247,10 @@ impl BattleRuntime{
     }
 
     pub fn movement(&self)->&MovementRuntime{&self.movement}
+    /// Measured by the transport from a newly acknowledged server state.
+    pub fn observe_owner_rtt(&mut self, token: ControlToken, rtt_ms: u64) -> bool {
+        self.movement.observe_owner_rtt(token, rtt_ms)
+    }
     pub fn set_catchup_enabled(&mut self, enabled: bool) {
         self.movement.set_catchup_enabled(enabled);
     }
@@ -1305,7 +1309,7 @@ impl BattleRuntime{
             let map=self.movement.world().collision_map().expect("runtime map");
             let in_range=within_attack_range(from,to,profile.range);
             let sight=!profile.require_sight||map.segment_is_clear(from,to);
-            let rewound_hit=!(in_range&&sight)&&self.movement.historical_target_matches(token.id,target,start,|hist_pos|{
+            let rewound_hit=!in_range&&sight&&self.movement.historical_target_matches(token.id,target,start,|hist_pos|{
                 within_attack_range(from,hist_pos,profile.range)&&(!profile.require_sight||map.segment_is_clear(from,hist_pos))
             }).is_some();
             if (in_range&&sight)||rewound_hit{

@@ -2,6 +2,8 @@
 //! issued frames never compete for a hard token quota with coordinate samples.
 
 mod notice;
+mod quality;
+pub use quality::MotionQuality;
 pub use notice::{BandwidthNotice, BandwidthState};
 use infinite_cluster::EgressShare;
 
@@ -28,6 +30,7 @@ pub struct EgressHealth {
 pub(crate) struct EgressSnapshot {
     pub measured: EgressHealth,
     pub effective: EgressHealth,
+    pub quality: MotionQuality,
 }
 
 /// Run the same rate controller as a host against recorded or synthetic
@@ -36,6 +39,8 @@ pub struct EgressReplay(EgressController);
 
 impl EgressReplay {
     pub fn new(target_kbps: u32) -> Self { Self(EgressController::new(target_kbps)) }
+
+    pub fn motion_quality(&self) -> MotionQuality { self.0.motion_quality() }
 
     /// Both inputs are cumulative since the start of this replay.
     pub fn sample(&mut self, elapsed_ms: u64, total_bytes: u64) -> EgressHealth {
@@ -66,6 +71,7 @@ pub(crate) struct EgressController {
     share: Option<EgressShare>,
     queue: QueueEstimate,
     join_burst: bool,
+    quality: quality::Quality,
     alerts: notice::Alerts,
 }
 
@@ -88,6 +94,7 @@ impl EgressController {
             share: None,
             queue: QueueEstimate::default(),
             join_burst: false,
+            quality: quality::Quality::default(),
             alerts: notice::Alerts::default(),
         }
     }
@@ -118,31 +125,7 @@ impl EgressController {
         if self.join_burst && h.target_kbps > 0 {
             h.coordinate_stride = BURST_STRIDE;
         }
-        EgressSnapshot { measured, effective: h }
-    }
-
-    /// Reserve room for owner and combat traffic before adding any
-    /// opponent samples. Use the current node allocation, not the NIC rate.
-    pub(crate) fn motion_headroom(&self) -> bool {
-        let target = u64::from(self.health.target_kbps);
-        if self.join_burst || self.delay.busy || self.health.saturated { return false; }
-        if target == 0 { return true; }
-
-        // Compare the node share with a worst-case stream of optional
-        // updates per active player (512 bytes per 100 ms). This is a
-        // pressure signal, not a capacity reservation or per-player quota.
-        let interval = u64::from(infinite_core::DEFAULT_TICK_MS.get())
-            * infinite_core::SyncSender::OPPONENT_STRIDE;
-        let full = (self.active_players as u64)
-            .saturating_mul(infinite_core::SyncSender::OPPONENT_BYTES as u64 * 8);
-        let available = target * interval;
-        if available < full.div_ceil(2) { return false; }
-        if available < full {
-            return !self.queue.high && u64::from(self.health.payload_kbps) <= target;
-        }
-        // Allow one transient simulation step beyond the burst threshold
-        // on a roomy link. Persistent overload is handled above.
-        self.queue.bits <= target * (BURST_QUEUE_MS + u64::from(infinite_core::DEFAULT_TICK_MS.get()))
+        EgressSnapshot { measured, effective: h, quality: self.motion_quality() }
     }
 
     pub fn effective_health(&self) -> EgressHealth {
@@ -170,6 +153,7 @@ impl EgressController {
         self.queue.observe(now_ms, total_bytes, self.health.target_kbps);
         let elapsed = now_ms.saturating_sub(self.last_ms);
         if elapsed < WINDOW_MS {
+            self.adapt(now_ms, false);
             return None;
         }
         let bytes = total_bytes.wrapping_sub(self.last_bytes);
@@ -181,6 +165,7 @@ impl EgressController {
         h.payload_kbps = rate as u32;
         let target = u64::from(h.target_kbps);
         if target == 0 {
+            self.adapt(now_ms, false);
             return None;
         }
         let stride = u64::from(h.coordinate_stride);
@@ -220,6 +205,7 @@ impl EgressController {
                 h.saturated = false;
             }
         }
+        self.adapt(now_ms, true);
         self.alerts.observe(
             self.effective_health(), self.share, self.delay.busy, self.queue.high,
         )

@@ -78,30 +78,8 @@ impl AreaResolver {
             AreaShape::GroundCircle { radius: r } => (aim, r.get(), sight.then_some(aim)),
             AreaShape::Circle | AreaShape::ForwardHalf => (origin, radius, sight.then_some(origin)),
         };
-        let mut direction = (i64::from(aim.x)-i64::from(origin.x), i64::from(aim.y)-i64::from(origin.y));
-        if direction == (0, 0) { direction = (i64::from(rule.overlap_direction.x), i64::from(rule.overlap_direction.y)); }
-        let world = frame.runtime.world();
-        let targets = &self.targets;
-        CombatQueryContext::new(&self.frame, world.collision_map()).collect(CombatQuery {
-            area: CombatArea::Circle { center, radius: splash_radius }, exclude: Some(actor.entity),
-            sight_origin: sight_from,
-        }, budget, &mut self.hits, |hit| {
-            let Some(&(mask, _)) = targets.get(&key(hit.entity)) else { return false; };
-            mask & rule.target_mask != 0 && frame.runtime.control_for(hit.entity).is_some()
-                && world.health(hit.entity).is_ok_and(|h| !h.is_depleted())
-                && policy.permits(world,frame.interaction(actor.entity,hit.entity,infinite_core::InteractionKind::Direct{skill}))
-                && (matches!(rule.shape, AreaShape::Circle | AreaShape::GroundCircle { .. }) || hit.entity == locked
-                    || (i128::from(hit.position.x)-i128::from(origin.x))*i128::from(direction.0)
-                        + (i128::from(hit.position.y)-i128::from(origin.y))*i128::from(direction.1) >= 0)
-        }).map_err(AreaError::Query)?;
-        self.ranked.clear();
-        self.ranked.extend(self.hits.iter().map(|&hit| {
-            let dx = i128::from(hit.position.x)-i128::from(center.x);
-            let dy = i128::from(hit.position.y)-i128::from(center.y);
-            RankedHit{hit,rank:(hit.entity != locked, (dx*dx+dy*dy)as u128, targets[&key(hit.entity)].1, key(hit.entity))}
-        }));
-        self.ranked.sort_unstable_by_key(|hit|hit.rank);
-        self.hits.clear();self.hits.extend(self.ranked.iter().map(|h|h.hit));
+        self.collect_circle(frame, attacker, actor.entity, Some(locked), origin, aim, center,
+            splash_radius, sight_from, rule, budget, skill, policy)?;
         Ok(())
     }
 
@@ -118,64 +96,76 @@ impl AreaResolver {
             AreaShape::Circle => (aim, radius, sight.then_some(aim), radius.saturating_mul(2)),
             AreaShape::ForwardHalf => (origin, radius, sight.then_some(origin), radius),
         };
+        self.collect_circle(frame, attacker, actor.entity, None, origin, aim, center,
+            splash_radius, sight_from, rule, budget, skill, policy)?;
+        Ok(impact_reach)
+    }
+
+    fn collect_circle<P:infinite_core::InteractionPolicy+?Sized>(
+        &mut self, frame: &MovementFrame<'_>, attacker: ControlToken, source: EntityId,
+        locked: Option<EntityId>, origin: GridPosition, aim: GridPosition,
+        center: GridPosition, splash_radius: u32, sight_from: Option<GridPosition>,
+        rule: AreaRule, budget: &mut CombatQueryBudget, skill: u16, policy: &P,
+    ) -> Result<(), AreaError> {
         let mut direction = (i64::from(aim.x) - i64::from(origin.x), i64::from(aim.y) - i64::from(origin.y));
         if direction == (0, 0) { direction = (i64::from(rule.overlap_direction.x), i64::from(rule.overlap_direction.y)); }
+        let in_arc = |entity: EntityId, p: GridPosition| {
+            rule.shape != AreaShape::ForwardHalf || Some(entity) == locked
+                || (i128::from(p.x) - i128::from(origin.x)) * i128::from(direction.0)
+                    + (i128::from(p.y) - i128::from(origin.y)) * i128::from(direction.1) >= 0
+        };
         let world = frame.runtime.world();
         let targets = &self.targets;
-        CombatQueryContext::new(&self.frame, world.collision_map()).collect(CombatQuery {
+        let eligible = |id| {
+            targets.get(&key(id)).is_some_and(|&(mask, _)| mask & rule.target_mask != 0)
+                && frame.runtime.control_for(id).is_some()
+                && world.health(id).is_ok_and(|h| !h.is_depleted())
+                && policy.permits(world, frame.interaction(source, id, infinite_core::InteractionKind::Direct { skill }))
+        };
+        let query = CombatQueryContext::new(&self.frame, world.collision_map());
+        query.collect(CombatQuery {
             area: CombatArea::Circle { center, radius: splash_radius },
-            exclude: Some(actor.entity),
-            sight_origin: sight_from,
-        }, budget, &mut self.hits, |hit| {
-            let Some(&(mask, _)) = targets.get(&key(hit.entity)) else { return false; };
-            mask & rule.target_mask != 0 && frame.runtime.control_for(hit.entity).is_some()
-                && world.health(hit.entity).is_ok_and(|h| !h.is_depleted())
-                && policy.permits(world, frame.interaction(actor.entity, hit.entity, infinite_core::InteractionKind::Direct { skill }))
-                && (rule.shape != AreaShape::ForwardHalf
-                    || (i128::from(hit.position.x) - i128::from(origin.x)) * i128::from(direction.0)
-                        + (i128::from(hit.position.y) - i128::from(origin.y)) * i128::from(direction.1) >= 0)
-        }).map_err(AreaError::Query)?;
+            exclude: Some(source), sight_origin: sight_from,
+        }, budget, &mut self.hits, |hit| in_arc(hit.entity, hit.position) && eligible(hit.entity))
+            .map_err(AreaError::Query)?;
         let now_ms = (frame.tick().0 - 1) * 50 + u64::from(frame.offset_micros() / 1000);
         if frame.runtime.rewind_budget_ms(attacker.id, None, now_ms) > 0 {
-            let map = world.collision_map();
-            for idx in 0..frame.runtime.moving_controllers.len() {
-                let cid = frame.runtime.moving_controllers[idx];
-                let Some(cand_actor) = frame.runtime.actors.get(&cid) else { continue; };
-                let cand_entity = cand_actor.entity;
-                if cand_entity == actor.entity || self.hits.iter().any(|h| h.entity == cand_entity) {
+            // The live prefix is key-sorted. Moving and recent-stop sets are
+            // disjoint, so there can be at most one new hit per entity.
+            let live = self.hits.len();
+            for cid in frame.runtime.rewind_candidates(now_ms) {
+                if self.hits.len() == targets.len() { break; }
+                budget.candidate().map_err(AreaError::Query)?;
+                let Some(a) = frame.runtime.actors.get(&cid) else { continue; };
+                let id = a.entity;
+                if id == source || self.hits[..live].binary_search_by_key(&key(id), |h| key(h.entity)).is_ok() {
                     continue;
                 }
-                let Some(&(mask, _)) = targets.get(&key(cand_entity)) else { continue; };
-                if mask & rule.target_mask == 0
-                    || !world.health(cand_entity).is_ok_and(|h| !h.is_depleted())
-                    || !policy.permits(world, frame.interaction(actor.entity, cand_entity, infinite_core::InteractionKind::Direct { skill }))
-                {
-                    continue;
+                let Some(position) = frame.runtime.historical_target_matches(attacker.id, id, now_ms, |p| {
+                    infinite_core::within_attack_range(center, p, splash_radius) && in_arc(id, p)
+                }) else { continue; };
+                if !eligible(id) { continue; }
+                if let Some(from) = sight_from {
+                    let current = world.position(id).map_err(RuntimeError::from).map_err(AreaError::Runtime)?;
+                    if !query.line_of_sight(from, position, budget).map_err(AreaError::Query)?
+                        || !query.line_of_sight(from, current, budget).map_err(AreaError::Query)? { continue; }
                 }
-                if let Some(hist_pos) = frame.runtime.historical_target_matches(attacker.id, cand_entity, now_ms, |p| {
-                    infinite_core::within_attack_range(center, p, splash_radius)
-                        && sight_from.is_none_or(|sf| map.is_none_or(|m| m.segment_is_clear(sf, p)))
-                        && (rule.shape != AreaShape::ForwardHalf
-                            || (i128::from(p.x) - i128::from(origin.x)) * i128::from(direction.0)
-                                + (i128::from(p.y) - i128::from(origin.y)) * i128::from(direction.1)
-                                >= 0)
-                }) {
-                    if self.hits.len() < infinite_core::MAX_COMBAT_QUERY_HITS {
-                        self.hits.push(CombatQueryHit { entity: cand_entity, position: hist_pos });
-                    }
+                if self.hits.len() == infinite_core::MAX_COMBAT_QUERY_HITS {
+                    return Err(AreaError::Query(CombatQueryError::HitLimitExceeded));
                 }
+                self.hits.push(CombatQueryHit { entity: id, position });
             }
         }
         self.ranked.clear();
         self.ranked.extend(self.hits.iter().map(|&hit| {
             let dx = i128::from(hit.position.x) - i128::from(center.x);
             let dy = i128::from(hit.position.y) - i128::from(center.y);
-            RankedHit { hit, rank: (true, (dx * dx + dy * dy) as u128, targets[&key(hit.entity)].1, key(hit.entity)) }
+            RankedHit { hit, rank: (Some(hit.entity) != locked, (dx * dx + dy * dy) as u128, targets[&key(hit.entity)].1, key(hit.entity)) }
         }));
         self.ranked.sort_unstable_by_key(|hit| hit.rank);
         self.hits.clear();
         self.hits.extend(self.ranked.iter().map(|h| h.hit));
-        Ok(impact_reach)
+        Ok(())
     }
 
     /// Select the first eligible enemy along a directional ray (`CastDirection` single-target thrust)
@@ -215,41 +205,28 @@ impl AreaResolver {
         }
         let now_ms = (frame.tick().0 - 1) * 50 + u64::from(frame.offset_micros() / 1000);
         if frame.runtime.rewind_budget_ms(attacker.id, None, now_ms) > 0 {
-            let map = world.collision_map();
-            let sweep = query.sweep;
+            let context = CombatQueryContext::new(&self.frame, world.collision_map());
             let mut best: Option<((u64, u128, TargetKey), EntityId)> = None;
-            for idx in 0..frame.runtime.moving_controllers.len() {
-                let cid = frame.runtime.moving_controllers[idx];
-                let Some(cand_actor) = frame.runtime.actors.get(&cid) else { continue; };
-                let cand_entity = cand_actor.entity;
-                if cand_entity == actor.entity {
-                    continue;
+            for cid in frame.runtime.rewind_candidates(now_ms) {
+                budget.candidate().map_err(AreaError::Query)?;
+                let Some(a) = frame.runtime.actors.get(&cid) else { continue; };
+                let id = a.entity;
+                if id == actor.entity { continue; }
+                let Some(p) = frame.runtime.historical_target_matches(attacker.id, id, now_ms,
+                    |p| query.sweep.rank_point(p).is_some()) else { continue; };
+                let Some((along, dist_scaled)) = query.sweep.rank_point(p) else { continue; };
+                let rank = (along, dist_scaled, key(id));
+                if best.is_some_and(|(old, _)| old <= rank)
+                    || (!targets.is_empty() && !targets.get(&key(id)).is_some_and(|&(mask, _)| mask != 0))
+                    || !world.health(id).is_ok_and(|h| !h.is_depleted())
+                    || !policy.permits(world, frame.interaction(actor.entity, id, infinite_core::InteractionKind::Direct { skill }))
+                { continue; }
+                if sight {
+                    let current = world.position(id).map_err(RuntimeError::from).map_err(AreaError::Runtime)?;
+                    if !context.line_of_sight(from, p, budget).map_err(AreaError::Query)?
+                        || !context.line_of_sight(from, current, budget).map_err(AreaError::Query)? { continue; }
                 }
-                let has_target_entry = targets.is_empty() || targets.get(&key(cand_entity)).is_some_and(|&(mask, _)| mask != 0);
-                if !has_target_entry
-                    || !world.health(cand_entity).is_ok_and(|h| !h.is_depleted())
-                    || !policy.permits(world, frame.interaction(actor.entity, cand_entity, infinite_core::InteractionKind::Direct { skill }))
-                {
-                    continue;
-                }
-                let mut matched_rank: Option<(u64, u128)> = None;
-                let _ = frame.runtime.historical_target_matches(attacker.id, cand_entity, now_ms, |p| {
-                    if sight && map.is_some_and(|m| !m.segment_is_clear(from, p)) {
-                        return false;
-                    }
-                    if let Some(rk) = sweep.rank_point(p) {
-                        matched_rank = Some(rk);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if let Some((along, dist_scaled)) = matched_rank {
-                    let cand_key = (along, dist_scaled, key(cand_entity));
-                    if best.is_none_or(|(b_key, _)| cand_key < b_key) {
-                        best = Some((cand_key, cand_entity));
-                    }
-                }
+                best = Some((rank, id));
             }
             if let Some((_, ent)) = best {
                 return Ok(Some(ent));

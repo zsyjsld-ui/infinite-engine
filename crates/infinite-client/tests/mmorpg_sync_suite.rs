@@ -1201,3 +1201,49 @@ fn wt_4_sustained_15_clicks_have_zero_false_penalty_while_combat_lag_switch_flus
     );
     assert!(b.drain_sawtooth_penalties().is_empty());
 }
+
+// 180 units per tick. At 200 ms, the uncalibrated 150 ms PvP lookback
+// corresponds to x=2180. Passing through x=2360 later is not a hit.
+fn point_replay(stop: bool, aim_x: i32) -> u32 {
+    let map = MapAsset::decode(&pack_asset_with_rects(64, 64, 256, &[])).unwrap();
+    let mr = MovementRuntime::new(map.map, Config::default()).unwrap();
+    let mut b = BattleRuntime::new(mr, 8, CadenceGrace { maximum: 80, divisor: n32(10) },
+        ChasePolicy { route_updates_per_step: 8, ..ChasePolicy::default() }).unwrap();
+    b.set_catchup_enabled(true);
+    let caster = T { id: 1, epoch: 1 };
+    let runner = T { id: 2, epoch: 1 };
+    let profile = default_attack(1100, 0);
+    b.attach(caster, P { x: 1800, y: 2000 }, 3200, 200, n32(200), profile).unwrap();
+    let target = b.attach(runner, P { x: 2000, y: 2000 }, 3600, 200, n32(200), profile).unwrap();
+    b.grant_skill(caster, BattleSkill::Attack(AttackSkill {
+        profile: TargetedAttack { skill: 10, damage: n32(30), ..profile },
+        area: Some(AreaRule {
+            shape: AreaShape::GroundCircle { radius: n32(16) },
+            target_mask: 1, scale_per_mille: [1000; 4], overlap_direction: P { x: 1, y: 0 },
+        }),
+        physical: None, resource_cost: 0,
+    })).unwrap();
+    b.set_area_target(target, 1, 1).unwrap();
+    b.submit(runner, 1, I::Move(Input::Direction { x: 32767, y: 0 })).unwrap();
+    for i in 0..4 {
+        if i == 3 && stop { b.submit(runner, 2, I::Move(Input::Stop)).unwrap(); }
+        b.step().unwrap();
+        b.clear_feedback();
+    }
+    assert_eq!(b.movement().active_moving_controllers(), usize::from(!stop));
+    b.submit_cast(caster, 1, CastCommand::CastPoint {
+        skill_id: 10, flags: 0, aim: P { x: aim_x, y: 2000 },
+    }).unwrap();
+    b.step().unwrap();
+    b.movement().world().health(target).unwrap().current
+}
+
+#[test]
+fn point_rewind_finds_a_recent_stop() {
+    assert_eq!(point_replay(true, 2180), 170);
+}
+
+#[test]
+fn point_rewind_cannot_pick_a_favorable_crossing() {
+    assert_eq!(point_replay(false, 2360), 200);
+}

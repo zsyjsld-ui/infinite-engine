@@ -308,6 +308,7 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
                     z.shard.process_client_packet(account, &cmd, now / 1000).unwrap();
                 }
             }
+            z.meter.set_cpu_busy(pause);
             if z.meter.sample(now / 1000, z.submitted).is_some_and(|s| s != super::BandwidthState::Healthy) {
                 stats.alerts += 1;
             }
@@ -315,6 +316,7 @@ fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize:
             if measuring && stride > 1 { stats.controlled += 1; }
             z.shard.set_coordinate_stride(stride);
             z.shard.set_motion_headroom(z.meter.motion_headroom());
+            z.shard.set_motion_quality(z.meter.motion_quality());
             z.shard.set_tick_pressure(pause);
         }
         // Advance the two independent simulations concurrently. Join before
@@ -472,12 +474,13 @@ fn mixed_link_profiles() {
                 assert_eq!(s.delays, control.delays);
             }
             assert_eq!(s.delays.len(), paced.delays.len());
-            if cap >= 4000 || (hosts == 2 && cap == 3000) {
+            if cap >= 3000 {
                 assert!(quantile(&s.delays, 99) < 400);
                 assert!(quantile(&s.queue, 100) < 200);
             }
             if cap == 2000 {
                 assert!(s.alerts > 0, "missing bandwidth warning");
+                if hosts == 2 { assert!(quantile(&s.delays, 99) < 500); }
             }
         }
     }

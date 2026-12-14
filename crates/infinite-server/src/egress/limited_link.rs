@@ -433,6 +433,7 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
         }
         for (h, (shard, meter)) in shards.iter_mut().zip(&mut meters).enumerate() {
             meter.set_join_burst(protect_until[h] > now / 1000);
+            meter.set_cpu_busy(share && pacer.health.under_pressure);
             if let Some(state) = meter.sample(now / 1000, bytes[h]) {
                 if state == super::BandwidthState::Healthy {
                     recoveries[h] += 1;
@@ -448,6 +449,7 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
             protected |= health.saturated && health.payload_kbps < health.target_kbps;
             shard.set_coordinate_stride(health.coordinate_stride);
             shard.set_motion_headroom(meter.motion_headroom());
+            shard.set_motion_quality(meter.motion_quality());
             shard.step_tick(tick, now / 1000, 262144).unwrap();
             meter.record_motion(shard.player_count(), if mixed { shard.delayed_motion_players() } else { 0 });
             if share && tick <= LAST {

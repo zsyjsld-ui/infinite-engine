@@ -108,9 +108,16 @@ pub struct StateEncoder{history:StateHistory,ack:Option<(u64,u64)>}
 impl StateEncoder{
     pub fn retained_bytes(&self)->usize{self.history.retained_bytes()}
     pub fn acknowledge(&mut self,epoch:u64,tick:u64)->Result<(),&'static str>{
-        if self.ack==Some((epoch,tick)){return Ok(());}
-        if self.ack.is_some_and(|(e,t)|e!=epoch||tick<t)||self.history.find(epoch,tick).is_none(){return Err("delta ACK not retained/sent");}
-        self.ack=Some((epoch,tick));Ok(())
+        self.acknowledge_sample_us(epoch,tick).map(|_| ())
+    }
+    /// Only a newly confirmed, retained NM04 baseline yields its server clock.
+    /// Delayed duplicates can still acknowledge a baseline, but never resample it.
+    pub fn acknowledge_sample_us(&mut self,epoch:u64,tick:u64)->Result<Option<u64>,&'static str>{
+        if self.ack==Some((epoch,tick)){return Ok(None);}
+        if self.ack.is_some_and(|(e,t)|e!=epoch||tick<t){return Err("delta ACK not retained/sent");}
+        let state=self.history.find(epoch,tick).ok_or("delta ACK not retained/sent")?;
+        let sample_us=q(state,76);
+        self.ack=Some((epoch,tick));Ok(Some(sample_us))
     }
     pub fn commit_sent(&mut self,state:Arc<[u8]>)->Result<(),&'static str>{self.history.commit(state)}
     /// An evicted/unconfirmed baseline always falls back to a standalone state.
@@ -172,4 +179,23 @@ impl StateEncoder{
         }
         Ok(())
     }
+}
+
+#[test]
+fn timing_only_for_advancing_retained_ack() {
+    let mut encoder = StateEncoder::default();
+    for tick in 1u64..=3 {
+        let mut state = vec![0; STATE_HEADER];
+        state[..8].copy_from_slice(b"NM04\x81\0\0\0");
+        state[8..16].copy_from_slice(&7u64.to_le_bytes());
+        state[16..24].copy_from_slice(&tick.to_le_bytes());
+        state[76..84].copy_from_slice(&(tick * 50_000).to_le_bytes());
+        encoder.commit_sent(state.into()).unwrap();
+    }
+    assert!(encoder.acknowledge_sample_us(8, 2).is_err());
+    assert!(encoder.acknowledge_sample_us(7, 4).is_err());
+    assert_eq!(encoder.acknowledge_sample_us(7, 2), Ok(Some(100_000)));
+    assert_eq!(encoder.acknowledge_sample_us(7, 2), Ok(None));
+    assert!(encoder.acknowledge_sample_us(7, 1).is_err());
+    assert_eq!(encoder.acknowledge_sample_us(7, 3), Ok(Some(150_000)));
 }

@@ -2100,6 +2100,11 @@ impl MultiRoomEdgeServer {
             self.shared.connections.available_permits()==0)
     }
 
+    /// Node policy for optional motion detail, before per-shard CPU protection.
+    pub fn motion_quality(&self) -> crate::MotionQuality {
+        self.shared.egress_health.lock().expect("egress health").quality
+    }
+
     pub fn egress_health(&self) -> crate::EgressHealth {
         self.shared.egress_health.lock().expect("egress health").effective
     }

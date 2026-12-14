@@ -374,13 +374,14 @@ impl AttackActions{
                 let now_ms=runtime.tick().0.saturating_mul(50);
                 let live_range=within_attack_range(from,to,profile.range);
                 let live_sight=!profile.require_sight||map.segment_is_clear(from,to);
-                if !(live_range&&live_sight){
+                if !live_sight{return Err(ImpactError::Occluded.into());}
+                if !live_range{
                     let rewound=runtime.historical_target_matches(token.id,target,now_ms,|hist_pos|{
                         within_attack_range(from,hist_pos,profile.range)
                             &&(!profile.require_sight||map.segment_is_clear(from,hist_pos))
                     });
                     if rewound.is_none(){
-                        return Err((if !live_range{ImpactError::OutOfRange}else{ImpactError::Occluded}).into());
+                        return Err(ImpactError::OutOfRange.into());
                     }
                 }
                 let snap=if let Some(formula)=skill.and_then(|s|s.physical){

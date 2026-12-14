@@ -77,7 +77,10 @@ impl CombatSyncSender {
         };
         // Stagger connections. Replace short-lived bystander changes with
         // the latest valid snapshot relative to this connection's own state.
-        let due=step.wrapping_add(self.stream)%PERIOD==0;
+        // Keep a common release slot across changes in the node budget.
+        // Only unrelated, noncritical loss and basic starts reach this gate.
+        let period = if self.conserve_observers { PERIOD * 3 } else { PERIOD };
+        let due=step.wrapping_add(self.stream)%period==0;
         let mut urgent=false;
         let mut immediate=[owner;16];
         let mut used=0;
