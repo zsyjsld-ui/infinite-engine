@@ -8,6 +8,8 @@ use infinite_cluster::{NodeId,WorkloadDemand,durable::{Authority,ChannelKey,Imag
 use std::{path::PathBuf,sync::Weak};
 use tokio::sync::{mpsc,oneshot};
 use base64ct::{Base64,Encoding};
+mod entry;
+pub use entry::LoginKey;
 mod images;
 pub(crate) mod reconnect;
 pub use reconnect::{Stats as ReconnectStats,Retry as ReconnectRetry,Pressure as ReconnectPressure};
@@ -350,6 +352,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
                 return EdgeHttpResponse::forbidden("unexpected origin");
             }
             let response=match auth(&request) {
+                Some(p) if request.path=="/session/maintenance" && !service.archives().iter().any(|s|s.slot==p.slot)=>unavailable(),
                 Some(_) if request.path=="/session/maintenance"=>
                     EdgeHttpResponse::json(200,format!(r#"{{"maintenance":{},"epoch":"{}"}}"#,service.maintenance(),service.epoch()))
                         .with_header("Cache-Control","no-store"),

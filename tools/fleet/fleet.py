@@ -1,0 +1,270 @@
+#!/usr/bin/python3
+"""Private, SSH-operated release controller. Never run inside the public asset tree."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from agent import Refused, require, origin, digest, sha, sync, LIMIT, TRANSIENT
+
+
+def remote(alias, request):
+    require(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", alias), "请使用受信的 SSH 别名")
+    proc = subprocess.run(["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                           "-oClearAllForwardings=yes", "-oConnectTimeout=8", "-oForwardAgent=no",
+                           alias, "infinite-fleet-v1"], input=json.dumps(request)+"\n",
+                          text=True, capture_output=True, timeout=600 if request["op"] != "status" else 15)
+    require(proc.stdout and len(proc.stdout) < 16384, alias + " 无响应，检查 SSH 和升级助手")
+    reply = json.loads(proc.stdout)
+    require(not proc.returncode and "error" not in reply, alias + " " + reply.get("error", "操作未确认"))
+    return reply
+
+
+def save(path, state):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        json.dump(state, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    Path(f.name).replace(path)
+    sync(path.parent)
+
+
+def prepare(c, folder):
+    """Refresh a private inventory, never distributing the account signing key to workers."""
+    import login
+    active = folder / "login.json"
+    old = json.loads(active.read_text()) if active.exists() else {
+        "secret":secrets.token_hex(32), "nodes":[], "group":c["group"]}
+    require(old["group"] == c["group"] and set(c["routes"]) == set(c["nodes"]), "组号或入口清单不一致")
+    known = {row["id"]:row for row in old["nodes"]}
+    rows = []
+    for name in c["nodes"]:
+        ip, wss = c["routes"][name]
+        i = int(name)
+        previous = known.get(i)
+        require(not previous or previous["ip"] == ip, "节点地址已变化，请先核实身份并轮换密钥")
+        rows.append(dict(id=i, ip=ip, wss=wss, key=previous["key"] if previous else secrets.token_hex(32)))
+    cfg = {"group":c["group"], "secret":old["secret"], "nodes":rows}
+    login.Broker(cfg).pool.shutdown()
+    save(active, cfg)
+    for row in rows:
+        save(folder / ("node-%d.json" % row["id"]),
+             dict(id=row["id"], origin=c["origin"], key=row["key"], ip=row["ip"]))
+    print("已生成独立登录配置及各机专用文件，请私下分发并重载登录进程")
+
+
+def publish(public, tag, file, state):
+    require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", tag), "版本名称无效")
+    require(0 < file.stat().st_size <= LIMIT, "文件过大或为空")
+    version = digest(file)
+    require(state["versions"].get(tag, version) == version, "同名版本已存在，请使用新版本号")
+    directory = public / "releases" / version
+    require(directory.resolve() == directory, "公开版本目录不能包含符号链接")
+    directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+    target = directory / "launch"
+    if not target.exists():
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
+            temp = Path(out.name)
+            try:
+                with file.open("rb") as binary:
+                    shutil.copyfileobj(binary, out)
+                out.flush()
+                require(digest(temp) == version, "文件在复制期间改变")
+                os.fchmod(out.fileno(), 0o644)
+                os.fsync(out.fileno())
+                os.link(temp, target)
+                sync(directory)
+            finally:
+                temp.unlink(missing_ok=True)
+    require(not target.is_symlink() and digest(target) == version, "已发布文件异常")
+    state["versions"][tag] = version
+    return version
+
+
+def healthy(rows, group, expected):
+    require(all(r["ready"] and r["id"] == i and r["group"] == group and
+                r["version"] == expected[i] for i, r in rows.items()), "组、版本、存档或副本未就绪")
+    voters = set(next(iter(rows.values()))["members"])
+    workers = set(rows)-voters
+    require(len(voters) == 3 and voters <= set(rows) and
+            all(set(r["members"]) == voters and r["extra"] == (i in workers) for i, r in rows.items())
+            and set().union(*(set(r["workers"]) for r in rows.values())) == workers,
+            "固定副本或新增宿主与清单不符")
+    slots = sorted(next(iter(rows.values()))["slots"])
+    require(slots and all(sorted(r["slots"]) == slots for r in rows.values()) and
+            sorted(s for r in rows.values() for s in r["owners"]) == slots,
+            "等待每条分线都有唯一主用")
+    armed = [rows[i] for i in voters if rows[i]["armed"]]
+    if armed:
+        primary = {r["primary"] for r in armed}
+        require(len(armed) == 3 and len(primary) == 1 and primary <= voters, "管理主控正在切换")
+
+
+class Controller:
+    def __init__(self, config, journal, rpc=remote):
+        self.nodes = {int(k): v for k,v in config["nodes"].items()}
+        self.group = config["group"]
+        require(re.fullmatch("[0-9a-f]{12}", self.group) and 3 <= len(self.nodes) <= 12 and
+                len(self.nodes) == len(set(self.nodes.values())) == len(config["nodes"]), "请核对组号与节点清单")
+        self.path = journal
+        self.rpc = rpc
+        self.state = json.loads(journal.read_text()) if journal.exists() else {"versions": {}}
+
+    def write(self):
+        save(self.path, self.state)
+
+    def call(self, i, op, batch=None):
+        q = {"op": op, "id": i, "group": self.group}
+        if batch:
+            q.update({k: batch[k] for k in ("old", "new", "tx")})
+        return self.rpc(self.nodes[i], q)
+
+    def inspect(self):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            return dict(zip(self.nodes, pool.map(lambda i:self.call(i, "status"), self.nodes)))
+
+    def wait(self, expected, baseline=None):
+        deadline = time.monotonic()+100
+        good = 0
+        while True:
+            try:
+                rows = self.inspect()
+                healthy(rows, self.group, expected)
+                if baseline:
+                    require(all((r["members"],r["slots"],r["armed"]) ==
+                                (baseline[i]["members"],baseline[i]["slots"],baseline[i]["armed"])
+                                for i,r in rows.items()), "投票席位、分线或管理接管配置变化")
+                good += 1
+                if good == 2:
+                    return rows
+            except TRANSIENT:
+                good = 0
+                if time.monotonic() >= deadline:
+                    raise
+            require(time.monotonic() < deadline, "健康观察超时")
+            time.sleep(5)
+
+    def restore(self):
+        batch = self.state.get("pending")
+        require(batch and batch["group"] == self.group and batch["nodes"] ==
+                {str(i): a for i,a in self.nodes.items()}, "无待恢复批次或节点清单已改变")
+        done = batch["touched"]
+        while done:
+            i = done[-1]
+            print("恢复节点", i, flush=True)
+            # Never take a second healthy voter down while another member
+            # is unavailable. The failed node may still need its old binary.
+            others = [n for n in self.nodes if n != i]
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for n,r in zip(others, pool.map(lambda n:self.call(n, "status"), others)):
+                    require(r["id"] == n and r["group"] == self.group and
+                            r["version"] == batch["new" if n in done else "old"] and
+                            (r["ready"] or r.get("localReady") and r.get("missing") == [i]),
+                            "还有其他不可用节点，已保留恢复进度")
+            self.call(i, "restore", batch)
+            self.wait({n:batch["new" if n in done[:-1] else "old"] for n in self.nodes})
+            done.pop()
+            self.write()
+        self.state.pop("pending")
+        self.write()
+
+    def rollout(self, version):
+        require("pending" not in self.state, "先执行 recover 恢复未完成批次")
+        rows = self.inspect()
+        old = sha(next(iter(rows.values()))["version"])
+        expected = dict.fromkeys(self.nodes, old)
+        healthy(rows, self.group, expected)
+        if old == version:
+            print("全组已运行该版本")
+            return
+        batch = {"tx": secrets.token_hex(16), "nodes": {str(i):a for i,a in self.nodes.items()},
+                 "group": self.group, "old": old, "new": sha(version), "touched": []}
+        print("预下载并校验全组版本，游戏服务继续运行", flush=True)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(lambda i:self.call(i, "stage", batch), self.nodes))
+        self.state["pending"] = batch
+        self.write()
+        try:
+            baseline = rows
+            rows = self.wait(expected, baseline)
+            while len(batch["touched"]) < len(rows):
+                # Re-evaluate ownership and leadership after each handover.
+                i = min(set(rows)-set(batch["touched"]), key=lambda n: (
+                    not rows[n]["extra"], n == rows[n]["primary"], rows[n]["players"],
+                    len(rows[n]["owners"]), n))
+                batch["touched"].append(i)
+                self.write()
+                print("切换节点", i, " 进度", len(batch["touched"]), "/", len(rows), flush=True)
+                self.call(i, "switch", batch)
+                expected[i] = version
+                rows = self.wait(expected, baseline)
+        except (Exception, KeyboardInterrupt):
+            print("检查未通过，按相反顺序恢复", flush=True)
+            self.restore()
+            raise
+        self.state.update(current=version, previous=old)
+        del self.state["pending"]
+        self.write()
+        print("全组健康，已切换至", version)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", type=Path, default=Path("fleet.json"))
+    sub = p.add_subparsers(dest="action", required=True)
+    for cmd in ("list", "status", "recover", "rollback", "prepare"):
+        sub.add_parser(cmd)
+    release = sub.add_parser("publish")
+    release.add_argument("tag")
+    release.add_argument("binary", type=Path)
+    sub.add_parser("rollout").add_argument("tag")
+    args = p.parse_args()
+    c = json.loads(args.config.read_text())
+    origin(c["origin"])
+    public = Path(c["public"]).resolve(strict=True)
+    folder = args.config.resolve().parent
+    require(public not in (folder, *folder.parents), "管理目录必须独立于公开资源目录")
+    with (folder / "fleet.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fleet = Controller(c, folder / "versions.json")
+        state = fleet.state
+        if args.action == "prepare":
+            require("pending" not in state, "请先完成当前升级批次")
+            prepare(c, folder)
+        elif args.action == "publish":
+            version = publish(public, args.tag, args.binary, state)
+            fleet.write()
+            print(args.tag, c["origin"]+"/assets/releases/"+version+"/launch", version)
+        elif args.action == "rollout":
+            fleet.rollout(state["versions"][args.tag])
+        elif args.action == "rollback":
+            fleet.rollout(state["previous"])
+        elif args.action == "recover":
+            fleet.restore()
+        else:
+            for tag, version in state["versions"].items():
+                print(tag, version, "全组已确认" if state.get("current") == version else "")
+            if "pending" in state:
+                print("存在未完成批次，已触及节点", state["pending"]["touched"])
+            if args.action == "status":
+                rows = fleet.inspect()
+                for i,s in rows.items():
+                    print("节点", i, s["version"][:12], "就绪" if s["ready"] else "待检查",
+                          "分线", s["owners"], "在线", s["players"], "管理主控" if i == s["primary"] else "")
+                healthy(rows, fleet.group, dict.fromkeys(rows,next(iter(rows.values()))["version"]))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except TRANSIENT as e:
+        sys.exit("未完成，请核对 status 和本机升级记录。"+str(e))

@@ -335,6 +335,12 @@ cargo build --locked --release -p infinite-server --example launch
 
 入口默认使用 `.infinite-portal`。请保护其中的 `portal.key` 和加密的 `portal-links`，不要上传或发送目录。使用 `--port` 指定其他固定端口。一个目录绑定一个组，管理多个组请用不同的 `--data` 目录和端口。新建空文件 `STOP` 可单独关闭入口。宿主也可调用 `Console::portal(port, key, directory)` 并保持返回的句柄存活。
 
+#### 资源服托管管理入口与版本
+
+资源服可同时承担 HTTPS 下载、SSH 统一管理、全组版本发布和玩家登录。下载用回环端口 8920，统一入口显式指定 `--port 8921`，登录用回环端口 8922。建议为它们使用独立系统账号。固定入口可跟随管理主控变化，升级程序通过受限 SSH 单独覆盖额外游戏宿主。[部署清单、逐台升级、故障恢复和登录协议](../tools/fleet/README.md)
+
+独立分线启动示例可显式指定 `--entry-key FILE` 或 `INFINITE_ENTRY_KEY_FILE`，此时在登记的私网地址从 19100 起提供分线入口，仅接受登录服务的短时签名。每台机器使用独立的 32 字节十六进制密钥。登录服务需经可信加密网络访问各游戏机。默认不启用。实际应用可以在 `Launch::enroll_with_partitions` 的身份回调中使用 `quorum::world::LoginKey::authorize`，并由账号系统绑定角色所属槽位。
+
 #### 保留手工转发的接入方式
 
 1. 在第一台运行下方命令。使用该机实际私网地址，选定持久目录和固定端口。其余两台使用自己的私网地址，编号分别为 2 和 3。副本监听允许回环、IPv4 私网和 IPv6 唯一本地地址。端口为 0 时首次自动分配，以后复用原端口。
