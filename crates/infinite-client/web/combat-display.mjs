@@ -9,6 +9,98 @@ const clamp = (n,min,max) => Math.max(min,Math.min(n,max));
 const matches = (id,other) => id != null && id === other;
 const source = v => v.sourceId ?? v.actorId ?? v.ownerId ?? v.entityId;
 
+// Only private, numeric work buffers survive a frame. Output objects can be
+// retained by a 3D adapter. An unusually large burst uses temporary storage.
+const scratchByView=new WeakMap();
+const retainedLimit=2048;
+class CombatScratch {
+  constructor(capacity) {
+    this.capacity=capacity;
+    this.point={x:0,y:0};
+    this.x=new Float64Array(capacity);
+    this.y=new Float64Array(capacity);
+    this.kept=new Int32Array(capacity);
+    this.rank=new Uint8Array(capacity);
+    this.distance=new Float64Array(capacity);
+    this.indices=new Uint32Array(capacity);
+    this.sorted=new Uint32Array(capacity);
+    this.offsets=new Uint32Array(1024);
+    this.rects=new Float64Array((capacity+32)*4);
+    this.reset();
+  }
+
+  reset() {
+    this.length=0;
+    this.stride=1;
+    this.maxRank=0;
+    this.used=0;
+  }
+
+  add(index,rank,distance) {
+    this.indices[this.length++]=index;
+    this.rank[index]=rank;
+    this.distance[index]=distance;
+    this.stride=Math.max(this.stride,distance+1);
+    this.maxRank=Math.max(this.maxRank,rank);
+  }
+
+  // Stable counting sort by importance then distance band. Keep ties in
+  // input order. Extreme projections must never dictate a large allocation.
+  order() {
+    const {indices,sorted,rank,distance,length,stride,offsets}=this;
+    const range=stride*(this.maxRank+1);
+    if (!(range<=offsets.length)) {
+      return indices.subarray(0,length).sort((a,b)=>rank[a]-rank[b] || distance[a]-distance[b]);
+    }
+    offsets.fill(0,0,range);
+    for (let j=0;j<length;j++) {
+      const i=indices[j];
+      offsets[rank[i]*stride+distance[i]]++;
+    }
+    let cursor=0;
+    for (let j=0;j<range;j++) {
+      const n=offsets[j];
+      offsets[j]=cursor;
+      cursor+=n;
+    }
+    for (let j=0;j<length;j++) {
+      const i=indices[j];
+      sorted[offsets[rank[i]*stride+distance[i]]++]=i;
+    }
+    return sorted;
+  }
+
+  occupy(left,right,top,bottom) {
+    const i=this.used;
+    this.rects[i]=left;
+    this.rects[i+1]=right;
+    this.rects[i+2]=top;
+    this.rects[i+3]=bottom;
+    this.used+=4;
+  }
+
+  overlaps(left,right,top,bottom) {
+    const r=this.rects;
+    for (let i=0;i<this.used;i+=4) {
+      if (left<r[i+1] && right>r[i] && top<r[i+3] && bottom>r[i+2]) return true;
+    }
+    return false;
+  }
+}
+
+function scratchFor(view,capacity) {
+  if (capacity>retainedLimit) return new CombatScratch(capacity);
+  let scratch=scratchByView.get(view);
+  if (!scratch || scratch.capacity<capacity) {
+    let size=32;
+    while (size<capacity) size*=2;
+    scratch=new CombatScratch(size);
+    scratchByView.set(view,scratch);
+  }
+  scratch.reset();
+  return scratch;
+}
+
 function essential(v,owner,selected,focus) {
   const id=source(v);
   return v.critical || v.danger || v.telegraph || v.cosmetic === false ||
@@ -48,16 +140,18 @@ function filterEffects(view,options,now,stats,warnings) {
   const overlay=options.worldOverlay;
   const main=options.vfx ?? [], extra=overlay?.vfx ?? [];
   if (!main.length && !extra.length) return options;
-  const list=main.length ? (extra.length ? [...main,...extra] : main) : extra;
+  const total=main.length+extra.length;
+  const work=scratchFor(view,total);
   const {width,height,effectiveZoom:zoom,qualityLevel:level}=view;
   const area=width*height;
   const maxCount=clamp(Math.floor(area/[16000,24000,36000][level]),8,[48,32,20][level]);
   const maxParticles=[128,72,36][level];
   const pixelBudget=area*[0.75,0.48,0.28][level];
   let pixels=pixelBudget, particles=maxParticles, count=0;
-  const groups=new Set(), pending=[], keep=new Array(list.length);
-  for (let i=0;i<list.length;i++) {
-    const v=list[i];
+  const keep=work.kept;
+  keep.fill(-1,0,total);
+  for (let i=0;i<total;i++) {
+    const v=i<main.length ? main[i] : extra[i-main.length];
     if (!v || !Number.isFinite(v.x) || !Number.isFinite(v.y)) continue;
     const circles=v.circles?.length ?? 0;
     stats.input++;
@@ -68,32 +162,58 @@ function filterEffects(view,options,now,stats,warnings) {
     if (essential(v,options.owner,overlay?.selectedTargetId,options.criticalActors) ||
         (!v.cosmetic && (!known || source(v)==null || v.layer==='ground' || v.clip ||
           v.frame || v.kind==='fireball' || v.kind==='soul-arrow'))) {
-      keep[i]=v;
+      keep[i]=circles;
       stats.protected++;
       continue;
     }
     if (v.startedAt != null && v.durationMs != null && now-v.startedAt > v.durationMs) continue;
-    const p=view.screenPoint(v.x,v.y);
+    const p=view.screenPoint(v.x,v.y,0,work.point);
     const frame=v.frame;
     const radius=v.radiusPx ?? (frame ? Math.max(frame.drawW ?? frame.w,frame.drawH ?? frame.h)/2 :
       presetRadius.get(v.kind) ?? 32);
     const r=Math.max(2, radius*Math.abs(v.scale ?? 1)*zoom);
-    if (warnings.some(a=>p.x>=a.left && p.x<=a.right && p.y>=a.top && p.y<=a.bottom)) continue;
+    let covered=false;
+    for (let j=0;j<warnings.length;j++) {
+      const a=warnings[j];
+      if (p.x>=a.left && p.x<=a.right && p.y>=a.top && p.y<=a.bottom) {covered=true;break;}
+    }
+    if (covered) continue;
     if (p.x+r<0 || p.y+r<0 || p.x-r>width || p.y-r>height) continue;
     const distance=Math.abs(p.x-width/2)+Math.abs(p.y-height/2);
-    pending.push({v,i,r,circles,rank:Math.floor(distance/128)});
+    work.x[i]=r;
+    work.add(i,0,Math.floor(distance/128));
   }
-  const dense=pending.length>maxCount || stats.particlesIn>maxParticles || (level>0 && pending.length>8);
-  if (dense) pending.sort((a,b)=>a.rank-b.rank || a.i-b.i);
-  for (const {v,i,r,circles} of pending) {
+  const dense=work.length>maxCount || stats.particlesIn>maxParticles || (level>0 && work.length>8);
+  const order=dense ? work.order() : work.indices;
+  // At most 48 accepted decorations. Compare numeric cells before their
+  // kind and layer, without assembling a string key for every candidate.
+  const accepted=work.sorted===order ? work.indices : work.sorted;
+  let groups=0;
+  for (let k=0;k<work.length;k++) {
+    const i=order[k];
+    const v=i<main.length ? main[i] : extra[i-main.length];
+    const r=work.x[i], circles=v.circles?.length ?? 0;
     const span=clamp(r/zoom,36,96);
     const key=v.mergeKey ?? v.clip ?? v.kind;
-    let group;
-    if (dense && (typeof key==='string' || typeof key==='number')) {
-      // World-space cells keep duplicates stable during camera motion.
-      group=[v.layer ?? 'overhead',key,Math.floor(v.x/span),Math.floor(v.y/span)].join('/');
-      if (groups.has(group)) {stats.merged++;continue;}
+    const grouped=dense && (typeof key==='string' || typeof key==='number');
+    if (grouped) {
+      const gx=Math.floor(v.x/span), gy=Math.floor(v.y/span);
+      let duplicate=false;
+      for (let j=0;j<groups;j++) {
+        const a=accepted[j];
+        if (work.x[a]!==gx || work.y[a]!==gy) continue;
+        const other=a<main.length ? main[a] : extra[a-main.length];
+        if ((v.layer ?? 'overhead')===(other.layer ?? 'overhead') &&
+            String(key)===String(other.mergeKey ?? other.clip ?? other.kind)) {
+          duplicate=true;
+          break;
+        }
+      }
+      if (duplicate) { stats.merged++;continue; }
+      work.x[i]=gx;
+      work.y[i]=gy;
     }
+    if (count>=maxCount) continue;
     const n=Math.min(circles,particles,dense ? [8,5,3][level] : circles);
     if (circles && n===0 && !v.frame && !v.clip) continue;
     let cost=4*r*r;
@@ -101,31 +221,35 @@ function filterEffects(view,options,now,stats,warnings) {
       const c=v.circles[Math.floor(j*circles/n)];
       cost+=(2*Math.max(1,c.radius ?? 2)*zoom)**2;
     }
-    if (count>=maxCount || !Number.isFinite(cost) || cost>pixels) continue;
-    if (group) groups.add(group);
+    if (!Number.isFinite(cost) || cost>pixels) continue;
+    if (grouped) accepted[groups++]=i;
     pixels-=cost;
     count++;
     particles-=n;
-    if (n===circles) keep[i]=v;
-    else {
-      const sampled=[];
-      for (let j=0;j<n;j++) sampled.push(v.circles[Math.floor(j*circles/n)]);
-      keep[i]={...v,circles:sampled};
-    }
+    keep[i]=n;
   }
   // Selection is priority ordered, submission remains in original layer order.
   const a=[], b=[];
-  for (let i=0;i<keep.length;i++) {
-    if (!keep[i]) continue;
-    (i<main.length?a:b).push(keep[i]);
-    stats.particlesOut+=keep[i].circles?.length ?? 0;
+  for (let i=0;i<total;i++) {
+    const n=keep[i];
+    if (n<0) continue;
+    const v=i<main.length ? main[i] : extra[i-main.length];
+    const circles=v.circles?.length ?? 0;
+    const output=i<main.length ? a : b;
+    if (n===circles) output.push(v);
+    else {
+      const sampled=[];
+      for (let j=0;j<n;j++) sampled.push(v.circles[Math.floor(j*circles/n)]);
+      output.push({...v,circles:sampled});
+    }
+    stats.particlesOut+=n;
     stats.kept++;
   }
   stats.optionalPixels=Math.round(pixelBudget-pixels);
   return {...options,vfx:a,worldOverlay:overlay ? {...overlay,vfx:b} : overlay};
 }
 
-function arrange(view,options,position,stats,warnings) {
+function arrange(view,options,position,stats,warnings,actorDetails) {
   const overlay=options.worldOverlay;
   if (!overlay) return options;
   const {bars=[],labels=[],selectedTargetId:selected}=overlay;
@@ -136,17 +260,22 @@ function arrange(view,options,position,stats,warnings) {
   const barLimit=clamp(Math.floor(density/12000),10,[64,44,32][level]);
   const nameLimit=clamp(Math.floor(density/48000),3,[12,8,5][level]);
   const textLimit=clamp(Math.floor(density/30000),7,[24,16,10][level]);
-  const feet=view.ground ? new Map((options.remotes ?? []).map(a=>[a.id,a])) : null;
-  feet?.set(owner,position);
-  const entries=[],outBars=[],outLabels=[];
+  const work=scratchFor(view,bars.length+labels.length);
+  const feet=view.ground && !actorDetails ? new Map() : null;
+  if (feet) {
+    for (const a of options.remotes ?? []) feet.set(a.id,a);
+    feet.set(owner,position);
+  }
+  const outBars=[],outLabels=[];
   let names=0,texts=0;
-  function add(item,bar) {
+  function add(item,bar,index) {
     const id=item.entityId;
     const self=matches(id,owner),target=matches(id,selected);
     const named=item.kind==='actor' || item.kind==='owner-vital';
     if (!bar && !named && !floating.has(item.kind)) { outLabels.push(item);return; }
-    const foot=feet?.get(id);
-    const p=foot ? view.screenPoint(foot.x,foot.y) : view.screenPoint(item.x,item.y);
+    const foot=actorDetails?.get(id)?.point ?? feet?.get(id);
+    const point=foot ?? item;
+    const p=view.screenPoint(point.x,point.y,0,work.point);
     if (foot) {
       p.x+=(item.x-foot.x)*zoom;
       p.y+=(item.y-foot.y)*zoom;
@@ -165,57 +294,65 @@ function arrange(view,options,position,stats,warnings) {
     const rank=protectedItem ? order : bar ? (item.ratio<=0.25 || item.shieldRatio>0 ? 3 : 4) :
       item.kind==='control' ? 5 : named ? 7 : 6;
     const distance=Math.abs(p.x-width/2)+Math.abs(p.y-height/2);
-    entries.push({item,bar,named,p,protectedItem,rank,bucket:Math.floor(distance/96)});
+    work.x[index]=p.x;
+    work.y[index]=p.y;
+    work.add(index,rank,Math.floor(distance/96));
   }
-  for (const bar of bars) add(bar,true);
-  for (const label of labels) add(label,false);
-  entries.sort((a,b)=>a.rank-b.rank || a.bucket-b.bucket);
-  const occupied=[],priority=[];
+  for (let i=0;i<bars.length;i++) add(bars[i],true,i);
+  for (let i=0;i<labels.length;i++) add(labels[i],false,bars.length+i);
+  const order=work.order(),priority=[];
   let reserved=false;
-  for (const {item,bar,named,p,protectedItem} of entries) {
+  for (let k=0;k<work.length;k++) {
+    const i=order[k], bar=i<bars.length, protectedItem=work.rank[i]<3;
+    const item=bar ? bars[i] : labels[i-bars.length];
+    const named=item.kind==='actor' || item.kind==='owner-vital';
+    const px=work.x[i], py=work.y[i];
     if (!protectedItem && !reserved) {
-      occupied.push(...warnings);
+      for (const a of warnings) work.occupy(a.left,a.right,a.top,a.bottom);
       reserved=true;
     }
     if (!protectedItem && (bar ? outBars.length>=barLimit : named ? names>=nameLimit : texts>=textLimit)) continue;
     const scale=item.scale ?? 1;
     let w=(item.widthPx ?? 42)+4, h=(item.heightPx ?? 4)+5;
     if (!bar) {
-      const lines=String(item.text ?? '').split('\n');
-      let longest=0;
-      for (const line of lines) {
-        let size=0;
-        for (const ch of line) size+=ch.charCodeAt(0)<128 ? 8 : 13;
-        longest=Math.max(size,longest);
+      const text=String(item.text ?? '');
+      let longest=0,size=0,lines=1;
+      for (let j=0;j<text.length;j++) {
+        const ch=text.charCodeAt(j);
+        if (ch===10) {
+          longest=Math.max(longest,size);
+          size=0;
+          lines++;
+        } else {
+          size+=ch<128 ? 8 : 13;
+          if (ch>=0xd800 && ch<=0xdbff && (text.charCodeAt(j+1)&0xfc00)===0xdc00) j++;
+        }
       }
-      w=(Math.min(240,longest+8))*scale+3;
-      h=18*scale+14*(lines.length-1)+2;
+      w=Math.min(240,Math.max(longest,size)+8)*scale+3;
+      h=18*scale+14*(lines-1)+2;
     }
-    const x=clamp(p.x,Math.min(w/2,width/2),Math.max(width-w/2,width/2));
-    const y0=p.y+(bar?h/2-2:0);
-    let rect;
+    const x=clamp(px,Math.min(w/2,width/2),Math.max(width-w/2,width/2));
+    const left=x-w/2,right=x+w/2;
+    const y0=py+(bar?h/2-2:0);
+    let center;
     const tries=protectedItem ? 9 : bar ? 1 : 2;
     const origin=clamp(y0,h/2,Math.max(h/2,height-h/2));
     for (let step=0;step<tries;step++) {
       const dy=step<5 ? -step*h : (step-4)*h;
       const y=clamp(origin+dy,h/2,Math.max(h/2,height-h/2));
-      const candidate={left:x-w/2,right:x+w/2,top:y-h/2,bottom:y+h/2,y};
-      let clash=false;
-      for (const prev of occupied) {
-        if (candidate.left<prev.right && candidate.right>prev.left &&
-            candidate.top<prev.bottom && candidate.bottom>prev.top) {clash=true;break;}
-      }
-      if (!clash) {rect=candidate;break;}
-      if (protectedItem && !step) rect=candidate;
+      if (!work.overlaps(left,right,y-h/2,y+h/2)) {center=y;break;}
     }
     // Critical values remain visible even if there is no free lane.
-    if (!rect) continue;
-    occupied.push(rect);
-    const y=rect.y-(bar?h/2-2:0);
+    if (center===undefined) {
+      if (!protectedItem) continue;
+      center=origin;
+    }
+    work.occupy(left,right,center-h/2,center+h/2);
+    const y=center-(bar?h/2-2:0);
     const placed={...item,screenX:x,screenY:y};
     if (!view.ground) {
-      placed.x=item.x+(x-p.x)/zoom;
-      placed.y=item.y+(y-p.y)/zoom;
+      placed.x=item.x+(x-px)/zoom;
+      placed.y=item.y+(y-py)/zoom;
     }
     if (bar) outBars.push(placed);
     else {
@@ -232,7 +369,7 @@ function arrange(view,options,position,stats,warnings) {
   return {...options,worldOverlay:{...overlay,bars:outBars,labels:outLabels}};
 }
 
-export function combatDisplay(view,options,position,now) {
+export function combatDisplay(view,options,position,now,actorDetails=null) {
   const overlay=options.worldOverlay;
   if (view.scene.combatBudget===false || !(options.vfx?.length || overlay?.vfx?.length ||
       overlay?.labels?.length || overlay?.bars?.length)) {
@@ -243,5 +380,5 @@ export function combatDisplay(view,options,position,now) {
     particlesIn:0,particlesOut:0,barsIn:0,barsOut:0,labelsIn:0,labelsOut:0};
   const warnings=warningAreas(view,options,now);
   const effects=filterEffects(view,options,now,stats,warnings);
-  return arrange(view,effects,position,stats,warnings);
+  return arrange(view,effects,position,stats,warnings,actorDetails);
 }

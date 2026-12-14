@@ -431,7 +431,35 @@ export class BattlePanel {
     this.extension?.receivePrivateDelta?.(delta, this);
   }
 
+  // Row membership is snapshot data. Positions, HP and countdowns are
+  // sampled at render time, including when two snapshots share a timestamp.
+  #componentIndex() {
+    const owner = this.state?.owner.id;
+    const rows = this.componentData.rows;
+    const old = this.rowIndex;
+    if (old && old.owner === owner && old.rows === rows && old.size === rows.length) return old;
+    const index = {owner, rows, size: rows.length, byEntity: new Map(), ordnance: [],
+      buffs: [], skills: new Map(), resource: null, shield: null};
+    for (const row of rows) {
+      if (row.kind === 7 || row.kind === 8) index.ordnance.push(row);
+      if (row.entity === owner) {
+        if (row.kind === 3 && !index.skills.has(row.instance)) index.skills.set(row.instance, row);
+        if (row.kind === 5 && row.instance === 1) index.resource ??= row;
+        if (row.kind === 7) index.shield ??= row;
+      }
+      if (row.kind !== 2) continue;
+      const type = row.words[6];
+      if (type === 0) index.buffs.push(row);
+      if (type !== 1 && !(type >= 5 && type <= 9)) continue;
+      let group = index.byEntity.get(row.entity);
+      if (!group) index.byEntity.set(row.entity, group = {statuses: [], controls: []});
+      (type === 1 ? group.statuses : group.controls).push(row);
+    }
+    return this.rowIndex = index;
+  }
+
   #resetSessionState() {
+    this.rowIndex = null;
     this.componentData = { sampleMs: 0, rows: [], actors: [] };
     this.actors.clear();
     this.appearances.clear();
@@ -466,6 +494,7 @@ export class BattlePanel {
       this.componentAt = performance.now();
     }
     this.componentData = next;
+    this.rowIndex = null;
     this.actors.clear();
     this.appearingSummons.clear();
     for (const actor of next.actors) {
@@ -1113,7 +1142,8 @@ export class BattlePanel {
       this.pendingHitFlashIds.length = 0;
     }
 
-    const remoteById = new Map(remotes.map(r => [r.id, r]));
+    const remoteById = new Map();
+    for (const r of remotes) remoteById.set(r.id, r);
     this.renderOrdnance(view, remoteById, sample, now);
 
     // 1. Ground drop nameplates + Stall signboard nameplates (zero DOM!)
@@ -1192,17 +1222,7 @@ export class BattlePanel {
 
     // 3. Remote target overhead names, HP/shield bars, status timers & floating feedback (zero DOM!)
     const ms = this.serverNow(now);
-    const byEntity = new Map();
-    if (this.scene.statuses || this.scene.controls) {
-      for (const row of this.componentData.rows) {
-        if (row.kind !== 2) continue;
-        const type = row.words[6];
-        if (type !== 1 && !(type >= 5 && type <= 9)) continue;
-        let group = byEntity.get(row.entity);
-        if (!group) byEntity.set(row.entity, group = {statuses: [], controls: []});
-        (type === 1 ? group.statuses : group.controls).push(row);
-      }
-    }
+    const {byEntity} = this.#componentIndex();
     for (const target of this.state.targets) {
       const actor = remoteById.get(target.id);
       const vital = this.vitalById.get(target.id);
@@ -1283,10 +1303,9 @@ export class BattlePanel {
       remoteByIdOrArray instanceof Map
         ? id => remoteByIdOrArray.get(id)
         : id => remoteByIdOrArray.find(a => a.id === id);
-    const rows = this.componentData.rows;
     const serverNow = this.serverNow(now);
     const ov = this.worldOverlay;
-    for (const r of rows) {
+    for (const r of this.#componentIndex().ordnance) {
       const w = r.words;
       if (r.kind === 8) {
         const start = w[7] + w[8] * 4294967296;
@@ -1334,8 +1353,7 @@ export class BattlePanel {
     const panel = this.panel.querySelector('.ability-panel');
     if (!panel) return;
     const id = this.state.owner.id;
-    const rows = this.componentData.rows;
-    const resource = rows.find(r => r.entity === id && r.kind === 5 && r.instance === 1);
+    const {resource, shield, byEntity, skills, buffs} = this.#componentIndex();
     const serverNow = this.serverNow(now);
     const hp = this.vitalById.get(id)?.health;
     let resText = resource ? '精力 ' + resource.words[1] + ' / ' + resource.words[2] : '精力同步中…';
@@ -1343,8 +1361,8 @@ export class BattlePanel {
       resText += ' · 生命 ' + hp.current + ' / ' + hp.maximum + (this.scene.monsters ? '（训练恢复）' : '');
     }
     if (this.scene.controls) {
-      const controls = rows.filter(r => r.entity === id && r.kind === 2 && r.words[6] >= 5 && r.words[6] <= 9);
-      if (controls.length) {
+      const controls = byEntity.get(id)?.controls;
+      if (controls?.length) {
         resText +=
           ' · ' +
           controls
@@ -1359,7 +1377,6 @@ export class BattlePanel {
           (controls.some(r => r.words[6] > 5) ? ' · 暂不能移动或攻击' : '');
       }
     }
-    const shield = rows.find(r => r.entity === id && r.kind === 7);
     if (shield) {
       const w = shield.words;
       const left = Math.max(0, (w[5] + w[6] * 4294967296 - serverNow) / 1000);
@@ -1374,8 +1391,9 @@ export class BattlePanel {
 
     for (const button of panel.querySelectorAll('[data-skill]')) {
       const skillNum = Number(button.dataset.skill);
-      const s = rows.find(r => r.entity === id && r.kind === 3 && r.instance === skillNum);
-      button.disabled = !this.client.ready || !s;
+      const s = skills.get(skillNum);
+      const disabled = !this.client.ready || !s;
+      if (button.disabled !== disabled) button.disabled = disabled;
       button.classList.toggle('primed', this.selectedSkillId === skillNum);
       if (button.dataset.treatment) button.hidden = !s;
       if (s) {
@@ -1386,7 +1404,6 @@ export class BattlePanel {
       }
     }
 
-    const buffs = rows.filter(r => r.kind === 2 && r.words[6] === 0);
     const buffText = buffs.length
       ? buffs
           .map(r => {

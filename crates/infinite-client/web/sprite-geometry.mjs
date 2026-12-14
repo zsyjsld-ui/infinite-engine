@@ -77,74 +77,46 @@ export function resolveClipSet(scene, actorInfo = null, appearance = null) {
 
 // Resolve multi-layer paperdoll clip sets (`body -> hair -> armor -> weapon -> wing`)
 // so all layers share the actor's foot depth (`y`) and batch deterministically by layer order.
-export function resolvePaperdollLayers(scene, actorInfo = null, appearance = null) {
-  if (!appearance || !scene?.paperdoll) return null;
+function appendLayer(layers, index, clipSet, paletteId, paletteRow) {
+  if (!clipSet) return index;
+  const layer = layers[index] ??= { clipSet, paletteId, paletteRow, tint: null };
+  layer.clipSet = clipSet;
+  layer.paletteId = paletteId;
+  layer.paletteRow = paletteRow;
+  return index + 1;
+}
+
+// The renderer owns a small buffer per live actor. Reuse composite keys, but
+// always read the catalogs and dye rows: both can change in place mid-frame.
+function part(catalog, model, id, keys, index) {
+  if (!catalog || !(id > 0)) return null;
+  const slot = keys[index] ??= {};
+  if (slot.model !== model || slot.id !== id) {
+    slot.model = model;
+    slot.id = id;
+    slot.key = `${model}:${id}`;
+  }
+  return catalog[slot.key] || catalog[id];
+}
+
+export function resolvePaperdollLayers(scene, actorInfo = null, appearance = null, buffer = null) {
+  if (!appearance || !scene?.paperdoll) {
+    if (buffer?.layers) buffer.layers.length = 0;
+    return null;
+  }
   const pd = scene.paperdoll;
-  const layers = [];
-  const pushLayer = (catalog, id, paletteId = null, paletteRow = 0, tint = null) => {
-    if (!catalog || id == null) return false;
-    const clipSet = catalog[id];
-    if (!clipSet) return false;
-    layers.push({ clipSet, paletteId, paletteRow, tint });
-    return true;
-  };
-  pushLayer(
-    pd.bodies,
-    appearance.model,
-    appearance.bodyPaletteId ?? pd.paletteId ?? null,
-    appearance.palette ?? 0,
-  );
-  if (appearance.style > 0) {
-    pushLayer(
-      pd.hair,
-      `${appearance.model}:${appearance.style}`,
-      appearance.hairPaletteId ?? pd.paletteId ?? null,
-      appearance.palette ?? 0,
-    ) ||
-      pushLayer(
-        pd.hair,
-        appearance.style,
-        appearance.hairPaletteId ?? pd.paletteId ?? null,
-        appearance.palette ?? 0,
-      );
-  }
-  if (appearance.armor > 0) {
-    pushLayer(
-      pd.armors,
-      `${appearance.model}:${appearance.armor}`,
-      appearance.armorPaletteId ?? pd.paletteId ?? null,
-      appearance.palette ?? 0,
-    ) ||
-      pushLayer(
-        pd.armors,
-        appearance.armor,
-        appearance.armorPaletteId ?? pd.paletteId ?? null,
-        appearance.palette ?? 0,
-      );
-  }
-  if (appearance.weapon > 0) {
-    pushLayer(
-      pd.weapons,
-      `${appearance.model}:${appearance.weapon}`,
-      appearance.weaponPaletteId ?? pd.paletteId ?? null,
-      appearance.palette ?? 0,
-    ) ||
-      pushLayer(
-        pd.weapons,
-        appearance.weapon,
-        appearance.weaponPaletteId ?? pd.paletteId ?? null,
-        appearance.palette ?? 0,
-      );
-  }
-  if (appearance.wing > 0) {
-    pushLayer(
-      pd.wings,
-      `${appearance.model}:${appearance.wing}`,
-      pd.paletteId ?? null,
-      appearance.palette ?? 0,
-    ) || pushLayer(pd.wings, appearance.wing, pd.paletteId ?? null, appearance.palette ?? 0);
-  }
-  return layers.length > 0 ? layers : null;
+  const layers = buffer ? (buffer.layers ??= []) : [];
+  const keys = buffer ? (buffer.keys ??= []) : [];
+  const { model, style, armor, weapon, wing } = appearance;
+  const base = pd.paletteId ?? null, row = appearance.palette ?? 0;
+  let n = appendLayer(layers, 0, model == null ? null : pd.bodies?.[model],
+    appearance.bodyPaletteId ?? base, row);
+  n = appendLayer(layers, n, part(pd.hair, model, style, keys, 0), appearance.hairPaletteId ?? base, row);
+  n = appendLayer(layers, n, part(pd.armors, model, armor, keys, 1), appearance.armorPaletteId ?? base, row);
+  n = appendLayer(layers, n, part(pd.weapons, model, weapon, keys, 2), appearance.weaponPaletteId ?? base, row);
+  n = appendLayer(layers, n, part(pd.wings, model, wing, keys, 3), base, row);
+  if (layers.length !== n) layers.length = n;
+  return n ? layers : null;
 }
 
 // Compose a `256×1` RGBA (`1024B`) palette LUT for 4-part dyeing (`hair`, `head`, `body`, `weapon` index ranges).

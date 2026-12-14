@@ -630,6 +630,23 @@ test('BattlePanel coalesces ITB2 receiveBatch, keeps non-combat NPCs & Appearing
   assert.match(label('4:1','actor').text,/灼烧/);
   assert.doesNotMatch(label('4:1','actor').text,/眩晕/);
   assert.match(label('5:1','actor').text,/眩晕/);
+
+  // An in-place replacement with the same sample time and row count must
+  // invalidate the grouping. Timer text still advances between snapshots.
+  const render = () => panel.render({left:0,top:0,width:800,height:600,zoom:1},visible,ownerAtOrigin,mockNow);
+  const first = label('4:1','actor').text;
+  mockNow += 200;
+  render();
+  assert.notEqual(label('4:1','actor').text,first);
+  mockComponentData.rows[mockComponentData.rows.length-2] =
+    {entity:'5:1',kind:2,words:[12,0,0,0,1700005000,0,1]};
+  panel.receive({result:11});
+  render();
+  assert.doesNotMatch(label('4:1','actor').text,/灼烧/);
+  assert.match(label('5:1','actor').text,/中毒/);
+  panel.receive({result:1});
+  render();
+  assert.doesNotMatch(label('5:1','actor').text,/中毒|眩晕/);
 });
 
 test('Classic desktop mouse + keyboard controls: 1-packet right-click route, context menu, Q~Y SmartCast, IME guard, and optional WASD recovery', () => {

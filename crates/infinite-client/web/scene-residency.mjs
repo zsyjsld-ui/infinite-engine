@@ -127,7 +127,7 @@ export class ActorBudget {
     const track = (id, actor, pose) => {
       let state = this.actors.get(id);
       if (!state) {
-        state = {level:0, last:-Infinity, frames:[], phase:(this.slot++ % 16)/16};
+        state = {level:0, last:-Infinity, frames:[], point:{x:0,y:0}, phase:(this.slot++ % 16)/16};
         this.actors.set(id,state);
       }
       const important = id === owner || id === worldOverlay?.selectedTargetId ||
@@ -160,6 +160,10 @@ export class ActorBudget {
       state.y = actor.y;
       state.epoch = epoch;
       state.moving = moving;
+      // Aim, expression and HUD anchors follow the current simulation point
+      // even when a cheaper animation tier is reusing a previous pose.
+      state.point.x = actor.x;
+      state.point.y = actor.y;
       state.frame = frame;
       state.level = level;
       state.pose = pose;
@@ -168,7 +172,9 @@ export class ActorBudget {
     };
     track(owner,position,focus);
     for (const actor of remotes ?? []) track(actor.id,actor,combat?.pose?.(actor.id,now));
-    for (const [id,state] of this.actors) if (state.frame !== frame) this.actors.delete(id);
+    this.actors.forEach((state,id) => {
+      if (state.frame !== frame) this.actors.delete(id);
+    });
     return this.actors;
   }
 }

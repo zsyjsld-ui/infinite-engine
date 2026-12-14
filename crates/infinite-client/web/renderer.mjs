@@ -156,6 +156,7 @@ export class MotionAnimation {
     this.prevY = 0;
     this.epoch = null;
     this.started = 0;
+    this.layers = {};
   }
 
   update(position, now, motion, epoch) {
@@ -216,7 +217,9 @@ function createCanvas2D(width, height) {
   if (typeof OffscreenCanvas === 'function') {
     try {
       const c = new OffscreenCanvas(width, height);
-      const ctx = c.getContext('2d');
+      // Each new label is read immediately for a texture upload. Avoid
+      // blocking the render thread on a GPU-to-CPU canvas readback.
+      const ctx = c.getContext('2d', {willReadFrequently:true});
       if (ctx && typeof ctx.getImageData === 'function') return { canvas: c, ctx };
     } catch {
       // Fall through to document canvas
@@ -227,7 +230,7 @@ function createCanvas2D(width, height) {
       const c = document.createElement('canvas');
       c.width = width;
       c.height = height;
-      const ctx = c.getContext?.('2d');
+      const ctx = c.getContext?.('2d', {willReadFrequently:true});
       if (ctx && typeof ctx.getImageData === 'function') return { canvas: c, ctx };
     } catch {
       // Headless mock DOM without 2D canvas
@@ -578,7 +581,7 @@ void main() {
       this.#resize(renderer.canvas);
       const chunks = this.#visibleChunks(this.ground.bounds,now);
       const actorDetails = this.actorBudget.update(this,position,now,options);
-      options = combatDisplay(this,options,position,now);
+      options = combatDisplay(this,options,position,now,actorDetails);
       const counts = renderer.render({ground: this.ground, scene: this.scene, position, now, options, chunks, actorDetails,
         qualityLevel: this.qualityLevel, renderScale: this.renderScale});
       this.#streamAhead(position,now,options,this.ground.bounds);
@@ -621,6 +624,9 @@ void main() {
     this.hitFlashes.clear();
     this.animation = new MotionAnimation();
     this.remoteAnimation.clear();
+    this.drawPool.length = 0;
+    if (this.activeItems) this.activeItems.length = 0;
+    if (this.drawRuns) this.drawRuns.length = 0;
     this.actorBudget.actors.clear();
     this.groundCache = null;
     this.#clearActorSurfaceTextures();
@@ -1171,10 +1177,12 @@ void main() {
     return { x: this.left + x / z, y: this.top + y / z };
   }
 
-  screenPoint(x, y, elevation = 0) {
-    if (this.ground) return this.ground.screenPoint(x, y, elevation);
+  screenPoint(x, y, elevation = 0, out = {}) {
+    if (this.ground) return this.ground.screenPoint(x, y, elevation, out);
     const z = this.effectiveZoom || this.zoom;
-    return { x: (x - this.left) * z, y: (y - this.top) * z };
+    out.x = (x - this.left) * z;
+    out.y = (y - this.top) * z;
+    return out;
   }
 
   drawGroundDrop(drop, now, serverNowMs = now) {
@@ -1219,6 +1227,8 @@ void main() {
         kind: 'sprite',
         depth: 0,
         order: 0,
+        first: poolIdx,
+        end: 0,
         frame: null,
         surfaceTex: null,
         x: 0,
@@ -1616,7 +1626,7 @@ void main() {
     if (!expressions?.length) return;
     const invZoom = 1 / Math.max(0.25, this.effectiveZoom || this.zoom);
     for (const exp of expressions) {
-      const anchor = exp.x != null && exp.y != null ? exp : actorPoints.get(exp.actorId ?? exp.playerId);
+      const anchor = exp.x != null && exp.y != null ? exp : actorPoints.get(exp.actorId ?? exp.playerId)?.point;
       if (!anchor) continue;
       // Exact PlayerExpressionView root offset `(12, -56)` from actor foot!
       const bx = anchor.x + 12;
@@ -1866,7 +1876,7 @@ void main() {
     this.cache.beginFrame(this.frame, ownerClipSet);
     // Reserve foreground work before ground sheets and crowd layers.
     const ownerLayers = options.actorSurfaces?.get?.(options.owner)?.canvas
-      ? null : resolvePaperdollLayers(scene, ownerInfo, ownerApp);
+      ? null : resolvePaperdollLayers(scene, ownerInfo, ownerApp, this.animation.layers);
     for (const layer of ownerLayers ?? []) {
       const clip = layer.clipSet?.idle;
       if (clip?.texture) this.texture(clip.texture, true);
@@ -2023,11 +2033,6 @@ void main() {
     }
 
     const actorDetails = this.actorBudget.update(this,position,now,options);
-    const points = this.actorPoints ??= new Map();
-    points.clear();
-    for (const actor of options.remotes ?? []) points.set(actor.id,actor);
-    if (options.owner) points.set(options.owner, position);
-
     const poseFrame = (detail, anim, clipSet, slot = 0) => {
       if (!detail.level) return combatFrame(scene,anim,detail.pose,now,clipSet);
       const saved = detail.frames[slot] ??= {};
@@ -2039,24 +2044,18 @@ void main() {
       return saved.frame;
     };
 
-    const resolveActorTintAndAlpha = (entityId, baseAlpha, layerTint = null, explicitFlash = 0) => {
-      const sampled = entityId ? this.hitFlashes.sample(entityId, now) : null;
-      const flash = Math.max(explicitFlash || 0, sampled?.flash ?? 0);
-      const effAlpha = sampled && baseAlpha >= 0.99 ? sampled.opacity : baseAlpha;
-      if (flash <= 0 && !layerTint) return { alpha: effAlpha, tint: null };
-      const r = (layerTint ? layerTint[0] : 1) + flash;
-      const g = (layerTint ? layerTint[1] : 1) + flash;
-      const b = (layerTint ? layerTint[2] : 1) + flash;
-      return { alpha: effAlpha, tint: [r, g, b] };
-    };
-
     const pushActorLayers = (entityId, anim, pos, info, app, alpha, isSelected, explicitFlash = 0) => {
       const detail = actorDetails.get(entityId);
       const pose = detail.pose;
-      const aim = points.get(pose?.target);
+      const aim = pose && actorDetails.get(pose.target)?.point;
       if (pose?.action === 'attack' && aim && (aim.x !== pos.x || aim.y !== pos.y)) {
         anim.angle = Math.atan2(aim.y - pos.y, aim.x - pos.x);
       }
+      // Each layer sees the same flash sample and opacity at this time.
+      const sampled = entityId ? this.hitFlashes.sample(entityId, now) : null;
+      const flash = Math.max(explicitFlash || 0, sampled?.flash ?? 0);
+      if (sampled && alpha >= 0.99) alpha = sampled.opacity;
+      const tint = flash > 0 ? [1 + flash, 1 + flash, 1 + flash] : null;
       const shieldKind = shieldByEntity?.get?.(entityId) ?? -1;
       const customSurface = options.actorSurfaces?.get?.(entityId) ?? null;
       if (customSurface?.canvas && customSurface.w > 0 && customSurface.h > 0) {
@@ -2067,7 +2066,6 @@ void main() {
           this.culledCount++;
           return;
         }
-        const style = resolveActorTintAndAlpha(entityId, alpha, null, explicitFlash);
         const surfaceTex = this.#syncActorSurfaceTexture(entityId, customSurface, detail.update);
         const item = this.#allocDrawItem(poolCount++);
         item.kind = 'surface';
@@ -2078,15 +2076,15 @@ void main() {
         item.y = customSurface.y;
         item.w = customSurface.w;
         item.h = customSurface.h;
-        item.alpha = style.alpha;
+        item.alpha = alpha;
         item.foot = customSurface.hasShadow ? null : pos;
         item.ringFoot = pos;
-        item.tint = style.tint;
+        item.tint = tint;
         item.shieldKind = shieldKind;
         item.selectedRing = isSelected;
         return;
       }
-      const paperdoll = entityId === options.owner ? ownerLayers : resolvePaperdollLayers(scene, info, app);
+      const paperdoll = entityId === options.owner ? ownerLayers : resolvePaperdollLayers(scene, info, app, anim.layers);
       if (paperdoll) {
         const start = poolCount;
         let visible = entityId === options.owner;
@@ -2095,7 +2093,6 @@ void main() {
           const layer = paperdoll[li];
           const lf = poseFrame(detail, anim, layer.clipSet, li);
           if (!lf) continue;
-          const style = resolveActorTintAndAlpha(entityId, alpha, layer.tint, explicitFlash);
           const item = this.#allocDrawItem(poolCount++);
           item.kind = 'sprite';
           item.depth = pos.y;
@@ -2106,12 +2103,13 @@ void main() {
           // A weapon or wing may extend into the viewport even if the
           // body is outside. Cull the actor only after checking all layers.
           visible ||= inViewport(item.x,item.y,drawWidth(lf),drawHeight(lf),this.left,this.top,right,bottom);
-          item.alpha = style.alpha;
+          item.alpha = alpha;
           item.foot = !emittedAny ? pos : null;
           item.priority = entityId === options.owner || isSelected;
           item.paletteId = layer.paletteId;
           item.paletteRow = layer.paletteRow;
-          item.tint = style.tint;
+          item.tint = !layer.tint ? tint : !flash ? layer.tint :
+            [layer.tint[0]+flash, layer.tint[1]+flash, layer.tint[2]+flash];
           item.shieldKind = li === paperdoll.length - 1 ? shieldKind : -1;
           item.selectedRing = !emittedAny && isSelected;
           emittedAny = true;
@@ -2153,7 +2151,6 @@ void main() {
         this.culledCount++;
         return;
       }
-      const style = resolveActorTintAndAlpha(entityId, alpha, null, explicitFlash);
       const item = this.#allocDrawItem(poolCount++);
       item.kind = 'sprite';
       item.depth = pos.y;
@@ -2161,22 +2158,19 @@ void main() {
       item.frame = f;
       item.x = ax;
       item.y = ay;
-      item.alpha = style.alpha;
+      item.alpha = alpha;
       item.foot = pos;
       item.priority = entityId === options.owner || isSelected;
       item.paletteId = app?.paletteId ?? null;
       item.paletteRow = app?.palette ?? 0;
-      item.tint = style.tint;
+      item.tint = tint;
       item.shieldKind = shieldKind;
       item.selectedRing = isSelected;
     };
 
     pushActorLayers(options.owner, this.animation, position, ownerInfo, ownerApp, 1, false, options.ownerHitFlash ?? 0);
 
-    const visibleIds = this.visibleIds ??= new Set();
-    visibleIds.clear();
     for (const actor of options.remotes ?? []) {
-      visibleIds.add(actor.id);
       let anim = this.remoteAnimation.get(actor.id);
       if (!anim) {
         anim = new MotionAnimation();
@@ -2188,14 +2182,30 @@ void main() {
       const alpha = Number.isFinite(actor.opacity) ? Math.max(0, Math.min(1, actor.opacity)) : 1;
       pushActorLayers(actor.id, anim, actor, info, app, alpha, selectedId === actor.id, actor.hitFlash ?? 0);
     }
-    for (const id of this.remoteAnimation.keys()) {
-      if (!visibleIds.has(id)) this.remoteAnimation.delete(id);
-    }
+    this.remoteAnimation.forEach((anim,id) => {
+      if (id === options.owner || !actorDetails.has(id)) this.remoteAnimation.delete(id);
+    });
 
+    // Adjacent layers at the same depth are already in submission order.
+    // Sort only the heads of those runs, then expand without rearranging
+    // the reusable draw pool. Equal-depth runs keep their original order.
     const activeSlice = this.activeItems ??= [];
-    activeSlice.length = poolCount;
-    for (let i = 0; i < poolCount; i++) activeSlice[i] = this.drawPool[i];
-    activeSlice.sort((a, b) => a.depth - b.depth || a.order - b.order);
+    const runs = this.drawRuns ??= [];
+    let count = 0;
+    for (let i=0; i<poolCount;) {
+      const head = this.drawPool[i++];
+      while (i<poolCount && this.drawPool[i].depth === head.depth) i++;
+      head.end = i;
+      runs[count++] = head;
+    }
+    runs.length = count;
+    runs.sort((a,b) => a.depth < b.depth ? -1 : a.depth > b.depth ? 1 : a.first - b.first);
+    let cursor = 0;
+    for (let j=0; j<count; j++) {
+      const head = runs[j];
+      for (let i=head.first; i<head.end; i++) activeSlice[cursor++] = this.drawPool[i];
+    }
+    activeSlice.length = cursor;
 
     const serverNowMs = options.serverNowMs ?? now;
     for (let i = 0; i < activeSlice.length; i++) {
@@ -2285,7 +2295,7 @@ void main() {
       }
     }
     if (options.expressions?.length) {
-      this.#drawExpressionBubbles(options.expressions, points, this.left, this.top, right, bottom);
+      this.#drawExpressionBubbles(options.expressions, actorDetails, this.left, this.top, right, bottom);
     }
     let autoStallLabels = null;
     if (allStalls.length) {
@@ -2314,7 +2324,7 @@ void main() {
         });
       }
     }
-    this.#drawWorldOverlay(overlay, this.left, this.top, right, bottom, now, points, autoStallLabels);
+    this.#drawWorldOverlay(overlay, this.left, this.top, right, bottom, now, actorDetails, autoStallLabels);
     this.flush();
     this.#pruneActorSurfaceTextures();
     this.cache.endFrame();

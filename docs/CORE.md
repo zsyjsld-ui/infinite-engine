@@ -1141,6 +1141,17 @@ GPU 计时使用 [Khronos 的 WebGL2 异步计时扩展](https://registry.khrono
 - 三维适配器从 `render` 收到筛选后的 `options`。战斗文字与血条提供 CSS 像素 `screenX`、`screenY`，从角色脚点投影再做屏幕偏移。三维世界坐标保留。示例的 Canvas 文字层不计入 WebGL 的 GPU 查询。
 - `view.combatStats` 或 `infiniteDiagnostics().renderer.combat` 给出本帧的输入、保留、保护、合并、粒子、文字和血条数量。它们统计送往绘制的描述，实际像素还受视口和资源就绪状态影响。设 `scene.combatBudget=false` 可关闭特效筛选和信息排布，此时统计为空。
 
+### 降低百人团战的 CPU 开销与分配抖动
+
+优先观察帧间隔 P99、最慢的一批帧和超过目标时长的次数。平均帧率在达到刷新率上限时很难反映瞬间的停顿。对照时保持相同的视角、窗口大小和画质档位，重放相同的移动与命中序列。除持续同屏外，加入中文状态倒计时、换装和角色离场，确保测到新文字写入图集的成本。浏览器 [CPU 限速](https://developer.chrome.com/docs/devtools/settings/throttling) 适合在同一台机器上做压力对照，仍需在目标设备复测。
+
+- 参考 [Unity 对临时分配与集合复用的建议](https://docs.unity3d.com/cn/2022.3/Manual/performance-garbage-collection-best-practices.html)，每个视图重用特效筛选和文字排布的数值缓冲区。按优先级和距离分组，组内保持输入顺序。单次工作量超过 2,048 项时使用临时缓冲区，不永久扩大常驻容量。这个数值只限制缓存，不截断输入。返回给适配器的排布结果与这些缓冲区分离。
+- 每个在场角色复用分层描述和外观组合键。每帧仍读取实际目录和染色行，允许原地换装。连续同深度图层只用一个排序项，提交时展开。同一角色的所有图层共享一次受击闪光采样。切图时清理绘制池和角色缓存。
+- 战斗面板在组件快照变化后按需建立技能、状态、护盾和飞行物索引。渲染时仍按当前时间计算弹道与倒计时。新快照即使沿用上一次的时间戳，也会使旧索引失效。
+- 只有生成文字图集的临时 2D 画布请求 [`willReadFrequently`](https://developer.mozilla.org/en-US/docs/Web/API/OffscreenCanvas/getContext)，减少读取新字形时等待 GPU 的机会。主体场景仍使用 WebGL2。不同后端的字形边缘抗锯齿可能略有差异。
+
+在仓库根目录运行 `node --test crates/infinite-client/web/tests/crowd_cpu.test.mjs` 可验证排序、缓存刷新、突发输入、文字图集和跨帧隔离。比较耗时时单独记录正常播放与内存跟踪，避免把分析器本身的开销计入正常帧率。
+
 ## 可选多层地图
 
 `infinite_core::surfaces` 将独立地表映射为不同模拟世界。旧客户端可使用现有切图协议。每个实例和角色使用当前允许的单向连接构建 `SurfaceGraph`，最多 128 条。双向楼梯配置两个不同 ID。`route` 按最少换层次数规划，平局保留声明顺序，地面各段交给原有的限额寻路。默认 `clear_sight` 只允许同层无遮挡的线段。换层前用权威位置和最新权限重新执行 `transfer`，通过后由应用提交既有的地图交接。层间连接的入口与落地均需可站立，触发半径以 1/16 像素为单位。已有单层地图无需迁移。这一接口不模拟连续垂直物理或跨楼层弹道。

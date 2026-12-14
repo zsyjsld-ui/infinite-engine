@@ -46,10 +46,11 @@ export class GroundView {
     return this;
   }
 
-  screenPoint(x, y, elevation = 0) {
+  screenPoint(x, y, elevation = 0, out = {}) {
     const m = this.matrix;
-    return { x: m.a*x + m.c*y + m.tx,
-      y: m.b*x + m.d*y + m.ty - elevation*this.pixelsPerUnit*this.effectiveZoom*this.cosPitch };
+    out.x = m.a*x + m.c*y + m.tx;
+    out.y = m.b*x + m.d*y + m.ty - elevation*this.pixelsPerUnit*this.effectiveZoom*this.cosPitch;
+    return out;
   }
 
   worldPoint(x, y, elevation = 0) {
