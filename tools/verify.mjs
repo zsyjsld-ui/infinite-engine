@@ -23,6 +23,7 @@ run(process.execPath, '--test', 'crates/infinite-server/src/owner/health.test.mj
   'crates/infinite-server/src/owner/planning.test.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/quick.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/panel.mjs');
+run(process.execPath, '--check', 'crates/infinite-server/src/owner/releases.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/wizard.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/pair.mjs');
 cargo('check', '--workspace', '--all-targets');

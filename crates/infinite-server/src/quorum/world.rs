@@ -128,6 +128,23 @@ impl World {
     pub fn maintenance(&self)->bool {
         self.host.upgrade().is_some_and(|h|h.in_maintenance())
     }
+    // Account zero is reserved for the authenticated resource-host probe.
+    // Only coarse load hints cross the broker. They never override admission.
+    fn entry_hint(&self) -> String {
+        let Some(host) = self.host().filter(|h| !h.world_stopping()) else {
+            return r#","closed":true"#.into();
+        };
+        let (out, full) = host.recovery_load();
+        let capacity = host.capacity_assessment();
+        let compute = capacity.map_or(0, |c| c.compute_bps / 100).min(100);
+        let used = (u64::from(out.payload_kbps) * 100).checked_div(u64::from(out.target_kbps))
+            .unwrap_or(0).min(100);
+        let closed = full || host.storage_health().phase == crate::StoragePhase::Paused;
+        let pressure = out.saturated || capacity.is_some_and(|c| c.pressure.is_some()
+            || c.motion_thinned || c.additional_players() == Some(0));
+        format!(r#","compute":{compute},"used":{used},"pressure":{pressure},"closed":{closed}"#)
+    }
+
     pub(crate) fn maintenance_mode(&self, paused:bool)->Result<(),u16> {
         let host=self.host.upgrade().filter(|h|self.fence.ready() && !h.world_stopping()).ok_or(409u16)?;
         host.toggle_maintenance(paused)
@@ -353,8 +370,9 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
             }
             let response=match auth(&request) {
                 Some(p) if request.path=="/session/maintenance" && !service.archives().iter().any(|s|s.slot==p.slot)=>unavailable(),
-                Some(_) if request.path=="/session/maintenance"=>
-                    EdgeHttpResponse::json(200,format!(r#"{{"maintenance":{},"epoch":"{}"}}"#,service.maintenance(),service.epoch()))
+                Some(p) if request.path=="/session/maintenance"=>
+                    EdgeHttpResponse::json(200,format!(r#"{{"maintenance":{},"epoch":"{}"{}}}"#,
+                        service.maintenance(),service.epoch(),if p.account==0 {service.entry_hint()} else {String::new()}))
                         .with_header("Cache-Control","no-store"),
                 Some(_) if service.maintenance()=>EdgeHttpResponse::new(503)
                     .with_header("X-World-Maintenance","1").with_header("Retry-After","15")

@@ -91,6 +91,7 @@ impl Node {
             let total = self.work.sample(now, host.edge_transform_ns.load(Ordering::Relaxed), self.safe_mcpu);
             let effort = self.lanes.iter().fold(total, |level, lane| level.max(lane.effort));
             self.egress.set_cpu_busy(effort != PackingEffort::Full || self.lanes.iter().any(|l| l.health.under_pressure));
+            self.egress.excess = host.ws_excess.load(Ordering::Relaxed);
             let event = self.egress.sample(now, bytes);
             let snapshot = self.egress.snapshot();
             let health = snapshot.effective;

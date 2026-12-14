@@ -37,10 +37,32 @@ pub(crate) struct EgressSnapshot {
 /// outgoing application bytes. This does not change a live host.
 pub struct EgressReplay(EgressController);
 
+// Estimate one TLS + WebSocket record per game write, then IPv4, TCP with
+// timestamps and Ethernet per segment. Charge only overhead beyond the
+// payload allowance already covered by the normal bandwidth reserve.
+pub(crate) fn ws_overhead(bytes: u64) -> u64 {
+    26 + bytes.max(1).div_ceil(1400) * 66
+}
+
+pub(crate) fn ws_excess(bytes: u64) -> u64 {
+    ws_overhead(bytes).saturating_sub(bytes / 12)
+}
+
 impl EgressReplay {
     pub fn new(target_kbps: u32) -> Self { Self(EgressController::new(target_kbps)) }
 
     pub fn motion_quality(&self) -> MotionQuality { self.0.motion_quality() }
+
+    /// Estimated WSS wire size including the sealed application message.
+    pub fn websocket_bytes(sealed: usize) -> u64 {
+        (sealed as u64).saturating_add(ws_overhead(sealed as u64))
+    }
+
+    /// Estimated additional transport cost above the payload allowance.
+    pub fn websocket_excess(sealed: usize) -> u64 { ws_excess(sealed as u64) }
+
+    /// Cumulative overhead is separate so telemetry stays in payload units.
+    pub fn set_excess(&mut self, bytes: u64) { self.0.excess = bytes; }
 
     /// Both inputs are cumulative since the start of this replay.
     pub fn sample(&mut self, elapsed_ms: u64, total_bytes: u64) -> EgressHealth {
@@ -63,6 +85,8 @@ pub(crate) struct EgressController {
     pub health: EgressHealth,
     last_ms: u64,
     last_bytes: u64,
+    pub(super) excess: u64,
+    last_excess: u64,
     hot: u8,
     cool: u8,
     delay: SharedDelay,
@@ -86,6 +110,8 @@ impl EgressController {
             },
             last_ms: 0,
             last_bytes: 0,
+            excess: 0,
+            last_excess: 0,
             hot: 0,
             cool: 0,
             delay: SharedDelay::default(),
@@ -150,7 +176,7 @@ impl EgressController {
 
     /// A cumulative counter makes this independent of heartbeat sampling.
     pub fn sample(&mut self, now_ms: u64, total_bytes: u64) -> Option<BandwidthState> {
-        self.queue.observe(now_ms, total_bytes, self.health.target_kbps);
+        self.queue.observe(now_ms, total_bytes.wrapping_add(self.excess), self.health.target_kbps);
         let elapsed = now_ms.saturating_sub(self.last_ms);
         if elapsed < WINDOW_MS {
             self.adapt(now_ms, false);
@@ -160,9 +186,11 @@ impl EgressController {
         self.last_ms = now_ms;
         self.delay.finish_window();
         self.last_bytes = total_bytes;
-        let rate = (bytes.saturating_mul(8) / elapsed).min(u64::from(u32::MAX));
+        let excess = self.excess.wrapping_sub(self.last_excess);
+        self.last_excess = self.excess;
+        let rate = (bytes.saturating_add(excess).saturating_mul(8) / elapsed).min(u64::from(u32::MAX));
         let h = &mut self.health;
-        h.payload_kbps = rate as u32;
+        h.payload_kbps = (bytes.saturating_mul(8)/elapsed).min(u64::from(u32::MAX)) as u32;
         let target = u64::from(h.target_kbps);
         if target == 0 {
             self.adapt(now_ms, false);
@@ -475,3 +503,30 @@ mod limited_link;
 
 #[cfg(all(test, feature = "webtransport"))]
 mod mixed;
+
+#[test]
+fn many_small_writes_apply_pressure_without_inflating_payload_telemetry() {
+    assert_eq!(ws_overhead(1400),92);
+    assert_eq!(ws_overhead(1401),158);
+    assert_eq!(ws_excess(1200),0);
+    assert!(ws_excess(100)>50);
+    let mut lan=EgressReplay::new(4400);
+    let mut wss=EgressReplay::new(4400);
+    // 100 players each receiving twenty sealed 260-byte messages/second.
+    for t in 0..=30 {
+        let bytes=t*100*260;
+        wss.set_excess(t*100*ws_excess(260));
+        let control=lan.sample(t*50,bytes);
+        let actual=wss.sample(t*50,bytes);
+        assert_eq!(control.payload_kbps,actual.payload_kbps);
+        if t==30 {
+            assert_eq!(actual.payload_kbps,4160);
+            assert_eq!(control.coordinate_stride,1);
+            assert!(actual.coordinate_stride>1);
+        }
+    }
+    for t in 31..=480 {
+        let next=wss.sample(t*50,30*100*260);
+        if t==480 {assert_eq!(next.coordinate_stride,1);}
+    }
+}

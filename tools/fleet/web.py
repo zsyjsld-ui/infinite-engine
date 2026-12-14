@@ -1,0 +1,270 @@
+#!/usr/bin/python3
+"""Opt-in release companion for an authenticated resource-host portal."""
+import argparse
+import fcntl
+import json
+import hashlib
+import http.client
+import os
+from pathlib import Path
+import re
+import secrets
+import socketserver
+import stat
+import threading
+import time
+
+import fleet
+from agent import LIMIT, TRANSIENT, Refused, digest, origin, require
+
+
+class Observed(fleet.Controller):
+    def __init__(self, board):
+        super().__init__(board.config, board.journal, board.rpc)
+        self.board = board
+        self.restored = False
+
+    def restore(self):
+        super().restore()
+        self.restored = True
+
+    def inspect(self):
+        rows = super().inspect()
+        self.board.observed(rows)
+        return rows
+
+    def call(self, i, op, batch=None):
+        if op in ("switch", "restore"):
+            step = len(batch["touched"])
+            restoring = op == "restore"
+            self.board.update(active=i, done=(len(self.nodes)-step if restoring else step-1),
+                              message=("正在恢复旧版 · 节点 " if restoring else "正在排空并切换 · 节点 ")+str(i))
+            result = super().call(i, op, batch)
+            self.board.update(message="正在检查全部副本、分线与管理主控")
+            return result
+        return super().call(i, op, batch)
+
+
+class Board:
+    def __init__(self, config, rpc=fleet.remote):
+        self.config = json.loads(config.read_text())
+        self.public = Path(self.config["public"]).resolve(strict=True)
+        self.folder = config.resolve().parent
+        self.rpc = rpc
+        origin(self.config["origin"])
+        require(self.public not in (self.folder,*self.folder.parents), "版本清单不可公开")
+        self.journal = self.folder / "versions.json"
+        self.inbox = self.folder / "inbox"
+        self.inbox.mkdir(mode=0o700, exist_ok=True)
+        require(self.inbox.resolve()==self.inbox, "待发布目录必须独立")
+        self.lock = threading.RLock()
+        self.data = dict(busy=False, ready=False, recover=False, current=None, previous=None,
+                         active=0, done=0, nodes=[], versions=[], inbox=[], total=len(self.config["nodes"]),
+                         group=self.config["group"], message="正在读取各机版本", nonce=secrets.token_hex(16))
+        self.at = 0
+        self.result = ""
+        self.changed = threading.Event()
+        self.worker = None
+
+    def update(self, **fields):
+        with self.lock:
+            self.data.update(fields)
+
+    def snapshot(self):
+        with self.lock:
+            result = self.data.copy()
+            if not result["busy"] and time.monotonic()-self.at > 60:
+                result.update(ready=False, stale=True, message="检查已过期，请核对版本服务和 SSH 连接")
+            return result
+
+    def quality(self):
+        # Aggregate only. Never forward the login response or credentials to the browser.
+        while True:
+            conn = http.client.HTTPConnection("127.0.0.1", 8922, timeout=1)
+            clean = []
+            try:
+                conn.request("GET","/internal/quality")
+                res = conn.getresponse()
+                data = json.loads(res.read(8192))
+                if res.status==200 and data["group"]==self.config["group"]:
+                    for i in self.config["nodes"]:
+                        r = data["quality"].get(i)
+                        if (r and type(r["count"]) is int and 1<=r["count"]<=4096
+                                and type(r["miss"]) is int and 0<=r["miss"]<=100
+                                and all(r[k] is None or type(r[k]) is int and 0<=r[k]<=1500
+                                        for k in ("ms","jitter"))):
+                            clean.append(dict(id=int(i),count=r["count"],ms=r["ms"],jitter=r["jitter"],miss=r["miss"]))
+            except (OSError,http.client.HTTPException,KeyError,ValueError,TypeError,AttributeError):
+                clean = []
+            finally:
+                conn.close()
+            self.update(quality=clean)
+            time.sleep(10)
+
+    def observed(self, rows):
+        nodes = [dict(id=i, primary=i==r["primary"], extra=r["extra"], version=r["version"],
+                      players=r["players"], ready=r["ready"]) for i,r in sorted(rows.items())]
+        self.update(nodes=nodes)
+
+    def catalogue(self, c):
+        releases = c.state["versions"]
+        available = []
+        for path in sorted(self.inbox.iterdir()):
+            if (path.name in releases or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}",path.name)
+                    or path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= LIMIT):
+                continue
+            try:
+                available.append(dict(name=path.name, sha=digest(path)))
+            except (Refused,OSError):
+                continue
+            if len(available)==16:
+                break
+        fingerprint = hashlib.sha256(json.dumps(c.state,sort_keys=True).encode()).hexdigest()
+        return dict(revision=fingerprint, versions=[dict(name=k,sha=v) for k,v in reversed(list(releases.items()))][:96],
+                    previous=c.state.get("previous"), inbox=available, recover="pending" in c.state)
+
+    def refresh(self):
+        with self.lock:
+            if self.data["busy"]:
+                return
+            nonce = self.data["nonce"]
+        new = dict(ready=False, current=None, stale=False)
+        try:
+            c = Observed(self)
+            new.update(self.catalogue(c))
+            rows = fleet.Controller.inspect(c)
+            version = next(iter(rows.values()))["version"]
+            if all(r["version"]==version for r in rows.values()):
+                new["current"] = version
+            try:
+                fleet.healthy(rows, c.group, dict.fromkeys(rows, version))
+                new.update(ready=True,message=self.result or "全部节点已确认，可逐台切换。")
+            except Refused as e:
+                new["message"] = str(e)
+            if new["recover"]:
+                new["message"] = "升级批次未完成，请检查节点后恢复旧版。"
+        except TRANSIENT:
+            rows = None
+            new["stale"] = True
+            new["message"] = "版本检查失败，请核对 SSH、清单与节点服务。"
+        with self.lock:
+            if nonce != self.data["nonce"] or self.data["busy"]:
+                return
+            self.at = time.monotonic()
+            if rows:
+                self.observed(rows)
+            else:
+                new["nodes"] = []
+            if any(self.data.get(k)!=v for k,v in new.items()):
+                new["nonce"] = secrets.token_hex(16)
+            self.update(**new)
+
+    def command(self, text):
+        if text == "status":
+            return self.snapshot()
+        group, nonce, op, name = text.split("/")
+        with self.lock:
+            s = self.snapshot()
+            require(not s["busy"] and not s.get("stale") and group==s["group"] and nonce==s["nonce"] and
+                    time.monotonic()-self.at <= 60, "状态已改变")
+            require(op in ("publish","rollout","rollback","recover") and
+                    (op=="recover") == s["recover"], "批次不匹配")
+            if op in ("rollback","recover"):
+                require(name=="-", "意外的参数")
+                target = s["previous"]
+            else:
+                entries=s["inbox" if op=="publish" else "versions"]
+                target=next((r["sha"] for r in entries if r["name"]==name),None)
+                require(target and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}",name), "未登记的文件")
+            if op in ("rollout","rollback"):
+                require(s["ready"] and target and target!=s["current"], "不可切换")
+            self.update(busy=True,active=0,done=0,ready=False,nonce=secrets.token_hex(16),
+                        message="正在校验文件" if op=="publish" else "正在核对版本与节点，准备切换")
+            self.worker=threading.Thread(target=self.execute,args=(op,name,target,s))
+            self.worker.start()
+            return self.snapshot()
+
+    def execute(self, op, name, target, expected):
+        result="操作未完成，请检查 SSH、节点状态和恢复记录。"
+        try:
+            with (self.folder/"fleet.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                c=Observed(self)
+                current=self.catalogue(c)
+                require(all(expected[k]==v for k,v in current.items()), "版本清单变化")
+                if op=="publish":
+                    path=self.inbox/name
+                    require(not path.is_symlink() and digest(path)==target, "文件已变化")
+                    fleet.publish(self.public,name,path,c.state,expected=target)
+                    c.write()
+                    result="已发布 "+name+"，游戏服仍使用当前版本。"
+                elif op=="recover":
+                    c.restore()
+                    result="已完成中断批次的恢复。"
+                else:
+                    try:
+                        c.rollout(target, baseline_version=expected["current"])
+                    except TRANSIENT:
+                        if c.restored:
+                            result="切换检查未通过，已自动恢复旧版。请检查失败节点的启动日志。"
+                            return
+                        raise
+                    result="全组已完成切换并通过健康检查。"
+        except TRANSIENT:
+            result="操作未完成，请核对当前版本和恢复记录。"
+        finally:
+            with self.lock:
+                self.result=result
+                self.at=0
+                self.update(active=0, busy=False, message=result, nonce=secrets.token_hex(16))
+            self.changed.set()
+
+    def run(self):
+        while True:
+            self.changed.clear()
+            self.refresh()
+            self.changed.wait(20)
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(1)
+        try:
+            data=self.request.makefile("rb").read(133)
+            require(len(data)<=132,"请求过长")
+            reply=self.server.board.command(data.decode("ascii"))
+            body=json.dumps(reply, ensure_ascii=False).encode()
+        except TRANSIENT:
+            body=b"busy"
+        self.request.sendall(body)
+
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--config",type=Path,default=Path("fleet.json"))
+    p.add_argument("--portal",type=Path,required=True)
+    args=p.parse_args()
+    os.umask(0o077)
+    board=Board(args.config)
+    root=args.portal.resolve(strict=True)
+    require(board.public not in (root,*root.parents) and root.stat().st_uid==os.geteuid()
+            and not root.stat().st_mode & 0o022, "请使用可信管理入口目录")
+    with (root/"release.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        path=root/"release.sock"
+        if path.exists():
+            require(stat.S_ISSOCK(path.lstat().st_mode),"版本服务路径冲突")
+            path.unlink()
+        with socketserver.UnixStreamServer(str(path),Handler) as server:
+            server.board=board
+            threading.Thread(target=board.run,daemon=True).start()
+            if board.config.get("probe"):
+                threading.Thread(target=board.quality,daemon=True).start()
+            try:
+                server.serve_forever()
+            finally:
+                path.unlink(missing_ok=True)
+
+
+if __name__=="__main__":
+    main()

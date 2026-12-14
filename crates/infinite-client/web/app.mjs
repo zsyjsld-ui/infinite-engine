@@ -550,6 +550,8 @@ async function connect(handover = null) {
     stopMaintenance?.();
     maintenance = false;
     ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    if (!handover && !ws.isWebTransport && !client.ready && event.code === 1006)
+      sessions.failedPath(session);
     if (!ws.retryViaWebSocket && event.code !== 1013) sessions.rotate();
     clearInterval(heartbeat);
     clearInterval(ping);

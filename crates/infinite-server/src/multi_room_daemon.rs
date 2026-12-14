@@ -445,6 +445,7 @@ struct EdgeDaemonShared {
     last_redirect_expires_ms: AtomicU64,
     consumed_handshakes: Mutex<ConsumedHandshakeRegistry>,
     bytes_sent_total: AtomicU64,
+    ws_excess: AtomicU64,
     machine: crate::machine::Meter,
     last_heartbeat_bytes: AtomicU64,
     egress_health: Mutex<crate::egress::EgressSnapshot>,
@@ -857,6 +858,7 @@ impl MultiRoomEdgeServer {
             last_redirect_expires_ms: AtomicU64::new(0),
             consumed_handshakes: Mutex::new(ConsumedHandshakeRegistry::default()),
             bytes_sent_total: AtomicU64::new(0),
+            ws_excess: AtomicU64::new(0),
             machine: crate::machine::Meter::new(config.capacity),
             last_heartbeat_bytes: AtomicU64::new(0),
             egress_health: Mutex::new(egress.snapshot()),
@@ -2545,6 +2547,7 @@ async fn handle_edge_ws_connection(
                 let len=packet.len() as u64;
                 if !matches!(timeout(WS_SEND_TIMEOUT,ws.send(Message::Binary(packet.into()))).await,Ok(Ok(()))){break;}
                 shared.bytes_sent_total.fetch_add(len,Ordering::Relaxed);
+                shared.ws_excess.fetch_add(crate::egress::ws_excess(len), Ordering::Relaxed);
             }
             _ = &mut superseded => break,
             _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
@@ -2553,6 +2556,7 @@ async fn handle_edge_ws_connection(
                         let out_len = sealed.len() as u64;
                         if matches!(timeout(WS_SEND_TIMEOUT, ws.send(Message::Binary(sealed.into()))).await, Ok(Ok(()))) {
                             shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
+                            shared.ws_excess.fetch_add(crate::egress::ws_excess(out_len), Ordering::Relaxed);
                         } else {
                             break;
                         }
@@ -2577,6 +2581,7 @@ async fn handle_edge_ws_connection(
                 }
                 startup.record(shared.recovery.as_ref(),out_len);
                 shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
+                shared.ws_excess.fetch_add(crate::egress::ws_excess(out_len), Ordering::Relaxed);
                 let sent = shared.now_ms();
                 if sent.saturating_sub(now) >= 50 { packing.slow_path(sent); }
             }
@@ -2619,6 +2624,7 @@ async fn handle_edge_ws_connection(
                                             break;
                                         }
                                         shared.bytes_sent_total.fetch_add(out_len, Ordering::Relaxed);
+                                        shared.ws_excess.fetch_add(crate::egress::ws_excess(out_len), Ordering::Relaxed);
                                         continue;
                                     }
                                 }

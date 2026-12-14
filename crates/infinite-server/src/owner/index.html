@@ -46,6 +46,10 @@
         <div class="head"><h2>服务器组 <span id="size"></span></h2><span id="health"></span></div>
         <div id="list"></div>
       </article>
+      <article id="entryBox" class="panel" hidden>
+        <div class="head"><h2>玩家接入</h2><span class="muted">近两分钟 · HTTPS</span></div>
+        <div class="body" id="entryRows"></div>
+      </article>
       <div class="split">
         <article class="panel">
           <div class="head"><h2>运行趋势</h2>
@@ -57,6 +61,26 @@
       </div>
     </section>
     <section id="setup" hidden>
+      <article id="releaseBox" class="panel" hidden>
+        <div class="head"><h2>服务端版本</h2><span id="releaseBadge"></span></div>
+        <div class="body">
+          <strong id="releaseTitle"></strong>
+          <p id="releaseHint" class="muted" role="status"></p>
+          <progress id="releaseProgress" hidden></progress>
+          <div id="releaseRows"></div>
+          <div class="row"><select id="releaseVersion" aria-label="选择已发布版本"></select>
+            <button id="rollout" class="primary" type="button" disabled>全组滚动升级</button>
+            <button id="rollback" class="btn" type="button" disabled>回退上一版</button>
+            <button id="recover" class="primary" type="button" hidden>恢复未完成批次</button>
+          </div>
+          <details><summary>发布新版本</summary>
+            <p id="releaseEmpty" class="muted">请通过 SSH 将可信程序放入资源服私有 inbox 目录，用版本号命名。</p>
+            <div class="row"><select id="releaseCandidate" aria-label="选择待发布程序"></select>
+              <button id="publish" class="btn" type="button" disabled>发布到资源服</button></div>
+          </details>
+          <p id="releaseResult" role="status"></p>
+        </div>
+      </article>
       <article id="portalPanel" class="panel" hidden>
         <div class="head"><h2>统一管理入口</h2><span id="portalStatus"></span></div>
         <div class="body">

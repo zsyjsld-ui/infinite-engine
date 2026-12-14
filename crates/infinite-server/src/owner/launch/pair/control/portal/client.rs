@@ -155,6 +155,45 @@ impl Portal {
         format!("[{}]",items.join(","))
     }
 
+    // Only an explicitly installed Unix companion can run release jobs.
+    // Never pass a URL, filename, command line or credentials from the browser.
+    pub(in crate::owner) async fn releases(&self, input:Option<&str>)->Result<String,u16> {
+        #[cfg(unix)]
+        {
+            use tokio::io::{AsyncReadExt,AsyncWriteExt};
+            use tokio::net::UnixStream;
+            let path=self.dir.join("release.sock");
+            if !path.exists() && input.is_none() {return Ok("null".into())}
+            let _lock=self.edit.try_lock().map_err(|_|409u16)?;
+            let fleet=self.current().ok_or(403u16)?;
+            let request=if let Some(body)=input {
+                let group=release_group(body).ok_or(400u16)?;
+                let view=fleet.health().await;
+                if view.primary==0 || view.online.len()<2 {return Err(503)}
+                // Resolve the group from independently authenticated state.
+                let (a,b,c)=tokio::join!(fleet.request(0,"state",""),fleet.request(1,"state",""),fleet.request(2,"state",""));
+                let marker=format!(r#""group":"{group}""#);
+                if [a,b,c].iter().filter(|state|state.as_ref().is_ok_and(|v|v.contains(&marker))).count()<2 {
+                    return Err(409)
+                }
+                body
+            } else {"status"};
+            let reply=timeout(Duration::from_secs(2),async {
+                let mut socket=UnixStream::connect(path).await?;
+                socket.write_all(request.as_bytes()).await?;
+                socket.shutdown().await?;
+                let mut reply=String::new();
+                socket.take(65537).read_to_string(&mut reply).await?;
+                Ok::<_,io::Error>(reply)
+            }).await.map_err(|_|504u16)?.map_err(|_|503u16)?;
+            if reply=="busy" {return Err(409)}
+            if reply.len()>65536 || !reply.starts_with('{') || !reply.ends_with('}') {return Err(503)}
+            Ok(reply)
+        }
+        #[cfg(not(unix))]
+        if input.is_none() {Ok("null".into())} else {Err(403)}
+    }
+
     pub(in crate::owner) async fn info(&self)->String {
         let Some(f)=self.current() else {
             return r#"{"portal":true,"configured":false,"control":{"installed":false,"primary":0}}"#.into()
@@ -167,6 +206,33 @@ impl Portal {
     pub(in crate::owner) async fn request(&self,index:usize,action:&str,body:&str)->Result<String,u16> {
         timeout(Duration::from_secs(8),self.current().ok_or(503u16)?.request(index,action,body))
             .await.map_err(|_|504u16)?
+    }
+}
+
+#[cfg(any(unix,test))]
+fn release_group(body:&str)->Option<&str> {
+    if body.len()>132 {return None}
+    let fields=body.split('/').collect::<Vec<_>>();
+    let [group,nonce,op,tag]=fields[..] else {return None};
+    if group.len()!=12 || nonce.len()!=32 || !group.bytes().chain(nonce.bytes()).all(|b|b.is_ascii_hexdigit()) {
+        return None
+    }
+    match op {
+        "rollback"|"recover" if tag=="-"=>Some(group),
+        "publish"|"rollout" if tag.len()<=64 && tag.as_bytes().first()?.is_ascii_alphanumeric() &&
+            tag.bytes().all(|b|b.is_ascii_alphanumeric() || b"._-".contains(&b))=>Some(group),
+        _=>None,
+    }
+}
+
+#[test]
+fn release_commands_never_accept_paths_or_free_form_arguments() {
+    let head="123456789abc/0123456789abcdef0123456789abcdef";
+    for op in ["publish/v2.1","rollout/v2.1","recover/-","rollback/-"] {
+        assert_eq!(release_group(&format!("{head}/{op}")),Some("123456789abc"));
+    }
+    for op in ["publish/..","rollout/x/y","publish/-a","rollback/v2","run/foo","publish/a b","recover/-\\n"] {
+        assert!(release_group(&format!("{head}/{op}")).is_none());
     }
 }
 

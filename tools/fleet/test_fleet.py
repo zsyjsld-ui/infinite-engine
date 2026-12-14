@@ -1,6 +1,7 @@
 """Linux, no privileges or network required. Synthetic releases and node state."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import agent
 import fleet
 import login
+import web
 
 OLD = "1"*64
 NEW = "2"*64
@@ -43,6 +45,68 @@ class ReleaseTest(unittest.TestCase):
             self.changes.append((q["op"],i))
             self.rows[i]["version"] = q["new" if q["op"]=="switch" else "old"]
         return self.rows[i].copy()
+
+    def board(self):
+        public=self.folder/"www"
+        public.mkdir()
+        config=self.folder/"fleet.json"
+        config.write_text(json.dumps(dict(self.config,origin="https://assets.example.org",public=str(public))))
+        b=web.Board(config,self.rpc)
+        (b.inbox/"v2").write_bytes(b"\x7fELF\2\1"+bytes(12)+b">\0demo")
+        b.refresh()
+        return b
+
+    def test_release_board_confirms_content_and_rolls_back(self):
+        b=self.board()
+        def apply(action):
+            snap=b.snapshot()
+            command="/".join([GROUP,snap["nonce"],action])
+            self.assertTrue(b.command(command)["busy"])
+            with self.assertRaises(agent.Refused):
+                b.command(command)
+            b.worker.join(timeout=5)
+            self.assertFalse(b.worker.is_alive())
+            b.refresh()
+            return b.snapshot()
+        s=apply("publish/v2")
+        self.assertTrue(s["ready"])
+        self.assertFalse(s["inbox"])
+        self.assertEqual(s["current"],OLD)
+        digest=s["versions"][0]["sha"]
+        self.assertEqual(apply("rollout/v2")["current"],digest)
+        self.assertEqual(apply("rollback/-")["current"],OLD)
+        self.assertEqual(len(self.changes),8)
+
+    def test_board_distinguishes_restored_and_incomplete_batches(self):
+        b=self.board()
+        def apply(op):
+            b.command(GROUP+"/"+b.snapshot()["nonce"]+"/"+op)
+            b.worker.join(timeout=5)
+            b.refresh()
+        apply("publish/v2")
+        def fail(alias, q):
+            if q["op"]=="switch" and q["id"]==3:
+                raise agent.Refused("failed")
+            return self.rpc(alias,q)
+        b.rpc=fail
+        apply("rollout/v2")
+        self.assertEqual(b.snapshot()["current"],OLD)
+        self.assertFalse(b.snapshot()["recover"])
+        self.assertIn("已自动恢复", b.snapshot()["message"])
+
+    def test_release_board_denies_wrong_group_pending_or_changed_file(self):
+        b=self.board()
+        nonce=b.snapshot()["nonce"]
+        for group,args in [("f"*12,"publish/v2"),(GROUP,"publish/.."),(GROUP,"recover/-"),(GROUP,"rollout/v2")]:
+            with self.assertRaises(agent.Refused):
+                b.command(group+"/"+nonce+"/"+args)
+        (b.inbox/"v2").write_bytes(b"\x7fELF\2\1"+bytes(12)+b">\0changed")
+        b.command(GROUP+"/"+nonce+"/publish/v2")
+        b.worker.join(timeout=5)
+        b.refresh()
+        self.assertFalse(b.snapshot()["versions"])
+        self.assertFalse(self.changes)
+        self.assertNotEqual(b.snapshot()["nonce"],nonce)
 
     def test_repeated_provisioning_keeps_per_machine_keys_private(self):
         c = dict(self.config,origin="https://assets.example.org",routes={
@@ -81,7 +145,13 @@ class ReleaseTest(unittest.TestCase):
         launch = self.folder/"build"
         launch.write_bytes(b"\x7fELF\2\1"+bytes(12)+b">\0demo")
         db={"versions":{}}
-        version=fleet.publish(self.folder,"v1",launch,db)
+        prev=os.umask(0o077)
+        try:
+            version=fleet.publish(self.folder,"v1",launch,db)
+        finally:
+            os.umask(prev)
+        for path in (self.folder/"releases",self.folder/"releases"/version):
+            self.assertEqual(path.stat().st_mode & 0o777,0o755)
         file=self.folder/"releases"/version/"launch"
         self.assertEqual(file.read_bytes(),launch.read_bytes())
         file.write_bytes(launch.read_bytes()+b"changed")
@@ -190,6 +260,63 @@ class LoginTest(unittest.TestCase):
         self.assertEqual(self.b.handle(self.token,login.SESSION),queue)
         state["maintenance"]=True
         self.assertEqual(self.b.handle(self.token,login.SESSION)[1]["X-World-Maintenance"],"1")
+
+    def test_recommendations_never_authorize_world_entry(self):
+        self.cfg["probe"]=True
+        self.cfg["nodes"][0]["alternates"]=["wss://alt.example.org"]
+        b=login.Broker(self.cfg)
+        self.addCleanup(b.pool.shutdown)
+        state={"epoch":"3","maintenance":False,"used":94,"compute":61,"pressure":True}
+        b.route=lambda slot:(b.nodes[0],dict(state,closed=slot==1,maintenance=slot==3))
+        b.nodes[0].request=lambda *a:(200,{},dict(mapEpoch="3",token="one"))
+        permit=login.issue_choices(b.secret,[1,2,3])
+        self.assertEqual(b.handle(permit,login.SESSION)[0],401)
+        self.assertEqual(b.handle(self.token,login.CHOICES)[0],401)
+        self.assertEqual(b.handle(permit+"1",login.CHOICES)[0],401)
+        rows=b.handle(permit,login.CHOICES)[2]["choices"]
+        self.assertEqual([r["slot"] for r in rows],[2])
+        self.assertNotIn("token",rows[0])
+        self.assertEqual(rows[0]["used"],94)
+        self.assertEqual(b.handle(self.token,login.SESSION)[2]["entryPaths"],rows[0]["paths"])
+        self.assertNotIn("compute",b.handle(self.token,login.PROBE)[2])
+        with patch.object(login.time,"time",return_value=login.time.time()+95):
+            self.assertEqual(b.handle(permit,login.CHOICES)[0],401)
+        self.cfg["nodes"][0]["alternates"]=["wss://GAME2.example.org:443"]
+        with self.assertRaises(ValueError):
+            login.Broker(self.cfg)
+
+    def test_udp_requires_config_and_a_pin_from_the_current_issuer(self):
+        from unittest.mock import MagicMock
+        pin=login.base64.b64encode(bytes(range(32))).decode()
+        url="https://game1.example.org:8443/wt"
+        row=dict(self.cfg["nodes"][0], webtransport={"2":url})
+        data=dict(mapId=2, channelId=1, mapEpoch="7", nodeId=1, token="one",
+                  wt="https://private.example.org/wt", wtCertHashSha256=pin)
+        response=MagicMock(status=200)
+        response.getheader.return_value=""
+        with patch.object(login.http.client,"HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value=response
+            response.read.return_value=json.dumps(data)
+            self.assertNotIn("wt",self.b.nodes[0].request(2,100,login.SESSION)[2])
+            node=login.Node(row)
+            result=node.request(2,100,login.SESSION)[2]
+            self.assertEqual((result["wt"],result["wtCertHashSha256"]),(url,pin))
+            response.read.return_value=json.dumps(dict(data,wtCertHashSha256="broken"))
+            self.assertNotIn("wt",node.request(2,100,login.SESSION)[2])
+
+    def test_quality_expires_and_cannot_steer_other_clients(self):
+        self.b.probe=True
+        self.b.cache[2]=(login.time.monotonic()+2,(self.b.nodes[0],{}))
+        sample=dict(node=1,ms=50,jitter=6,miss=1)
+        report=self.b.report
+        self.assertEqual(report("",sample)[0],401)
+        self.assertEqual(report(self.token,dict(sample,ms=True))[0],400)
+        self.assertEqual(report(self.token,dict(sample,node=3))[0],409)
+        self.assertEqual(report(self.token,sample)[0],200)
+        self.assertEqual(report(self.token,sample)[0],429)
+        self.assertEqual(self.b.summary()["quality"],{"1":dict(count=1,ms=50,jitter=6,miss=33)})
+        with patch.object(login.time,"monotonic",return_value=login.time.monotonic()+121):
+            self.assertEqual(self.b.summary()["quality"],{})
 
     def test_distinct_keys_and_private_targets(self):
         for changes in [dict(ip="8.8.8.8"),dict(key=self.cfg["secret"]),dict(wss="ws://example.org")]:

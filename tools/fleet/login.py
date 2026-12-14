@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Loopback session broker. No SSH, deployment, voter or owner credentials."""
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import hashlib
 import hmac
 import http.client
@@ -10,11 +11,14 @@ import json
 from pathlib import Path
 import re
 import sys
+from urllib.parse import urlsplit
 import threading
 import time
 
 SESSION = "/session"
 PROBE = "/session/maintenance"
+CHOICES = "/session/choices"
+QUALITY = "/session/quality"
 COOKIE = "__Host-infinite"
 FAIL = (503, {"Retry-After": "2"}, {})
 ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError)
@@ -51,6 +55,32 @@ def identity(secret, token):
     return None
 
 
+def issue_choices(secret, slots, ttl=60):
+    """Short-lived permission to compare lines. Cannot mint a game ticket."""
+    if not 0 < len(slots) <= 4 or not 0 < ttl <= 90 or any(type(i)!=int or not 1<=i<=8 for i in slots):
+        raise ValueError("invalid choices")
+    return sign(secret, "IEPICK1.%d.%s" % (int(time.time())+ttl, "".join(map(str,sorted(set(slots))))))
+
+
+def choices(secret, token):
+    body = token.rpartition(".")[0]
+    if (len(token) > 96 or not re.fullmatch(r"IEPICK1\.[0-9]{1,12}\.[1-8]{1,4}", body)
+            or not token.isascii() or not hmac.compare_digest(sign(secret, body), token)):
+        return []
+    _, expiry, slots = body.split(".")
+    return list(map(int,slots)) if 0 < int(expiry)-int(time.time()) <= 90 else []
+
+
+def endpoint(url):
+    if not re.fullmatch(r"wss://[A-Za-z0-9.-]{1,253}(?::[1-9][0-9]{0,4})?", url):
+        raise ValueError("invalid game WSS origin")
+    parts = urlsplit(url)
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", x)
+           for x in parts.hostname.split(".")):
+        raise ValueError("invalid host")
+    return parts.hostname, parts.port or 443
+
+
 class Node:
     def __init__(self, row):
         self.id, self.host, self.secret = row["id"], row["ip"], key(row["key"])
@@ -59,8 +89,18 @@ class Node:
         if not (ip.is_loopback or any(ip in ipaddress.ip_network(net) for net in nets)):
             raise ValueError("expected an encrypted private route")
         self.public = row["wss"]
-        if not re.fullmatch(r"wss://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", self.public):
-            raise ValueError("invalid game WSS origin")
+        alt = row.get("alternates", [])
+        if not isinstance(alt, list) or len(alt)>2:
+            raise ValueError("expected up to two alternate origins")
+        self.paths = [self.public, *alt]
+        self.transports = row.get("webtransport", {})
+        if not isinstance(self.transports,dict):
+            raise ValueError("expected per-slot WebTransport endpoints")
+        for slot, url in self.transports.items():
+            if not re.fullmatch("[1-8]",slot) or not re.fullmatch(
+                    r"https://[A-Za-z0-9.-]+(?::[1-9][0-9]{0,4})?/[A-Za-z0-9_/-]*",url):
+                raise ValueError("invalid WebTransport URL")
+            endpoint("wss://"+urlsplit(url).netloc)
 
     def request(self, slot, account, path):
         # Never forward player cookies, query parameters, credentials or Host.
@@ -83,13 +123,28 @@ class Node:
             if path == PROBE:
                 if type(data.get("maintenance")) is not bool or not int(data["epoch"]):
                     return FAIL
-                return 200, {}, {"epoch":data["epoch"], "maintenance":data["maintenance"]}
+                status = {"epoch":data["epoch"], "maintenance":data["maintenance"]}
+                for name in ("compute","used"):
+                    if type(data.get(name)) is int and 0 <= data[name] <= 100:
+                        status[name] = data[name]
+                for name in ("pressure","closed"):
+                    if type(data.get(name)) is bool:
+                        status[name] = data[name]
+                return 200, {}, status
             if data["nodeId"] != self.id or not data["token"]:
                 return FAIL
             # No private endpoints or unverified transport hints reach the browser.
             result = {name:data[name] for name in ("mapId","channelId","mapEpoch","nodeId","token")}
             if "wireBootstrap" in data:
                 result["wireBootstrap"] = data["wireBootstrap"]
+            # Public UDP forwarding is opt-in. Use the pin from this exact
+            # ticket issuer, never expose the listener's private address.
+            wt = self.transports.get(str(slot))
+            pin = data.get("wtCertHashSha256")
+            if wt and data.get("wt") and isinstance(pin,str) and re.fullmatch(r"[A-Za-z0-9+/]{43}=",pin):
+                raw = base64.b64decode(pin)
+                if len(raw)==32 and any(raw):
+                    result.update(wt=wt, wtCertHashSha256=pin)
             result.update(ws=f"{self.public}/line/{slot}/ws", maintenanceCheck=True)
             return 200, {}, result
         except ERRORS:
@@ -107,6 +162,13 @@ class Broker:
                 any(type(p.id) is not int or not 0 < p.id <= 2**32-1 for p in self.nodes) or
                 any(len({getattr(p,field) for p in self.nodes}) != n for field in ("id","host","public"))):
             raise ValueError("expected distinct game machines and independent keys")
+        self.probe = cfg.get("probe",False)
+        self.group = cfg.get("group")
+        paths = [endpoint(url) for p in self.nodes for url in p.paths]
+        if type(self.probe) is not bool or len(set(paths))!=len(paths) or (not self.probe and len(paths)>n):
+            raise ValueError("use distinct game origins and enable probing for alternate paths")
+        self.samples = {}
+        self.sample_lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=16)
         self.locks = {i:threading.Lock() for i in range(1,9)}
         self.cache = {}
@@ -122,7 +184,66 @@ class Broker:
                 self.cache[slot] = time.monotonic() + (2 if result else 1), result
             return result
 
+    def report(self, token, data):
+        player = identity(self.secret, token)
+        if not player or not self.probe:
+            return 401, {}, {}
+        account, slot = player
+        if not isinstance(data,dict) or set(data)!={"node","ms","jitter","miss"} or not all(
+                type(data[k]) is int and 0 <= data[k] <= upper for k,upper in
+                (("node",2**32-1),("ms",1500),("jitter",1500),("miss",3))):
+            return 400, {}, {}
+        now = time.monotonic()
+        until, route = self.cache.get(slot,(0,None))
+        if not route or route[0].id!=data["node"] or now>until+10:
+            return 409, {}, {}
+        with self.sample_lock:
+            if account in self.samples and now-self.samples[account][0]<30:
+                return 429, {}, {}
+            if len(self.samples)>=4096:
+                del self.samples[next(iter(self.samples))]
+            self.samples.pop(account,None)
+            self.samples[account] = now,data
+        return 200, {}, {}
+
+    def summary(self):
+        # Hints for the owner only. Never feed player reports into global placement.
+        with self.sample_lock:
+            now = time.monotonic()
+            self.samples = {k:v for k,v in self.samples.items() if now-v[0]<120}
+            rows = list(self.samples.values())
+        out = {}
+        for p in self.nodes:
+            samples = [s for _,s in rows if s["node"]==p.id]
+            good = [s for s in samples if s["miss"]<3]
+            if samples:
+                out[str(p.id)] = dict(count=len(samples),
+                    ms=sorted(s["ms"] for s in good)[len(good)//2] if good else None,
+                    jitter=sorted(s["jitter"] for s in good)[len(good)//2] if good else None,
+                    miss=round(sum(s["miss"] for s in samples)*100/(3*len(samples))))
+        return {"group":self.group,"quality":out}
+
+    def compare(self, token):
+        slots = choices(self.secret,token)
+        if not slots:
+            return 401, {}, {}
+        # The discovery pool is separate so its callers cannot deadlock the probe tasks.
+        with ThreadPoolExecutor(max_workers=len(slots)) as workers:
+            rows = []
+            for slot, route in zip(slots,workers.map(self.route,slots)):
+                if not route:
+                    continue
+                node, state = route
+                if state["maintenance"] or state.get("closed"):
+                    continue
+                rows.append(dict(slot=slot, node=node.id, paths=node.paths if self.probe else [],
+                                 compute=state.get("compute"), used=state.get("used"),
+                                 pressure=state.get("pressure",False)))
+        return 200, {}, {"choices":rows}
+
     def handle(self, token, path):
+        if path == CHOICES:
+            return self.compare(token)
         if path not in (SESSION, PROBE):
             return 404, {}, {}
         player = identity(self.secret, token)
@@ -134,12 +255,14 @@ class Broker:
             return FAIL
         node, state = route
         if path == PROBE:
-            return 200, {}, state
+            return 200, {}, {k:state[k] for k in ("maintenance","epoch")}
         if state["maintenance"]:
             return 503, {"X-World-Maintenance":"1","Retry-After":"15"}, {}
         code, headers, grant = node.request(slot, account, SESSION)
         if code == 200 and grant["mapEpoch"] != state["epoch"]:
             return FAIL
+        if code == 200 and self.probe:
+            grant["entryPaths"] = node.paths
         return code, headers, grant
 
 
@@ -147,7 +270,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def do_GET(self):
+    def credential(self):
         auth = self.headers.get_all("Authorization", [])
         cookies = [v.strip()[len(COOKIE)+1:] for line in self.headers.get_all("Cookie", [])
                    for v in line.split(";") if v.strip().startswith(COOKIE+"=")]
@@ -157,7 +280,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             token = cookies[0]
         else:
             token = ""
-        code, headers, data = self.server.broker.handle(token, self.path.split("?", 1)[0])
+        return token
+
+    def do_GET(self):
+        if self.path == "/internal/quality":
+            self.reply(200, {}, self.server.broker.summary())
+            return
+        self.reply(*self.server.broker.handle(self.credential(), self.path.split("?", 1)[0]))
+
+    def do_POST(self):
+        size = self.headers.get_all("Content-Length", [])
+        if (self.path!=QUALITY or self.headers.get("Content-Type")!="application/json"
+                or len(size)!=1 or not re.fullmatch("[0-9]{1,3}",size[0]) or int(size[0])>120
+                or "Transfer-Encoding" in self.headers):
+            self.reply(400, {}, {})
+            return
+        try:
+            sample = json.loads(self.rfile.read(int(size[0])))
+        except ValueError:
+            self.reply(400, {}, {})
+            return
+        self.reply(*self.server.broker.report(self.credential(), sample))
+
+    def reply(self, code, headers, data):
         body = json.dumps(data).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")

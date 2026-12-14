@@ -52,6 +52,11 @@ struct Trace {
     hp_lag:u64,
     ic_frames:usize,
     budget_kbps:u32,
+    uplink:u64,
+    charge:bool,
+    wire:u64,
+    queue:Vec<u64>,
+    timings:Vec<u128>,
     controlled_steps:usize,
     second_half:usize,
     crowd: Option<bool>,
@@ -132,6 +137,8 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
     let mut controls = 0;
     let mut link=infinite_server::EgressReplay::new(trace.budget_kbps);
     let mut emitted=0u64;
+    let mut excess=0;
+    let mut queued=0u64;
     let mut interval=1;
     let mut last_limited=0;
     let mut stale=if trace.interest {vec![vec![0u64;count];count]} else { Vec::new() };
@@ -167,6 +174,8 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
         // Finish with one identical full-rate drain step even when actors
         // continue their autoattacks after the measured interval.
         if tick==160 && trace.crowd.is_some() {shard.visibility_mut().set_crowd_mode(Some(false));}
+        queued=queued.saturating_sub(trace.uplink*50);
+        if trace.charge {link.set_excess(excess);}
         if trace.budget_kbps>0 && tick>=17 {
             let (health, headroom) = link.sample_motion(
                 (tick-17)*50, emitted, count, shard.delayed_motion_players(),
@@ -187,6 +196,10 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
         assert_eq!(shard.combat_fanout().0, count * (count / groups + usize::from(trace.boss)), "visibility at tick {tick}");
         let measured = (17..=144).contains(&tick);
         if measured { times[phase].push(elapsed); }
+        if measured && phase==1 && trace.uplink!=0 {
+            trace.timings.push(elapsed);
+            trace.queue.push(queued.div_ceil(trace.uplink));
+        }
         // A partial frame from the previous step can still be awaiting
         // the current ACK. Drain after delivery, without advancing the world.
         let drains=if tick==160 && trace.crowd.is_some() {2} else {0};
@@ -202,6 +215,15 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
                 if measured { total[phase] += packet.len(); }
                 if measured {
                     emitted+=packet.len() as u64;
+                    if trace.uplink!=0 {
+                        // Match the session envelope in the mixed-link replay.
+                        let sealed=packet.len()+36;
+                        emitted+=36;
+                        excess+=infinite_server::EgressReplay::websocket_excess(sealed);
+                        let bits=infinite_server::EgressReplay::websocket_bytes(sealed)*8;
+                        queued+=bits;
+                        if phase==1 {trace.wire+=bits;}
+                    }
                     if tick>=105 {trace.second_half+=packet.len();}
                 }
                 use infinite_protocol::bundle::{visit_coalesced_subframes, BundleError};
@@ -361,6 +383,39 @@ pub fn compare(count:usize,egress:f64,interest:bool) {
                 }
                 println!("ordered={retained} personal={urgent} earlier={earlier} max_extra_ms={}",delay*50);
             }
+        }
+    }
+}
+
+/// Compare sealed payload and WSS-aware control with the same game inputs.
+/// Queue samples are outstanding service time just before each tick.
+#[allow(dead_code)]
+pub fn uplink(count:usize,mbps:f64) {
+    for (scenario,boss,stationary) in [("pvp",false,false),("raid",true,false),("static",true,true)] {
+        let mut reference=None;
+        for charge in [false,true] {
+            let mut t=Trace {
+                boss, stationary, interest:true, charge, crowd:Some(true),
+                rate:boss.then_some(BossDamageRate::TwicePerSecond),
+                budget_kbps:(mbps*880.0) as u32, uplink:(mbps*1000.0) as u64, ..Default::default()
+            };
+            replay(count,1,true,false,RecordPacking::V2,None,0,&mut t);
+            let personal=t.events.iter().zip(&t.owners).map(|(events,id)|
+                events.iter().filter(|(_,e)| e.attacker==*id || e.target==*id)
+                    .copied().collect::<Vec<_>>()).collect::<Vec<_>>();
+            let original=reference.get_or_insert_with(||personal.clone());
+            for (a,b) in original.iter().zip(&personal) {
+                assert_eq!(a.len(),b.len());
+                for ((before,event),(after,got)) in a.iter().zip(b) {
+                    assert_eq!(event,got);
+                    assert!(after<=before,"personal feedback delayed from {before} to {after}");
+                }
+            }
+            t.queue.sort_unstable();
+            t.timings.sort_unstable();
+            println!("scenario={scenario} players={count} charge={charge} wire_kbps={} queue_p95_ms={} queue_peak_ms={} tick_p95_us={} tick_max_us={} personal={} hp_lag_ms={}",
+                t.wire/4000,t.queue[75],t.queue[79],t.timings[75]/1000,t.timings[79]/1000,
+                personal.iter().map(Vec::len).sum::<usize>(),t.hp_lag*50);
         }
     }
 }

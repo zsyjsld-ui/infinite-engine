@@ -4,6 +4,7 @@ import {quickPanel} from './quick.mjs';
 import {capacity,planningSignal} from './planning.mjs';
 import {fleet,freshness} from './health.mjs';
 import {pairing} from './pair.mjs';
+import {releases} from './releases.mjs';
 import {wizard} from './wizard.mjs';
 const $ = id => document.getElementById(id);
 const icons = {
@@ -385,6 +386,7 @@ async function refresh(){
     }
     next.forEach(aggregate);
     pair.render(info,next);
+    void releaseView(info,next);
     if(failed) $('toast').hidden=true;
     failed=false;
     track(next);
@@ -402,6 +404,7 @@ async function refresh(){
   }
   finally {refreshing=false;$('refresh').disabled=false}
 }
+const releaseView=releases({$,api,confirmChange});
 const pair=pairing({$,api,confirmChange,refresh,record,pill,busy:()=>setup.busy() || saving});
 const setup=wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,record,pair});
 const quick=quickPanel({$,update,navigate,serialize,labels,units,read:i=>{

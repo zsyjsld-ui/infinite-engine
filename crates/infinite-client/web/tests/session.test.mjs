@@ -163,3 +163,88 @@ test('maintenance checks follow only the active session and discard stale or can
   assert.equal(calls.length,5);
   assert.ok(calls.every(([url,redirect])=>url==='https://play.test/session/maintenance' && redirect==='error'));
 });
+
+const routes = ['wss://direct.test','wss://alt.test'];
+const grant = () => ({ws:routes[0]+'/line/2/ws', mapId:3, channelId:2, mapEpoch:'4',
+  nodeId:6, token:btoa('once'), entryPaths:routes, wt:'https://direct.test/wt'});
+
+test('edge probe uses no player credentials and preserves one grant per attempt', async t=>{
+  const pool = new SessionPool([],page);
+  let attempts=0, reports=0;
+  const probes=[];
+  t.mock.method(globalThis,'fetch',async (url,opt)=>{
+    if(url==='/session') {attempts++;return {ok:true,json:grant};}
+    if(url==='/session/quality') {
+      reports++;
+      assert.deepEqual(Object.keys(JSON.parse(opt.body)).sort(),['jitter','miss','ms','node']);
+      return {ok:true};
+    }
+    probes.push([url,opt.credentials,opt.redirect,opt.referrerPolicy]);
+    return {status:url.includes('alt.test') ? 204 : 503};
+  });
+  const first=await pool.fresh();
+  assert.equal(first.ws,'wss://alt.test/line/2/ws');
+  assert.equal(first.token,grant().token);
+  assert.equal(first.wt,undefined);
+  assert.equal((await pool.fresh()).ws,first.ws);
+  assert.equal(reports,1);
+  pool.failedPath(first);
+  assert.equal((await pool.fresh()).ws,grant().ws);
+  assert.equal(probes.length,6);
+  for(const [url,...opts] of probes) {
+    assert.match(url,/^https:\/\/(alt|direct)\.test\/entry-ping$/);
+    assert.deepEqual(opts,['omit','error','no-referrer']);
+  }
+  assert.equal(attempts,3);
+});
+
+test('no viable probes, malformed sets and a different issuer leave the grant intact',async t=>{
+  let paths=routes, requests=0;
+  t.mock.method(globalThis,'fetch',async url=>{
+    if(url.endsWith('/session')) return {ok:true,json:()=>({...grant(),entryPaths:paths})};
+    if(!url.endsWith('/quality')) requests++;
+    throw Error('no CORS support');
+  });
+  for(const input of [[...routes,'wss://credentials@bad.test'],routes.slice().reverse(),
+        [...routes,...routes],['ws://direct.test'],['wss://direct.test/path']]) {
+    paths=input;
+    assert.equal((await new SessionPool([],page).fresh()).ws,grant().ws);
+  }
+  paths=routes;
+  assert.equal((await new SessionPool(['https://backup.test/session'],page).fresh()).ws,grant().ws);
+  assert.equal(requests,0);
+  assert.deepEqual(await new SessionPool([],page).fresh(),grant());
+  assert.equal(requests,6);
+});
+
+test('choice compares spare capacity and quality without spending a login ticket',async t=>{
+  const pool = new SessionPool([],page);
+  const permission='IEPICK1.12345.13.'+'a'.repeat(64);
+  let used=95;
+  t.mock.method(globalThis,'fetch',async (url,opts)=>{
+    assert.equal(opts.credentials,'omit');
+    if (url==='/session/choices') {
+      assert.equal(opts.headers.Authorization,'Bearer '+permission);
+      return {ok:true,json:()=>({choices:[
+        {slot:1,paths:[routes[0]],compute:20,used},
+        {slot:3,paths:[routes[1]],compute:50,used:5},
+        {slot:2,paths:[],used:0,compute:0}]})};
+    }
+    assert.equal(opts.headers,undefined);
+    return {status:204};
+  });
+  assert.equal((await pool.recommend(permission)).slot,3);
+  used=5;
+  assert.equal((await pool.recommend(permission)).slot,1);
+  await assert.rejects(pool.recommend('bad'));
+});
+
+test('cancellation during edge probes never delivers a superseded ticket',async t=>{
+  const pool = new SessionPool([],page);
+  t.mock.method(globalThis,'fetch',async url=>{
+    if(url==='/session') return {ok:true,json:grant};
+    pool.cancel();
+    return {status:204};
+  });
+  await assert.rejects(pool.fresh());
+});

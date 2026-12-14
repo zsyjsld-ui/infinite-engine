@@ -1,3 +1,39 @@
+// Only authenticated broker replies may opt into HTTPS edge measurements.
+// A timeout also covers TLS/CORS failure. It is not a datagram loss estimate.
+function origins(list) {
+  if (!Array.isArray(list) || !list.length || list.length > 3) return [];
+  try {
+    return list.map(value => {
+      const url = new URL(value);
+      if (url.protocol !== 'wss:' || url.username || url.password ||
+          !/^wss:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?$/.test(value)) throw Error();
+      return url.origin;
+    });
+  } catch { return []; }
+}
+
+async function measure(origin, cancel) {
+  const times = [];
+  const url = 'https://' + new URL(origin).host + '/entry-ping';
+  for (let i = 0; i < 3; i++) {
+    if (cancel.aborted) break;
+    const start = performance.now();
+    try {
+      const result = await fetch(url, {
+        credentials:'omit', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer',
+        signal:AbortSignal.any([cancel, AbortSignal.timeout(300)]),
+      });
+      if (result.status === 204) times.push(Math.min(1500, Math.round(performance.now()-start)));
+    } catch { /* missing sample */ }
+  }
+  // Drop the cold handshake for timing only when two warm probes survived.
+  const warm = times.length === 3 ? times.slice(1) : times;
+  const ms = warm.length ? Math.round(warm.reduce((a,b)=>a+b,0)/warm.length) : 0;
+  const jitter = warm.length === 2 ? Math.abs(warm[1]-warm[0]) : 0;
+  const miss = 3-times.length;
+  return {origin, ms, jitter, miss, score:miss===3 ? 1200 : ms+jitter+180*miss};
+}
+
 // Session origins come from the deploying page, never from URL parameters
 // or a previous server's error response. Each successful fetch is single use.
 export class SessionPool {
@@ -20,6 +56,9 @@ export class SessionPool {
     this.round = 0;
     this.epochs = new Map();
     this.page = page;
+    this.readings = new Map();
+    this.avoid = new Map();
+    this.preferred = new Map();
   }
 
   static fromPage() {
@@ -83,6 +122,86 @@ export class SessionPool {
     return () => { clearTimeout(timer); controller.abort(); };
   }
 
+  async survey(paths, signal) {
+    const now = performance.now();
+    for (const [url,item] of this.readings) if (item.until <= now) this.readings.delete(url);
+    for (const [url,until] of this.avoid) if (until <= now) this.avoid.delete(url);
+    const results = await Promise.all([...new Set(paths)].map(async url => {
+      const old = this.readings.get(url);
+      if (old) return old;
+      const sample = await measure(url,signal);
+      signal.throwIfAborted();
+      sample.until = performance.now() + (sample.miss ? 5000 : 45000);
+      if (this.readings.size >= 24) this.readings.delete(this.readings.keys().next().value);
+      this.readings.set(url,sample);
+      return sample;
+    }));
+    return results.map(r=>({...r, score:r.score+(this.avoid.has(r.origin)?1600:0)}));
+  }
+
+  // For character creation only. The game must persist and authorize the
+  // final choice before fresh() can issue a single-use game session.
+  async recommend(permission) {
+    const entry = this.entries.find(e=>e.same);
+    if (!entry || !/^IEPICK1\.[0-9]{1,12}\.[1-8]{1,4}\.[a-f0-9]{64}$/.test(permission))
+      throw Error('需要同源分线授权');
+    const signal = AbortSignal.timeout(4500);
+    const r = await fetch(entry.href.replace(/\/$/,'')+'/choices', {
+      cache:'no-store', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer',
+      headers:{Authorization:'Bearer '+permission}, signal,
+    });
+    if (!r.ok) throw Error('无法获取可选分线');
+    const data = await r.json();
+    if (!Array.isArray(data.choices) || data.choices.length>4) throw Error('无效分线');
+    const rows = data.choices.filter(x=>Number.isInteger(x.slot) && x.slot>0 && x.slot<=8 && permission.split('.')[2].includes(String(x.slot)));
+    // Compare primary routes first. Alternate ingress is tested at admission.
+    const paths = rows.map(x=>origins(x.paths)[0]);
+    const samples = await this.survey(paths.filter(Boolean),signal);
+    const load = v=>Number.isInteger(v) && v>=0 && v<=100 ? v : 50;
+    return rows.map((r,i)=>{
+      const net = samples.find(s=>s.origin===paths[i]);
+      const cost = Math.max(load(r.compute),load(r.used));
+      const score = (net?.score??1200) + Math.round(cost*cost/100) +
+        Math.max(0,cost-80)*6 + (r.pressure?250:0);
+      return {slot:r.slot, score, ms:net && net.miss<3?net.ms:null};
+    }).sort((a,b)=>a.score-b.score)[0] ?? null;
+  }
+
+  failedPath(grant) {
+    if (!origins(grant?.entryPaths).length) return;
+    const url = new URL(grant.ws).origin;
+    if (this.avoid.size>=24) this.avoid.delete(this.avoid.keys().next().value);
+    this.avoid.set(url,performance.now()+30000);
+  }
+
+  async select(grant, ws, entry, signal) {
+    const paths = origins(grant.entryPaths);
+    if (!entry.same || paths[0]!==ws.origin || !/^\/line\/[1-8]\/ws$/.test(ws.pathname) ||
+        ws.search || ws.hash || ws.protocol!=='wss:') return;
+    const samples = await this.survey(paths,signal);
+    const prev = this.preferred.get(ws.origin) ?? ws.origin;
+    const cost = s=>s.score+(s.origin===prev ? 0 : 20);
+    const best = samples.reduce((a,b)=>cost(b)<cost(a)?b:a);
+    const chosen = samples.every(s=>s.miss===3) && !this.avoid.has(ws.origin) ? samples[0] : best;
+    if (chosen.origin!==ws.origin) {
+      grant.ws = chosen.origin + ws.pathname;
+      delete grant.wt;
+      delete grant.wtCertHashSha256;
+    }
+    if (this.preferred.size>=24) this.preferred.delete(this.preferred.keys().next().value);
+    this.preferred.set(ws.origin,chosen.origin);
+    const cached = this.readings.get(chosen.origin);
+    if (cached && !cached.reported) {
+      cached.reported = true;
+      const {ms,jitter,miss} = chosen;
+      void fetch(entry.href.replace(/\/$/,'')+'/quality', {
+        method:'POST', credentials:'same-origin', cache:'no-store', redirect:'error',
+        referrerPolicy:'no-referrer', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({node:grant.nodeId,ms,jitter,miss}), signal:AbortSignal.timeout(1200),
+      }).catch(()=>{});
+    }
+  }
+
   async fresh(search = '') {
     this.cancel();
     const current = this.round;
@@ -135,6 +254,11 @@ export class SessionPool {
           this.epochs.delete(channel);
           this.epochs.set(channel, BigInt(grant.mapEpoch));
           if (this.epochs.size > 256) this.epochs.delete(this.epochs.keys().next().value);
+        }
+        if (grant.entryPaths) {
+          clearTimeout(timer);
+          await this.select(grant,ws,this.entries[this.index],controller.signal);
+          if (current !== this.round || controller.signal.aborted) throw Error('会话已过期');
         }
         return grant;
       } catch (error) {

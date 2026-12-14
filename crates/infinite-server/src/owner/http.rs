@@ -171,6 +171,7 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
             "/host.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("host.mjs").as_slice())),
             "/quick.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("quick.mjs").as_slice())),
             "/health.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("health.mjs").as_slice())),
+            "/releases.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("releases.mjs").as_slice())),
             "/panel.mjs" => return Ok(Response::bytes(200,"text/javascript; charset=utf-8",include_bytes!("panel.mjs").as_slice())),
             _ => {}
         }
@@ -184,6 +185,9 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
     }
     if let Some(p)=portal {
         return match (r.method.as_str(),r.path.as_str()) {
+            ("GET","/api/releases")=>Ok(Response::json(200,p.releases(None).await?)),
+            ("POST","/api/releases") if r.header("origin").is_some()=>
+                Ok(Response::json(202,p.releases(Some(r.body_utf8().map_err(|_|400u16)?)).await?)),
             ("GET","/api/pair/info")=>Ok(Response::json(200,p.info().await)),
             ("GET","/api/nodes")=>Ok(Response::json(200,p.names())),
             ("POST","/api/pair/join")=>Ok(Response::text(200,p.join(r.body_utf8().map_err(|_|400u16)?).await?)),

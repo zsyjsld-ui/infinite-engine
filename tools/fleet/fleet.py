@@ -45,6 +45,9 @@ def prepare(c, folder):
     old = json.loads(active.read_text()) if active.exists() else {
         "secret":secrets.token_hex(32), "nodes":[], "group":c["group"]}
     require(old["group"] == c["group"] and set(c["routes"]) == set(c["nodes"]), "组号或入口清单不一致")
+    alternates = c.get("alternates", {})
+    transports = c.get("webtransport", {})
+    require(set(alternates) | set(transports) <= set(c["nodes"]), "未知备用入口")
     known = {row["id"]:row for row in old["nodes"]}
     rows = []
     for name in c["nodes"]:
@@ -52,8 +55,9 @@ def prepare(c, folder):
         i = int(name)
         previous = known.get(i)
         require(not previous or previous["ip"] == ip, "节点地址已变化，请先核实身份并轮换密钥")
-        rows.append(dict(id=i, ip=ip, wss=wss, key=previous["key"] if previous else secrets.token_hex(32)))
-    cfg = {"group":c["group"], "secret":old["secret"], "nodes":rows}
+        rows.append(dict(id=i, ip=ip, wss=wss, alternates=alternates.get(name, []),
+                         webtransport=transports.get(name, {}), key=previous["key"] if previous else secrets.token_hex(32)))
+    cfg = {"group":c["group"], "secret":old["secret"], "nodes":rows, "probe":c.get("probe", False)}
     login.Broker(cfg).pool.shutdown()
     save(active, cfg)
     for row in rows:
@@ -62,14 +66,22 @@ def prepare(c, folder):
     print("已生成独立登录配置及各机专用文件，请私下分发并重载登录进程")
 
 
-def publish(public, tag, file, state):
+def publish(public, tag, file, state, expected=None):
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", tag), "版本名称无效")
     require(0 < file.stat().st_size <= LIMIT, "文件过大或为空")
     version = digest(file)
+    require(expected is None or version == expected, '待发布文件已变化')
     require(state["versions"].get(tag, version) == version, "同名版本已存在，请使用新版本号")
     directory = public / "releases" / version
     require(directory.resolve() == directory, "公开版本目录不能包含符号链接")
-    directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+    # The private web controller runs with umask 077. Only newly created
+    # public release directories must be traversable by the asset reader.
+    for folder in (directory.parent,directory):
+        if not folder.exists():
+            folder.mkdir()
+            folder.chmod(0o755)
+            sync(folder.parent)
+        require(folder.is_dir() and not folder.is_symlink(), "版本目录异常")
     target = directory / "launch"
     if not target.exists():
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
@@ -177,10 +189,11 @@ class Controller:
         self.state.pop("pending")
         self.write()
 
-    def rollout(self, version):
+    def rollout(self, version, baseline_version=None):
         require("pending" not in self.state, "先执行 recover 恢复未完成批次")
         rows = self.inspect()
         old = sha(next(iter(rows.values()))["version"])
+        require(baseline_version is None or old == baseline_version, "线上版本已改变")
         expected = dict.fromkeys(self.nodes, old)
         healthy(rows, self.group, expected)
         if old == version:
