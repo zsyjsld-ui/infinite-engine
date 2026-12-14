@@ -76,12 +76,12 @@ struct Slot {generation:u32,peer:Option<Peer>}
 /// namespace after process restart and authenticates every connection/ACK.
 /// observe must admit every CombatFrame in order, including during disconnect;
 /// on backpressure the host retains/retries that frame or starts explicit recovery.
-pub struct CombatConnections {config:NetworkConfig,ordered:bool,datagram_feedback:bool,pace_crowd:bool,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,coordinate_stride:u8,motion_lod:Option<crate::MotionLodPolicy>}
+pub struct CombatConnections {config:NetworkConfig,ordered:bool,datagram_feedback:bool,pace_crowd:bool,prioritize_motion:bool,slots:Vec<Slot>,free:Vec<u32>,cursor:usize,next_stream:Option<u64>,now:u64,len:usize,window_packets:usize,motion_window_packets:usize,milliseconds:bool,reactions:bool,controls:bool,treatments:bool,motion_v3:bool,coordinate_stride:u8,motion_lod:Option<crate::MotionLodPolicy>}
 impl CombatConnections {
     pub fn new(first_stream:u64,config:NetworkConfig)->Result<Self,NetworkError>{
         if config.connections==0||config.connections>MAX_NETWORK_CONNECTIONS||config.quantum_bytes==0||config.quantum_bytes>crate::MAX_COMBAT_SYNC_PACKET_BYTES+4||config.retry_ms==0||config.ack_timeout_ms<config.retry_ms||config.blocked_timeout_ms==0{return Err(NetworkError::InvalidConfig);}
         if config.combat.pending_events==0||config.combat.pending_events>crate::MAX_PENDING_COMBAT_EVENTS||config.combat.events_per_packet==0||config.combat.events_per_packet>crate::MAX_COMBAT_EVENTS_PER_PACKET||config.combat.events_per_packet>config.combat.pending_events{return Err(NetworkError::InvalidConfig);}
-        Ok(Self{config,ordered:false,datagram_feedback:false,pace_crowd:false,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,coordinate_stride:1,motion_lod:None})
+        Ok(Self{config,ordered:false,datagram_feedback:false,pace_crowd:false,prioritize_motion:false,slots:Vec::new(),free:Vec::new(),cursor:0,next_stream:Some(first_stream),now:0,len:0,window_packets:1,motion_window_packets:1,milliseconds:false,reactions:false,controls:false,treatments:false,motion_v3:false,coordinate_stride:1,motion_lod:None})
     }
     /// Applied at the next motion poll, including connections opened after the change.
     pub fn set_coordinate_stride(&mut self, ticks: u8) {
@@ -113,6 +113,10 @@ impl CombatConnections {
     /// enable when the owner also receives an independent authority stream.
     pub fn configure_crowd_motion_pacing(&mut self, enabled: bool) {
         self.pace_crowd = enabled;
+    }
+    /// Allow extra movement opportunities for opponents in paced crowd views.
+    pub fn configure_combat_motion(&mut self, enabled: bool) {
+        self.prioritize_motion = enabled;
     }
     pub fn configure_motion_window(&mut self,packets:usize){
         let cap=packets.clamp(1,crate::MAX_MOTION_WINDOW_PACKETS);
@@ -183,6 +187,15 @@ impl CombatConnections {
     pub fn observe_prioritized(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect,
         owner:Option<crate::EntityId>,samples:&[(crate::EntityId,bool)],crowd:bool,
         pins:Option<&[crate::EntityId]>)->Result<(usize,usize),NetworkError>{
+        self.observe_targeted(id, frame, view, owner, samples, crowd, pins, None)
+    }
+
+    /// As observe_prioritized, with a separate server-selected movement target.
+    /// Party pins and damage sampling never grant movement priority by themselves.
+    pub fn observe_targeted(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect,
+        owner:Option<crate::EntityId>,samples:&[(crate::EntityId,bool)],crowd:bool,
+        pins:Option<&[crate::EntityId]>,target:Option<crate::EntityId>)->Result<(usize,usize),NetworkError>{
+        let prioritize=self.prioritize_motion;
         let p=self.peer_mut(id)?;
         let waiting=p.observed && p.dirty && p.sender.has_unpublished_changes();
         let report=p.sender.observe_interested(frame,view,p.window.as_ref().map_or(0,SendWindow::events),
@@ -202,7 +215,11 @@ impl CombatConnections {
             // An already due packet remains eligible under backpressure.
             p.observed=urgent || waiting || frame.serial()%3==0;
         }
-        if let Some(m)=&mut p.motion {m.sender.crowd_focus(dense,focus);}
+        if let Some(m)=&mut p.motion {
+            m.sender.crowd_focus(dense,focus);
+            m.sender.observe_opponents(dense.filter(|_| prioritize), target,
+                frame.serial(), p.sender.incoming_sources(dense));
+        }
         if let Some(c)=&mut p.components {
             c.sender.group_buffs=group_buffs;
             let hot=&mut c.sender.priorities;

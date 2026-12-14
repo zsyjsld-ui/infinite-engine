@@ -56,7 +56,86 @@ impl BattleApplication for Arena {
     fn projections(&self) -> &[OwnerProjection] { &[] }
 }
 
+// Decode the actual delivered movement stream independently from the
+// application. A fresh packet may still hold coordinates of particular rows.
+struct Probe {
+    replica: infinite_core::Replica,
+    matched: Vec<u64>,
+    incoming_until: Vec<u64>,
+}
+
+impl Probe {
+    fn new(stream: u64, datagrams: bool, n: usize) -> Self {
+        let mut replica = infinite_core::Replica::new_windowed(stream);
+        replica.set_datagram_mode(datagrams);
+        Self { replica, matched: vec![0; n], incoming_until: vec![0; n] }
+    }
+
+    fn receive(&mut self, bytes: &[u8]) {
+        use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
+        visit_coalesced_subframes::<BundleError, _>(bytes, |sub| {
+            if sub.starts_with(b"IS") {
+                self.replica.apply(sub).unwrap();
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[derive(Default)]
+struct Positions {
+    target: Vec<u64>,
+    incoming: Vec<u64>,
+    ordinary: Vec<u64>,
+    target_error: Vec<u64>,
+    incoming_error: Vec<u64>,
+}
+
+impl Positions {
+    // Compare at the start of the next step, before accepting new inputs.
+    // Duration since last agreement covers held stops as well as moving
+    // actors. Never count a stationary, correct coordinate as stale.
+    fn measure(&mut self, zone: &mut Zone, now: u64, tick: u64, measuring: bool) {
+        let runtime = zone.shard.runtime();
+        let world = runtime.movement().world();
+        let rows: Vec<_> = zone.players.iter().map(|p| (p.id, world.position(p.id).unwrap())).collect();
+        for (i, player) in zone.players.iter_mut().enumerate() {
+            let target = runtime.view(i as u64 + 1).unwrap().target;
+            let probe = &mut player.probe;
+            if measuring { assert_eq!(probe.replica.states().len(), rows.len()); }
+            for (j, (s, &(id, actual))) in probe.replica.states().iter().zip(&rows).enumerate() {
+                assert_eq!(s.entity, id);
+                if i == j { continue; }
+                if s.position == actual { probe.matched[j] = now; }
+                if !measuring { continue; }
+                let age = now - probe.matched[j];
+                let dx = i64::from(s.position.x) - i64::from(actual.x);
+                let dy = i64::from(s.position.y) - i64::from(actual.y);
+                let error = (dx * dx + dy * dy).isqrt() as u64;
+                if target == Some(id) {
+                    self.target.push(age);
+                    self.target_error.push(error);
+                } else if probe.incoming_until[j] >= tick {
+                    self.incoming.push(age);
+                    self.incoming_error.push(error);
+                } else {
+                    self.ordinary.push(age);
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.target.sort_unstable();
+        self.incoming.sort_unstable();
+        self.ordinary.sort_unstable();
+        self.target_error.sort_unstable();
+        self.incoming_error.sort_unstable();
+    }
+}
+
 struct Player {
+    probe: Probe,
     id: EntityId,
     client: BattleClient,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -107,7 +186,8 @@ fn zone(n: usize, target: u32, datagrams: bool) -> Zone {
         let mut client = BattleClient::new(map());
         client.set_datagram_mode(datagrams);
         client.receive(&shard.build_welcome_frame(account, 1).unwrap(), 0).unwrap();
-        Player { id, client, rx, acks: VecDeque::new(), expected: VecDeque::new(), path: Default::default(), last_owner: None }
+        let probe = Probe::new(client.stream_id(), datagrams, n);
+        Player { probe, id, client, rx, acks: VecDeque::new(), expected: VecDeque::new(), path: Default::default(), last_owner: None }
     }).collect();
     Zone { shard, meter: EgressController::new(target), submitted: 0, events, players }
 }
@@ -133,6 +213,7 @@ fn input(t: u64, i: usize, ids: &[EntityId]) -> Option<BattleInput> {
 
 #[derive(Default)]
 struct Stats {
+    positions: Positions,
     delays: Vec<u64>,
     ages: Vec<u64>,
     gaps: Vec<u64>,
@@ -152,10 +233,17 @@ fn quantile(values: &[u64], p: usize) -> u64 {
 }
 
 fn run(hosts: usize, kbps: u64, paced: bool, datagrams: bool) -> Stats {
+    run_policy(hosts, kbps, paced, datagrams, true)
+}
+
+fn run_policy(hosts: usize, kbps: u64, paced: bool, datagrams: bool, prioritize: bool) -> Stats {
     let n = 100 / hosts;
     let mut zones: Vec<_> = (0..hosts).map(|_| zone(n, (kbps * 88 / 100 / hosts as u64) as u32, datagrams)).collect();
     if !paced {
         for z in &mut zones { z.shard.visibility_mut().set_crowd_motion_pacing(false); }
+    }
+    if !prioritize {
+        for z in &mut zones { z.shard.visibility_mut().set_combat_motion_priority(false); }
     }
     let mut times = vec![0];
     let mut stats = Stats::default();
@@ -173,6 +261,7 @@ fn run(hosts: usize, kbps: u64, paced: bool, datagrams: bool) -> Stats {
         while wire.front().is_some_and(|p| p.0 <= now) {
             let (at, h, i, packet, lossy) = wire.pop_front().unwrap();
             let player = &mut zones[h].players[i];
+            player.probe.receive(&packet);
             let old = player.client.movement().authority().map(|a| a.tick);
             let (updates, ack) = player.client.receive_coalesced(&packet, at).unwrap();
             if let Some(a) = player.client.movement().authority() {
@@ -204,6 +293,7 @@ fn run(hosts: usize, kbps: u64, paced: bool, datagrams: bool) -> Stats {
         }
         for z in &mut zones {
             let ids = z.players.iter().map(|p| p.id).collect::<Vec<_>>();
+            stats.positions.measure(z, now, t, measuring);
             for (i, p) in z.players.iter_mut().enumerate() {
                 let account = i as u64 + 1;
                 while p.acks.front().is_some_and(|a| a.0 <= now) {
@@ -224,6 +314,7 @@ fn run(hosts: usize, kbps: u64, paced: bool, datagrams: bool) -> Stats {
             let stride = z.meter.effective_health().coordinate_stride;
             if measuring && stride > 1 { stats.controlled += 1; }
             z.shard.set_coordinate_stride(stride);
+            z.shard.set_motion_headroom(z.meter.motion_headroom());
             z.shard.set_tick_pressure(pause);
         }
         // Advance the two independent simulations concurrently. Join before
@@ -242,7 +333,12 @@ fn run(hosts: usize, kbps: u64, paced: bool, datagrams: bool) -> Stats {
             assert_eq!(z.shard.player_count(), n);
             assert_eq!(z.shard.combat_fanout().0, n*n);
             for e in z.events.lock().unwrap().drain(..) {
-                let area = ids.iter().position(|&id| id == e.attacker).unwrap() % 25 == 12;
+                let source = ids.iter().position(|&id| id == e.attacker).unwrap();
+                let area = source % 25 == 12;
+                if matches!(e.kind, Hit {..} | WindupStarted {..} | ReflectedHit {..}) {
+                    let recipient = ids.iter().position(|&id| id == e.target).unwrap();
+                    z.players[recipient].probe.incoming_until[source] = t + 12;
+                }
                 if matches!(e.kind, Hit {..}) {
                     stats.area += usize::from(area && ids[..10].contains(&e.target));
                     stats.focus += usize::from(ids[..2].contains(&e.target));
@@ -301,12 +397,18 @@ fn run(hosts: usize, kbps: u64, paced: bool, datagrams: bool) -> Stats {
         }
         assert!(t < END + 800, "backlog or pressure did not clear");
     }
+    stats.positions.finish();
+    let m = &stats.positions;
+    let error95 = |v: &[u64]| v[(v.len() * 95).div_ceil(100) - 1];
+    eprintln!("zones={hosts} link={kbps} priority={prioritize} paced={paced} datagrams={datagrams} targets={} incoming={} target_ms={} incoming_ms={} ordinary_ms={} target_units={} incoming_units={}",
+        m.target.len(), m.incoming.len(), quantile(&m.target,95), quantile(&m.incoming,95),
+        quantile(&m.ordinary,95), error95(&m.target_error), error95(&m.incoming_error));
     stats.ages.sort_unstable();
     stats.gaps.sort_unstable();
     stats.queue.sort_unstable();
     stats.delays.sort_unstable();
     let p = |percent| quantile(&stats.delays, percent);
-    eprintln!("zones={hosts} link={kbps} paced={paced} datagrams={datagrams} owner_age_p99={} owner_gap_p99={} payload={} wire={} queue_p99={} peak={} personal={} p50={} p95={} p99={} max={} dropped={} area={} healed={} focus={} controlled={} alerts={}",
+    eprintln!("zones={hosts} link={kbps} priority={prioritize} paced={paced} datagrams={datagrams} owner_age_p99={} owner_gap_p99={} payload={} wire={} queue_p99={} peak={} personal={} p50={} p95={} p99={} max={} dropped={} area={} healed={} focus={} controlled={} alerts={}",
         quantile(&stats.ages,99),quantile(&stats.gaps,99),stats.bytes*8/elapsed,stats.wire*8/elapsed,quantile(&stats.queue,99),quantile(&stats.queue,100),
         stats.delays.len(),p(50),p(95),p(99),p(100),stats.dropped,stats.area,stats.healed,stats.focus,stats.controlled,stats.alerts);
     for z in &zones {
@@ -330,7 +432,18 @@ fn run(hosts: usize, kbps: u64, paced: bool, datagrams: bool) -> Stats {
 #[test]
 fn mixed_combat() {
     for hosts in [1, 2] {
+        let control = run_policy(hosts, 5000, true, true, false);
         let s = run(hosts, 5000, true, true);
+        assert_eq!(s.delays.len(), control.delays.len());
+        assert_eq!(s.positions.target.len(), control.positions.target.len());
+        assert_eq!(s.positions.incoming.len(), control.positions.incoming.len());
+        let p95 = |v: &[u64]| v[(v.len() * 95).div_ceil(100) - 1];
+        assert!(p95(&s.positions.target) <= p95(&control.positions.target));
+        assert!(p95(&s.positions.incoming) < p95(&control.positions.incoming));
+        assert!(p95(&s.positions.target_error) < p95(&control.positions.target_error));
+        assert!(p95(&s.positions.incoming_error) < p95(&control.positions.incoming_error));
+        assert!(p95(&s.positions.ordinary) <= p95(&control.positions.ordinary));
+        assert!(quantile(&s.delays, 99) <= quantile(&control.delays, 99));
         assert!(quantile(&s.queue, 100) <= 150);
         assert!(quantile(&s.delays, 99) <= 350);
         assert!(quantile(&s.ages, 99) <= 200);
@@ -351,7 +464,13 @@ fn mixed_link_profiles() {
             assert!(quantile(&paced.delays, 99) < quantile(&original.delays, 99));
         }
         for cap in [4000, 3000, 2000] {
+            let control = run_policy(hosts, cap, true, true, false);
             let s = run(hosts, cap, true, true);
+            assert_eq!(s.delays.len(), control.delays.len());
+            if cap == 2000 {
+                assert_eq!(s.wire, control.wire);
+                assert_eq!(s.delays, control.delays);
+            }
             assert_eq!(s.delays.len(), paced.delays.len());
             if cap >= 4000 || (hosts == 2 && cap == 3000) {
                 assert!(quantile(&s.delays, 99) < 400);
@@ -370,7 +489,9 @@ fn mixed_ordered_profiles() {
     for hosts in [1, 2] {
         for cap in [5000, 4000, 3000] {
             let original = run(hosts, cap, false, false);
+            let control = run_policy(hosts, cap, true, false, false);
             let paced = run(hosts, cap, true, false);
+            assert_eq!(paced.delays.len(), control.delays.len());
             assert_eq!(original.delays.len(), paced.delays.len());
             if cap == 3000 {
                 assert!(quantile(&paced.delays, 99) < quantile(&original.delays, 99));

@@ -42,6 +42,16 @@ impl EgressReplay {
         self.0.sample(elapsed_ms, total_bytes);
         self.0.effective_health()
     }
+
+    /// Apply the previous turn's population and ACK observations to a
+    /// replay, returning the normal cadence and optional opponent budget.
+    pub fn sample_motion(&mut self, elapsed_ms: u64, total_bytes: u64,
+        players: usize, delayed: usize) -> (EgressHealth, bool)
+    {
+        self.0.record_motion(players, delayed);
+        let health = self.sample(elapsed_ms, total_bytes);
+        (health, self.0.motion_headroom())
+    }
 }
 
 pub(crate) struct EgressController {
@@ -51,6 +61,7 @@ pub(crate) struct EgressController {
     hot: u8,
     cool: u8,
     delay: SharedDelay,
+    active_players: usize,
     ceiling: u32,
     share: Option<EgressShare>,
     queue: QueueEstimate,
@@ -72,6 +83,7 @@ impl EgressController {
             hot: 0,
             cool: 0,
             delay: SharedDelay::default(),
+            active_players: 0,
             ceiling: target_kbps,
             share: None,
             queue: QueueEstimate::default(),
@@ -83,6 +95,7 @@ impl EgressController {
     /// One observation per simulation turn. Keep the byte-rate controller
     /// independent so it can still raise or lower its own cadence.
     pub fn record_motion(&mut self, active: usize, delayed: usize) {
+        self.active_players = active;
         self.delay.record(active, delayed);
     }
 
@@ -106,6 +119,30 @@ impl EgressController {
             h.coordinate_stride = BURST_STRIDE;
         }
         EgressSnapshot { measured, effective: h }
+    }
+
+    /// Reserve room for owner and combat traffic before adding any
+    /// opponent samples. Use the current node allocation, not the NIC rate.
+    pub(crate) fn motion_headroom(&self) -> bool {
+        let target = u64::from(self.health.target_kbps);
+        if self.join_burst || self.delay.busy || self.health.saturated { return false; }
+        if target == 0 { return true; }
+
+        // Compare the node share with a worst-case stream of optional
+        // updates per active player (512 bytes per 100 ms). This is a
+        // pressure signal, not a capacity reservation or per-player quota.
+        let interval = u64::from(infinite_core::DEFAULT_TICK_MS.get())
+            * infinite_core::SyncSender::OPPONENT_STRIDE;
+        let full = (self.active_players as u64)
+            .saturating_mul(infinite_core::SyncSender::OPPONENT_BYTES as u64 * 8);
+        let available = target * interval;
+        if available < full.div_ceil(2) { return false; }
+        if available < full {
+            return !self.queue.high && u64::from(self.health.payload_kbps) <= target;
+        }
+        // Allow one transient simulation step beyond the burst threshold
+        // on a roomy link. Persistent overload is handled above.
+        self.queue.bits <= target * (BURST_QUEUE_MS + u64::from(infinite_core::DEFAULT_TICK_MS.get()))
     }
 
     pub fn effective_health(&self) -> EgressHealth {
@@ -302,6 +339,39 @@ mod tests {
             queue.observe(deadline + 200, 12_500, 1000);
             assert!(!queue.active());
         }
+    }
+
+    #[test]
+    fn opponent_slots_follow_shared_capacity_queue_pressure_and_join_protection() {
+        let mut c = EgressController::new(4400);
+        c.record_motion(100, 0);
+        assert!(c.motion_headroom());
+        c.set_join_burst(true);
+        assert!(!c.motion_headroom());
+        c.set_join_burst(false);
+        c.health.saturated = true;
+        assert!(!c.motion_headroom());
+        c.health.saturated = false;
+        c.queue.observe(50, 90_000, 4400);
+        assert!(!c.motion_headroom());
+        c.queue.observe(300, 90_000, 4400);
+        assert!(c.motion_headroom());
+
+        c.health.target_kbps = 3000;
+        c.health.payload_kbps = 3200;
+        assert!(!c.motion_headroom());
+        c.health.payload_kbps = 2400;
+        assert!(c.motion_headroom());
+        c.queue.observe(350, 130_000, 3000);
+        assert!(!c.motion_headroom());
+        c.queue.observe(550, 130_000, 3000);
+        c.health.target_kbps = 1800;
+        c.health.payload_kbps = 1000;
+        assert!(!c.motion_headroom());
+        c.record_motion(50, 0);
+        assert!(c.motion_headroom());
+        c.delay.busy = true;
+        assert!(!c.motion_headroom());
     }
 
     #[test]

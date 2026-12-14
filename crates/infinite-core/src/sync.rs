@@ -9,6 +9,8 @@ pub const MAX_MOTION_WINDOW_PACKETS: usize = 16;
 pub const MAX_DATAGRAM_BASELINES: usize = 32;
 const DELAYED_DATAGRAM_STRIDE: u8 = 10;
 const MAX_VIEW_CELLS: i64 = 4096;
+mod opponents;
+
 pub(crate) fn key(id: EntityId) -> (u32,u32) { (id.index,id.generation) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,6 +637,7 @@ pub struct SyncSender {
     pub(crate) pace_crowd: bool,
     pub(crate) combat_waiting: bool,
     crowd: Option<(EntityId,Option<EntityId>,u8)>,
+    opponents: opponents::Opponents,
     lod: Option<MotionLodPolicy>,
     last_outer_tick: Option<Tick>,
     pending_outer_tick: Option<Tick>,
@@ -646,6 +649,11 @@ pub struct SyncSender {
     sent_states: VecDeque<DatagramBaseline>,
 }
 impl SyncSender {
+    /// Maximum encoded size and cadence of optional opponent-only deltas.
+    /// Ordinary samples and mandatory visibility changes use the normal limits.
+    pub const OPPONENT_BYTES: usize = 512;
+    pub const OPPONENT_STRIDE: u64 = 2;
+
     /// Sender baselines, change buffers and spatial membership cache payload.
     /// This is capacity accounting, not total process/allocator memory.
     pub fn retained_payload_capacity_bytes(&self)->usize{
@@ -662,7 +670,7 @@ impl SyncSender {
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
             baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default(),
-            compact_v3:false,coordinate_stride:1,pace_crowd:false,combat_waiting:false,crowd:None,lod:None,last_outer_tick:None,pending_outer_tick:None,
+            compact_v3:false,coordinate_stride:1,pace_crowd:false,combat_waiting:false,crowd:None,opponents:Default::default(),lod:None,last_outer_tick:None,pending_outer_tick:None,
             window_capacity:1,in_flight:VecDeque::new(),
             datagram_mode:false,datagram_base_seq:0,last_issued_staged:Vec::new(),sent_states:VecDeque::new() }
     }
@@ -737,6 +745,11 @@ impl SyncSender {
         self.compact_v3 = compact_v3;
         self.lod = lod;
     }
+    pub(crate) fn observe_opponents(&mut self, owner: Option<EntityId>, target: Option<EntityId>,
+        serial: u64, incoming: impl Iterator<Item = EntityId>)
+    {
+        self.opponents.observe(owner, target, serial, incoming);
+    }
     pub(crate) fn crowd_focus(&mut self, owner:Option<EntityId>, focus:Option<EntityId>) {
         self.crowd=owner.map(|id|match (focus,self.crowd) {
             (Some(target),_) => (id,Some(target),8),
@@ -800,7 +813,10 @@ impl SyncSender {
         // almost every turn. Datagrams repeat changes since the last ACK,
         // while a reliable stream accumulates non-replaceable old snapshots.
         // Pace before issuing a sequence. Never postpone AOI or relocations.
-        if defer_inner && pipelined && self.crowd.is_some() && self.pace_crowd {
+        let paced = pipelined && self.crowd.is_some() && self.pace_crowd;
+        let priority = paced && has_baseline && self.opponents.enabled() && (!congested || datagram);
+        let mut priority_only = false;
+        if defer_inner && paced {
             // The fixed phase is independent of the changing stride. Always
             // offer a sample at least once per 12 turns. Use the halfway
             // slot too unless movement or combat confirmations are late.
@@ -812,8 +828,15 @@ impl SyncSender {
                 && self.staged.iter().zip(issued).all(|(a, b)| {
                     a.entity == b.entity && a.motion_revision == b.motion_revision
                 }) {
-                self.last_tick = tick;
-                return Ok(None);
+                // Extra slots are optional. An unconfirmed datagram base
+                // would repeat the entire unacknowledged crowd delta.
+                if !priority || phase % Self::OPPONENT_STRIDE != 0
+                    || !self.opponents.select(&mut self.staged, issued)
+                {
+                    self.last_tick = tick;
+                    return Ok(None);
+                }
+                priority_only = true;
             }
         }
         // Under node-wide pressure, the confirmed base can still predate
@@ -823,7 +846,13 @@ impl SyncSender {
         } else {
             congested
         };
-        let allow_outer = !congested && self.lod.is_none_or(|lod| {
+        // When prioritizing opponents, don't refresh the outer preload
+        // ring more often than the bystanders in the inner view.
+        let lod = self.lod.map(|mut policy| {
+            if priority { policy.outer_stride_ticks = policy.outer_stride_ticks.max(12); }
+            policy
+        });
+        let allow_outer = !priority_only && !congested && lod.is_none_or(|lod| {
             let stride = u64::from(lod.outer_stride_ticks);
             !has_baseline
                 || stride < 2
@@ -831,7 +860,7 @@ impl SyncSender {
         });
         // Use one cadence per entity. Intersecting two schedules could postpone
         // a coordinate until the least common multiple of their periods.
-        let separate_outer = self.lod.filter(|lod| u64::from(lod.outer_stride_ticks) > stride);
+        let separate_outer = lod.filter(|lod| u64::from(lod.outer_stride_ticks) > stride);
         let inner = separate_outer.filter(|_| self.crowd.is_some() || defer_inner || !allow_outer).map(|lod| lod.inner_rect(view));
         // During a datagram backlog the confirmed base may predate an
         // enter or a movement transition. Thin against the last issued
@@ -847,6 +876,7 @@ impl SyncSender {
                 let Some(last) = previous.next_if(|s| s.entity == current.entity) else {
                     continue;
                 };
+                if priority && self.opponents.contains(current.entity) { continue; }
                 if current.movement == last.movement && current.motion_revision == last.motion_revision {
                     current.position = last.position;
                 }
@@ -864,8 +894,13 @@ impl SyncSender {
                     let outer = inner.is_some_and(|rect| !rect.contains(a.position) && !rect.contains(b.position));
                     let distant=near.is_some_and(|(owner,target,r)|owner!=a.entity && target!=Some(a.entity)
                         && !r.contains(a.position) && !r.contains(b.position));
-                    let defer = congested || if outer { !allow_outer }
+                    let defer = if priority_only || (priority && self.opponents.contains(b.entity)) {
+                        false
+                    } else if congested { true } else if outer { !allow_outer }
                         else if distant { tick.0.wrapping_add(self.stream)%6!=0 }
+                        else if priority && stride == 1 && near.is_some_and(|(owner,focus,_)| {
+                            a.entity != owner && focus != Some(a.entity)
+                        }) { tick.0.wrapping_add(self.stream) % 2 != 0 }
                         else { defer_inner };
                     if defer && !(datagram && congested)
                         && a.movement == b.movement && a.motion_revision == b.motion_revision
@@ -938,6 +973,12 @@ impl SyncSender {
             crate::sync_wire::encode_v3(header,&self.baseline,&self.changes,&mut self.packet);
         } else {
             crate::sync_wire::encode(header,&self.changes,&mut self.packet);
+        }
+        // Even a single changed coordinate can re-encode an unacknowledged
+        // crowd-sized delta. Check its real cost before issuing a sequence.
+        if priority_only && (refresh || self.packet.len() > Self::OPPONENT_BYTES) {
+            self.last_tick = tick;
+            return Ok(None);
         }
         self.issued=sequence;self.last_tick=tick;
         if datagram {

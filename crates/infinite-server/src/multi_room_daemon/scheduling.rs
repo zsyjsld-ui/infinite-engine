@@ -70,7 +70,7 @@ struct Node {
 }
 
 impl Node {
-    fn prepare(&mut self, host: &EdgeDaemonShared, index: usize, now: u64, defer: bool) -> u8 {
+    fn prepare(&mut self, host: &EdgeDaemonShared, index: usize, now: u64, defer: bool) -> (u8, bool) {
         self.lanes[index].defer = defer;
         // Any live coordinator can advance the node clock, even if the
         // first map is busy. Read the cumulative byte counter only once.
@@ -97,7 +97,7 @@ impl Node {
                 });
             }
         }
-        self.egress.effective_health().coordinate_stride
+        (self.egress.effective_health().coordinate_stride, self.egress.motion_headroom())
     }
 
     fn finish(&mut self, host: &EdgeDaemonShared, index: usize, step: Step) {
@@ -170,7 +170,7 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         if *host.stopping.borrow() { break; }
         let start = host.now_ms();
         let wake = pacer.wake(start);
-        let stride = node.lock().expect("node budget").prepare(&host, index, start, pacer.defer_packing());
+        let (stride, headroom) = node.lock().expect("node budget").prepare(&host, index, start, pacer.defer_packing());
         if index == 0 { host.retire_migrations(); }
         let (active, delayed);
         let mut work_ns;
@@ -178,7 +178,7 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         {
             let Ok(mut pool) = host.pool.pools[index].lock() else { break };
             pool.set_tick_pressure(pacer.health.under_pressure);
-            pool.set_coordinate_stride(stride);
+            pool.set_motion_schedule(stride, headroom);
             work_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
             peaks = pool.step_peaks;
             (active, delayed) = pool.motion_feedback();

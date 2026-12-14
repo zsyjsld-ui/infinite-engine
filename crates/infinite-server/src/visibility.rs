@@ -226,6 +226,7 @@ struct BattleWriterSlot {
  writer: Writer,
  view: ViewRect,
  owner: Option<infinite_core::EntityId>,
+ target: Option<infinite_core::EntityId>,
  priorities: Vec<infinite_core::EntityId>,
  full_detail: bool,
 }
@@ -239,6 +240,8 @@ pub struct BattleVisibility{
  raid:raid::Samples,
  crowd:Option<bool>,
  sample_observers:bool,
+ motion_priority:bool,
+ motion_headroom:bool,
  recent_combat:u8,
  pressure_combat:bool,
  link_busy:bool,
@@ -261,7 +264,7 @@ impl BattleVisibility{
  fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
   let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
   Ok(Self{
-   raid:raid::Samples::default(),crowd:None,sample_observers:true,recent_combat:0,pressure_combat:false,link_busy:false,
+   raid:raid::Samples::default(),crowd:None,sample_observers:true,motion_priority:false,motion_headroom:true,recent_combat:0,pressure_combat:false,link_busy:false,
    fanout:(0,0),
    frame:None,
    net,
@@ -297,11 +300,21 @@ impl BattleVisibility{
   self.net.configure_ordered_delivery(true);
   self.net.configure_datagram_feedback(true);
   self.set_crowd_motion_pacing(true);
+  self.set_combat_motion_priority(true);
  }
  /// Pace shared movement snapshots under pressure. The separate owner
  /// channel, reliable combat events and visibility changes remain eligible.
  pub fn set_crowd_motion_pacing(&mut self, enabled: bool) {
   self.net.configure_crowd_motion_pacing(enabled);
+ }
+ /// Retain crowd pacing but allow independent A/B checks of opponent updates.
+ pub fn set_combat_motion_priority(&mut self, enabled: bool) {
+  self.motion_priority=enabled;
+  self.net.configure_combat_motion(enabled && self.motion_headroom);
+ }
+ pub(crate) fn set_motion_headroom(&mut self, allowed:bool) {
+  self.motion_headroom=allowed;
+  self.net.configure_combat_motion(self.motion_priority && allowed);
  }
  pub(crate) fn motion_delayed(&self,id:ConnectionId,now:u64)->bool{self.net.motion_delayed(id,now)}
  pub(crate) fn set_coordinate_stride(&mut self, ticks:u8) {
@@ -316,6 +329,7 @@ impl BattleVisibility{
  pub fn set_observer_sampling(&mut self, enabled:bool) {self.sample_observers=enabled;}
  pub(crate) fn priorities(&mut self,id:ConnectionId,target:Option<infinite_core::EntityId>,pins:&[infinite_core::EntityId]) {
   if let Some(s)=self.slot_mut(id) {
+   s.target=target;
    s.priorities.clear();
    s.full_detail=pins.len()>16;
    if !s.full_detail {
@@ -406,7 +420,7 @@ impl BattleVisibility{
   let stream=self.net.status(id)?.stream;
   let idx=id.index as usize;
   if idx>=self.slots.len(){self.slots.resize_with(idx+1,||None);}
-  self.slots[idx]=Some(BattleWriterSlot{id,writer:Writer::new(tx,self.worker_coalesce),view,owner:None,priorities:Vec::new(),full_detail:false});
+  self.slots[idx]=Some(BattleWriterSlot{id,writer:Writer::new(tx,self.worker_coalesce),view,owner:None,target:None,priorities:Vec::new(),full_detail:false});
   if !self.active_indices.contains(&id.index){self.active_indices.push(id.index);}
   Ok((id,stream))
  }
@@ -481,7 +495,7 @@ impl BattleVisibility{
     let crowd=self.crowd.unwrap_or_else(||self.recent_combat>0 && (busy ||
      samples.iter().any(|&(id,_)|battle.movement().world().position(id).is_ok_and(|p|s.view.contains(p)))));
     let pins=(self.sample_observers && !s.full_detail).then_some(s.priorities.as_slice());
-    match self.net.observe_prioritized(s.id,combat_frame,s.view,s.owner,samples,crowd,pins){
+    match self.net.observe_targeted(s.id,combat_frame,s.view,s.owner,samples,crowd,pins,s.target){
      Ok((visible,events))=>{
       self.fanout.0=self.fanout.0.saturating_add(visible);
       self.fanout.1=self.fanout.1.saturating_add(events);

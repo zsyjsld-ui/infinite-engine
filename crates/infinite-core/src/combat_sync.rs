@@ -321,6 +321,16 @@ impl CombatSyncSender {
         self.observed=frame.serial;self.last_observed=Some(tick);self.tick=tick;
         report.queued_events=self.feedback.len();report.filtered_events=report.captured_events-report.queued_events;Ok(report)
     }
+    // The committed observation already excludes sources outside the view.
+    pub(crate) fn incoming_sources(&self, owner: Option<EntityId>) -> impl Iterator<Item = EntityId> + '_ {
+        self.feedback.iter().filter_map(move |e| {
+            use CombatFeedbackKind::*;
+            (Some(e.target) == owner && matches!(e.kind,
+                WindupStarted {..} | Hit {..} | ReflectedHit {..} | ControlApplied {..}
+            )).then_some(e.attacker)
+        })
+    }
+
     // Called only after a successful observe. Keep all accepted feedback
     // ordered. Delay packet preparation only for unrelated routine actions.
     pub(crate) fn crowd_priority(&self,owner:EntityId,samples:&[(EntityId,bool)])->(bool,Option<EntityId>,bool){

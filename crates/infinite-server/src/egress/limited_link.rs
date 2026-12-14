@@ -447,10 +447,9 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
             }
             protected |= health.saturated && health.payload_kbps < health.target_kbps;
             shard.set_coordinate_stride(health.coordinate_stride);
+            shard.set_motion_headroom(meter.motion_headroom());
             shard.step_tick(tick, now / 1000, 262144).unwrap();
-            if mixed {
-                meter.record_motion(shard.player_count(), shard.delayed_motion_players());
-            }
+            meter.record_motion(shard.player_count(), if mixed { shard.delayed_motion_players() } else { 0 });
             if share && tick <= LAST {
                 let active = shard.player_count();
                 let mut peaks = crate::ShardPeaks::default();

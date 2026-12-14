@@ -85,6 +85,8 @@ pub trait ManagedWorldShard: Send + 'static {
     fn set_tick_pressure(&mut self, _pressured: bool) {}
     /// Only replaceable position deltas may be deferred when the node is busy.
     fn set_coordinate_stride(&mut self, _ticks: u8) {}
+    /// Suppress optional opponent updates while preserving normal motion slots.
+    fn set_motion_headroom(&mut self, _allowed: bool) {}
     /// Active players awaiting overdue motion ACKs at the last successful step.
     fn delayed_motion_players(&self) -> usize { 0 }
     /// Total visible entities and newly queued combat deliveries across
@@ -1445,6 +1447,10 @@ impl ManagedWorldShard for BattleWorldShard {
         self.visibility.set_coordinate_stride(ticks);
     }
 
+    fn set_motion_headroom(&mut self, allowed: bool) {
+        self.visibility.set_motion_headroom(allowed);
+    }
+
     fn set_tick_pressure(&mut self, pressured: bool) {
         self.visibility.set_tick_pressure(pressured);
         if let Some(a) = &mut self.archive { a.set_checkpoint_pressure(pressured); }
@@ -1999,6 +2005,7 @@ pub struct ShardFailure {
 pub struct MultiWorldWorkerPool {
     failures: BTreeMap<u64, ShardFailure>,
     coordinate_stride: u8,
+    motion_headroom: bool,
     tick: u64,
     under_pressure: bool,
     shards: BTreeMap<u64, Arc<ShardSlot>>,
@@ -2124,6 +2131,7 @@ impl MultiWorldWorkerPool {
             tick: 0,
             failures: BTreeMap::new(),
             coordinate_stride: 1,
+            motion_headroom: true,
             shards: BTreeMap::new(),
             last_shard: BTreeMap::new(),
             shard_accounts: BTreeMap::new(),
@@ -2136,12 +2144,15 @@ impl MultiWorldWorkerPool {
         }
     }
 
-    pub(crate) fn set_coordinate_stride(&mut self, ticks: u8) {
-        if self.coordinate_stride == ticks { return; }
+    pub(crate) fn set_motion_schedule(&mut self, ticks: u8, headroom: bool) {
+        if self.coordinate_stride == ticks && self.motion_headroom == headroom { return; }
         self.coordinate_stride = ticks;
+        self.motion_headroom = headroom;
         for slot in self.shards.values() {
             if !self.failures.contains_key(&slot.shard_id) {
-                slot.shard.lock().expect("shard mutex").set_coordinate_stride(ticks);
+                let mut shard = slot.shard.lock().expect("shard mutex");
+                shard.set_coordinate_stride(ticks);
+                shard.set_motion_headroom(headroom);
             }
         }
     }
@@ -2183,6 +2194,7 @@ impl MultiWorldWorkerPool {
         shard.notify_mounted(self.tick);
         shard.set_tick_pressure(self.under_pressure);
         shard.set_coordinate_stride(self.coordinate_stride);
+        shard.set_motion_headroom(self.motion_headroom);
         let initial_wake = shard.next_wake_tick(self.tick.saturating_add(1));
         self.shards.insert(
             id,

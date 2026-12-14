@@ -167,7 +167,11 @@ fn replay(count:usize, groups:usize, varied:bool, stalls:bool, packed:RecordPack
         // continue their autoattacks after the measured interval.
         if tick==160 && trace.crowd.is_some() {shard.visibility_mut().set_crowd_mode(Some(false));}
         if trace.budget_kbps>0 && tick>=17 {
-            interval=link.sample((tick-17)*50,emitted).coordinate_stride;
+            let (health, headroom) = link.sample_motion(
+                (tick-17)*50, emitted, count, shard.delayed_motion_players(),
+            );
+            interval=health.coordinate_stride;
+            shard.set_motion_headroom(headroom);
             if (65..=144).contains(&tick) && interval>1 {trace.controlled_steps+=1;}
             shard.set_coordinate_stride(interval);
         }
