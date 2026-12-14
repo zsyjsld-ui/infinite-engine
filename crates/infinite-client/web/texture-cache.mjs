@@ -63,6 +63,8 @@ export class BoundedTextureCache {
     this.frameUploadedBytes = 0;
     this.readyRevision = 0;
     this.loading = 0;
+    this.inFlight = new Set();
+    this.retired = 0;
     this.readyBytes = 0;
     this.textureBytes = 0;
     this.evictions = 0;
@@ -108,6 +110,35 @@ export class BoundedTextureCache {
     this.pinned.clear();
     if (ownerClips) for (const clip of Object.values(ownerClips)) this.pin(clip?.texture);
     this.flushUploads();
+    this.pump();
+  }
+
+  // View-only demand expires after two missed frames. Explicit loads and
+  // pinned clips survive scrolling. Retire by identity before aborting.
+  endFrame() {
+    if (!this.inFlight.size && !this.queuedCount) return;
+    const stale = item => {
+      if (this.textures.get(item.url) !== item) return true;
+      if (!item.viewOnly || this.frame-item.last < 2 || this.pinned.has(item.url)) return false;
+      this.textures.delete(item.url);
+      item.controller?.abort();
+      this.retired++;
+      return true;
+    };
+    for (const item of this.inFlight) {
+      if (!item.uploading && !item.texture && !item.failed) stale(item);
+    }
+    for (const queue of [this.highQueue,this.normalQueue,this.highReadyUploads,this.normalReadyUploads]) {
+      let used = 0;
+      for (const entry of queue) {
+        if (!stale(entry.item ?? entry)) queue[used++] = entry;
+        else if (entry.item) {
+          entry.bitmap.close?.();
+          this.readyBytes -= entry.estimatedBytes;
+        }
+      }
+      queue.length = used;
+    }
     this.pump();
   }
 
@@ -179,7 +210,7 @@ export class BoundedTextureCache {
     }
   }
 
-  request(url, highPriority = false, raw = null) {
+  request(url, highPriority = false, raw = null, viewOnly = false) {
     if (!url) return null;
     if (highPriority) this.pinned.add(url);
     let item = this.textures.get(url);
@@ -188,6 +219,7 @@ export class BoundedTextureCache {
         url,
         last: this.frame,
         queued: true,
+        viewOnly,
         uploading: false,
         priority: Boolean(highPriority),
         failed: false,
@@ -217,6 +249,7 @@ export class BoundedTextureCache {
         }
       }
     }
+    if (!viewOnly) item.viewOnly = false;
     item.last = this.frame;
     return item.texture ? item : null;
   }
@@ -316,6 +349,7 @@ export class BoundedTextureCache {
       item.controller = new AbortController();
       const {signal} = item.controller;
       this.loading++;
+      this.inFlight.add(item);
       Promise.resolve()
         .then(() => {
           signal.throwIfAborted();
@@ -340,6 +374,7 @@ export class BoundedTextureCache {
         .finally(() => {
           item.controller = null;
           this.loading--;
+          this.inFlight.delete(item);
           this.pump();
         });
     }

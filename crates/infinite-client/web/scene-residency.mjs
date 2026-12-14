@@ -1,7 +1,7 @@
 // Bounded demand queue for immutable visual chunks. Identifiers must include
 // their content version. Only the current visible set is pinned.
 export class SceneResidency {
-  constructor({load, release, concurrency = 3, capacity = 72, onError = () => {}}) {
+  constructor({load, release, concurrency = 3, capacity = 72, retries = 0, onError = () => {}}) {
     if (!Number.isInteger(concurrency) || concurrency < 1 ||
         !Number.isInteger(capacity) || capacity < 1) throw new RangeError('Invalid chunk budget');
     Object.assign(this,{load,release,concurrency,capacity,onError});
@@ -9,10 +9,17 @@ export class SceneResidency {
     this.jobs = new Map();
     this.wanted = new Set();
     this.failed = new Set();
+    this.backoff = new Map();
+    this.retries = Math.min(3, Math.max(0,retries|0));
+    this.now = 0;
     this.closed = false;
   }
-  update(keys) {
+  update(keys, now = performance.now()) {
     if (this.closed) return;
+    this.now = now;
+    for (const [key, retry] of this.backoff) {
+      if (now >= retry.due) this.failed.delete(key);
+    }
     this.wanted = new Set(keys);
     for (const [key,job] of this.jobs) {
       if (!this.wanted.has(key)) job.abort();
@@ -24,6 +31,7 @@ export class SceneResidency {
       this.cache.set(key,value);
     }
     for (const key of this.failed) if (!this.wanted.has(key)) this.failed.delete(key);
+    for (const key of this.backoff.keys()) if (!this.wanted.has(key)) this.backoff.delete(key);
     this.#trim();
     this.#pump();
   }
@@ -43,12 +51,20 @@ export class SceneResidency {
       if (this.jobs.has(key) || this.cache.has(key) || this.failed.has(key)) continue;
       const job = new AbortController();
       this.jobs.set(key,job);
-      Promise.resolve().then(()=>this.load(key,job.signal)).then(value=>{
+      Promise.resolve().then(()=>{
+        job.signal.throwIfAborted();
+        return this.load(key,job.signal);
+      }).then(value=>{
+        this.backoff.delete(key);
         if (job.signal.aborted || this.closed || !this.wanted.has(key)) this.release(value);
         else this.cache.set(key,value);
       }, error=>{
         if (!job.signal.aborted && !this.closed) {
           this.failed.add(key);
+          const attempt = (this.backoff.get(key)?.attempt ?? 0) + 1;
+          if (attempt <= this.retries) {
+            this.backoff.set(key,{attempt,due:this.now+1000*4**(attempt-1)});
+          } else this.backoff.delete(key);
           this.onError(key,error);
         }
       }).finally(()=>{
@@ -67,6 +83,7 @@ export class SceneResidency {
     this.wanted.clear();
     this.cache.clear();
     this.failed.clear();
+    this.backoff.clear();
   }
 }
 
@@ -86,5 +103,72 @@ export class FrameBudget {
       this.slow = this.fast = 0;
     }
     return this.level;
+  }
+}
+
+// Presentation scheduling only. Position, targeting and events remain live.
+// Distance is measured from the player in fractions of the projected half-view.
+export class ActorBudget {
+  constructor() {
+    this.actors = new Map();
+    this.counts = [0,0,0];
+    this.slot = 0;
+    this.frame = 0;
+  }
+
+  update(view, position, now, options) {
+    const {owner,remotes,combat,worldOverlay,epoch} = options;
+    const pressure = view.scene.actorLod === false ? 0 : view.qualityLevel;
+    const center = pressure && view.screenPoint(position.x,position.y);
+    const focus = combat?.pose?.(owner,now);
+    const frame = ++this.frame;
+    this.counts.fill(0);
+    this.updated = 0;
+    const track = (id, actor, pose) => {
+      let state = this.actors.get(id);
+      if (!state) {
+        state = {level:0, last:-Infinity, frames:[], phase:(this.slot++ % 16)/16};
+        this.actors.set(id,state);
+      }
+      const important = id === owner || id === worldOverlay?.selectedTargetId ||
+        id === focus?.target || pose || actor.hitFlash || options.criticalActors?.has(id) ||
+        worldOverlay?.shields?.has?.(id) || view.hitFlashes.flashes.has(id) ||
+        (pressure && (combat?.damage?.(id,now) || combat?.healing?.(id,now) ||
+          combat?.controlNotice?.(id,now)));
+      let level = 0;
+      if (pressure && !important) {
+        const q = view.screenPoint(actor.x,actor.y);
+        const d = Math.hypot((q.x-center.x)*2/view.width,(q.y-center.y)*2/view.height);
+        const near = (pressure === 1 ? 0.62 : 0.42) - (state.level >= 1 ? 0.08 : 0);
+        const far = (pressure === 1 ? 0.94 : 0.76) - (state.level === 2 ? 0.08 : 0);
+        level = d >= far ? 2 : d >= near ? 1 : 0;
+      }
+      const interval = level === 0 ? 0 : level === 1 ? 1000/30 : (pressure === 1 ? 50 : 1000/12);
+      const moving = !!actor.motion?.moving;
+      // Stagger phases so a crowd entering a cheaper tier does not wake up together.
+      const period = level ? Math.floor(now/interval + state.phase) : 0;
+      state.update = !level || now < state.last || period !== state.period ||
+        state.level !== level || state.moving !== moving || state.epoch !== epoch ||
+        Math.abs(actor.x-state.x) + Math.abs(actor.y-state.y) > 96;
+      if (state.update) {
+        state.last = now;
+        this.updated++;
+      }
+      if (!level) state.frames.length = 0;
+      state.period = period;
+      state.x = actor.x;
+      state.y = actor.y;
+      state.epoch = epoch;
+      state.moving = moving;
+      state.frame = frame;
+      state.level = level;
+      state.pose = pose;
+      state.intervalMs = interval;
+      this.counts[level]++;
+    };
+    track(owner,position,focus);
+    for (const actor of remotes ?? []) track(actor.id,actor,combat?.pose?.(actor.id,now));
+    for (const [id,state] of this.actors) if (state.frame !== frame) this.actors.delete(id);
+    return this.actors;
   }
 }

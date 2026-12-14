@@ -13,7 +13,7 @@
   canvas {position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
   nav,footer {display:flex;gap:1em;align-items:center;flex-wrap:wrap;margin:1em 0}
   button,input {accent-color:#72e4cf;vertical-align:middle;cursor:pointer}
-  button {color:inherit;background:#243744;border:1px solid transparent;border-radius:8px;font:inherit;padding:7px 16px}
+  button,select {color:inherit;background:#243744;border:1px solid transparent;border-radius:8px;font:inherit;padding:7px 16px}
   button[aria-pressed=true] {color:#092029;background:#72e4cf}
   output {font-variant-numeric:tabular-nums;color:#72e4cf}
   #point {margin-left:auto;color:#fac87d}
@@ -28,16 +28,26 @@
     <label>旋转 <input id="yaw" type="range" min="-180" max="180" value="0"></label>
     <label>俯角 <input id="pitch" type="range" min="10" max="90" value="30"></label>
   </nav>
+  <nav>
+    <label><input id="map" type="checkbox"> 大地图</label>
+    <label>横向移动 <input id="travel" type="range" min="1024" max="15360" value="8192" disabled></label>
+    <select id="tier" aria-label="负载档位">
+      <option value="">自动适配</option><option value="0">原始画质</option>
+      <option value="1">模拟中等压力</option><option value="2">模拟高压力</option>
+    </select>
+  </nav>
   <section><canvas id="base"></canvas><canvas id="world" hidden></canvas></section>
   <footer><output id="stats"></output><output id="point"></output></footer>
-  <small>数值取自当前设备。帧率受屏幕刷新率、浏览器限速和窗口可见性影响。示例不加载游戏素材。</small>
+  <output id="details"></output><br>
+  <small>大地图由本机生成，三维分区异步就绪。模拟档位只改变绘制预算。帧率受屏幕刷新率、浏览器限速和窗口可见性影响。示例不加载游戏素材。</small>
 </main>
 <script type="module">
   import {SpriteView} from '../web/renderer.mjs';
-  import {crowdScene} from './crowd-view.mjs';
+  import {crowdScene,landscape} from './crowd-view.mjs';
   import {crowdWorld} from './crowd-world.mjs';
   const get=id=>document.getElementById(id);
-  const {scene,options}=crowdScene();
+  const small=crowdScene();
+  let large, {scene,options}=small;
   const view=new SpriteView(get('base'),scene);
   const camera={yaw:0,pitch:30};
   let message='';
@@ -54,6 +64,15 @@
     get('flat').setAttribute('aria-pressed',String(!active));
     get('orbit').setAttribute('aria-pressed',String(active));
   }
+  get('map').onchange=()=>{
+    const orbit=!!view.worldRenderer;
+    const active=get('map').checked;
+    get('travel').disabled=!active;
+    ({scene,options}=active ? (large ??= landscape()) : small);
+    view.switchScene(scene);
+    mode(orbit);
+  };
+  get('travel').oninput=e=>large.move(Number(e.target.value),8192);
   get('flat').onclick=()=>mode(false);
   get('orbit').onclick=()=>mode(true);
   for (const key of ['yaw','pitch']) get(key).oninput=e=>{
@@ -68,12 +87,20 @@
   };
   let start=0,frames=0;
   function frame(now) {
+    const tier=get('tier').value;
+    options.continuous=tier==='';
+    if (tier!=='') view.frameBudget.level=Number(tier);
     view.draw(scene.spawn,now,options);
     frames++;
     if (!start || now-start>=1000) {
       const fps=start ? Math.round(frames*1000/(now-start))+' FPS' : '采样中';
       get('stats').value=[fps,view.drawCalls+' 批',Math.round(view.renderScale*100)+'% 分辨率',
         view.ground ? '旋转 '+camera.yaw+'° · 俯角 '+camera.pitch+'°' : view.drawnSprites+' 层'].join('   /   ');
+      const chunks=view.chunkCache;
+      const ready=chunks ? [...chunks.wanted].filter(key=>chunks.get(key)).length : 0;
+      const workload=view.ground ? view.triangles+' 三角形'+(chunks?.wanted.size?' · 可见分区就绪 '+ready+'/'+chunks.wanted.size:'')
+        : '场景候选 '+(view.decorCandidates+view.groundCandidates)+' / '+((scene.decor?.length ?? 0)+(scene.groundImages?.length ?? 0));
+      get('details').value='角色 全 / 中 / 低  '+view.actorBudget.counts.join(' / ')+'　'+workload;
       start=now;
       frames=0;
     }

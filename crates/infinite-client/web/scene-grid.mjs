@@ -1,0 +1,130 @@
+// Spatial index for stable scene placements. Preserve source order so equal
+// depths and overlapping translucent ground sheets compose exactly as before.
+const CELL = 512;
+const cell = n => Math.floor(n / CELL);
+
+export class SceneGrid {
+  constructor(items, bounds, enabled = true) {
+    this.items = items;
+    this.rows = new Map();
+    this.shared = [];
+    this.last = [];
+    if (!enabled || items.length < 48) return;
+    for (let i = 0; i < items.length; i++) {
+      const box = bounds(items[i]);
+      if (!box || box.dynamic) {
+        this.shared.push(i);
+        continue;
+      }
+      const x0 = cell(box.x), x1 = cell(box.x + box.w);
+      const y0 = cell(box.y), y1 = cell(box.y + box.h);
+      if (![x0,x1,y0,y1].every(Number.isSafeInteger) || x1 < x0 || y1 < y0 ||
+          (x1-x0+1)*(y1-y0+1) > 64) {
+        this.shared.push(i);
+        continue;
+      }
+      for (let y = y0; y <= y1; y++) {
+        let row = this.rows.get(y);
+        if (!row) this.rows.set(y, row = new Map());
+        for (let x = x0; x <= x1; x++) {
+          let bucket = row.get(x);
+          if (!bucket) row.set(x, bucket = []);
+          bucket.push(i);
+        }
+      }
+    }
+  }
+
+  // Broad phase only. Callers still test the exact bounds of the current frame.
+  query(left, top, right, bottom, ahead = false) {
+    if (!this.rows.size) return this.items;
+    const x0 = cell(left), x1 = cell(right), y0 = cell(top), y1 = cell(bottom);
+    const channel = ahead ? 1 : 0;
+    const last = this.last[channel];
+    if (last && last.x0 === x0 && last.x1 === x1 && last.y0 === y0 && last.y1 === y1) {
+      return last.items;
+    }
+    if (![x0,x1,y0,y1].every(Number.isSafeInteger) || x1 < x0 || y1 < y0 ||
+        (x1-x0+1)*(y1-y0+1) > 4096) return this.items;
+    const ids = new Set(this.shared);
+    for (let y = y0; y <= y1; y++) {
+      const row = this.rows.get(y);
+      if (!row) continue;
+      for (let x = x0; x <= x1; x++) {
+        const bucket = row.get(x);
+        if (bucket) for (const id of bucket) ids.add(id);
+      }
+    }
+    const items = [...ids].sort((a,b) => a-b).map(i => this.items[i]);
+    this.last[channel] = {x0,x1,y0,y1,items};
+    return items;
+  }
+}
+
+export function overlaps(box, view) {
+  return box && box.x < view.right && box.y < view.bottom &&
+    box.x + box.w > view.left && box.y + box.h > view.top;
+}
+
+// At most one speculative read. The release reader admits one verified
+// content block per call. Demand reads may join an in-flight block.
+export class ViewStream {
+  constructor(warm) {
+    this.warm = warm;
+    this.recent = new Map();
+    this.next = 0;
+    this.started = this.completed = this.failed = 0;
+  }
+
+  reset() {
+    this.prev = null;
+    this.job?.abort();
+    this.recent.clear();
+    this.next = 0;
+  }
+
+  // Logical movement works in both projections, including at the map edge.
+  predict(position, now, box, epoch, enabled, connection = globalThis.navigator?.connection) {
+    const prev = this.prev;
+    this.prev = {x:position.x, y:position.y, now, epoch};
+    const dt = now - prev?.now;
+    if (!this.warm || !enabled || !prev || epoch !== prev.epoch || !(dt > 0 && dt <= 250) ||
+        globalThis.document?.hidden || connection?.saveData || /2g/.test(connection?.effectiveType)) {
+      this.job?.abort();
+      return null;
+    }
+    const dx = position.x-prev.x, dy = position.y-prev.y;
+    const distance = Math.hypot(dx,dy);
+    if (distance > 192 || (this.job && dx*this.job.dx + dy*this.job.dy < 0)) {
+      this.job?.abort();
+      return null;
+    }
+    if (this.job || now < this.next || distance < dt*0.012) return null;
+    this.next = now + 160;
+    const scale = Math.min(384/distance, 850/dt);
+    return {left:box.left+Math.min(0,dx*scale), right:box.right+Math.max(0,dx*scale),
+      top:box.top+Math.min(0,dy*scale), bottom:box.bottom+Math.max(0,dy*scale), dx, dy};
+  }
+
+  start(ahead, path, now) {
+    if (!path || !ahead || this.job || this.recent.get(path) > now) return;
+    const job = this.job = new AbortController();
+    job.dx = ahead.dx;
+    job.dy = ahead.dy;
+    this.started++;
+    this.recent.set(path,now+30000);
+    if (this.recent.size > 128) this.recent.delete(this.recent.keys().next().value);
+    // Reserve the full block until the reader reports the actual cost.
+    this.next = now+4000;
+    Promise.resolve().then(() => {
+      job.signal.throwIfAborted();
+      return this.warm(path, {signal:job.signal});
+    }).then(bytes => {
+      if (job.signal.aborted) return;
+      this.completed++;
+      if (Number.isFinite(bytes)) this.next = now + Math.max(160,bytes/131072*1000);
+    }).catch(() => {
+      if (!job.signal.aborted) this.failed++;
+    }).finally(() => { this.job = null; });
+  }
+}

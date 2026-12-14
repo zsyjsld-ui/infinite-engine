@@ -248,3 +248,30 @@ test('untrusted URLs, malformed catalogs, path escape and mismatched release fai
   assert.throws(()=>publish(src,src));
   assert.throws(()=>publish(src,dest,'https://example.org/path'));
 });
+
+test('camera warmup uses only the first verified block and shares it with foreground reads', async t => {
+  const {put,build,open,calls,fetcher} = setup(t);
+  const data=Buffer.alloc(BLOCK+200,17);
+  put('east.webp',data);
+  const pin=build();
+  const gate=Promise.withResolvers(), started=Promise.withResolvers();
+  const release=await open(pin,{concurrency:2,fetcher:async (...args)=>{
+    if (calls.length===1) { started.resolve(); await gate.promise; }
+    return fetcher(...args);
+  }});
+  const stop=new AbortController();
+  const warm=release.warm('east.webp',{signal:stop.signal});
+  await started.promise;
+  assert.equal(await release.warm('map.bin'),0);
+  assert.equal(release.assembling,0);
+  const foreground=release.read('east.webp');
+  stop.abort();
+  gate.resolve();
+  await assert.rejects(warm,{name:'AbortError'});
+  assert.deepEqual(Buffer.from(await foreground),data);
+  assert.equal(release.counters.coalesced,1);
+  assert.equal(calls.length,3);
+  assert.equal(await release.warm('east.webp'),BLOCK);
+  assert.equal(calls.length,3);
+  assert.equal(await (await open(pin,{concurrency:1})).warm('east.webp'),0);
+});

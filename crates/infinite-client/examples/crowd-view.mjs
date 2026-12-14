@@ -47,3 +47,45 @@ export function benchmark(SpriteView,canvas,count=100) {
   return {pixels,draws:view.drawCalls,sprites:view.drawnSprites,submitMedianMs:samples[15],
     submitP95Ms:samples[28],error:gl.getError()};
 }
+
+// A deterministic 16,384 x 16,384 world. The same route can be run with
+// spatialIndex=false to compare against a complete traversal.
+export function landscape(spatialIndex = true) {
+  const {scene,options} = crowdScene();
+  scene.spatialIndex = spatialIndex;
+  scene.clampCameraBounds = false;
+  scene.groundImages = [];
+  scene.decor = [];
+  scene.visualChunks = [];
+  scene.decorAssets = {
+    boulder:[{texture:'stone',x:0,y:0,w:8,h:8,offX:-4,offY:-6}],
+    light:[{texture:'stone',x:0,y:0,w:8,h:8,offX:-6,offY:-4},
+           {texture:'stone',x:0,y:0,w:8,h:8,offX:9,offY:-14}],
+  };
+  for (const [name,rgba] of [['earth',[23,54,54,255]],['moss',[25,59,55,255]],['stone',[87,148,124,165]]]) {
+    const bytes=new Uint8Array(8*8*4);
+    for (let i=0;i<64;i++) {
+      bytes.set(rgba,i*4);
+      if (name==='stone' && (i%8-3.5)**2+(Math.floor(i/8)-3.5)**2>13) bytes[i*4+3]=0;
+    }
+    scene.rawTextures[name]={width:8,height:8,bytes};
+  }
+  for (let y=0;y<256;y++) for (let x=0;x<256;x++) {
+    const px=x*64+(y*7)%37, py=y*64+(x*13)%35;
+    scene.decor.push({asset:(x+y)%5?'boulder':'light',x:px,y:py,depth:py,frameMs:160});
+    if (x%4===0 && y%4===0) scene.groundImages.push({x:x*64,y:y*64,w:256,h:256,
+      texture:(x+y)%8?'earth':'moss',linear:false});
+    if (x%8===0 && y%8===0) scene.visualChunks.push({
+      key:'test-v1/'+x+'/'+y,x:x*64,y:y*64,w:512,h:512,
+    });
+  }
+  function move(x,y) {
+    for(const actor of options.remotes) {
+      actor.x+=x-scene.spawn.x;
+      actor.y+=y-scene.spawn.y;
+    }
+    scene.spawn={x,y};
+  }
+  move(8192,8192);
+  return {scene,options,move};
+}

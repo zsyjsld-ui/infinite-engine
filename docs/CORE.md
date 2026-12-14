@@ -1094,6 +1094,22 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 - `render({ground, scene, position, now, options, qualityLevel, renderScale})` 负责绘制整个三维世界，包括应用所需的角色、掉落、战斗反馈与 `options.worldOverlay`。可返回 `{drawCalls, culledCount}`。切换、换图或渲染失败会调用 `dispose()` 释放资源。渲染异常回退到经典视角，可用 `onError(error)` 接收原因。
 - 平地可直接使用 `worldPoint`。多层场景需提供当前 `surface` 和同步 `intersect(ray)`，返回包括墙体在内的全部候选交点。可用 `canInteract(id)` 进一步缩小允许交互的范围。输入流程通过 `view.pickPoint` 选择最近的有效表面。被遮挡、错误楼层、未同步目标或射线未命中时返回空值。精确命中的实体优先于重叠的二维热区，服务端继续验证权限和距离。
 
+### 大地图、角色细节与异步资源
+
+[百人示例](../crates/infinite-client/examples/crowd-view.html) 中启用“大地图”，拖动横向位置，并切换视角和压力档位。示例的地面、装饰和三维地块全部在本地生成，适合检查裁剪、动作频率、分区切换和绘制成本。模拟档位只改变预算，不能模拟真实的硬件、网络或模型解码成本。
+
+**固定场景。** `SpriteView` 自动把装饰物和地面大图按 512 逻辑像素建索引，范围覆盖动画所有帧的偏移和逻辑尺寸。候选集合复用原始排列顺序，每帧再检查精确边界。小集合、跨越过多格子的物件和标记为 `dynamic: true` 的移动物件保留逐帧检查。更改静态位置、帧范围或增删物件后调用 `view.refreshSceneGeometry()`。可用 `scene.spatialIndex = false` 在构造前关闭索引做对照。此分区只处理展示，不更改地图碰撞、实体订阅或服务端判定。分区和加载源的思路参考 [Unreal Engine World Partition](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine)。
+
+**角色细节。** 画质正常时全部角色逐帧更新。持续掉帧时，按角色与主角在屏幕上的相对距离分档。分界以半屏为单位，回升留 0.08 的缓冲区。中档最多约每秒 30 次动作采样，远档在两种压力下分别约 20 和 12 次。每个角色有错开的更新时间。主角、选中目标、直接战斗对象、命中闪烁和护盾角色保留逐帧更新。应用可通过 `options.criticalActors` 传入额外的实体 ID 集合，或用 `scene.actorLod = false` 全部关闭角色分级。位置、血量、碰撞、操作和命中检测不降频。策略参考 [Unreal 动画预算](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-budget-allocator-in-unreal-engine) 与 [Godot 的可见距离缓冲](https://docs.godotengine.org/en/stable/tutorials/3d/visibility_ranges.html)。
+
+经典模式在复用动作帧时仍按当前坐标绘制全部装备。三维适配器每帧收到 `actorDetails`，通过 `actorDetails.get(id)` 取得 `level`、`update`、`intervalMs` 和当前 `pose`。该表由引擎复用，请只在当前帧读取。可按档位切换网格，按更新标记采样骨骼，再逐帧设置实体变换。示例用三种网格各自实例化，混合档位会增加批次，接入真实模型后应比较节省的顶点、蒙皮成本和增加的提交成本。
+
+**资源优先级。** 启用版本化资源时，网页客户端自动通过 `AssetRelease.warm` 预取移动方向上最近的未显示资源。默认按速度预测最多 850 ms、384 逻辑像素，单次只读第一个校验块，最多 512 KiB。按每秒 128 KiB 折算下一次机会，单次可突发一个块。只使用空闲并发，正式加载可合并同一分块。省流量、2G、隐藏页面、严重掉帧和前景繁忙时暂停。可以设置 `scene.prefetchAhead = false`。未配置版本清单时，默认只加载真实需求，独立宿主也可提供 `cacheOptions.warmAsset(path,{signal})` 并返回本次消耗的字节数。普通视口请求连续两帧不再需要时取消，显式请求与仍被引用的资源保留。已启动的共享分块可完成。
+
+**三维地块。** 在 `scene.visualChunks` 提供 `{key,x,y,w,h,assets}` 数组。每个 `key` 应标明内容版本，坐标是该地块投影到逻辑平面的保守包围框，`assets` 是可选的版本清单路径列表。适配器实现 `loadChunk(key,signal)`、`releaseChunk(value)`，可用 `onChunkError(key,error)` 收集失败。通过 `render` 的 `chunks.wanted` 遍历视口覆盖的键，以 `chunks.get(key)` 取已就绪内容。尚未就绪时可显示低精度替代物。当前视口始终保留，默认软上限 `chunkCapacity` 为 32，最多同时加载两块。连续失败在 1、4、16 秒后重试，可将 `chunkRetries` 调为 0 至 3。切图或更换渲染器后，过期结果只释放，不发布。渲染分区与逻辑地表相互独立。
+
+诊断导出的 `renderer` 中可查看地面和装饰候选数、各档角色数、本帧计划更新数、三角形数量、取消的纹理请求及预取统计。
+
 ## 可选多层地图
 
 `infinite_core::surfaces` 将独立地表映射为不同模拟世界。旧客户端可使用现有切图协议。每个实例和角色使用当前允许的单向连接构建 `SurfaceGraph`，最多 128 条。双向楼梯配置两个不同 ID。`route` 按最少换层次数规划，平局保留声明顺序，地面各段交给原有的限额寻路。默认 `clear_sight` 只允许同层无遮挡的线段。换层前用权威位置和最新权限重新执行 `transfer`，通过后由应用提交既有的地图交接。层间连接的入口与落地均需可站立，触发半径以 1/16 像素为单位。已有单层地图无需迁移。这一接口不模拟连续垂直物理或跨楼层弹道。

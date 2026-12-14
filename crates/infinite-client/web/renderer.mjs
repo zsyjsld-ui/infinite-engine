@@ -25,7 +25,8 @@ import {
   skillFxFrame,
   DEFAULT_STALL_FRAME_GEOMETRY,
 } from './world-interaction.mjs';
-import { FrameBudget } from './scene-residency.mjs';
+import { SceneGrid, ViewStream, overlaps } from './scene-grid.mjs';
+import { ActorBudget, FrameBudget, SceneResidency } from './scene-residency.mjs';
 import { GroundView } from './ground-view.mjs';
 import { BoundedTextureCache } from './texture-cache.mjs';
 
@@ -432,6 +433,7 @@ void main() {
 
     this.cacheOptions = cacheOptions;
     this.frameBudget = new FrameBudget();
+    this.actorBudget = new ActorBudget();
     this.worldRenderer = null;
     this.ground = null;
     this.cache = new BoundedTextureCache({
@@ -452,6 +454,7 @@ void main() {
     this.drawPool = [];
     this.groundCache = null;
     this.preparedDecor = [];
+    this.stream = new ViewStream(cacheOptions.warmAsset);
     this.actorSurfaceTextures = new Map();
     this.labelSurface = createCanvas2D(512, 512);
     this.labelEntries = new Map();
@@ -461,8 +464,7 @@ void main() {
     this.labelTexture = this.labelSurface ? this.upload(new Uint8Array(512 * 512 * 4), 512, 512, 'rgba') : null;
 
     this.#ingestSceneCatalogs(scene);
-    this.#prepareSceneDecor(scene);
-    this.#refreshCameraBounds(scene);
+    this.refreshSceneGeometry();
 
     if (scene.mode === 'battle' && scene.player) {
       for (const url of new Set(Object.values(scene.player).map(c => c?.texture).filter(Boolean))) {
@@ -512,8 +514,20 @@ void main() {
     if (renderer === this.worldRenderer) return;
     if (renderer && (!renderer.canvas || renderer.canvas === this.canvas ||
         typeof renderer.render !== 'function')) throw new TypeError('Expected a separate world canvas and render()');
+    const nextChunks = renderer?.loadChunk ? new SceneResidency({
+      load: (key,signal) => renderer.loadChunk(key,signal),
+      release: value => renderer.releaseChunk?.(value),
+      onError: (key,error) => renderer.onChunkError?.(key,error),
+      capacity: renderer.chunkCapacity ?? 32,
+      retries: renderer.chunkRetries ?? 3,
+      concurrency: Math.min(this.cache.maxConcurrent,2),
+    }) : null;
+    this.stream.reset();
+    this.chunkCache?.dispose();
+    this.chunkCache = nextChunks;
     const previous = this.worldRenderer;
     this.worldRenderer = renderer;
+    this.actorBudget.actors.clear();
     this.ground = null;
     this.groundDirection = undefined;
     this.#applyLevel(this.qualityLevel);
@@ -548,14 +562,18 @@ void main() {
       this.left = this.ground.bounds.left;
       this.top = this.ground.bounds.top;
       this.#resize(renderer.canvas);
-      const counts = renderer.render({ground: this.ground, scene: this.scene, position, now, options,
+      const chunks = this.#visibleChunks(this.ground.bounds,now);
+      const actorDetails = this.actorBudget.update(this,position,now,options);
+      const counts = renderer.render({ground: this.ground, scene: this.scene, position, now, options, chunks, actorDetails,
         qualityLevel: this.qualityLevel, renderScale: this.renderScale});
+      this.#streamAhead(position,now,options,this.ground.bounds);
       if (renderer.intersect) {
         const ids = this.visibleIds ??= new Set();
         ids.clear();
         for (const actor of options.remotes ?? []) ids.add(actor.id);
       }
       this.drawCalls = counts?.drawCalls ?? 0;
+      this.triangles = counts?.triangles ?? 0;
       this.culledCount = counts?.culledCount ?? 0;
       return true;
     } catch (error) {
@@ -587,13 +605,13 @@ void main() {
     this.hitFlashes.clear();
     this.animation = new MotionAnimation();
     this.remoteAnimation.clear();
+    this.actorBudget.actors.clear();
     this.groundCache = null;
     this.#clearActorSurfaceTextures();
     this.#configureBudget();
     this.cache.beginFrame(this.frame, scene.player);
     this.#ingestSceneCatalogs(scene);
-    this.#prepareSceneDecor(scene);
-    this.#refreshCameraBounds(scene);
+    this.refreshSceneGeometry();
     for (const clip of Object.values(scene.player ?? {})) {
       if (clip?.texture) this.texture(clip.texture, true);
     }
@@ -643,16 +661,108 @@ void main() {
     }
   }
 
+  // Rebuild after replacing static placements in a live scene.
+  refreshSceneGeometry() {
+    const scene = this.scene;
+    this.stream.reset();
+    this.groundCache = null;
+    this.#prepareSceneDecor(scene);
+    this.#refreshCameraBounds(scene);
+    const enabled = scene.spatialIndex !== false;
+    this.decorGrid = new SceneGrid(this.preparedDecor, e => e.box, enabled);
+    this.groundGrid = new SceneGrid(scene.groundImages ?? [], s => s, enabled);
+    this.chunkGrid = new SceneGrid(scene.visualChunks ?? [], s => s, enabled);
+  }
+
+  #visibleChunks(box,now) {
+    const cache = this.chunkCache;
+    if (!cache) return null;
+    cache.concurrency = Math.min(this.cache.maxConcurrent,2);
+    const keys = [];
+    for (const part of this.chunkGrid.query(box.left,box.top,box.right,box.bottom)) {
+      if (part?.key && overlaps(part,box)) keys.push(part.key);
+    }
+    cache.update(keys,now);
+    return cache;
+  }
+
+  #streamAhead(position, now, options, box) {
+    if (!this.stream.warm) return;
+    const enabled = !this.chunkCache?.jobs.size && this.scene.prefetchAhead !== false && options.continuous !== false &&
+      this.qualityLevel < 2 && !this.cache.queuedCount && !this.cache.loading;
+    const ahead = this.stream.predict(position,now,box,options.epoch,enabled);
+    if (!ahead) return;
+    let best = Infinity, path;
+    const consider = (rect,url) => {
+      if (!url || this.stream.recent.get(url) > now || this.scene.rawTextures?.[url] ||
+          this.cache.textures.has(url) || !overlaps(rect,ahead) || overlaps(rect,box)) return;
+      const dx = Math.max(0,box.left-rect.x-rect.w,rect.x-box.right);
+      const dy = Math.max(0,box.top-rect.y-rect.h,rect.y-box.bottom);
+      const dist = dx*dx + dy*dy;
+      if (dist < best) {
+        path = url;
+        best = dist;
+      }
+    };
+    const query = grid => grid.query(ahead.left,ahead.top,ahead.right,ahead.bottom,true);
+    if (this.worldRenderer) {
+      for (const part of query(this.chunkGrid)) {
+        if (!part || this.chunkCache?.get(part.key) !== undefined) continue;
+        for (const url of part.assets ?? []) consider(part,url);
+      }
+    } else {
+      for (const sheet of query(this.groundGrid)) consider(sheet,sheet?.texture);
+      for (const entry of query(this.decorGrid)) {
+        if (entry.decor.dynamic) continue;
+        const frame = entry.staticFrame ?? entry.frames[Math.floor(now/entry.decor.frameMs)%entry.frames.length];
+        consider(entry.box,frame.texture);
+      }
+      // Small tiles already use a regular grid. Sample the leading edge only.
+      if (!this.groundGrid.items.length && this.scene.tileIds?.length) {
+        const {navigation,gridWidth,gridHeight,tiles,tileIds} = this.scene;
+        const cw = navigation.columnWidth, rh = navigation.rowHeight;
+        const x0 = Math.max(0,Math.floor(ahead.left/cw)), x1 = Math.min(gridWidth,Math.ceil(ahead.right/cw));
+        const y0 = Math.max(0,Math.floor(ahead.top/rh)), y1 = Math.min(gridHeight,Math.ceil(ahead.bottom/rh));
+        if ((x1-x0)*(y1-y0) <= 16384) {
+          for (let y=y0;y<y1;y++) for (let x=x0;x<x1;x++) {
+            if (x*cw >= box.left && x*cw < box.right && y*rh >= box.top && y*rh < box.bottom) continue;
+            const f = tiles?.[tileIds[y*gridWidth+x]];
+            if (f) consider({x:x*cw,y:y*rh,w:cw,h:rh},f.texture);
+          }
+        }
+      }
+    }
+    this.stream.start(ahead,path,now);
+  }
+
   #prepareSceneDecor(scene) {
     this.preparedDecor.length = 0;
     const assets = scene?.decorAssets;
     if (!assets) return;
+    const envelopes = new WeakMap();
     for (const decor of scene.decor ?? []) {
       const frames = assets[decor.asset];
       if (!frames?.length) continue;
       const isStatic = decor.frameIndex != null || !(decor.frameMs > 0 && frames.length > 1);
       const first = frames[decor.frameIndex ?? 0];
+      if (!first) continue;
+      // An animated object can reach across a cell even if its idle frame cannot.
+      const key = isStatic ? first : frames;
+      let extent = envelopes.get(key);
+      if (!extent) {
+        let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
+        for (const f of isStatic ? [first] : frames) {
+          const fx = f.offX ?? 0, fy = f.offY ?? 0;
+          x = Math.min(x,fx);
+          y = Math.min(y,fy);
+          right = Math.max(right,fx+drawWidth(f));
+          bottom = Math.max(bottom,fy+drawHeight(f));
+        }
+        extent = {x,y,w:right-x,h:bottom-y};
+        envelopes.set(key,extent);
+      }
       this.preparedDecor.push({
+        box:{x:decor.x+extent.x,y:decor.y+extent.y,w:extent.w,h:extent.h,dynamic:decor.dynamic},
         decor,
         frames,
         isStatic,
@@ -785,10 +895,10 @@ void main() {
     return entry;
   }
 
-  texture(url, highPriority = false) {
+  texture(url, highPriority = false, viewOnly = false) {
     const raw = this.scene.rawTextures?.[url];
     return this.cache.request(url, highPriority,
-      raw?.bytes instanceof Uint8Array && raw.width > 0 && raw.height > 0 ? raw : null);
+      raw?.bytes instanceof Uint8Array && raw.width > 0 && raw.height > 0 ? raw : null, viewOnly);
   }
 
   #imageSlot(texture, palette = null) {
@@ -921,7 +1031,7 @@ void main() {
   }
 
   sprite(frame, x, y, alpha = 1, highPriority = false, paletteId = null, paletteRow = 0, tint = null) {
-    const t = this.texture(frame.texture, highPriority);
+    const t = this.texture(frame.texture, highPriority, true);
     if (t) {
       const palId = paletteId ?? frame.paletteId ?? null;
       const pal = palId != null ? (this.palettes.get(palId) ?? this.defaultPalette) : this.defaultPalette;
@@ -986,7 +1096,7 @@ void main() {
     paletteRow = 0,
     tint = null,
   ) {
-    const t = this.texture(frame.texture, highPriority);
+    const t = this.texture(frame.texture, highPriority, true);
     if (!t) return false;
     const isIndexed = Boolean(t.indexed);
     const palId = paletteId ?? frame.paletteId ?? null;
@@ -1121,7 +1231,7 @@ void main() {
     this.actorSurfaceTextures.clear();
   }
 
-  #syncActorSurfaceTexture(entityId, surface) {
+  #syncActorSurfaceTexture(entityId, surface, update) {
     const key = String(entityId ?? '__owner__');
     const gl = this.gl;
     const rev = surface.revision ?? 0;
@@ -1151,7 +1261,7 @@ void main() {
       return entry;
     }
     entry.lastFrame = this.frame;
-    if (entry.revision !== rev || entry.width !== w || entry.height !== h) {
+    if ((update && entry.revision !== rev) || entry.width !== w || entry.height !== h) {
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, entry.texture);
       if (gl.texSubImage2D && entry.width === w && entry.height === h &&
@@ -1184,14 +1294,16 @@ void main() {
   #drawGroundTilesCached(scene, cw, rh, right, bottom) {
     // Pre-composited ground image sheets (replaces legacy small-tile rendering when provided).
     if (Array.isArray(scene.groundImages) && scene.groundImages.length > 0) {
-      for (let i = 0; i < scene.groundImages.length; i++) {
-        const sheet = scene.groundImages[i];
+      const sheets = this.groundGrid.query(this.left,this.top,right,bottom);
+      this.groundCandidates = sheets.length;
+      this.culledCount += scene.groundImages.length - sheets.length;
+      for (const sheet of sheets) {
         if (!sheet?.texture || !(sheet.w > 0) || !(sheet.h > 0)) continue;
         if (!inViewport(sheet.x, sheet.y, sheet.w, sheet.h, this.left, this.top, right, bottom)) {
           this.culledCount++;
           continue;
         }
-        const tex = this.texture(sheet.texture, true);
+        const tex = this.texture(sheet.texture, true, true);
         if (tex) {
           if (sheet.linear !== false && !tex._linearApplied && tex.texture && !tex.indexed) {
             const gl = this.gl;
@@ -1634,6 +1746,7 @@ void main() {
     this.drawnLabels = 0;
     this.drawnVfx = 0;
     this.culledCount = 0;
+    this.groundCandidates = this.decorCandidates = this.triangles = 0;
     if (!this.bound) this.bound = this.whiteTexture;
     this.width = this.canvas.clientWidth;
     this.height = this.canvas.clientHeight;
@@ -1681,6 +1794,7 @@ void main() {
       this.effectiveZoom = this.zoom;
     }
 
+    this.hitFlashes.prune(now);
     if (this.worldRenderer && this.#drawWorld(position, now, options)) return;
     this.#resize(this.canvas);
     const ownerApp = options.appearances?.get?.(options.owner) ?? null;
@@ -1765,7 +1879,6 @@ void main() {
       seenStallRefs.add(s);
       allStalls.push(s);
     }
-    this.hitFlashes.prune(now);
 
     // Ground-underlay VFX (e.g. `ice-wave`, `medusa-petrify` stone circle) draw beneath actors!
     for (const v of allVfx) {
@@ -1777,8 +1890,10 @@ void main() {
     let poolCount = 0;
     let orderSeq = 0;
 
-    for (let i = 0; i < this.preparedDecor.length; i++) {
-      const entry = this.preparedDecor[i];
+    const nearby = this.decorGrid.query(this.left,this.top,right,bottom);
+    this.decorCandidates = nearby.length;
+    this.culledCount += this.preparedDecor.length - nearby.length;
+    for (const entry of nearby) {
       const decor = entry.decor;
       const f = entry.isStatic
         ? entry.staticFrame
@@ -1844,19 +1959,21 @@ void main() {
       }
     }
 
-    const poses = options.combat;
+    const actorDetails = this.actorBudget.update(this,position,now,options);
     const points = this.actorPoints ??= new Map();
     points.clear();
     for (const actor of options.remotes ?? []) points.set(actor.id,actor);
     if (options.owner) points.set(options.owner, position);
 
-    const poseFrame = (id, anim, pos, clipSet) => {
-      const pose = poses?.pose(id, now);
-      const aim = points.get(pose?.target);
-      if (pose?.action === 'attack' && aim && (aim.x !== pos.x || aim.y !== pos.y)) {
-        anim.angle = Math.atan2(aim.y - pos.y, aim.x - pos.x);
+    const poseFrame = (detail, anim, clipSet, slot = 0) => {
+      if (!detail.level) return combatFrame(scene,anim,detail.pose,now,clipSet);
+      const saved = detail.frames[slot] ??= {};
+      const clip = clipSet?.[anim.moving ? 'walk' : 'idle'];
+      if (detail.update || saved.clip !== clip || !saved.frame) {
+        saved.clip = clip;
+        saved.frame = combatFrame(scene,anim,detail.pose,now,clipSet);
       }
-      return combatFrame(scene, anim, pose, now, clipSet);
+      return saved.frame;
     };
 
     const resolveActorTintAndAlpha = (entityId, baseAlpha, layerTint = null, explicitFlash = 0) => {
@@ -1871,6 +1988,12 @@ void main() {
     };
 
     const pushActorLayers = (entityId, anim, pos, info, app, alpha, isSelected, explicitFlash = 0) => {
+      const detail = actorDetails.get(entityId);
+      const pose = detail.pose;
+      const aim = points.get(pose?.target);
+      if (pose?.action === 'attack' && aim && (aim.x !== pos.x || aim.y !== pos.y)) {
+        anim.angle = Math.atan2(aim.y - pos.y, aim.x - pos.x);
+      }
       const shieldKind = shieldByEntity?.get?.(entityId) ?? -1;
       const customSurface = options.actorSurfaces?.get?.(entityId) ?? null;
       if (customSurface?.canvas && customSurface.w > 0 && customSurface.h > 0) {
@@ -1882,7 +2005,7 @@ void main() {
           return;
         }
         const style = resolveActorTintAndAlpha(entityId, alpha, null, explicitFlash);
-        const surfaceTex = this.#syncActorSurfaceTexture(entityId, customSurface);
+        const surfaceTex = this.#syncActorSurfaceTexture(entityId, customSurface, detail.update);
         const item = this.#allocDrawItem(poolCount++);
         item.kind = 'surface';
         item.depth = pos.y;
@@ -1907,7 +2030,7 @@ void main() {
         let emittedAny = false;
         for (let li = 0; li < paperdoll.length; li++) {
           const layer = paperdoll[li];
-          const lf = poseFrame(entityId, anim, pos, layer.clipSet);
+          const lf = poseFrame(detail, anim, layer.clipSet, li);
           if (!lf) continue;
           const style = resolveActorTintAndAlpha(entityId, alpha, layer.tint, explicitFlash);
           const item = this.#allocDrawItem(poolCount++);
@@ -1936,7 +2059,7 @@ void main() {
         }
       }
       const clipSet = entityId === options.owner ? ownerClipSet : resolveClipSet(scene, info, app);
-      const f = poseFrame(entityId, anim, pos, clipSet);
+      const f = poseFrame(detail, anim, clipSet);
       if (!f) {
         if (
           entityId !== options.owner &&
@@ -2131,6 +2254,8 @@ void main() {
     this.#drawWorldOverlay(overlay, this.left, this.top, right, bottom, now, points, autoStallLabels);
     this.flush();
     this.#pruneActorSurfaceTextures();
+    this.cache.endFrame();
     this.cache.evictIfNeeded();
+    this.#streamAhead(position,now,options,{left:this.left,top:this.top,right,bottom});
   }
 }

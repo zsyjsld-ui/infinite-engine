@@ -180,6 +180,17 @@ export class AssetRelease {
     } finally { this.assembling -= file.size; }
   }
 
+  // Speculation never allocates a whole file. Leave room for current demand.
+  async warm(path, {signal} = {}) {
+    signal?.throwIfAborted();
+    if (this.active >= this.limit-1 || this.queue.length || globalThis.document?.hidden) return 0;
+    const file = this.#file(path);
+    if (!file.blocks.length) return 0;
+    const bytes = await this.#block(file,0,true);
+    signal?.throwIfAborted();
+    return bytes.byteLength;
+  }
+
   // Warm at most one block at a time. Never assemble an optional model.
   // A new scene retires pending work after the current shared block.
   async prefetch(paths = [], connection = globalThis.navigator?.connection) {

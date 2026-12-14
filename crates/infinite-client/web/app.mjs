@@ -1188,6 +1188,14 @@ globalThis.infiniteDiagnostics = () => ({
         textureBudget: view.cache?.maxBytes,
         uploadBudget: view.cache?.maxUploadBytesPerFrame,
         projection: view.ground ? '3d' : 'classic',
+        actorLevels: view.actorBudget?.counts.slice(),
+        actorUpdates: view.actorBudget?.updated,
+        decorCandidates: view.decorCandidates,
+        groundCandidates: view.groundCandidates,
+        retiredTextures: view.cache?.retired,
+        triangles: view.triangles,
+        stream: view.stream && {started:view.stream.started,completed:view.stream.completed,
+          failed:view.stream.failed, residentChunks:view.chunkCache?.cache.size ?? 0},
         loading: view.loading,
         queued: view.cache?.queuedCount ?? view.queue.length,
         textureBytes: view.textureBytes,
@@ -1240,7 +1248,7 @@ async function activateScene(bundle, generation) {
       $('world'),
       nextScene,
       nextScene.performanceCapture ? event => performanceCapture?.upload(event) : null,
-      {readAsset},
+      {readAsset, warmAsset:loader.release?.warm?.bind(loader.release)},
     );
     sound = new SoundScheduler({ soundManifest: nextScene.sounds ?? null, fetchArrayBuffer:readAsset });
   }
