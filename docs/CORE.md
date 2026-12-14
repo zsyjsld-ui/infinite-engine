@@ -1128,6 +1128,19 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 GPU 计时使用 [Khronos 的 WebGL2 异步计时扩展](https://registry.khronos.org/webgl/extensions/EXT_disjoint_timer_query_webgl2/)，最多约每秒 10 次，至多一个在途查询，稍后取回可用结果，丢弃失效或超时样本。第三方三维适配器可提供 `timingContext` 让引擎计时，使用自有查询时请省略。计时范围只含该上下文内的绘图工作，不包含桌面合成和显示器扫描输出。
 
+### 百人团战的特效与战斗信息
+
+在[百人同屏示例](../crates/infinite-client/examples/crowd-view.html)中勾选“百人团战”。再切换“限制次要特效与重叠文字”，观察自己、锁定目标、来袭火球和橙色预警圈。计数显示筛选后数量与输入量。可在固定画质下做对照，或选择自动适配。示例每帧生成 302 个特效描述、1,600 个粒子、100 条血条和 200 条文字，使用合成标记和几何体。重复播放可向 `battleFrame(options,position,now,phase)` 传入固定毫秒相位。
+
+`SpriteView.draw` 默认在经典与三维视角共用一次战斗信息筛选。设计参考 [Epic 关于 Niagara 效果类型与重要性裁剪的说明](https://dev.epicgames.com/community/learning/knowledge-base/LJnb/unreal-engine-niagara-scalability-effect-types)。这里按本地战斗关系保护关键反馈，同时限制装饰实例、粒子和估算的透明覆盖面积。只处理展示副本，原始战斗事件、生命值、选取、碰撞、投射物列表和网络频率都保持原样。
+
+- `options.vfx` 和 `worldOverlay.vfx` 共用预算。建议特效提供 `sourceId` 和 `targetId`，与角色 ID 使用相同类型。自己施放、指向自己、锁定目标施放、`criticalActors` 集合中角色施放的效果，及标有 `danger`、`telegraph`、`critical` 或 `cosmetic:false` 的效果始终保留。这些效果不占用装饰额度。重要预警应显式标记，`radius` 使用逻辑坐标半径。
+- 对可省略的光点、余波和地面装饰标记 `cosmetic:true`。可设 `mergeKey` 标识同类，用 `radiusPx` 指定缩放前的估计半径。拥挤时在同层同一世界网格中选取代表，优先靠近画面中心的区域，按原顺序提交。默认仅已知来源的部分远端程序化效果自动参与，未声明的自定义效果、来源不明的效果、地面提示、贴图动画和飞行物保留。真实投射物和爆炸范围应走 `worldOverlay.flights`。
+- 画质档 0、1、2 下，装饰实例上限分别为 48、32、20，粒子为 128、72、36，估计覆盖量为视口面积的 75%、48%、28%。小视口会再降低实例上限。覆盖量按包围框估算，不能替代 GPU 计时。标记为关键的内容过多时，总量仍可能超出这些数字。
+- 本人和选中目标的血条、名字、控制、伤害和治疗优先排布。本人对同一目标的最近一次伤害和治疗各保留一秒的显示机会，后到的他人事件仍更新常规查询。其余血条优先显示低生命与有护盾的角色。最多取 32 处可见预警或爆炸范围留出文字空间，所有预警仍可绘制。极端拥挤且没有空位时，关键反馈可能重叠。掉落和摊位文字按原有逻辑处理。
+- 三维适配器从 `render` 收到筛选后的 `options`。战斗文字与血条提供 CSS 像素 `screenX`、`screenY`，从角色脚点投影再做屏幕偏移。三维世界坐标保留。示例的 Canvas 文字层不计入 WebGL 的 GPU 查询。
+- `view.combatStats` 或 `infiniteDiagnostics().renderer.combat` 给出本帧的输入、保留、保护、合并、粒子、文字和血条数量。它们统计送往绘制的描述，实际像素还受视口和资源就绪状态影响。设 `scene.combatBudget=false` 可关闭特效筛选和信息排布，此时统计为空。
+
 ## 可选多层地图
 
 `infinite_core::surfaces` 将独立地表映射为不同模拟世界。旧客户端可使用现有切图协议。每个实例和角色使用当前允许的单向连接构建 `SurfaceGraph`，最多 128 条。双向楼梯配置两个不同 ID。`route` 按最少换层次数规划，平局保留声明顺序，地面各段交给原有的限额寻路。默认 `clear_sight` 只允许同层无遮挡的线段。换层前用权威位置和最新权限重新执行 `transfer`，通过后由应用提交既有的地图交接。层间连接的入口与落地均需可站立，触发半径以 1/16 像素为单位。已有单层地图无需迁移。这一接口不模拟连续垂直物理或跨楼层弹道。

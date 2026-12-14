@@ -1210,6 +1210,7 @@ globalThis.infiniteDiagnostics = () => ({
         groundCandidates: view.groundCandidates,
         retiredTextures: view.cache?.retired,
         triangles: view.triangles,
+        combat: view.combatStats,
         stream: view.stream && {started:view.stream.started,completed:view.stream.completed,
           failed:view.stream.failed, residentChunks:view.chunkCache?.cache.size ?? 0},
         loading: view.loading,

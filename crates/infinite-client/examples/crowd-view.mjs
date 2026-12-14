@@ -1,12 +1,20 @@
 // Reproducible mixed-atlas WebGL2 workload. No external images or game data.
-export function crowdScene(count = 100) {
+export function crowdScene(count = 100, markers = false) {
   const rawTextures = {};
   const sets = [];
   for (let i=0;i<8;i++) {
     const texture='layer-'+i, indexed=i%3===1, semantic=i%3===2;
     const bytes=new Uint8Array(32*32*(indexed?1:4));
     for(let j=0;j<1024;j++) {
-      const value=(i*33+j%23)%255+1;
+      // The optional faceted tokens keep the four layers and full quad
+      // extents while leaving the ground visible between actors.
+      const layer=i%4, x=j%32-16+layer, y=Math.floor(j/32)+i%3;
+      if (markers) {
+        const span=y<10 ? y*0.75 : 6+(y-10)*0.14;
+        if (y<1 || y>29 || Math.abs(x)>span || (layer===1 && y>10) ||
+            (layer===2 && (y<10 || x<1)) || (layer===3 && y!==12 && y!==26)) continue;
+      }
+      const value=markers ? (x<0?48:96)+i*13 : (i*33+j%23)%255+1;
       if(indexed) bytes[j]=value;
       else bytes.set(semantic?[value,160,j%4,255]:[value,180-i*13,35+i*18,155],4*j);
     }
@@ -50,8 +58,8 @@ export function benchmark(SpriteView,canvas,count=100) {
 
 // A deterministic 16,384 x 16,384 world. The same route can be run with
 // spatialIndex=false to compare against a complete traversal.
-export function landscape(spatialIndex = true) {
-  const {scene,options} = crowdScene();
+export function landscape(spatialIndex = true, markers = false) {
+  const {scene,options} = crowdScene(100,markers);
   scene.spatialIndex = spatialIndex;
   scene.clampCameraBounds = false;
   scene.groundImages = [];
@@ -88,4 +96,42 @@ export function landscape(spatialIndex = true) {
   }
   move(8192,8192);
   return {scene,options,move};
+}
+
+// Identical input for budget on/off and both camera modes. A fixed phase
+// lets profilers replay the same dense spell sequence at any frame rate.
+export function battleFrame(options,position,now,phase=now) {
+  const bars=[], labels=[], vfx=[];
+  const owner=options.owner, selected=options.remotes[45]?.id;
+  const actors=[{id:owner,...position},...options.remotes];
+  for (const [i,{id,x,y}] of actors.entries()) {
+    const self=id===owner, target=id===selected;
+    const t=((phase+i*91)%900)/900;
+    const ratio=0.12+((i*17+57)%83)/100;
+    bars.push({entityId:id,x,y:y-37,widthPx:self?64:40,ratio,
+      r:self?0.18:target?1:0.82,g:self?1:target?0.76:0.4,b:self?0.84:0.25});
+    labels.push({entityId:id,kind:'actor',x,y:y-44,pill:true,
+      text:self?'自己':target?'锁定目标':'队员 '+i,r:self?0.4:1,g:target?0.8:1,b:self?0.94:0.56});
+    const heal=i%5===3;
+    labels.push({entityId:id,kind:heal?'healing':'damage',x,y:y-54-16*t,
+      sourceId:target?owner:actors[(i+1)%actors.length].id,
+      text:(heal?'+':'−')+(74+(71*i)%361),alpha:self||target?1:1-t*0.65,
+      scale:self||target?1.9:1.35,r:heal?0.4:1,g:heal?1:self?0.32:0.86,b:0.45});
+    const effect={x,y,sourceId:id,cosmetic:true,startedAt:now-t*900,durationMs:900};
+    vfx.push({...effect,layer:'ground',kind:'ice-wave',scale:1.1,alpha:0.68});
+    vfx.push({...effect,kind:heal?'star-heal':'firework-burst',scale:0.65,alpha:0.74});
+    const circles=[];
+    for (let j=0;j<16;j++) {
+      const angle=j*Math.PI/8+t, radius=9+24*t;
+      circles.push({x:Math.cos(angle)*radius,y:Math.sin(angle)*radius-20,
+        radius:1.5,color:heal?0x5bf298:0xffcf68,alpha:0.9-0.6*t});
+    }
+    vfx.push({...effect,kind:'sparks',circles});
+  }
+  const {x,y}=position;
+  vfx.push({x:x+22,y:y+3,kind:'firework-burst',sourceId:'p2',danger:true,radius:48,
+    scale:0.9,startedAt:now-260,durationMs:620,tint:[1,0.21,0.08]});
+  vfx.push({x:x-76+phase%720/10,y,kind:'fireball',sourceId:'p3',targetId:owner});
+  const flights=[{x:x+22,y:y+3,blast:true,radius:48}];
+  return {...options,worldOverlay:{...options.worldOverlay,selectedTargetId:selected,bars,labels,vfx,flights}};
 }

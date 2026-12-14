@@ -37,6 +37,11 @@
       <option value="1">模拟中等压力</option><option value="2">模拟高压力</option>
     </select>
   </nav>
+  <nav>
+    <label><input id="battle" type="checkbox"> 百人团战</label>
+    <label><input id="budget" type="checkbox" checked disabled> 限制次要特效与重叠文字</label>
+    <output id="combat"></output>
+  </nav>
   <section><canvas id="base"></canvas><canvas id="world" hidden></canvas></section>
   <footer><output id="stats"></output><output id="point"></output></footer>
   <output id="details"></output><br>
@@ -45,10 +50,10 @@
 <script type="module">
   import {attachHealth} from '../web/health-panel.mjs';
   import {SpriteView} from '../web/renderer.mjs';
-  import {crowdScene,landscape} from './crowd-view.mjs';
+  import {crowdScene,landscape,battleFrame} from './crowd-view.mjs';
   import {crowdWorld} from './crowd-world.mjs';
   const get=id=>document.getElementById(id);
-  const small=crowdScene();
+  const small=crowdScene(100,true);
   let large, {scene,options}=small;
   const view=new SpriteView(get('base'),scene);
   const refreshHealth=attachHealth(get('health-check'),view);
@@ -72,7 +77,7 @@
     const orbit=!!view.worldRenderer;
     const active=get('map').checked;
     get('travel').disabled=!active;
-    ({scene,options}=active ? (large ??= landscape()) : small);
+    ({scene,options}=active ? (large ??= landscape(true,true)) : small);
     view.switchScene(scene);
     mode(orbit);
   };
@@ -94,13 +99,21 @@
     const tier=get('tier').value;
     options.continuous=!document.hidden;
     if (tier!=='') view.frameBudget.level=Number(tier);
-    view.draw(scene.spawn,now,options);
+    const battle=get('battle').checked;
+    get('budget').disabled=!battle;
+    scene.combatBudget=get('budget').checked;
+    const display=battle ? battleFrame(options,scene.spawn,now) : options;
+    view.draw(scene.spawn,now,display);
     refreshHealth();
     frames++;
     if (!start || now-start>=1000) {
       const fps=start ? Math.round(frames*1000/(now-start))+' FPS' : '采样中';
       get('stats').value=[fps,view.drawCalls+' 批',Math.round(view.renderScale*100)+'% 分辨率',
         view.ground ? '旋转 '+camera.yaw+'° · 俯角 '+camera.pitch+'°' : view.drawnSprites+' 层'].join('   /   ');
+      const stats=view.combatStats;
+      get('combat').value=stats ? '特效 '+stats.kept+'/'+stats.input+' · 粒子 '+stats.particlesOut+'/'+stats.particlesIn+
+        ' · 文字 '+stats.labelsOut+'/'+stats.labelsIn+' · 血条 '+stats.barsOut+'/'+stats.barsIn :
+        battle ? '全量显示' : '';
       const chunks=view.chunkCache;
       const ready=chunks ? [...chunks.wanted].filter(key=>chunks.get(key)).length : 0;
       const workload=view.ground ? view.triangles+' 三角形'+(chunks?.wanted.size?' · 可见分区就绪 '+ready+'/'+chunks.wanted.size:'')

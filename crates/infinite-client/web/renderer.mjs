@@ -7,6 +7,7 @@
 // - Static ground tile geometry cache & pre-indexed decor descriptors
 // - World-space zero-DOM glyph/label & bar overlay layer (eliminating browser Layout thrash)
 
+import { combatDisplay } from './combat-display.mjs';
 import { combatFrame } from './battle-presentation.mjs';
 import {
   drawWidth,
@@ -252,6 +253,7 @@ export class SpriteView {
     this.drawnSprites = 0;
     this.drawnLabels = 0;
     this.drawnVfx = 0;
+    this.combatStats = null;
     this.culledCount = 0;
     this.direction = 0;
     this.distance = 0;
@@ -576,6 +578,7 @@ void main() {
       this.#resize(renderer.canvas);
       const chunks = this.#visibleChunks(this.ground.bounds,now);
       const actorDetails = this.actorBudget.update(this,position,now,options);
+      options = combatDisplay(this,options,position,now);
       const counts = renderer.render({ground: this.ground, scene: this.scene, position, now, options, chunks, actorDetails,
         qualityLevel: this.qualityLevel, renderScale: this.renderScale});
       this.#streamAhead(position,now,options,this.ground.bounds);
@@ -1559,7 +1562,8 @@ void main() {
     if (ageMs > durationMs) return;
     const t = Math.min(1, ageMs / Math.max(1, durationMs));
     const fade = (1 - t) * alpha;
-    if (!inViewport(v.x - 96, v.y - 96, 192, 192, left, top, right, bottom)) return;
+    const reach = 114 * Math.max(1, Math.abs(scale));
+    if (!inViewport(v.x - reach, v.y - reach, reach*2, reach*2, left, top, right, bottom)) return;
 
     const kind = v.kind ?? '';
     if (kind === 'ice-wave') {
@@ -1802,6 +1806,7 @@ void main() {
     this.drawnSprites = 0;
     this.drawnLabels = 0;
     this.drawnVfx = 0;
+    this.combatStats = null;
     this.culledCount = 0;
     this.groundCandidates = this.decorCandidates = this.triangles = 0;
     if (!this.bound) this.bound = this.whiteTexture;
@@ -1919,6 +1924,7 @@ void main() {
       this.quad(this.colors.get('authority'), x - 2, y - 2, 4, 4);
     }
 
+    options = combatDisplay(this,options,position,now);
     const overlay = options.worldOverlay ?? null;
     const shieldByEntity = overlay?.shields ?? null;
     const selectedId = overlay?.selectedTargetId ?? null;

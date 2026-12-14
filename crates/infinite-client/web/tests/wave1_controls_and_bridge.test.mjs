@@ -612,6 +612,24 @@ test('BattlePanel coalesces ITB2 receiveBatch, keeps non-combat NPCs & Appearing
   assert.ok(ownerTexts.includes('−28'));
   assert.ok(ownerTexts.includes('+15'));
   assert.ok(ownerTexts.includes('眩晕生效'));
+
+  // Distinct attackers address the same target within one network batch.
+  scene.statuses = scene.controls = true;
+  mockComponentData.rows.push(
+    {entity:'4:1',kind:2,words:[11,0,0,0,1700005000,0,1]},
+    {entity:'5:1',kind:2,words:[0,0,0,0,1700005000,0,7]},
+  );
+  panel.receiveBatch([{result:11},{result:9,events:[
+    {kind:3,attacker:'1:1',target:'4:1',a:23,b:37,ms:600},
+    {kind:3,attacker:'5:1',target:'4:1',a:8,b:29,ms:601},
+  ]}]);
+  panel.render({left:0,top:0,width:800,height:600,zoom:1},visible,ownerAtOrigin,mockNow);
+  const label = (id,kind) => panel.worldOverlay.labels.find(l=>l.entityId===id && l.kind===kind);
+  assert.equal(label('4:1','damage').sourceId,'1:1');
+  assert.equal(label('4:1','damage').text,'−23');
+  assert.match(label('4:1','actor').text,/灼烧/);
+  assert.doesNotMatch(label('4:1','actor').text,/眩晕/);
+  assert.match(label('5:1','actor').text,/眩晕/);
 });
 
 test('Classic desktop mouse + keyboard controls: 1-packet right-click route, context menu, Q~Y SmartCast, IME guard, and optional WASD recovery', () => {

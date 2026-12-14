@@ -1020,11 +1020,12 @@ export class BattlePanel {
         scale: 1,
       });
     }
-    const h = this.presentation.healing(entityId, now);
+    const owner = this.state.owner.id;
+    const h = this.presentation.healing(entityId, now, true);
     if (h) {
       labels.push({
         kind: 'healing',
-        entityId,
+        entityId, sourceId: h.sourceId,
         text: h.amount ? `+${h.amount}` : '治疗生效',
         x: anchorX,
         y: anchorY - 18 - 22 * h.progress,
@@ -1032,7 +1033,7 @@ export class BattlePanel {
         g: 1.0,
         b: 0.75,
         alpha: Math.max(0, 1 - h.progress),
-        scale: 1.15,
+        scale: entityId === owner || h.sourceId === owner ? 1.4 : 1.15,
       });
     }
     const loss = this.presentation.netLoss(entityId, now);
@@ -1042,19 +1043,19 @@ export class BattlePanel {
         r:0.95, g:0.75, b:0.55, alpha:0.9, scale:1,
       });
     }
-    const hit = this.presentation.damage(entityId, now);
+    const hit = this.presentation.damage(entityId, now, true);
     if (hit) {
       labels.push({
         kind: 'damage',
-        entityId,
+        entityId, sourceId: hit.sourceId,
         text: hit.amount === 0 ? '护盾吸收' : `−${hit.amount}`,
         x: anchorX,
         y: anchorY - 12 - 24 * hit.progress,
         r: 1.0,
-        g: 0.83,
+        g: entityId === owner ? 0.44 : 0.83,
         b: 0.42,
         alpha: Math.max(0, 1 - hit.progress),
-        scale: 1.25,
+        scale: entityId === owner || hit.sourceId === owner ? 1.55 : 1.25,
       });
     }
   }
@@ -1191,7 +1192,17 @@ export class BattlePanel {
 
     // 3. Remote target overhead names, HP/shield bars, status timers & floating feedback (zero DOM!)
     const ms = this.serverNow(now);
-    const rows = this.componentData.rows;
+    const byEntity = new Map();
+    if (this.scene.statuses || this.scene.controls) {
+      for (const row of this.componentData.rows) {
+        if (row.kind !== 2) continue;
+        const type = row.words[6];
+        if (type !== 1 && !(type >= 5 && type <= 9)) continue;
+        let group = byEntity.get(row.entity);
+        if (!group) byEntity.set(row.entity, group = {statuses: [], controls: []});
+        (type === 1 ? group.statuses : group.controls).push(row);
+      }
+    }
     for (const target of this.state.targets) {
       const actor = remoteById.get(target.id);
       const vital = this.vitalById.get(target.id);
@@ -1217,7 +1228,7 @@ export class BattlePanel {
         : (this.scene.lifecycle ? '已倒下 · 等待尸体回收' : '已倒下 · 等待恢复');
 
       if (this.scene.statuses) {
-        const states = rows.filter(r => r.entity === target.id && r.kind === 2 && r.words[6] === 1);
+        const states = byEntity.get(target.id)?.statuses ?? [];
         if (states.length) {
           text +=
             '\n' +
@@ -1233,9 +1244,7 @@ export class BattlePanel {
         }
       }
       if (this.scene.controls) {
-        const states = rows.filter(
-          r => r.entity === target.id && r.kind === 2 && r.words[6] >= 5 && r.words[6] <= 9,
-        );
+        const states = byEntity.get(target.id)?.controls ?? [];
         if (states.length) {
           text +=
             '\n' +

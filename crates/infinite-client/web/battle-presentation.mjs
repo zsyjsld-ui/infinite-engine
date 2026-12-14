@@ -21,7 +21,7 @@ export class BattlePresentation {
         if (!v.health || !a.hp || v.health.current>=a.hp.current || a.hp.maximum!==v.health.maximum || dead) a.netLoss=null;
       }
       a.hp=v.health;
-      if(dead!==a.dead){a.dead=dead;a.deadAt=now;a.release=null;a.damage=null;a.healing=null;}
+      if(dead!==a.dead){a.dead=dead;a.deadAt=now;a.release=null;a.damage=null;a.healing=null;a.ownDamage=null;a.ownHealing=null;}
       if(dead){a.windup=null;a.controlNotice=null;continue;}
       if(v.windup){if(a.windup?.key!==v.windup.startMs){a.windup={key:v.windup.startMs,target:v.windup.target,at:now,duration:Math.max(1,v.windup.hitMs-v.windup.startMs)};a.aim=v.windup.target;a.release=null;}}
       else a.windup=null;
@@ -36,14 +36,19 @@ export class BattlePresentation {
       if(e.kind===2){if(a&&(!a.windup||a.windup.key===e.a)){a.windup=null;a.release=null;}if(e.attacker===state.owner.id)this.cancelledAt=now;}
       if(e.kind===3){
         if(a&&!a.dead&&a.release?.ms!==e.ms)a.release={at:now,target:a.aim??e.target,ms:e.ms};
-        if(target)target.damage={at:now,amount:e.a};
+        if(target)target.damage={at:now,amount:e.a,sourceId:e.attacker};
         if(e.attacker===state.owner.id){const key=`${e.attacker}/${e.ms}`;let batch=batches.get(key);if(!batch){batch={ms:e.ms,count:0,damage:0};batches.set(key,batch);}batch.count++;batch.damage+=e.a;}
       }
       // A reaction can hurt without releasing a cast, changing aim, clearing
       // an existing windup, or contributing to the owner's active-hit batch.
-      if(e.kind===5&&target)target.damage={at:now,amount:e.a,reflected:true};
+      if(e.kind===5&&target)target.damage={at:now,amount:e.a,reflected:true,sourceId:e.attacker};
       // Friendly treatment never releases an attack, changes aim or mutates HP.
-      if(e.kind===8&&target&&!target.dead)target.healing={at:now,amount:e.a,skill:e.skill};
+      if(e.kind===8&&target&&!target.dead)target.healing={at:now,amount:e.a,skill:e.skill,sourceId:e.attacker};
+      // One personal sample per target survives intervening hits from the crowd.
+      if (target && e.attacker===state.owner.id) {
+        if (e.kind===3 || e.kind===5) target.ownDamage=target.damage;
+        if (e.kind===8 && !target.dead) target.ownHealing=target.healing;
+      }
       // A short control can begin and end before the next snapshot. Keep a
       // brief notice of the transition, never a second simulated control state.
       if((e.kind===6||e.kind===7)&&target&&!target.dead)target.controlNotice={at:now,kind:e.controlKind,ended:e.kind===7,effect:e.effect};
@@ -62,9 +67,19 @@ export class BattlePresentation {
     if(a.release&&now-a.release.at<180)return{action:'attack',target:a.release.target,progress:.75+.25*Math.max(0,now-a.release.at)/180,windup:false};
     return null;
   }
-  damage(id,now){const d=this.actors.get(id)?.damage;return d&&now-d.at<1000?{...d,progress:Math.max(0,now-d.at)/1000}:null;}
+  #feedback(latest,personal,now) {
+    const item=personal && now-personal.at<1000 ? personal : latest;
+    return item && now-item.at<1000 ? {...item,progress:Math.max(0,now-item.at)/1000} : null;
+  }
+  damage(id,now,preferOwn=false) {
+    const a=this.actors.get(id);
+    return this.#feedback(a?.damage,preferOwn && a?.ownDamage,now);
+  }
   netLoss(id,now){const d=this.actors.get(id)?.netLoss;return d&&now-d.at<450?d.amount:null;}
-  healing(id,now){const h=this.actors.get(id)?.healing;return h&&now-h.at<1000?{...h,progress:Math.max(0,now-h.at)/1000}:null;}
+  healing(id,now,preferOwn=false) {
+    const a=this.actors.get(id);
+    return this.#feedback(a?.healing,preferOwn && a?.ownHealing,now);
+  }
   controlNotice(id,now){const a=this.actors.get(id),n=a?.controlNotice;return !a?.dead&&n&&now-n.at<700?n:null;}
 }
 export function combatFrame(scene,animation,pose,now,clipSet=null){

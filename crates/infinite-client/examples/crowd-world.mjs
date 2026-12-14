@@ -71,6 +71,7 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
   gl.vertexAttribDivisor(1,1);
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.045,0.105,0.145,1);
+  let hud;
   return {
     canvas,camera,timingContext:gl,chunkCapacity:12,
     // The offline demo builds local floor instances. A host can instead
@@ -81,7 +82,7 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
       const [,x,y]=key.split('/').map(Number);
       return [x*64+256,y*64+256,(x+y)%16?-1:-2];
     },
-    render({ground,position,options,actorDetails,chunks}) {
+    render({ground,position,options,actorDetails,chunks,now}) {
       if (gl.isContextLost()) throw Error('3D context lost');
       const {matrix:m,eye:e,pixelsPerUnit:u,depthRatio:r,effectiveZoom:z}=ground;
       const others=options.remotes ?? [];
@@ -129,13 +130,94 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}) {
         }
         first+=count;
       }
+      if (options.worldOverlay?.bars?.length && canvas.parentElement) {
+        if (!hud) {
+          hud=canvas.ownerDocument.createElement('canvas');
+          hud.style.pointerEvents='none';
+          canvas.parentElement.append(hud);
+        }
+        hud.hidden=false;
+        paintBattle(hud,ground,position,options,now);
+      } else if (hud) hud.hidden=true;
       return {drawCalls,triangles,culledCount:others.length+1-rendered};
     },
     dispose(){
+      hud?.remove();
       gl.deleteBuffer(instances);
       gl.deleteBuffer(vertices);
       gl.useProgram(null);
       gl.deleteProgram(program);
     },
   };
+}
+
+// Example adapter only. The engine supplies the shared selection and CSS
+// anchors. The full-detail toggle also works with raw world coordinates.
+function paintBattle(canvas,ground,position,options,now) {
+  const {width,height,effectiveZoom:z,matrix:m}=ground;
+  if (canvas.width!==width || canvas.height!==height) {
+    canvas.width=width;
+    canvas.height=height;
+  }
+  const ctx=canvas.getContext('2d');
+  ctx.clearRect(0,0,width,height);
+  const {vfx,flights,bars,labels}=options.worldOverlay;
+  const feet=new Map(options.remotes.map(a=>[a.id,a]));
+  feet.set(options.owner,position);
+  const anchor=item=>{
+    if (item.screenX!=null) return {x:item.screenX,y:item.screenY};
+    const foot=feet.get(item.entityId) ?? item;
+    const p=ground.screenPoint(foot.x,foot.y);
+    return {x:p.x+(item.x-foot.x)*z,y:p.y+(item.y-foot.y)*z};
+  };
+  function ring(v,r,color) {
+    const p=ground.screenPoint(v.x,v.y);
+    ctx.beginPath();
+    ctx.save();
+    ctx.transform(m.a,m.b,m.c,m.d,p.x,p.y);
+    ctx.arc(0,0,r,0,Math.PI*2);
+    ctx.restore();
+    ctx.strokeStyle=color;
+    ctx.lineWidth=v.blast || v.danger ? 3 : 1.5;
+    ctx.stroke();
+  }
+  for (const v of vfx) {
+    const {x,y}=ground.screenPoint(v.x,v.y);
+    const t=(now-(v.startedAt ?? now))/(v.durationMs ?? 600);
+    ctx.globalAlpha=(1-t)*(v.alpha ?? 1);
+    if (v.circles) {
+      for (const c of v.circles) {
+        ctx.fillStyle=c.color===0x5bf298?'#5bf298':'#ffcf68';
+        ctx.fillRect(x+c.x*z,y+c.y*z,2*z,2*z);
+      }
+    } else if (v.kind==='fireball') {
+      ctx.fillStyle='#ff6832';
+      ctx.beginPath();
+      ctx.arc(x,y-14*z,6*z,0,Math.PI*2);
+      ctx.fill();
+    } else if (v.danger) ring(v,v.radius,'#ff4927');
+    else ring(v,(12+54*t)*v.scale,v.kind==='ice-wave'?'#89edff':v.kind==='star-heal'?'#52ffb5':'#ffd175');
+  }
+  ctx.globalAlpha=1;
+  for (const f of flights) ring(f,f.radius,'#ffad38');
+  for (const b of bars) {
+    const {x,y}=anchor(b),w=b.widthPx;
+    ctx.fillStyle='#0d1722';
+    ctx.fillRect(x-w/2-1,y-1,w+2,6);
+    ctx.fillStyle=b.entityId===options.owner?'#36ffda':b.entityId===options.worldOverlay.selectedTargetId?'#ffca44':'#f88168';
+    ctx.fillRect(x-w/2,y,w*b.ratio,4);
+  }
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+  ctx.lineWidth=3;
+  ctx.strokeStyle='#071724';
+  for (const label of labels) {
+    const {x,y}=anchor(label);
+    ctx.font='bold '+Math.round(12*(label.scale ?? 1))+'px system-ui';
+    ctx.globalAlpha=label.alpha ?? 1;
+    ctx.fillStyle='rgb('+[label.r,label.g,label.b].map(c=>Math.round(c*255)).join(',')+')';
+    ctx.strokeText(label.text,x,y);
+    ctx.fillText(label.text,x,y);
+  }
+  ctx.globalAlpha=1;
 }
