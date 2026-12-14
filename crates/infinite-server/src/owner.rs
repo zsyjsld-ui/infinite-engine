@@ -91,7 +91,15 @@ impl Local {
         let details = if let Ok(Some(a)) = status {
             let version = self.edits.lock().unwrap();
             let host = &a.host;
-            let assessment = host.capacity_assessment();
+            let (assessment, sizing, free) = host.owner_capacity();
+            let sizing = sizing.map(|p| {
+                let safe = u64::from(p.connections) * 8 / 10;
+                let available = safe.saturating_sub(u64::from(p.connections).saturating_sub(free as u64));
+                format!(concat!(
+                    r#"{{"worker":{},"primary":{},"egress":{},"connections":{},"free":{},"#,
+                    r#""shared":{},"dense":{}}}"#),
+                    p.worker, p.primary, p.egress, safe, available, p.shared, p.dense)
+            }).unwrap_or_else(|| "null".into());
             let net = host.egress_health();
             let storage = host.storage_health();
             let tick = host.tick_health();
@@ -113,6 +121,7 @@ impl Local {
                 r#""out":{},"target":{},"saturated":{},"warning":{},"missed":{},"busy":{},"tickUs":{},"#,
                 r#""warningKind":"{}","motionQuality":"{:?}","effort":"{:?}","packingPressure":{},"delayed":{},"late":{},"thinned":{},"#,
                 r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
+                r#""sizing":{},"paceSeconds":{},"batch":{},"#,
                 r#""accepted":{},"timeouts":{},"recovery":{}}}"#),
                 host.local_addr(),a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
                 number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
@@ -123,7 +132,8 @@ impl Local {
                 number(assessment.map(|v| v.delayed_players_bps)),number(assessment.map(|v| v.late_turns_bps)),
                 assessment.is_some_and(|v| v.motion_thinned),
                 storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
-                storage.checkpoint_overdue(),storage.memory.blocked,admission.accepted,admission.timed_out,recovery)
+                storage.checkpoint_overdue(),storage.memory.blocked,
+                sizing,host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,recovery)
         } else { "null".into() };
         let setup=self.station.as_ref().map(|s|s.status()).unwrap_or_else(||"null".into());
         let transfers=self.group.clone().or_else(||self.station.as_ref().and_then(|s|s.group()))
@@ -148,6 +158,20 @@ impl Local {
         let mut parts = body.split('/');
         if parts.next() != Some(version.to_string().as_str()) || parts.next() != Some(a.epoch.to_string().as_str()) {
             return Err(409);
+        }
+        // Keep the existing authenticated, versioned live route. Changing
+        // join pacing must never also change logging or packing preferences.
+        if parts.clone().next() == Some("pace") {
+            parts.next();
+            let enable = match (parts.next(), parts.next()) {
+                (Some("start"), None) => true,
+                (Some("stop"), None) => false,
+                _ => return Err(400),
+            };
+            if !valid() { return Err(503); }
+            if !a.host.set_owner_pacing(enable) { return Err(409); }
+            *version = version.wrapping_add(1);
+            return Ok("ok".into());
         }
         let bits = |v: Option<&str>| match v.map(str::as_bytes) {
             Some([a,b,c]) if [*a,*b,*c].iter().all(|b|matches!(b,b'0'|b'1')) =>

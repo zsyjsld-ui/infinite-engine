@@ -137,6 +137,7 @@
       <article class="panel">
         <div class="head"><h2>管理节点</h2><select id="node" aria-label="管理节点"></select></div>
         <div id="advice"></div>
+        <div id="shortcuts" class="row"></div>
         <div id="about"></div>
         <details id="adaptive"><summary>自动调节与采样详情</summary><div id="signals"></div></details>
       </article>
@@ -187,6 +188,42 @@
     </section>
   </div>
 </main>
+<dialog id="quick" aria-labelledby="quickTitle">
+  <div class="row"><h2 id="quickTitle"></h2><button id="quickClose" class="btn">关闭</button></div>
+  <div class="tabs row">
+    <button id="showPlan">人数试算</button><button id="showActions">快捷管理</button>
+  </div>
+  <div id="plan">
+    <h2 id="room"></h2><p id="basis" class="muted"></p>
+    <div id="trial">
+      <label for="goal">目标在线总人数</label>
+      <div class="row"><input id="goal" type="number" min="1" required max="1000000" step="1" inputmode="numeric">
+        <button class="btn" data-goal="50">50 人</button><button class="btn" data-goal="100">100 人</button>
+      </div>
+      <div id="prediction" aria-live="polite"></div>
+      <div id="limits"></div>
+      <small>按近期负载估算，已预留余量。未采到的团战、线路波动和单地图人数上限仍可能影响结果。</small>
+    </div>
+  </div>
+  <div id="operations" hidden>
+    <p id="quickNote" class="muted"></p>
+    <div class="operation"><div><b>临时放慢登录</b><small id="paceNote"></small></div><button class="btn" id="pace"></button></div>
+    <div class="operation"><div><b>自动优化与告警</b><small>一起开启自适应封包、带宽和容量告警日志。</small></div><button class="btn" id="defaults">全部开启</button></div>
+    <details id="budget"><summary>调整已购资源额度</summary>
+      <p class="muted">填写分给本节点的实际额度。同机多区要分摊，资源服带宽另计。只保存配置，不会购买资源或重启。</p>
+      <form id="quickProfile">
+        <div class="formgrid">
+          <label>CPU（核）<input id="quickCpu" type="number" required min="0.001" max="1000" step="0.001"></label>
+          <label>出口（Mbps）<input id="quickNet" type="number" required min="0.001" max="1000000" step="0.001"></label>
+        </div>
+        <small id="budgetNote"></small>
+        <div class="row end"><button type="button" class="link" id="undoProfile">撤销待启用配置</button><button class="primary" id="saveQuick">核对并保存</button></div>
+      </form>
+    </details>
+    <button class="link" id="moreSettings">查看节点与高级设置 ›</button>
+  </div>
+  <p id="quickError" role="status" hidden></p>
+</dialog>
 <dialog id="confirm"><form method="dialog">
   <h2 id="question"></h2><div id="changes"></div>
   <div class="row end"><button class="btn" value="no">取消</button><button class="primary" value="yes">确认</button></div>

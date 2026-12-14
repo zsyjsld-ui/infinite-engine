@@ -60,7 +60,7 @@ async fn local_only_authenticated_and_bounded() {
     assert!(reply.contains(r#"["zone \"A\""]"#));
     let reply=get("/api/0/state",key.expose(),"localhost").await;
     assert!(reply.contains(r#""id":7"#) && !reply.contains("cluster_secret"));
-    for field in ["warningKind", "motionQuality", "effort", "packingPressure", "delayed", "late", "thinned"] {
+    for field in ["warningKind", "motionQuality", "effort", "packingPressure", "delayed", "late", "thinned", "sizing", "paceSeconds", "batch"] {
         assert!(reply.contains(&format!("\"{field}\":")), "{field}");
     }
     assert!(get("/health.mjs","","localhost").await.contains("export function assess"));
@@ -88,6 +88,19 @@ async fn fixed_tunnel_updates_local_switches_once_and_never_exports_credentials(
         assert!(reply.starts_with(&format!("HTTP/1.1 {code}")));
         assert_eq!(host.owner_switches(),[false,true,false]);
     }
+    let pace = |rev: u64, action: &str| format!("{rev}/0/pace/{action}");
+    let start = pace(revision.wrapping_add(1), "start");
+    for code in [200, 409] {
+        let reply = request(&hub,"POST","/api/0/live",key.expose(),"localhost",&start).await;
+        assert!(reply.starts_with(&format!("HTTP/1.1 {code}")));
+        assert_eq!(host.admission_stats().batch_per_50ms, 4);
+        assert!(host.owner_pacing() > 0);
+    }
+    let stop = pace(revision.wrapping_add(2), "stop");
+    assert!(request(&hub,"POST","/api/0/live",key.expose(),"localhost",&stop).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(host.owner_pacing(), 0);
+    assert!(host.admission_stats().batch_per_50ms >= 10);
+    assert_eq!(host.owner_switches(),[false,true,false]);
     assert!(request(&hub,"GET","/api/local/state",key.expose(),"localhost","").await.starts_with("HTTP/1.1 403"));
     assert!(!f.file().exists());
 }
@@ -100,6 +113,10 @@ async fn edits_preview_validate_compare_and_apply_only_after_reopening() {
     let rev=p.saved.revision;
     let edge=Arc::new(Host::start(config.clone()).await.unwrap());
     let Source::Local(local)=p.edge("demo",&edge).source else {unreachable!()};
+    for (op, code) in [("0/pace/start",503), ("0/pace/start/1",400), ("1/pace/start",409)] {
+        assert_eq!(local.checked("live",&format!("{rev}/{op}"),||false).await,Err(code));
+        assert_eq!(edge.owner_pacing(),0);
+    }
     let line=format!("{rev}\n{}",crate::DeploymentProfile::new(1,1500,None,7200).unwrap());
     for (cmd,code) in [(line.replace("7200","9900"),422),
         (line.replace("1500","0"),400),(format!("{line}port = 42"),400)] {

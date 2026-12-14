@@ -16,6 +16,7 @@ const order = (a,b) => b.rank-a.rank;
 export function assess(n) {
   const issues = [];
   const add = (...args) => issues.push(finding(...args));
+  const limit = (...args) => issues.push({...finding(...args),capacityLimit:true});
   const live = n?.live, m = n?.machine;
   if(!n) add(86,'管理入口不可达','先检查管理进程、配对授权和隧道，再核实游戏服是否在线。');
   if(n?.replicas) {
@@ -34,21 +35,22 @@ export function assess(n) {
     else if(r.storage==='Limited' || has('Storage')) add(71,'存档压力偏高','暂缓新增玩家，检查磁盘响应与最久等待时间。');
     else if(r.storage==='Recovering') add(24,'存档正在恢复','等待写入队列消化，暂时保持现有配置。');
     if(r.blocked) add(82,'存档内存额度已满','先排查写入积压，再核对可用内存与存档预算。');
-    if(has('Full')) add(78,'游戏连接已满','将新玩家分配到有余量的节点。');
-    else if(has('Connections')) add(57,'接近连接上限','提前分流，检查活跃连接和重连队列。');
+    if(has('Full')) limit(78,'游戏连接已满','将新玩家分配到有余量的节点。');
+    else if(has('Connections')) limit(57,'接近连接上限','提前分流，检查活跃连接和重连队列。');
     if(has('Scheduling')) add(68,'模拟步进不稳定','暂缓加人，检查慢分片和同机进程争用。');
     else if(r.busy || has('Cpu') || r.effort==='Paused')
-      add(66,'计算压力偏高','先把新玩家分配到空闲节点。持续繁忙时检查同机任务或增加算力。');
+      limit(66,'计算压力偏高','先把新玩家分配到空闲节点。持续繁忙时检查同机任务或增加算力。');
     const delayed = has('Network') || r.warningKind==='DelayedAcks';
     const shared = has('SharedEgress') || r.warningKind==='SharedLimit';
-    if(shared) add(65,'共享出口余量不足','检查同组流量，把资源下载移出游戏服，必要时改用独立出口。');
+    if(shared) limit(65,'共享出口余量不足','检查同组流量，把资源下载移出游戏服，必要时改用独立出口。');
     else if(has('Egress') || r.warningKind==='LocalLimit')
-      add(64,'出口带宽不足','先将资源下载分流到资源服，再检查出口额度或分区。');
+      limit(64,'出口带宽不足','先将资源下载分流到资源服，再检查出口额度或分区。');
     else if(!delayed && has('Bandwidth'))
       add(62,'重连正在限速','核对出口额度和重连排队人数，等流量回落后再加人。');
     else if(!delayed && (r.saturated || r.warning))
       add(60,'出口或网络确认承压','对比出口流量和确认延迟，先分流下载，再检查网络抖动。');
     if(delayed) add(63,'多人网络确认延迟','先检查丢包、抖动和运营商线路，再决定是否增加带宽。');
+    if(r.paceSeconds>0) add(25,'接入限速中','服主临时放慢了登录和重连，可在快捷管理中提前恢复。');
     if(!issues.length && r.thinned) add(23,'移动更新已降频','暂缓加人，观察出口流量和确认延迟能否恢复。');
     if(!issues.length && r.effort==='Reduced') add(21,'已降低压缩计算量','引擎正在自动调节，先观察计算占用，无需手动切换。');
   }

@@ -1,3 +1,5 @@
+import {quickPanel} from './quick.mjs';
+import {capacity,planningSignal} from './planning.mjs';
 import {fleet,freshness} from './health.mjs';
 import {pairing} from './pair.mjs';
 import {wizard} from './wizard.mjs';
@@ -100,16 +102,22 @@ function summaryCard(v,stale) {
     (extra || all ? '<div class="tools">'+all+extra+'</div>' : '')+'</div>';
 }
 
+function planFor(i,stale=outdated()) {
+  return capacity(nodes[i],planningSignal(snapshot,i,stale));
+}
+function openQuick(i) {
+  return '<button class="btn compact" data-quick="'+i+'">快捷管理</button>';
+}
 function row(n,i,stale) {
   const r=n?.live, status=stale || snapshot.reports[i].result, a=r?.recovery;
   const stats=r?[
-    num(r.players),!Number.isFinite(r.compute)?'采样中':num(r.compute/100)+'%'+bar(r.compute/100),
+    num(r.players)+'<button class="link trial" data-trial="'+i+'" title="试算目标人数">'+esc(planFor(i,stale).label)+' ›</button>',!Number.isFinite(r.compute)?'采样中':num(r.compute/100)+'%'+bar(r.compute/100),
     mb(r.out)+' / '+(r.target>0?mb(r.target)+bar(100*r.out/r.target):'未设'),num(a?.waiting),
   ]:['—','—','—','—'];
   return `<tr><td><div class="name"><span class="server">${icon('server')}</span><div><strong>${esc(names[i])}</strong><small>${n?'节点 '+num(n.id)+' · '+esc(role(n))+(r?' · '+num(r.maps)+' 张地图':''):'连接失败'}</small></div></div></td>
   <td>${pill(status.rank?status.title:status.label,status.color)}</td>
   ${stats.map((s,k)=>`<td data-label="${['活跃玩家','计算占用','出口 / 额度 (Mbps)','重连排队'][k]}">${s}</td>`).join('')}
-  <td><button class="link" data-open="${i}" ${n?'':'disabled'}>详情与设置 ›</button></td></tr>`;
+  <td>${r?openQuick(i):''}<button class="link" data-open="${i}" ${n?'':'disabled'}>详情 ›</button></td></tr>`;
 }
 function chart() {
   const metric=$('metric').value, net=metric==='out', t=history.at(-1)?.at??0;
@@ -157,8 +165,8 @@ function render() {
     card('待写存档',num(s.pending),'份','最久等待 '+num(s.open?Math.max(...nodes.map(n=>n?.live?.oldest??0)):null)+' ms','disk','purple')+
     card('重连排队',num(s.waiting),'人',s.open+' 个活动节点 · '+nodes.length+' 个已配置','queue','amber');
   $('size').textContent=nodes.length;
-  $('list').innerHTML=`<table class="nodes"><thead><tr>${['节点 / 角色','健康状态','活跃玩家','计算占用','出口 / 额度 (Mbps)','重连排队','操作'].map(t=>'<th>'+t+'</th>').join('')}</tr></thead><tbody>${nodes.map((n,i)=>row(n,i,stale)).join('')}</tbody></table>`;
-  chart(); replicas();
+  $('list').innerHTML=`<table class="nodes"><thead><tr>${['节点 / 角色','健康状态','活跃玩家 / 试算','计算占用','出口 / 额度 (Mbps)','重连排队','操作'].map(t=>'<th>'+t+'</th>').join('')}</tr></thead><tbody>${nodes.map((n,i)=>row(n,i,stale)).join('')}</tbody></table>`;
+  chart(); replicas(); quick.render();
   $('incidents').innerHTML=alertList(snapshot.issues.filter(e=>e.rank>=40),true)||
     '<div class="entry muted">'+(stale?'等待刷新后确认':verdict.color==='grey'?'等待有效数据':'未发现活动告警')+'</div>';
   $('timeline').innerHTML=timeline.map(e=>`<div class="entry"><small>${e.at}</small>${esc(e.text)}</div>`).join('')||'<div class="entry muted">访问期间暂无变更</div>';
@@ -227,16 +235,17 @@ function details() {
   if(page==='settings') $('notice').hidden=!!stale || !incidents.length || snapshot.issues[0]?.index===current;
   $('advice').innerHTML=!advice?'':report?.issues.length && !stale ? alertList(report.issues,false) :
     '<div class="entry">'+pill(advice.label,advice.color)+'<div>'+esc(advice.action)+'</div></div>';
+  $('shortcuts').hidden=!r;
+  $('shortcuts').innerHTML=r?openQuick(current)+'<button class="link" data-trial="'+current+'">人数试算 ›</button>':'';
   $('adaptive').hidden=!r;
   if(r) {
     const pct=n=>Number.isFinite(n)?num(n/100)+'%':'—';
-    const spare=Number.isFinite(r.recommended) && Number.isFinite(r.players) ?
-      Math.max(0,r.recommended-r.players):null;
+    const plan=planFor(current,stale);
     const mode=r.switches?.[2]===false?'已关闭':r.effort==='Paused'?'暂时停用':
       ({Full:'完整',Reduced:'轻量'})[r.effort];
     const detail=({Economy:'节省带宽',Balanced:'均衡',Detail:'高细节'})[r.motionQuality];
     $('signals').innerHTML=[
-      ['建议新增',stale?'等待刷新':advice?.rank || snapshot.issues.some(e=>e.index==null && e.rank>=40)?'暂缓新增':spare===null || advice?.color==='grey'?'样本不足':num(spare)+' 人'],
+      ['建议新增',plan.label],
       ['计算占用',pct(r.compute)],['主步迟到占比',pct(r.late)],['确认延迟占比',pct(r.delayed)],
       ['压缩计算上限',mode??'—'],['移动细节',detail??'—'],
       ['封包检测到出口压力',r.packingPressure==null?'—':r.packingPressure?'是':'否'],
@@ -269,20 +278,31 @@ function confirmChange(title,lines) {
     dialog.showModal();
   });
 }
-async function update(action,payload,title,lines){
-  const index=current;
-  if(saving || pair.readonly() || !await confirmChange(title,lines)) return;
+async function update(action,payload,title,lines,index=current,valid=()=>true){
+  const target=nodes[index], name=names[index];
+  if(saving || pair.readonly() || outdated() || !target) return hint('请恢复刷新并确认管理权限后再试。');
+  if(!await confirmChange(title,lines)) return;
+  const latest=nodes[index];
+  if(saving || pair.readonly() || outdated() || name!==names[index] ||
+      !latest || target.id!==latest.id || target.version!==latest.version ||
+      (action==='live' && (target.live?.edit!==latest.live?.edit || target.live?.epoch!==latest.live?.epoch)) ||
+      !valid()) {
+    hint('状态已变化，请刷新后重试。');
+    return true;
+  }
   saving=true;
-  details();
+  if(page==='settings') details();
+  quick.render();
   try {
     await api(index+'/'+action,payload);
     if(action==='save') {edit=false;draft=null}
     record([names[index]+' · '+title]);
-    hint(action==='save'?'已保存，节点下次启动时读取。':'运行开关已更新');
+    hint(action==='save'?'已保存，节点下次启动时读取。':'已更新，请查看当前节点状态。');
   } catch(e) {
     hint(pair.portal()?e.message+'。请刷新核对结果，入口不会自动重复提交。':e.message);
   }
-  finally {saving=false; await refresh().catch(err=>hint(err.message)); details()}
+  finally {await refresh().catch(err=>hint('请刷新核对结果。'+err.message)); saving=false; if(page==='settings') details()}
+  return true;
 }
 $('profile').oninput=()=>{edit=true};
 $('profile').onsubmit=async e=>{
@@ -360,6 +380,7 @@ async function refresh(){
       $('replica').value=Math.max(0,names.indexOf(replica));
     }
     pair.render(info,next);
+    if(failed) $('toast').hidden=true;
     failed=false;
     track(next);
     clearTimeout(expiry);
@@ -378,11 +399,19 @@ async function refresh(){
 }
 const pair=pairing({$,api,confirmChange,refresh,record,pill,busy:()=>setup.busy() || saving});
 const setup=wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,record,pair});
+const quick=quickPanel({$,update,navigate,serialize,labels,units,read:i=>{
+  const node=nodes[i], stale=outdated();
+  return {node,name:names[i],plan:node?.live?planFor(i,stale):null,busy:saving,
+    locked:saving?'正在提交…':stale?stale.action:pair.readonly()?'当前管理入口只读。':
+      edit?'请先保存或放弃正在编辑的部署配置。':''};
+}});
 function sample() {
   if(!pair.busy() && !setup.busy() && !saving && !refreshing) refresh().catch(e=>hint(e.message));
 }
 document.addEventListener('click',e=>{
   const b=e.target.closest('button');
+  if(b?.dataset.quick!==undefined) quick.open(+b.dataset.quick,true);
+  if(b?.dataset.trial!==undefined) quick.open(+b.dataset.trial,false);
   if(b?.dataset.page) navigate(b.dataset.page);
   if(b?.dataset.open!==undefined) navigate('settings',+b.dataset.open);
 });

@@ -61,6 +61,7 @@ pub struct AdmissionStats {
 pub(super) struct Gate {
     queue: AsyncMutex<Window>,
     protect_until: AtomicU64,
+    owner_until: AtomicU64,
     accepted: AtomicU64,
     timed_out: AtomicU64,
     peak_wait_ms: AtomicU64,
@@ -69,10 +70,26 @@ pub(super) struct Gate {
 fn budget(host: &EdgeDaemonShared) -> usize {
     let health = host.egress_health.lock().expect("egress health").measured;
     let busy = host.tick_health.lock().expect("tick health").under_pressure;
-    batch_size(health, busy)
+    host.admission.limit(host.now_ms(), batch_size(health, busy))
 }
 
 impl Gate {
+    // An explicit, temporary ceiling. It never raises the automatic budget
+    // and needs no timer or connected browser for expiry.
+    fn limit(&self, now: u64, automatic: usize) -> usize {
+        if self.remaining(now) > 0 { automatic.min(4) } else { automatic }
+    }
+
+    pub(super) fn remaining(&self, now: u64) -> u64 {
+        self.owner_until.load(Ordering::Relaxed).saturating_sub(now)
+    }
+
+    pub(super) fn pace(&self, now: u64, enable: bool) -> bool {
+        self.owner_until.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |until| {
+            ((until > now) != enable).then(|| if enable { now.saturating_add(600_000) } else { 0 })
+        }).is_ok()
+    }
+
     pub(super) fn protecting(&self, now: u64) -> bool {
         self.protect_until.load(Ordering::Relaxed) > now
     }
@@ -138,6 +155,21 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_limit_expires_without_refresh_and_cannot_renew_itself() {
+        let gate = Gate::default();
+        assert!(gate.pace(42, true));
+        assert_eq!(gate.limit(45, 16), 4);
+        assert_eq!(gate.limit(45, 2), 2);
+        assert!(!gate.pace(100, true));
+        assert_eq!(gate.remaining(600_041), 1);
+        assert_eq!(gate.limit(600_042, 10), 10);
+        assert!(!gate.pace(600_042, false));
+        assert!(gate.pace(600_042, true));
+        assert!(gate.pace(600_043, false));
+        assert_eq!(gate.limit(600_044, 16), 16);
+    }
 
     #[test]
     fn headroom_tracks_shared_limits_and_busy_ticks() {

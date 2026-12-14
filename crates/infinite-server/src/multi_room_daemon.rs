@@ -2114,6 +2114,19 @@ impl MultiRoomEdgeServer {
         self.shared.admission.stats(&self.shared)
     }
 
+    pub(crate) fn owner_pacing(&self) -> u64 {
+        self.shared.admission.remaining(self.now_ms()).div_ceil(1000)
+    }
+
+    pub(crate) fn set_owner_pacing(&self, enable: bool) -> bool {
+        self.shared.admission.pace(self.now_ms(), enable)
+    }
+
+    pub(crate) fn owner_capacity(&self) -> (Option<crate::CapacityAssessment>, Option<crate::capacity::Planning>, usize) {
+        let snapshot = self.shared.assessment.snapshot(self.now_ms());
+        (snapshot.map(|v| v.0.estimate), snapshot.and_then(|v| v.1), self.shared.connections.available_permits())
+    }
+
     pub(crate) fn owner_switches(&self) -> [bool; 3] {
         [self.shared.bandwidth.logging(), self.shared.assessment.logging(), self.packing_stats().automatic]
     }

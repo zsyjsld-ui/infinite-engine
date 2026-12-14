@@ -19,7 +19,9 @@ function cargo(subcommand, ...args) {
   run('cargo', subcommand, '--locked', ...args);
 }
 
-run(process.execPath, '--test', 'crates/infinite-server/src/owner/health.test.mjs');
+run(process.execPath, '--test', 'crates/infinite-server/src/owner/health.test.mjs',
+  'crates/infinite-server/src/owner/planning.test.mjs');
+run(process.execPath, '--check', 'crates/infinite-server/src/owner/quick.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/panel.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/wizard.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/pair.mjs');

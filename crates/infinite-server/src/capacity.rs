@@ -1,6 +1,8 @@
 //! Short-horizon estimates for a similar workload. Never admission guarantees.
 //! One observation per primary turn, one fixed-size summary per second.
 mod load;
+mod planning;
+pub(crate) use planning::Planning;
 mod paths;
 pub(crate) mod storage;
 pub use storage::{ArchiveMemory, StorageHealth, StoragePhase};
@@ -131,7 +133,7 @@ impl std::fmt::Display for CapacityReport {
 pub(crate) struct Telemetry {
     pub storage: storage::Storage,
     paths: Mutex<Paths>,
-    latest: Mutex<Option<CapacityReport>>,
+    latest: Mutex<Option<(CapacityReport, Option<Planning>)>>,
     muted: AtomicBool,
     stalled: AtomicU8,
 }
@@ -165,7 +167,11 @@ impl Telemetry {
     }
 
     pub fn report(&self, now: u64) -> Option<CapacityReport> {
-        self.latest.lock().expect("capacity").filter(|r| now.saturating_sub(r.estimate.observed_ms) <= STALE_MS)
+        self.snapshot(now).map(|(report, _)| report)
+    }
+
+    pub(crate) fn snapshot(&self, now: u64) -> Option<(CapacityReport, Option<Planning>)> {
+        self.latest.lock().expect("capacity").filter(|(r, _)| now.saturating_sub(r.estimate.observed_ms) <= STALE_MS)
     }
 
     pub(crate) fn logging(&self) -> bool { !self.muted.load(Ordering::Relaxed) }
@@ -188,8 +194,8 @@ impl Telemetry {
         health
     }
 
-    fn publish(&self, node: NodeId, report: CapacityReport) {
-        let old = self.latest.lock().expect("capacity").replace(report);
+    fn publish(&self, node: NodeId, report: CapacityReport, plan: Option<Planning>) {
+        let old = self.latest.lock().expect("capacity").replace((report, plan)).map(|v| v.0);
         // Storage transitions already log immediately, including warmup.
         let state = |r: CapacityReport| (
             r.estimate.pressure.filter(|p| *p != CapacityPressure::Storage),
@@ -217,6 +223,8 @@ struct Window {
     diagnostics: CapacityDiagnostics,
     players: u32,
     compute: u32,
+    primary: u32,
+    worker: u32,
     late: u32,
     kbps: u32,
     target: u32,
@@ -377,10 +385,12 @@ impl Monitor {
         let mut diagnostics = a.diagnostics;
         diagnostics.storage = storage;
         diagnostics.dense_combat_windows = u8::from(diagnostics.shards.dense(players));
+        let primary = ratio(a.work_us, elapsed * 1000);
         let window = Window {
             players,
             diagnostics,
-            compute: worker.max(ratio(a.work_us, elapsed * 1000)),
+            compute: worker.max(primary),
+            primary, worker,
             late: ratio(a.late, a.turns),
             kbps: (bytes.saturating_mul(8) / elapsed).min(u64::from(u32::MAX)) as u32,
             target: t.egress.target_kbps,
@@ -391,7 +401,7 @@ impl Monitor {
             thinned: t.egress.coordinate_stride > 1 || a.thinned >= a.turns.div_ceil(2),
         };
         if let Some(report) = self.assess(t.now, window) {
-            telemetry.publish(self.node, report);
+            telemetry.publish(self.node, report, self.planning());
         }
     }
 
@@ -443,8 +453,7 @@ impl Monitor {
             None
         };
 
-        let usable = |w: &Window| w.players >= MIN_PLAYERS && w.target > 0 && w.kbps > 0
-            && w.compute > 0 && w.players.abs_diff(window.players) <= w.players.min(window.players) / 4;
+        let usable = |w: &Window| w.comparable(window.players);
         let recommended_players = if self.cpu_mcpu == 0 || !usable(&window)
             || self.history.iter().filter(|w| usable(w)).count() < 4
         {
