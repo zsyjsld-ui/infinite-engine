@@ -35,6 +35,38 @@ export function backupSummary(b,now=Math.floor(Date.now()/1000)) {
   return {recent,risk,transfer:parts.join(' · ')};
 }
 
+const drillAdvice={
+  host:'等待确认首机的存档历史和运行版本，请检查 SSH 和版本助手。',
+  upgrade:'版本切换结束后将自动重新检查。',
+  version:'请在服务端版本中发布与首机当前运行版本完全一致的程序。',
+  disk:'请检查资源服私有目录的空间、权限和演练记录。',
+  backup:'请检查异地备份是否完整，分线与存档历史是否匹配首机。',
+  isolation:'请检查 Linux 用户命名空间、回环网络和隔离运行库。',
+  boot:'请检查当前版本能否在资源服隔离目录启动。',
+  restore:'存档导入未通过，请核对版本、分线清单和备份完整性。',
+  health:'请检查各分线接管、入口、存档进度和副本健康。',
+  shutdown:'演练进程未正常停服，请检查停机存档流程。',
+  timeout:'演练超时，请检查资源服负载和磁盘速度。'
+};
+
+export function drillSummary(d) {
+  const stamp=t=>new Date(t*1000).toLocaleString();
+  const span=ms=>duration(Math.ceil(ms/1000));
+  const pass=d.status==='passed', running=d.status==='running', failed=d.status==='failed';
+  const label=running?'演练中':failed?'未通过':pass?(d.historical?'历史通过':'通过'):'待演练';
+  const tone=running?'blue':pass && !d.historical?'green':'amber';
+  const detail=running?'正在隔离环境中恢复备份并检查各分线':
+    pass && !d.historical?'预计恢复至开服约 '+span(d.estimateMs)+' · '+d.lanes+' 条分线':
+    pass?'上次演练用时 '+span(d.ms)+'，待重新确认':failed?'演练未完成，请检查下方原因':'等待演练条件就绪';
+  const time=[d.at?'上次演练 '+stamp(d.at):'',d.point?'备份 '+stamp(d.point):'',
+    d.next?'下次检查 '+stamp(d.next):''].filter(Boolean).join(' · ');
+  const tip=running?'演练使用临时副本，玩家仍连接原服。':pass?
+    (d.historical?'仅代表此前的备份和版本。':
+    '本次用时 '+span(d.ms)+'。按最近 '+d.samples+' 次同版本演练估算，不含新机准备、跨云传输和入口切换。'):
+    drillAdvice[d.stage] || '请检查资源服演练进程。';
+  return {label,tone,detail,time,tip};
+}
+
 // The portal may only request reviewed files from the private staging area.
 export function releases({$,api,confirmChange}) {
   let view, storage, starter=false, pending=false, revision=0;
@@ -55,6 +87,14 @@ export function releases({$,api,confirmChange}) {
   function render(s) {
     view=s;
     $('backupBox').hidden=!starter;
+    $('drillBox').hidden=!starter || !s?.drill;
+    if(starter && s?.drill) {
+      const d=drillSummary(s.drill);
+      $('drillBadge').replaceChildren(span(d.label,'pill '+d.tone));
+      $('drillDetail').textContent=d.detail;
+      $('drillTime').textContent=d.time;
+      $('drillTip').textContent=d.tip;
+    }
     const backup=s?.backup;
     const {recent,risk,transfer}=backupSummary(backup);
     if(starter) {
@@ -131,6 +171,7 @@ export function releases({$,api,confirmChange}) {
         s.quality=[];
         s.message="首台游戏服离线，请先检查 SSH 隧道和游戏服务。";
         if(s.backup) s.backup={...s.backup,ok:false,active:false};
+        if(s.drill) s.drill={...s.drill,historical:true};
       }
       render(s);
     } catch {

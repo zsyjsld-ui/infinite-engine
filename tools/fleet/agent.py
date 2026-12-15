@@ -129,7 +129,11 @@ def sound(data):
 
 def status():
     require(running(), "运行进程与磁盘版本不一致")
-    state, info = api("0/state"), api("pair/info")
+    return assess(api("0/state"), api("pair/info"), installed())
+
+
+def assess(state, info, version):
+    """The live agent and offline rehearsals use the same readiness checks."""
     s, live = state["setup"], state["live"]
     control = info.get("control") or {}
     parts = s["partitions"]
@@ -155,7 +159,7 @@ def status():
     ready = sound_host and not missing and not storage.get("pending")
     return dict(starter=starter,backupId=s.get("backupId"),localReady=sound_host, missing=missing, id=state["id"], group=s["group"], members=s["members"], extra=s["extra"],
                 workers=s["workers"], armed=control.get("armed", False),
-                primary=control.get("primary", 0), version=installed(), ready=ready,
+                primary=control.get("primary", 0), version=version, ready=ready,
                 slots=[p["slot"] for p in parts] or [0],
                 owners=[p["slot"] for p in active] if parts else ([0] if live else []),
                 players=sum(p["players"] for p in active) if parts else (live or {}).get("players") or 0)

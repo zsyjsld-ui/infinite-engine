@@ -339,12 +339,19 @@ class Vault:
                         path.unlink()
             return item
 
-    def export(self,folder,generation=0):
-        with self.locked():
+    def export(self,folder,generation=0,*,host=None):
+        # Pin the selected catalogue only while copying. A concurrent capture
+        # can keep downloading, and need not wait for the rehearsal to boot.
+        with self.publication() if host is not None else self.locked():
             entries=self.generations()
             require(0<=generation<len(entries),"没有这次备份")
             item=entries[generation]
-            self.verify(item)
+            identity=self.verify(item)
+            if host is not None:
+                require(host["group"]==self.group and identity==host["backupId"] and
+                        len(item["lanes"])==len(host["slots"]),"演练备份与首机存档不符")
+                require(type(item.get("finish")) is int and 0<item["start"]<=item["finish"]<=time.time(),
+                        "演练备份时间异常")
             require(not folder.exists() and not folder.is_symlink(),"只允许导出到新目录")
             require(self.public not in (folder.resolve(),*folder.resolve().parents),"不能导出到公开目录")
             folder.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -367,6 +374,7 @@ class Vault:
                 sync(root)
                 root.rename(folder)
                 sync(folder.parent)
+            return item
 
 
 def main():

@@ -66,6 +66,8 @@ class Board:
         self.changed = threading.Event()
         self.worker = None
         self.config_path=config
+        self.drill_host=None
+        self.drill_wake=threading.Event()
         self.update(starter=self.config.get("starter"))
 
     def backups(self,portal):
@@ -98,7 +100,33 @@ class Board:
                 state["ok"]=False
             state["active"]=False
             self.update(backup=state)
+            if state["ok"]:
+                self.drill_wake.set()
             time.sleep(60 if state["ok"] else 15)
+
+    def rehearse(self):
+        import rehearsal
+        with self.lock:
+            paused=self.data["busy"] or self.data["recover"]
+            host=self.drill_host if time.monotonic()-self.at<=60 else None
+        try:
+            result=rehearsal.schedule(self.config_path,host,paused,lambda d:self.update(drill=d))
+        except BlockingIOError:
+            result=dict(status="running")
+        except TRANSIENT+(AttributeError,IndexError):
+            result=dict(status="failed",stage="disk")
+        with self.lock:
+            if result.get("status")=="passed" and (self.data["busy"] or
+                    not host or not self.drill_host or any(host.get(k)!=self.drill_host.get(k)
+                    for k in ("version","backupId","group"))):
+                result["historical"]=True
+            self.update(drill=result)
+
+    def rehearsals(self):
+        while True:
+            self.drill_wake.clear()
+            self.rehearse()
+            self.drill_wake.wait(60)
 
     def update(self, **fields):
         with self.lock:
@@ -110,6 +138,11 @@ class Board:
             if result.get("backup",{}).get("at"):
                 backup=result["backup"]
                 result["backup"]=dict(backup,age=int(time.time())-backup["at"])
+            if (result.get("drill",{}).get("status")=="passed" and
+                    (result["busy"] or result.get("stale") or time.monotonic()-self.at>60 or
+                     result.get("backup",{}).get("ok") is False or
+                     time.time()>=result["drill"]["next"])):
+                result["drill"]=dict(result["drill"],historical=True)
             if not result["busy"] and time.monotonic()-self.at > 60:
                 result.update(ready=False, stale=True, message="检查已过期，请核对版本服务和 SSH 连接")
             return result
@@ -189,6 +222,15 @@ class Board:
             if nonce != self.data["nonce"] or self.data["busy"]:
                 return
             self.at = time.monotonic()
+            starter=self.config.get("starter")
+            host=rows.get(starter) if rows and starter else None
+            if host!=self.drill_host:
+                previous=self.drill_host or {}
+                self.drill_host=host
+                if any((host or {}).get(k)!=previous.get(k) for k in ("version","backupId","group")):
+                    if "drill" in self.data:
+                        self.update(drill=dict(self.data["drill"],historical=True))
+                    self.drill_wake.set()
             if rows:
                 self.observed(rows)
             else:
@@ -307,6 +349,7 @@ def main():
             threading.Thread(target=board.run,daemon=True).start()
             if board.config.get("starter"):
                 threading.Thread(target=board.backups,args=(root,),daemon=True).start()
+                threading.Thread(target=board.rehearsals,daemon=True).start()
             if board.config.get("probe"):
                 threading.Thread(target=board.quality,daemon=True).start()
             try:

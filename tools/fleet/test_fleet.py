@@ -10,6 +10,7 @@ from unittest.mock import patch
 import agent
 import fleet
 import login
+import rehearsal
 import web
 import vault
 
@@ -198,6 +199,155 @@ class ReleaseTest(unittest.TestCase):
             ctrl.rollout(OLD)
         self.assertEqual(self.changes,[("switch",1)])
         self.assertNotIn("pending",ctrl.state)
+
+    def rehearsal_board(self):
+        b=self.starter_board()
+        store,item=self.seed(b)
+        state={"versions":{}}
+        version=fleet.publish(b.public,"v2",b.inbox/"v2",state)
+        fleet.save(b.journal,state)
+        self.rows[1]["version"]=version
+        b.refresh()
+        for name,value in (("runtime",None),("boot",None),("disk",None)):
+            if name=="disk":
+                mock=patch.object(rehearsal.shutil,"disk_usage",return_value=type("Disk",(),{"free":5*1024**3}))
+            else:
+                mock=patch.object(rehearsal,name,return_value=value)
+            mocked=mock.start()
+            self.addCleanup(mock.stop)
+            if name=="boot":
+                self.launch=mocked
+            elif name=="disk":
+                self.space=mocked
+        return b,store,item
+
+    def test_rehearsal_pins_the_export_not_the_running_server_and_survives_restart(self):
+        b,store,item=self.rehearsal_board()
+        def launch(root,node):
+            self.assertEqual(node,1)
+            self.assertEqual(b.snapshot()["drill"]["status"],"running")
+            self.assertEqual((root/"launch").read_bytes(),(b.inbox/"v2").read_bytes())
+            self.assertTrue((root/"data/node-1/recover/index").is_file())
+            with (store.root/"publication.lock").open("a") as f:
+                vault.fcntl.flock(f,vault.fcntl.LOCK_EX|vault.fcntl.LOCK_NB)
+            return 0,rehearsal.time.monotonic_ns()
+        self.launch.side_effect=launch
+        with store.locked():
+            b.rehearse()
+        result=b.snapshot()["drill"]
+        self.assertEqual((result["status"],result["lanes"],result["point"]),("passed",2,item["start"]))
+        self.assertEqual(result["next"]-result["at"],86400)
+        self.assertEqual(result["ms"],result["estimateMs"])
+        self.assertNotIn("identity",result)
+        again=web.Board(b.config_path,self.rpc)
+        again.refresh()
+        again.rehearse()
+        self.assertEqual(again.snapshot()["drill"],result)
+        self.assertEqual(self.launch.call_count,1)
+        self.assertEqual(store.generations(),[item])
+        self.assertFalse(list(store.root.glob("rehearsal-*")))
+        self.assertFalse(self.changes)
+        self.rows[1]["version"]=OLD
+        again.refresh()
+        self.assertTrue(again.snapshot()["drill"]["historical"])
+        again.rehearse()
+        self.assertEqual(again.snapshot()["drill"]["stage"],"version")
+        self.assertEqual(self.launch.call_count,1)
+
+    def test_rehearsal_failure_backoff_and_new_history_never_inherits_a_pass(self):
+        b,store,item=self.rehearsal_board()
+        self.launch.return_value=(22,None)
+        b.rehearse()
+        fail=b.snapshot()["drill"]
+        self.assertEqual((fail["status"],fail["stage"]),("failed","restore"))
+        self.assertEqual(fail["next"]-fail["at"],900)
+        self.assertNotIn("estimateMs",fail)
+        b.rehearse()
+        self.assertEqual(self.launch.call_count,1)
+        with patch.object(rehearsal.time,"time",return_value=fail["next"]):
+            self.launch.side_effect=lambda *_:(0,rehearsal.time.monotonic_ns())
+            b.rehearse()
+            self.assertEqual(b.snapshot()["drill"]["status"],"passed")
+            self.rows[1]["backupId"]=NEW
+            b.refresh()
+            b.rehearse()
+            self.assertEqual(b.snapshot()["drill"]["stage"],"backup")
+            self.assertEqual(self.launch.call_count,2)
+        self.assertFalse(list(store.root.glob("rehearsal-*")))
+
+    def test_rehearsal_never_launches_a_modified_release_or_overlaps_upgrade(self):
+        b,store,item=self.rehearsal_board()
+        b.update(busy=True)
+        b.rehearse()
+        self.assertEqual(b.snapshot()["drill"]["stage"],"upgrade")
+        b.update(busy=False)
+        binary=b.public/"releases"/self.rows[1]["version"]/"launch"
+        binary.write_bytes(b"corrupt")
+        b.rehearse()
+        self.assertEqual(b.snapshot()["drill"]["stage"],"version")
+        self.launch.assert_not_called()
+        self.assertEqual(store.generations(),[item])
+
+    def test_rehearsal_rejects_a_corrupt_block_and_preserves_the_backup(self):
+        b,store,item=self.rehearsal_board()
+        path=store.blocks/item["lanes"][-1]["blocks"][0]
+        path.write_bytes(b"damaged")
+        b.rehearse()
+        self.assertEqual(b.snapshot()["drill"]["stage"],"backup")
+        self.launch.assert_not_called()
+        self.assertEqual(path.read_bytes(),b"damaged")
+
+    def test_rehearsal_needs_space_and_cleans_up_after_timeout(self):
+        b,store,item=self.rehearsal_board()
+        self.space.return_value.free=0
+        b.rehearse()
+        self.assertEqual(b.snapshot()["drill"]["stage"],"disk")
+        self.launch.assert_not_called()
+        self.space.return_value.free=5*1024**3
+        self.launch.side_effect=rehearsal.subprocess.TimeoutExpired("isolated",180)
+        with patch.object(rehearsal.time,"time",return_value=b.snapshot()["drill"]["next"]):
+            b.rehearse()
+        self.assertEqual(b.snapshot()["drill"]["stage"],"timeout")
+        self.assertFalse(list(store.root.glob("rehearsal-*")))
+
+    def test_isolation_failure_and_timeout_never_retry_on_the_host(self):
+        with patch.object(rehearsal.subprocess,"Popen") as spawn,patch.object(rehearsal.os,"killpg") as kill:
+            child=spawn.return_value.__enter__.return_value
+            child.pid=123
+            child.wait.return_value=1
+            self.assertEqual(rehearsal.boot(self.folder,1),(1,None))
+            self.assertEqual(spawn.call_count,1)
+            args,kwargs=spawn.call_args
+            self.assertIn("--net",args[0])
+            self.assertIn("--kill-child",args[0])
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(set(kwargs["env"]),{"PATH","LANG","HOME"})
+            child.wait.side_effect=[rehearsal.subprocess.TimeoutExpired("unshare",180),-9]
+            with self.assertRaises(rehearsal.subprocess.TimeoutExpired):
+                rehearsal.boot(self.folder,1)
+            kill.assert_called_once_with(123,rehearsal.signal.SIGKILL)
+
+    def test_rehearsal_needs_every_lane_ready_and_distinct_listeners(self):
+        sound=dict(failed=0,overdue=False,blocked=False,storage="Healthy")
+        live=dict(sound,maintenance=False,checkpoints=dict(count=2,blocked=0,rows=[[1],[2]]))
+        parts=[dict(epoch="1",slot=i,players=0,archive=sound,maintenance=False,
+                    entry=dict(mode="Open"),socket="127.0.0.1:"+str(1000+i)) for i in (1,2)]
+        setup=dict(members=[1],group=GROUP,starter=True,extra=False,workers=[],
+                   phase="running",hostError=0,partitions=parts)
+        state=dict(id=1,live=live,setup=setup,stopped=False,replicas=[1,1,1])
+        self.assertTrue(rehearsal.healthy(state,1,2))
+        for change in (dict(epoch="0"),dict(socket=parts[0]["socket"]),dict(maintenance=True),
+                       dict(entry=dict(mode="Closed")),dict(players=1)):
+            with patch.dict(parts[1],change):
+                self.assertFalse(rehearsal.healthy(state,1,2))
+        state["replicas"][1]=None
+        self.assertFalse(rehearsal.healthy(state,1,2))
+
+    def test_rehearsal_estimate_excludes_failures_and_uses_recent_median(self):
+        record=dict(status="passed",times=[1500,45000,2300],ms=2300)
+        self.assertEqual(rehearsal.public(record)["estimateMs"],2300)
+        record["status"]="failed"
+        self.assertNotIn("estimateMs",rehearsal.public(record))
 
     def test_unhealthy_map_blocks_release_even_if_roles_are_healthy(self):
         archive=dict(failed=0,overdue=False,blocked=False,storage="Healthy")

@@ -187,7 +187,7 @@ test('map failure wins over bandwidth advice even when role storage is healthy',
   assert.equal(state({checkpoints:{count:1,blocked:0,rows:[rows[1]]}}).color,'green');
 });
 
-import {backupSummary} from './releases.mjs';
+import {backupSummary,drillSummary} from './releases.mjs';
 
 test('backup age comes from the last verified batch and progress estimates only this lane',()=>{
   const b={ok:true,active:true,at:100,age:300,transfer:{
@@ -206,4 +206,20 @@ test('backup age comes from the last verified batch and progress estimates only 
     b.transfer.stage=stage;
     assert.doesNotMatch(backupSummary(b).transfer,/约剩|估算/);
   }
+});
+
+test('rehearsal distinguishes an actual boot from history and blocked attempts',()=>{
+  const d={status:'passed',ms:6321,estimateMs:7200,samples:3,lanes:4,at:120,point:100,next:86400};
+  const ok=drillSummary(d);
+  assert.equal(ok.tone,'green');
+  assert.match(ok.detail,/8 秒.*4 条分线/);
+  assert.match(ok.time,/上次演练.*备份.*下次检查/);
+  assert.match(ok.tip,/7 秒.*3 次.*不含.*切换/);
+  for(const state of [{historical:true},{status:'failed',stage:'restore'},
+                      {status:'waiting',stage:'version'},{status:'running'}]) {
+    const view=drillSummary({...d,...state});
+    assert.notEqual(view.tone,'green');
+    assert.doesNotMatch(view.detail,/预计恢复/);
+  }
+  assert.match(drillSummary({status:'failed',stage:'isolation'}).tip,/命名空间/);
 });
