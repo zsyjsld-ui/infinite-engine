@@ -16,6 +16,21 @@ function check(ok) { if (!ok) throw Error('Invalid compiled scene'); }
 const natural=n=>Number.isSafeInteger(n) && n>=0;
 const scalar=v=>v===null || typeof v==='string' || typeof v==='boolean' || Number.isFinite(v);
 
+// Index columns are unsigned. Check batches in a tight, non-generator
+// loop, with a scheduling point between batches for speculative work.
+function checkRange(values,start,end,limit) {
+  for (let i=start;i<end;i++) if (!(values[i]<limit)) return false;
+  return true;
+}
+
+function* checkIndices(values,limit) {
+  if (limit===2**(values.BYTES_PER_ELEMENT*8)) return;
+  for (let i=0;i<values.length;i+=8192) {
+    check(checkRange(values,i,Math.min(values.length,i+8192),limit));
+    if (i+8192<=values.length) yield;
+  }
+}
+
 function* readGrid(spec,count,column) {
   const {shared}=spec;
   const cells=column(spec.cells,Float64Array), ids=column(spec.ids,count<=65536 ? Uint16Array : Uint32Array);
@@ -29,10 +44,7 @@ function* readGrid(spec,count,column) {
     if (i%3072===3069) yield;
   }
   check(end===ids.length);
-  for (let i=0;i<ids.length;i++) {
-    check(ids[i]<count);
-    if ((i&8191)===8191) yield;
-  }
+  yield* checkIndices(ids,count);
   return {cells,ids,shared,direct:true};
 }
 
@@ -73,10 +85,14 @@ function* unpack(buffer,metaLength,limit) {
     const fixed=t.frameIndex!=null || !(t.frameMs>0 && frames?.length>1);
     check(Array.isArray(frames) && envelopes.has(fixed ? frames[t.frameIndex ?? 0] : frames));
   }
-  for (let i=0;i<length;i++) {
-    check(keys[i]<templates.length && Number.isFinite(xs[i]) && Number.isFinite(ys[i]) &&
-      (!depths || Number.isFinite(depths[i])));
-    if ((i&8191)===8191) yield;
+  yield* checkIndices(keys,templates.length);
+  // Integer columns are finite by construction. Depth can alias y.
+  for (const values of [xs,ys,depths===ys ? null : depths]) {
+    if (!(values instanceof Float64Array)) continue;
+    for (let i=0;i<length;i++) {
+      if (!Number.isFinite(values[i])) check(false);
+      if ((i&8191)===8191) yield;
+    }
   }
   // Keep cold placements columnar. Host edits to one item never affect
   // another placement sharing its scalar template.

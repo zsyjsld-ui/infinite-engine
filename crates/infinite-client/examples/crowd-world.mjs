@@ -1,4 +1,4 @@
-import { link, linked, prepareProgram } from '../web/staging.mjs';
+import { link, linked, prepareProgram, sizeSurface } from '../web/staging.mjs';
 import { createSkinBatch } from '../web/skin-batch.mjs';
 import { WorldHud } from '../web/world-hud.mjs';
 
@@ -51,7 +51,9 @@ function worldProgram(gl) {
 
 // The hidden world canvas is dedicated to this adapter. Keep the classic
 // view running until both shaders and the first overlay are ready.
-export async function prepareCrowdWorld(canvas,camera,{labels,signal}={}) {
+export async function prepareCrowdWorld(canvas,camera,{labels,signal,surface,scale}={}) {
+  signal?.throwIfAborted();
+  sizeSurface(canvas,surface,scale);
   const gl=worldContext(canvas);
   const [base,hud]=await Promise.allSettled([
     prepareProgram(gl,()=>worldProgram(gl),signal),
@@ -127,6 +129,12 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}, {program,batch}={}
     },
     // The offline demo builds local floor instances. A host can instead
     // read its own versioned mesh data in this callback.
+    // Until the versioned floor data arrives, use the same bounds with
+    // a single, neutral ground material. No IO or GL allocation here.
+    fallbackChunk(scene,key) {
+      const [,x,y]=key.split('/').map(Number);
+      return [x*64+256,y*64+256,-1];
+    },
     previewChunk(scene,key,signal) {
       return this.loadChunk(key,signal);
     },
@@ -147,7 +155,7 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}, {program,batch}={}
       if (chunks) {
         if (floor.data.length<3*chunks.wanted.size) floor.data=new Float32Array(6*chunks.wanted.size);
         for (const key of chunks.wanted) {
-          const tile=chunks.get(key);
+          const tile=chunks.getVisual ? chunks.getVisual(key) : chunks.get(key);
           if (!tile) continue;
           floor.data.set(tile,floor.used);
           floor.used+=3;

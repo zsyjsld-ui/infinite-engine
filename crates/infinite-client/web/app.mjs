@@ -1414,7 +1414,7 @@ try {
       boot = bundle;
       return WebAssembly.compile(bundle.wasmBuffer);
     }),
-    SpriteView.prepare($('world')),
+    SpriteView.prepare($('world'),undefined,{primeSurface:true}),
   ]);
   wasmModule = module;
   await activateScene(boot, connection, prepared);

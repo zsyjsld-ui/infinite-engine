@@ -7,7 +7,7 @@
 // - Static ground tile geometry cache & pre-indexed decor descriptors
 // - World-space zero-DOM glyph/label & bar overlay layer (eliminating browser Layout thrash)
 
-import { stage, finish, link, linked, prepareProgram } from './staging.mjs';
+import { stage, finish, link, linked, prepareProgram, sizeSurface } from './staging.mjs';
 import { combatDisplay } from './combat-display.mjs';
 import { combatFrame } from './battle-presentation.mjs';
 import {
@@ -386,8 +386,16 @@ export class SpriteView {
     signal?.throwIfAborted();
   }
 
-  static async prepare(canvas, signal) {
+  static async prepare(canvas, signal, {primeSurface=false}={}) {
+    signal?.throwIfAborted();
+    const prime=primeSurface && sizeSurface(canvas,canvas);
     const gl = spriteContext(canvas);
+    if (prime) {
+      // Let the browser compose the loading backdrop while the shader
+      // and boot bundle are in flight. Never wait on presentation.
+      gl.clearColor(.08,.13,.1,1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
     return {gl,program:await prepareProgram(gl, () => spriteProgram(gl), signal)};
   }
 
@@ -617,17 +625,22 @@ export class SpriteView {
     incoming.timer=setTimeout(incoming.abort,10000);
     incoming.timer.unref?.();
     if (renderer?.previewChunk && renderer.loadChunk && plan.keys.length) {
+      incoming.chunkTask=task;
+      const parallel=!compact && this.cache.maxConcurrent>=2 && !this.cache.gpuBusy &&
+        !this.health.networkBusy && this.resourceBudget.landingMode!=='gpu' &&
+        (task?.budget?.sliceMs ?? task?.remaining?.())>=2;
       const cache=incoming.cache=new SceneResidency({
         load:async(key,job)=>{
-          if (task) await task.wait(job);
+          // A second read can overlap IO, but must earn CPU time just
+          // like the first. A suspended preview can also be adopted.
+          if (task && !task.promoted && !(task.remaining?.()>0)) await task.wait(job);
           job.throwIfAborted();
           const start=performance.now();
-          const result=renderer.previewChunk(geometry.scene,key,job);
-          if (task && !task.promoted) task.charge(performance.now()-start);
-          return result;
+          try { return renderer.previewChunk(geometry.scene,key,job); }
+          finally { if (task && !task.promoted) task.charge(performance.now()-start); }
         },
         release:value=>renderer.releaseChunk?.(value),
-        capacity:renderer.chunkCapacity ?? 32,concurrency:1,
+        capacity:renderer.chunkCapacity ?? 32,concurrency:parallel ? 2 : 1,
       });
       const limit=compact ? 1 : Math.max(1,Math.min(8,renderer.previewCapacity ?? 4));
       cache.update(plan.keys.slice(0,Math.min(cache.capacity,limit)));
@@ -672,6 +685,8 @@ export class SpriteView {
     }
     this.stream.reset();
     this.chunkCache?.dispose();
+    if (nextChunks && renderer.fallbackChunk)
+      nextChunks.fallback=key=>renderer.fallbackChunk(this.scene,key);
     this.chunkCache = nextChunks;
     this.firstChunks = true;
     const previous = this.worldRenderer;
@@ -723,6 +738,14 @@ export class SpriteView {
         ids.clear();
         for (const actor of options.remotes ?? []) ids.add(actor.id);
       }
+      const cut=this.transition.record;
+      if (chunks && cut && !cut.frames) {
+        cut.visibleChunks=chunks.wanted.size;
+        cut.readyChunks=0;
+        for (const key of chunks.wanted) if (chunks.cache.has(key)) cut.readyChunks++;
+        cut.fallbackChunks=0;
+        if (chunks.proxies) for (const value of chunks.proxies.values()) if (value!=null) cut.fallbackChunks++;
+      }
       this.drawCalls = counts?.drawCalls ?? 0;
       this.triangles = counts?.triangles ?? 0;
       this.culledCount = counts?.culledCount ?? 0;
@@ -742,6 +765,7 @@ export class SpriteView {
     const mode=this.redirect?.expires>=start ? this.redirect.mode : this.resourceBudget.landingMode;
     this.deferredCatalog=null;
     const incoming=this.#retireArrival(geometry,keepWorldRenderer ? this.worldRenderer : null);
+    if (incoming?.chunkTask && !incoming.chunkTask.promoted) incoming.chunkTask.promote?.();
     if (keepWorldRenderer && this.worldRenderer) this.#resetRenderer(this.worldRenderer,incoming?.cache);
     else this.setWorldRenderer(null);
     this.pauseMeasurements();
@@ -810,6 +834,7 @@ export class SpriteView {
     const gl=this.worldRenderer ? this.worldRenderer.timingContext : this.gl;
     const record=this.health.transition=this.transition.start(gl,start,performance.now());
     record.mode=mode;
+    record.preparedChunks=incoming?.cache?.cache.size ?? 0;
     record.preparedTextures=incoming?.adopted ?? 0;
     record.remainingTextures=record.deferredTextures=this.deferredCatalog?.length ?? 0;
     this.catalogIndex=0;

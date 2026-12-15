@@ -32,6 +32,19 @@ export async function stage(steps,{signal,budgetMs=5,pause=yieldTask,task}={}) {
   }
 }
 
+// Allocate a dedicated startup surface at its display size before the
+// first context is created. A hidden secondary canvas can use the input
+// canvas as its reference. The draw path still handles later resizes.
+export function sizeSurface(canvas,reference,scale=1) {
+  if (!reference || globalThis.document?.hidden) return false;
+  const width=Math.round(reference.clientWidth*scale);
+  const height=Math.round(reference.clientHeight*scale);
+  if (!(width>0 && height>0 && width<=16384 && height<=16384)) return false;
+  if (canvas.width!==width) canvas.width=width;
+  if (canvas.height!==height) canvas.height=height;
+  return true;
+}
+
 // Submit both stages before asking for status. This also avoids two
 // synchronous compiler round trips on drivers without parallel linking.
 export function link(gl,vertex,fragment) {

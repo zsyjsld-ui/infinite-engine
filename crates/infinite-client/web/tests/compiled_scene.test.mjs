@@ -95,6 +95,19 @@ test('invalid digest, truncated columns, foreign cell sizes and invalid ids cann
   const id=Buffer.from(binary);
   id.writeUInt16LE(65535,id.length-34);
   await assert.rejects(decodeCompiled(reseal(id)));
+  // Corruption in a later batch and a float column must be rejected
+  // even with a matching digest. Integer coordinates need no float pass.
+  const wide=compileScene(encode(fixture(8201)));
+  const end=8+wide.readUInt32LE(4);
+  const {columns}=JSON.parse(wide.subarray(8,end).toString());
+  assert.deepEqual(columns.keys,[0,8201]);
+  assert.equal(columns.x[0],4);
+  const badKey=Buffer.from(wide);
+  badKey[end+8200]=255;
+  await assert.rejects(decodeCompiled(reseal(badKey)));
+  const badFloat=Buffer.from(wide);
+  badFloat.writeDoubleLE(Infinity,Math.ceil((end+8201)/8)*8+8200*8);
+  await assert.rejects(decodeCompiled(reseal(badFloat)));
   assert.equal(await decodeCompiled(bytes(binary),{metaBudget:16}),null);
   const abort=new AbortController();
   const result=decodeCompiled(bytes(binary),{signal:abort.signal});

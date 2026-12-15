@@ -38,6 +38,9 @@ export class SceneResidency {
       this.cache.delete(key);
       this.cache.set(key,value);
     }
+    if (this.proxies?.size) {
+      for (const key of this.proxies.keys()) if (!this.wanted.has(key)) this.proxies.delete(key);
+    }
     for (const key of this.failed) if (!this.wanted.has(key)) this.failed.delete(key);
     for (const key of this.backoff.keys()) if (!this.wanted.has(key)) this.backoff.delete(key);
     this.#trim();
@@ -59,15 +62,23 @@ export class SceneResidency {
       if (this.jobs.has(key) || this.cache.has(key) || this.failed.has(key)) continue;
       const job = new AbortController();
       this.jobs.set(key,job);
+      let loader;
       Promise.resolve().then(()=>{
         job.signal.throwIfAborted();
+        loader=this.load;
         return this.load(key,job.signal);
       }).then(value=>{
         this.backoff.delete(key);
         if (job.signal.aborted || this.closed || !this.wanted.has(key)) this.release(value);
-        else this.cache.set(key,value);
+        else {
+          this.cache.set(key,value);
+          this.proxies?.delete(key);
+        }
       }, error=>{
         if (!job.signal.aborted && !this.closed) {
+          // A speculative loader may still settle after promotion. Its
+          // failure must not put the first real demand into backoff.
+          if (loader!==this.load) return;
           this.failed.add(key);
           const attempt = (this.backoff.get(key)?.attempt ?? 0) + 1;
           if (attempt <= this.retries) {
@@ -83,6 +94,26 @@ export class SceneResidency {
     }
   }
   get(key) { return this.cache.get(key); }
+
+  // Only presentation can see a borrowed low-detail substitute. It never
+  // counts as loaded and never enters the owning cache or the retry path.
+  getVisual(key) {
+    if (this.cache.has(key)) return this.cache.get(key);
+    if (!this.wanted.has(key) || !this.fallback) return;
+    if (!this.proxies) this.proxies=new Map();
+    if (!this.proxies.has(key)) {
+      let value;
+      try {
+        value=this.fallback(key);
+        if (typeof value?.then==='function') {
+          Promise.resolve(value).catch(()=>{});
+          value=undefined;
+        }
+      } catch { value=undefined; }
+      this.proxies.set(key,value);
+    }
+    return this.proxies.get(key);
+  }
   dispose() {
     if (this.closed) return;
     this.closed = true;
@@ -90,6 +121,8 @@ export class SceneResidency {
     for (const value of this.cache.values()) this.release(value);
     this.priority = null;
     this.wanted.clear();
+    this.proxies?.clear();
+    this.fallback=null;
     this.cache.clear();
     this.failed.clear();
     this.backoff.clear();
