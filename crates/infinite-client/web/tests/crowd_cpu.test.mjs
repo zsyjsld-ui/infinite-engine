@@ -65,9 +65,19 @@ test('depth runs preserve full ordering with interleaved actors, sorted effects 
   view.draw(scene.spawn,1100,options);
   assert.equal(view.remoteAnimation.size,0);
   assert.equal(view.actorBudget.actors.size,1);
-  view.switchScene(crowdScene(1).scene);
+  const old=view.drawPool[0];
+  const target=crowdScene(1);
+  view.switchScene(target.scene);
   assert.equal(view.activeItems.length,0);
-  assert.equal(view.drawPool.length,0);
+  assert.equal(view.drawRuns.length,0);
+  for (const item of view.drawPool) {
+    for (const key of ['frame','surfaceTex','foot','ringFoot','paletteId','tint','drop']) {
+      assert.equal(item[key],null);
+    }
+  }
+  view.draw(target.scene.spawn,1200,target.options);
+  assert.equal(view.drawPool[0],old);
+  assert.equal(view.drawnSprites,4);
 });
 
 test('scratch reuse never writes to input or a result retained by an adapter',()=>{

@@ -154,6 +154,7 @@ export class SceneTravel {
         if (this.job===job) this.cancel();
         return null;
       }
+      job.value = value;
       job.ready = true;
       return value;
     }).catch(()=>{
@@ -216,23 +217,39 @@ export class SceneTravel {
     if (best) this.hint(best.targetMapId,best.landing,{source:best,explicit:false,now});
   }
 
+  #validSource(job) {
+    return !job.controller.signal.aborted && !job.source?.policyClosed &&
+      (job.source?.targetMapId==null || job.source.targetMapId===job.mapId);
+  }
+
+  // On an authoritative redirect a frame loop can adopt an already complete
+  // scene before submitting another old frame. A miss leaves pending work
+  // available to take(), including its cancellation and deadline handling.
+  takeReady(mapId,{signal}={}) {
+    const job=this.job;
+    if (!job?.ready || job.mapId!==mapId || job.cacheOnly || !this.#validSource(job) || signal?.aborted) return null;
+    this.previous=null;
+    this.job=null;
+    clearTimeout(job.timer);
+    job.task?.promote();
+    this.stats.hits++;
+    return job.value;
+  }
+
   // Join a matching load for a bounded period. A slow speculative transfer
   // must not delay a foreground retry, or survive a superseding connection.
   async take(mapId, {signal, waitMs=120, indexMs=waitMs} = {}) {
+    const ready=this.takeReady(mapId,{signal});
+    if (ready) return ready;
     const job=this.job;
     this.previous=null;
-    if (!job || job.mapId!==mapId || job.source?.policyClosed) { this.cancel(); return null; }
+    if (!job || job.mapId!==mapId || !this.#validSource(job)) { this.cancel(); return null; }
     // A prefix-only job has no scene to return. Foreground fetches pick
     // up its verified blocks and promote any in-flight shared request.
     if (job.cacheOnly) { this.cancel(); return null; }
     clearTimeout(job.timer);
     this.job=null;
     if (!signal?.aborted) job.task?.promote();
-    const ready=job.ready;
-    if (ready && !signal?.aborted) {
-      this.stats.hits++;
-      return job.result;
-    }
     let timer, abort;
     try {
       signal?.throwIfAborted();
@@ -252,7 +269,7 @@ export class SceneTravel {
         } else timer=setTimeout(abort,waitMs);
       })]);
       signal?.throwIfAborted();
-      if (value) {
+      if (value && this.#validSource(job) && !job.cacheOnly) {
         this.stats.joined++;
         return value;
       }
@@ -261,7 +278,7 @@ export class SceneTravel {
       clearTimeout(timer);
       timer=null;
       if (abort) signal?.removeEventListener('abort',abort);
-      if (!job.ready || signal?.aborted) job.controller.abort();
+      if (!job.ready || !this.#validSource(job) || job.cacheOnly || signal?.aborted) job.controller.abort();
     }
   }
 }

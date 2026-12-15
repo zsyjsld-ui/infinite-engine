@@ -21,6 +21,7 @@ const $ = id => document.getElementById(id);
 const us = () => Math.round(performance.now() * 1000);
 
 let boot, wasmModule, wasmInstance = null, activeMapId;
+let activeModules;
 let applyMapDeltaFn = null;
 let client, view, scene, socket, session, heartbeat, ping, reconnectTimer;
 const transport = new AdaptiveTransport();
@@ -405,7 +406,7 @@ async function connect(handover = null) {
     try {
       const request = scenePreparation = new AbortController();
       const signal = request.signal;
-      const preview = await travel.take(targetMap,{signal,waitMs:32,indexMs:250});
+      const preview = travel.takeReady(targetMap,{signal}) ?? await travel.take(targetMap,{signal,waitMs:32,indexMs:250});
       signal.throwIfAborted();
       const bundle = preview ?? (targetMap === boot.scene.mapId ? boot :
         await loader.loadMapBundle(targetMap, scene === boot.scene && boot.scene.mapId == null,
@@ -1276,19 +1277,28 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
   const nextScene = bundle.scene;
   nextScene.targetRadius = targetRadius(nextScene.targetRadius);
   const battle = nextScene.mode === 'battle';
-  // Instantiate WASM linear memory ONCE and reuse across all map cutovers via init_battle_map / init_map!
-  const [battleMod, { BattlePanel }, extension, instance, geometry] = await Promise.all([
-    battle ? import('./battle-client.mjs') : {},
-    battle ? import('./battle-panel.mjs') : {},
-    battle && nextScene.applicationModule ? import(nextScene.applicationModule) : null,
-    wasmInstance ? Promise.resolve(wasmInstance) : WebAssembly.instantiate(wasmModule, {}),
-    bundle.geometry ?? prepareScene(nextScene, {signal:request.signal}),
-  ]);
-  if (generation !== connection) return;
-  if (view && Array.isArray(nextScene.preloadLabels)) {
-    await view.prepareLabels(nextScene.preloadLabels, {signal:request.signal});
-    if (generation !== connection) return;
+  // Only reuse modules from an actual activation. Never import application
+  // code speculatively. Panels and extensions are still per-scene instances.
+  const path=battle ? nextScene.applicationModule || null : null;
+  let modules=activeModules, instance=wasmInstance, geometry=bundle.geometry;
+  if (!instance || !geometry || modules?.battle!==battle || modules.path!==path) {
+    const [battleMod, { BattlePanel }, extension, wasm, preparedGeometry] = await Promise.all([
+      battle ? import('./battle-client.mjs') : {},
+      battle ? import('./battle-panel.mjs') : {},
+      path ? import(path) : null,
+      instance ?? WebAssembly.instantiate(wasmModule, {}),
+      geometry ?? prepareScene(nextScene, {signal:request.signal}),
+    ]);
+    modules={battle,path,battleMod,BattlePanel,extension};
+    instance=wasm;
+    geometry=preparedGeometry;
   }
+  if (generation !== connection || request.signal.aborted) return;
+  if (view && Array.isArray(nextScene.preloadLabels) && nextScene.preloadLabels.length) {
+    await view.prepareLabels(nextScene.preloadLabels, {signal:request.signal});
+    if (generation !== connection || request.signal.aborted) return;
+  }
+  const {battleMod,BattlePanel,extension}=modules;
   if (!wasmInstance) wasmInstance = instance;
   if (battleMod?.applyMapDeltaToScene) applyMapDeltaFn = battleMod.applyMapDeltaToScene;
 
@@ -1313,7 +1323,7 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
       $('world'),
       nextScene,
       nextScene.performanceCapture ? event => performanceCapture?.upload(event) : null,
-      {readAsset, warmAsset:loader.release?.warm?.bind(loader.release)},
+      {readAsset, assetVersion:loader.release?.version, warmAsset:loader.release?.warm?.bind(loader.release)},
       {prepared, geometry},
     );
     if (Array.isArray(nextScene.preloadLabels)) {
@@ -1325,6 +1335,7 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
     sound = new SoundScheduler({ soundManifest: nextScene.sounds ?? null, fetchArrayBuffer:readAsset });
   }
 
+  activeModules=modules;
   scene = nextScene;
   if (loader.release) {
     // Reuse the same verified bytes for GPU textures, audio and custom views.

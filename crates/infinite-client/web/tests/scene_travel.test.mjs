@@ -217,3 +217,109 @@ test('center-first loading leaves the original visible draw order untouched',asy
   assert.deepEqual([...cache.wanted],['left','center','right']);
   cache.dispose();
 });
+
+test('ready scene is adopted immediately once, misses leave the pending request joinable',async()=>{
+  const next={scene:{mapId:2}}, pending=Promise.withResolvers();
+  let promotions=0;
+  const budget={preview:()=>({wait:async()=>{},promote:()=>promotions++})};
+  const travel=new SceneTravel(()=>pending.promise,{budget});
+  travel.hint(2);
+  const job=travel.job;
+  assert.equal(travel.takeReady(2),null);
+  assert.equal(travel.job,job);
+  pending.resolve(next);
+  await job.result;
+  assert.equal(travel.takeReady(3),null);
+  assert.equal(travel.takeReady(2,{signal:AbortSignal.abort()}),null);
+  assert.equal(promotions,0);
+  assert.equal(travel.takeReady(2),next);
+  assert.equal(travel.takeReady(2),null);
+  assert.equal(await travel.take(2),null);
+  assert.equal(job.controller.signal.aborted,false);
+  assert.equal(promotions,1);
+  assert.equal(travel.stats.hits,1);
+  assert.equal(travel.stats.joined,0);
+  travel.hint(2);
+  await travel.job.result;
+  travel.job.controller.abort();
+  assert.equal(travel.takeReady(2),null);
+  assert.equal(await travel.take(2),null);
+  assert.equal(travel.stats.hits,1);
+});
+
+test('closed or retargeted hints cannot be consumed before or during a join',async()=>{
+  for (const ready of [true,false]) for (const change of [{policyClosed:true},{targetMapId:8}]) {
+    const gate=Promise.withResolvers(),source={targetMapId:2};
+    const travel=new SceneTravel(()=>gate.promise);
+    travel.hint(2,undefined,{source});
+    const job=travel.job;
+    if (ready) {
+      gate.resolve({mapId:2});
+      await job.result;
+      Object.assign(source,change);
+      assert.equal(travel.takeReady(2),null);
+    }
+    const joined=travel.take(2);
+    if (!ready) {
+      Object.assign(source,change);
+      gate.resolve({mapId:2});
+    }
+    assert.equal(await joined,null);
+    assert.ok(job.controller.signal.aborted);
+    assert.equal(travel.stats.hits+travel.stats.joined,0);
+  }
+});
+
+test('tile-only arrivals select the visible center after camera clamping',async()=>{
+  const map={spawn:{x:1,y:1},cameraBounds:{left:0,top:0,right:640,bottom:400},
+    gridWidth:20,gridHeight:20,navigation:{columnWidth:32,rowHeight:20},
+    tileIds:Array.from({length:400},(_,i)=>i),
+    tiles:Array.from({length:400},(_,i)=>({texture:'tile'+i}))};
+  const geometry=await prepareScene(map);
+  const entry=arrivalPlan(geometry,{width:320,height:200,zoom:1});
+  assert.equal(entry.paths.size,8);
+  assert.ok(entry.paths.has('tile105'));
+  assert.ok(!entry.paths.has('tile0'));
+  const far=arrivalPlan(geometry,{width:320,height:200,zoom:1,landing:{x:639,y:399}});
+  assert.ok(far.paths.has('tile315'));
+  assert.equal(arrivalPlan(geometry,{width:0,height:200}).paths.size,0);
+});
+
+test('an active pinned landing read survives cutover, stale requests and custom readers do not',async t=>{
+  const original=globalThis.createImageBitmap;
+  globalThis.createImageBitmap=async()=>({width:1,height:1,close(){}});
+  t.after(()=>{
+    if (original) globalThis.createImageBitmap=original;
+    else delete globalThis.createImageBitmap;
+  });
+  const path='/land.png',next={spawn:{x:0,y:0},groundImages:[{x:0,y:0,w:4,h:4,texture:path}]};
+  const geometry=await prepareScene(next);
+  for (const mode of ['pinned','custom','plain']) {
+    const requests=[];
+    const fetch=async(url,{signal})=>{
+      const gate=Promise.withResolvers();
+      requests.push({url,signal,gate});
+      return gate.promise;
+    };
+    const view=new SpriteView(makeWebGL2Mock(400,300).canvas,{},null,{
+      assetVersion:mode==='plain'?undefined:'version-1',readAsset:fetch,
+      fetchBitmap:mode==='custom'?(url,signal)=>fetch(url,{signal}):null,
+    });
+    view.texture(path);
+    view.texture('/old.png');
+    await turn();
+    const item=view.cache.textures.get(path);
+    view.switchScene(next,{geometry});
+    await turn();
+    assert.equal(requests[0].signal.aborted,mode!=='pinned');
+    assert.ok(requests[1].signal.aborted);
+    assert.equal(view.cache.textures.get(path)===item,mode==='pinned');
+    assert.equal(requests.filter(q=>q.url===path).length,mode==='pinned'?1:2);
+    for (const {gate} of requests) gate.resolve(mode==='custom'?{width:1,height:1,close(){}}:new ArrayBuffer(4));
+    await turn();
+    assert.ok(view.cache.textures.get(path).texture);
+    assert.ok(!view.cache.textures.has('/old.png'));
+    assert.equal(view.cache.queuedCount,0);
+    assert.equal(view.cache.loading,0);
+  }
+});

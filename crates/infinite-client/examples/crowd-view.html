@@ -186,7 +186,7 @@
     get('point').value='准备场景中…';
     try {
       if (active && !large) {
-        const next=await previews.take(1,{signal,waitMs:1500}) ?? await buildMap(signal);
+        const next=previews.takeReady(1,{signal}) ?? await previews.take(1,{signal,waitMs:1500}) ?? await buildMap(signal);
         signal.throwIfAborted();
         large=next;
         get('preview').value=previews.stats.hits ? '预加载命中' :

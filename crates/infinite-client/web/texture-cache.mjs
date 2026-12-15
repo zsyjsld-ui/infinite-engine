@@ -135,6 +135,11 @@ export class BoundedTextureCache {
     for (const item of this.inFlight) {
       if (!item.uploading && !item.texture && !item.failed) stale(item);
     }
+    this.#pruneQueues(stale);
+    this.pump();
+  }
+
+  #pruneQueues(stale) {
     for (const queue of [this.highQueue,this.normalQueue,this.highReadyUploads,this.normalReadyUploads]) {
       let used = 0;
       for (const entry of queue) {
@@ -145,25 +150,23 @@ export class BoundedTextureCache {
       }
       queue.length = used;
     }
-    this.pump();
   }
 
-  // Keep reusable resident textures, never upload work from the old map.
-  // An uninterruptible decoder still occupies its slot until it settles.
-  retirePending() {
-    for (const [url,item] of this.textures) {
-      if (!item.texture) {
-        this.textures.delete(url);
-        item.controller?.abort();
-      }
-    }
-    for (const queue of [this.highReadyUploads,this.normalReadyUploads]) {
-      for (const entry of queue) this.#release(entry);
-      queue.length = 0;
-    }
-    this.readyBytes = 0;
-    this.highQueue.length = this.normalQueue.length = 0;
+  // Only confirmed next-scene demand can inherit a decode or partial
+  // allocation. Keep its original upload cursor and frame accounting.
+  retirePending(keep) {
     this.pinned.clear();
+    for (const [url,item] of this.textures) {
+      if (item.texture) continue;
+      if (!item.failed && keep?.(url)) {
+        item.last=this.frame;
+        item.viewOnly=true;
+        continue;
+      }
+      this.textures.delete(url);
+      item.controller?.abort();
+    }
+    this.#pruneQueues(item=>this.textures.get(item.url)!==item);
   }
 
   pin(url) {

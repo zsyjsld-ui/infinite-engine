@@ -358,7 +358,7 @@ export function arrivalPlan(geometry, {width,height,zoom=1.25,camera,landing} = 
     }
     if (!groundGrid.items.length && scene.tileIds?.length) {
       const cw=scene.navigation?.columnWidth ?? 48, rh=scene.navigation?.rowHeight ?? 12;
-      const col=Math.floor(x/cw), row=Math.floor(y/rh);
+      const col=Math.floor((box.left+box.right)/(2*cw)), row=Math.floor((box.top+box.bottom)/(2*rh));
       for (let j=-1;j<=1;j++) for (let i=-1;i<=1;i++) {
         const gx=col+i, gy=row+j;
         if (gx<0 || gx>=scene.gridWidth || gy<0 || gy>=scene.gridHeight) continue;
@@ -488,6 +488,7 @@ export class SpriteView {
     }
 
     this.cacheOptions = cacheOptions;
+    this.pinnedReader=!!(cacheOptions.assetVersion && cacheOptions.readAsset && !cacheOptions.fetchBitmap);
     this.health = new ClientHealth();
     this.gpuTime = new GpuTime();
     this.transition = new TransitionMonitor();
@@ -729,8 +730,18 @@ export class SpriteView {
     if (keepWorldRenderer && this.worldRenderer) this.#resetRenderer(this.worldRenderer,incoming?.cache);
     else this.setWorldRenderer(null);
     this.pauseMeasurements();
-    this.cache.retirePending();
     const previousRaw = this.scene.rawTextures;
+    // Only transfer in-flight images with a stable source. A release reader
+    // stays pinned for this view's lifetime. Custom decoders may change maps.
+    const arrival=!this.worldRenderer && geometry ? incoming?.plan ?? arrivalPlan(geometry,{
+      width:this.canvas.clientWidth,height:this.canvas.clientHeight,zoom:this.zoom}) : null;
+    this.cache.retirePending(url=>{
+      if (this.worldRenderer) return false;
+      const raw=scene.rawTextures?.[url];
+      const visible=arrival?.paths.has(url);
+      if (raw || previousRaw?.[url]) return (visible || raw?.pinned) && raw?.immutable && raw===previousRaw?.[url];
+      return this.pinnedReader && visible;
+    });
     for (const key of Object.keys(previousRaw ?? {})) {
       if (!Object.hasOwn(scene.rawTextures ?? {}, key)) this.cache.discard(key);
     }
@@ -750,7 +761,13 @@ export class SpriteView {
     this.hitFlashes.clear();
     this.animation = new MotionAnimation();
     this.remoteAnimation.clear();
-    this.drawPool.length = 0;
+    // Reuse a bounded batch of records without retaining any previous
+    // map, avatar, texture, tint or overlay references.
+    this.drawPool.length=this.worldRenderer ? 0 : Math.min(this.drawPool.length,1024);
+    for (const item of this.drawPool) {
+      item.frame=item.surfaceTex=item.foot=item.ringFoot=null;
+      item.paletteId=item.tint=item.drop=null;
+    }
     this.bound = this.whiteTexture;
     if (this.activeItems) this.activeItems.length = 0;
     if (this.drawRuns) this.drawRuns.length = 0;
@@ -761,7 +778,7 @@ export class SpriteView {
     this.cache.beginFrame(this.frame, scene.player);
     this.refreshSceneGeometry(geometry);
     try {
-      this.#ingestSceneCatalogs(scene, previousRaw, geometry, incoming);
+      this.#ingestSceneCatalogs(scene, previousRaw, geometry, incoming, arrival);
     } finally {
       incoming?.image?.bitmap.close();
     }
@@ -778,7 +795,7 @@ export class SpriteView {
     return this.hitFlashes.trigger(actorId, nowMs, baseOpacity);
   }
 
-  #ingestSceneCatalogs(scene, previousRaw, geometry, incoming) {
+  #ingestSceneCatalogs(scene, previousRaw, geometry, incoming, plan) {
     if (scene?.palettes && typeof scene.palettes === 'object') {
       for (const [id, spec] of Object.entries(scene.palettes)) {
         const bytes = spec instanceof Uint8Array ? spec : spec?.bytes;
@@ -794,7 +811,7 @@ export class SpriteView {
     }
     if (this.worldRenderer) return;
     if (geometry) {
-      const arrival = incoming?.plan ?? arrivalPlan(geometry, {width:this.canvas.clientWidth,
+      const arrival = plan ?? arrivalPlan(geometry, {width:this.canvas.clientWidth,
         height:this.canvas.clientHeight,zoom:this.zoom});
       for (const path of arrival.paths) {
         if (incoming?.image?.path===path && !scene.rawTextures?.[path]) {

@@ -1135,6 +1135,7 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 - `prepareScene` 默认在批次间约每 5 ms 让出主线程。准备期保持静态物件不变。索引只适用于原场景对象。若宿主确定静态布局未变，可以像百人示例一样保留最近一张地图的索引，返回时直接使用。编辑静态物件后丢弃旧索引并调用 `refreshSceneGeometry()`。缓存索引会保留场景引用。
 - 场景可选填 `preloadLabels`，例如 `[{"text":"传送点"}]`。自定义视图可调用 `await view.prepareLabels(labels, {signal})`，最多预写 24 行常用文字。三维示例通过 `prepareCrowdWorld(canvas, camera, {labels, signal})` 在独立隐藏画布准备模型占位和战斗信息着色器、数字与名字。预热和分批提交会占用时间，建议与资源请求并行。评测时分别记录最长帧间隔和从请求到目标场景首帧的总时间。
 - 换图默认释放三维适配器。确认适配器能跨图使用时，给 `switchScene` 的第二个参数加 `keepWorldRenderer: true`，可保留着色器、已上传的模型和字形。分区请求、可见范围、角色和镜头历史仍会重置。宿主负责取消自己的旧地图业务请求。
+- 为减少[刚释放又重新加载相同资源](https://docs.unity3d.com/Packages/com.unity.addressables@1.21/manual/MemoryManagement.html#avoid-asset-churn)的开销，切图时可接续落点仍需要的解码、排队和分行上传。内置客户端只对同一清单下的资源和同一不可变原始图集使用此机制，后者也可保留下一地图明确固定的图集。独立宿主如需接续版本化图片，创建 `SpriteView` 时在第四个参数同时提供 `assetVersion: release.version` 和 `readAsset: release.read.bind(release)`。该视图存活期间，读取器必须始终绑定到指定版本。自定义 `fetchBitmap` 或无版本读取器不接续在途网络图片。切换不会重置本帧的上传限额。
 - 场景原始图集即使标记 `pinned` 也遵守上传队列。只有同名且复用同一个明确标记 `immutable: true` 的原始纹理描述对象时才跨图保留已上传纹理。不得改写其字节、尺寸或格式。显式 `registerRawTexture` 仍为同步接口。二维上传预算独立于模型上传，均按数据传输量计，不能限制驱动一次分配的耗时。
 
 ### 传送预测和落点资源
@@ -1159,7 +1160,17 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 - 内置网页客户端只跨图复用当前页面锁定版本的校验资源及本次已加载的初始地图。没有版本清单时，其他地图沿用正式请求。预测不执行目标应用代码，不修改 WASM 地图，也不发起登录。目标不符或准备失败时正常按需加载。匹配时，联网任务最多等 32 ms 后改走正式加载，已经在途的同一资源块可以合并。若跳转时已校验的较大场景正在后台建索引，内置客户端给这一步最多 250 ms 接续时间，随后恢复 32 ms 的等待上限。独立宿主可用 `SceneTravel.take` 的 `indexMs` 和 `waitMs` 分别配置。
 - 普通设备每个候选最多准备合计 4 MiB 的场景和地图数据，其中超过 512 KiB 的 JSON 仅在后台线程可用时解析。纹理缓存预算不超过 64 MiB 时分别收紧到 1 MiB 和 128 KiB。预编译地图按 ISC1 文件大小计算总量，只对元数据应用 512 KiB 或 128 KiB 的解析限制。超限时只预取预算内的完整校验块，不在预测阶段解析大 JSON。每次只取一块并保留前景并发。可见贴图等另取至多 3 个首块，紧凑配置下最多 1 个，每块上限 512 KiB。正式加载仍校验内容。
 - 经典视角先请求主角待机图、落点附近地表和可见装饰，再处理其他固定图集。三维视角按镜头投影确定可见范围，优先加载中心分区，保留原绘制顺序。适配器只有能跨图复用资源时才设置 `reuseAcrossMaps: true`。实现 `previewChunk(targetScene, key, signal)` 可在隔离的分区缓存中预先加载，键须含内容版本，`releaseChunk` 负责清理。默认最多 4 个，`previewCapacity` 可调整到 1 至 8 个，紧凑配置最多 1 个。仅相同适配器和相同准备结果可以接手。
+- 只有确认切图的权威消息才可触发接管。内置网页在收到消息后优先同步取走已经就绪的匹配场景。在 WASM 实例、几何数据和当前模式的模块都可复用且没有待准备标签时，可在同一回调中切换地图。面板及应用扩展仍按地图重新创建。地图数据就绪不保证所有三维分区、贴图或显示器画面已经就绪。
 - 自定义客户端可用 `SceneTravel` 管理单个候选，调用 `view.primeScene(geometry, {signal, landing, keepWorldRenderer:true})` 准备落点，确认后传入同一份 `geometry` 调用 `switchScene`。部署需同时提供 `scene-travel.mjs` 和 `resource-budget.mjs`。内置网页客户端的 `infiniteDiagnostics().sceneTravel` 记录启动、命中、接续、取消、跳过和失败次数。
+
+若独立宿主在一帧开始时收到切图消息，可在绘制前调用 `takeReady`。命中立即返回并消费一次，未命中返回 `null` 且不取消候选。继续调用异步 `take` 处理等待、取消和超时。原有只用 `await travel.take(...)` 的代码仍有效。
+
+~~~js
+const bundle = travel.takeReady(mapId, {signal}) ??
+  await travel.take(mapId, {signal, waitMs:32, indexMs:250});
+signal.throwIfAborted();
+// Misses follow the normal authoritative map load.
+~~~
 
 #### 按帧余量准备资源
 
@@ -1286,7 +1297,7 @@ GPU 计时使用 [Khronos 的 WebGL2 异步计时扩展](https://registry.khrono
 优先观察帧间隔 P99、最慢的一批帧和超过目标时长的次数。平均帧率在达到刷新率上限时很难反映瞬间的停顿。对照时保持相同的视角、窗口大小和画质档位，重放相同的移动与命中序列。除持续同屏外，加入中文状态倒计时、换装和角色离场，确保测到新文字写入图集的成本。浏览器 [CPU 限速](https://developer.chrome.com/docs/devtools/settings/throttling) 适合在同一台机器上做压力对照，仍需在目标设备复测。
 
 - 参考 [Unity 对临时分配与集合复用的建议](https://docs.unity3d.com/cn/2022.3/Manual/performance-garbage-collection-best-practices.html)，每个视图重用特效筛选和文字排布的数值缓冲区。按优先级和距离分组，组内保持输入顺序。单次工作量超过 2,048 项时使用临时缓冲区，不永久扩大常驻容量。这个数值只限制缓存，不截断输入。返回给适配器的排布结果与这些缓冲区分离。
-- 每个在场角色复用分层描述和外观组合键。每帧仍读取实际目录和染色行，允许原地换装。连续同深度图层只用一个排序项，提交时展开。同一角色的所有图层共享一次受击闪光采样。切图时清理绘制池和角色缓存。
+- 每个在场角色复用分层描述和外观组合键。每帧仍读取实际目录和染色行，允许原地换装。连续同深度图层只用一个排序项，提交时展开。同一角色的所有图层共享一次受击闪光采样。切图时清理角色缓存和旧场景对象引用。二维视图最多保留 1,024 个空绘制记录供首帧复用，切换到三维地图时释放这些记录。
 - 战斗面板在组件快照变化后按需建立技能、状态、护盾和飞行物索引。渲染时仍按当前时间计算弹道与倒计时。新快照即使沿用上一次的时间戳，也会使旧索引失效。
 - 只有生成文字图集的临时 2D 画布请求 [`willReadFrequently`](https://developer.mozilla.org/en-US/docs/Web/API/OffscreenCanvas/getContext)，减少读取新字形时等待 GPU 的机会。主体场景仍使用 WebGL2。不同后端的字形边缘抗锯齿可能略有差异。
 

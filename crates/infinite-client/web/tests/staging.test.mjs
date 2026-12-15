@@ -179,3 +179,46 @@ test('many small arrivals share a single per-frame transfer limit',()=>{
   for(let i=1;cache.queuedCount && i<100;i++)cache.beginFrame(i);
   assert.equal(cache.readyRevision,80);
 });
+
+test('immutable landing atlases finish pending rows without an extra transfer allowance',async()=>{
+  const {view,uploads,stores,freed}=progressive();
+  const raw={...sheet(),immutable:true};
+  view.scene.rawTextures.image=raw;
+  view.texture('image');
+  const entry=view.cache.normalReadyUploads[0],partial=entry.partial;
+  assert.ok(partial);
+  const first=view.cache.frameUploadedBytes;
+  const next={rawTextures:{image:raw},spawn:{x:0,y:0},player:{idle:{texture:'image'}}};
+  const geometry=await prepareScene(next);
+  view.switchScene(next,{geometry});
+  assert.equal(view.cache.frameUploadedBytes,first);
+  assert.equal(view.cache.highReadyUploads[0],entry);
+  assert.equal(view.cache.readyBytes,raw.bytes.length);
+  assert.equal(stores.length,1);
+  view.cache.beginFrame(1);
+  view.cache.beginFrame(2);
+  assert.deepEqual(uploads.map(u=>u.y),[0,7,14]);
+  assert.equal(view.texture('image').texture,partial);
+  assert.ok(!freed.includes(partial));
+  assert.equal(view.cache.readyBytes,0);
+  assert.equal(view.cache.queuedCount,0);
+});
+
+test('a different raw source never inherits the previous partial allocation',async()=>{
+  for (const mutable of [false,true]) {
+    const {view,freed}=progressive();
+    const raw={...sheet(),immutable:!mutable};
+    view.scene.rawTextures.image=raw;
+    view.texture('image');
+    const old=view.cache.normalReadyUploads[0].partial;
+    const next={rawTextures:{image:mutable?raw:{...raw,bytes:raw.bytes.slice()}},
+      spawn:{x:0,y:0},player:{idle:{texture:'image'}}};
+    view.switchScene(next,{geometry:await prepareScene(next)});
+    assert.ok(freed.includes(old));
+    assert.equal(view.cache.highReadyUploads[0].y,undefined);
+    assert.equal(view.cache.readyBytes,raw.bytes.length);
+    view.switchScene({});
+    assert.equal(view.cache.readyBytes,0);
+    assert.equal(view.cache.queuedCount,0);
+  }
+});
