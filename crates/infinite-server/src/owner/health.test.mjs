@@ -253,6 +253,17 @@ test('rehearsal distinguishes an actual boot from history and blocked attempts',
   assert.match(drillSummary({status:'failed',stage:'isolation'}).tip,/命名空间/);
 });
 
+test('pressure and separate entry checks give the owner actionable, scoped results',()=>{
+  const row={firstMs:1000,p95:33,reconnectMs:1300,entryMs:213,resumeEntryMs:395};
+  const metrics={classic:row,'3d':row};
+  assert.match(browserSummary({status:'passed',mode:'split',metrics}),/独立登录.*WSS.*213 毫秒.*395 毫秒/s);
+  const bad={status:'failed',mode:'split',stage:'capacity'};
+  assert.match(browserSummary({...bad,reason:'memory',availableMiB:201,requiredMiB:512}),/保护.*201 MiB.*512 MiB/);
+  assert.match(browserSummary({...bad,reason:'steal'}),/抢占/);
+  assert.match(browserSummary({...bad,stage:'cleanup',reason:'health'}),/分线未恢复健康/);
+  assert.match(browserSummary({...bad,stage:'socket'}),/回程隧道/);
+});
+
 test('a skipped browser check never implies the public entry passed',()=>{
   assert.equal(browserSummary(undefined),'');
   assert.match(browserSummary({status:'disabled'}),/未配置/);
@@ -260,7 +271,7 @@ test('a skipped browser check never implies the public entry passed',()=>{
   assert.match(browserSummary({status:'running'}),/HTTPS.*WSS/);
   const sample={firstMs:1254,p95:34,reconnectMs:2211};
   const metrics={classic:sample,'3d':{...sample,firstMs:1680}};
-  assert.match(browserSummary({status:'passed',metrics}),/2.5D.*1.25 秒.*34 毫秒.*3D.*1.68 秒/);
+  assert.match(browserSummary({status:'passed',metrics}),/2.5D.*1.25 秒.*34 毫秒.*3D.*1.68 秒/s);
   assert.match(browserSummary({status:'running',mode:'local'}),/本机临时环境.*未测公网.*开服/);
   assert.match(browserSummary({status:'passed',mode:'public',metrics}),/临时 HTTPS 入口.*临时环境已清理/);
   assert.match(browserSummary({status:'failed',mode:'local',stage:'endpoint'}),/回环端口/);

@@ -55,6 +55,7 @@ input[type=checkbox]:checked{background:var(--green)}input[type=checkbox]:before
 input[type=checkbox]:checked:before{transform:translateX(17px)}
 dialog{border:none;background:white;color:inherit;width:min(440px,93%);border-radius:15px;padding:24px;box-shadow:0 24px 80px #0a192e40}dialog::backdrop{background:#08162a66}
 #changes{padding:18px 0;line-height:2}#toast{position:fixed;bottom:32px;left:50%;transform:translateX(-50%);background:#172c43;color:white;border-radius:10px;padding:13px 21px;width:max-content;max-width:92%;box-shadow:0 5px 22px #19324a30}
+#browserDetail{white-space:pre-line;line-height:1.6;font-variant-numeric:tabular-nums}
 #login{max-width:408px;padding:34px;margin:9vh auto}#login h1{margin:16px 0 5px}#login p{color:var(--muted);margin-bottom:24px}#login .primary{margin-top:16px;width:100%}#login #loginError{color:#b7372f;margin:12px 0 0}
 @media(max-width:930px){.cards{grid-template-columns:1fr 1fr}.split{grid-template-columns:1fr}.bar{gap:3%}nav{gap:18px}.brand span{display:none}.nodes td,.nodes th{padding-inline:7px}.nodes td:nth-child(5){min-width:115px}}
 @media(max-width:740px){

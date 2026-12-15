@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import acceptance
+import capacity
 import browser
 import preview
 import preview_site
@@ -571,6 +572,20 @@ class ReleaseTest(unittest.TestCase):
         for secret in ("IEPLAY1","private","9"*64):
             self.assertNotIn(secret,b.journal.read_text()+json.dumps(b.snapshot()))
 
+    def test_browser_pressure_keeps_nodes_and_successful_baseline_untouched(self):
+        self.browser_setup()
+        self.config["public"]=str(self.folder/"assets")
+        baseline={"scope":"previous"}
+        self.ctrl.state["browserBaseline"]=baseline
+        with patch.object(capacity,"admit",side_effect=capacity.Deferred("cpu")):
+            with self.assertRaises(fleet.AcceptanceError):
+                self.ctrl.rollout(NEW)
+        row=self.ctrl.state["acceptance"]["browser"]
+        self.assertEqual((row["status"],row["stage"],row["reason"]),("failed","capacity","cpu"))
+        self.assertNotIn("pending",self.ctrl.state)
+        self.assertEqual(self.ctrl.state["browserBaseline"],baseline)
+        self.assertFalse(self.changes)
+
     def test_browser_budget_compares_only_with_a_completed_switch(self):
         self.browser_setup()
         self.config["public"]=str(self.folder/"assets")
@@ -727,8 +742,93 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual([c.args[1] for c in activate.call_args_list],[NEW,OLD])
 
 
+class CapacityTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proc=Path(tmp.name)
+        self.groups=self.proc/"groups"
+        for path in ["self","pressure","groups/owner/web"]:
+            (self.proc/path).mkdir(parents=True)
+        for name,value in [("PROC",self.proc),("GROUPS",self.groups)]:
+            mocked=patch.object(capacity,name,value)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        (self.proc/"meminfo").write_text("MemAvailable: 4194304 kB\n")
+        (self.proc/"self/cgroup").write_text("0::/owner/web\n")
+        (self.groups/"cgroup.controllers").write_text("memory cpu")
+        (self.proc/"stat").write_text("cpu0 10 0 0 30 0 0 0 0\n")
+        mask=patch.object(capacity.os,"sched_getaffinity",return_value={0})
+        mask.start()
+        self.addCleanup(mask.stop)
+
+    def test_parent_budget_and_missing_memory_stats(self):
+        for group,left in [("owner",384),("owner/web",1950)]:
+            (self.groups/group/"memory.max").write_text(str(2048<<20))
+            (self.groups/group/"memory.current").write_text(str((2048-left)<<20))
+        self.assertEqual(capacity.memory(),384)
+        with self.assertRaises(capacity.Deferred) as failed:
+            capacity.admit()
+        self.assertEqual(failed.exception.report,dict(stage="capacity",reason="memory",
+                                                     availableMiB=384,requiredMiB=capacity.START_MIB))
+        (self.proc/"self/cgroup").write_text("0::/\n")
+        (self.groups/"memory.max").write_text(str(1024<<20))
+        (self.groups/"memory.current").write_text(str(700<<20))
+        self.assertEqual(capacity.memory(),324)
+        (self.proc/"meminfo").write_text("MemFree: 9999999 kB")
+        with self.assertRaises(capacity.Deferred) as failed:
+            capacity.admit()
+        self.assertEqual(failed.exception.report["reason"],"measurement")
+
+    def test_transient_contention_and_niced_ticks_do_not_block(self):
+        cpu=self.proc/"stat"
+        for cause,line in [("cpu","cpu0 {0} 0 0 30 0 0 0 0"),
+                           ("steal","cpu0 50 0 0 30 0 0 0 {0}")]:
+            guard=capacity.Watch()
+            cpu.write_text(line.format(20))
+            guard.sample()
+            for n in (40,60):
+                cpu.write_text(line.format(n))
+                self.assertTrue(guard.sample())
+            cpu.write_text(line.format(80))
+            with self.assertRaises(capacity.Deferred) as failed:
+                guard.sample()
+            self.assertEqual(failed.exception.report["reason"],cause)
+        cpu.write_text("cpu0 50 0 0 30 0 0 0 0")
+        guard=capacity.Watch()
+        guard.sample()
+        for n in range(1,5):
+            cpu.write_text(f"cpu0 50 {100*n} 0 30 0 0 0 0")
+            self.assertFalse(guard.sample(running=True))
+
+    def test_pressure_and_interrupt_without_replaying_authorization(self):
+        import subprocess
+        for name,reason in [("io","io"),("memory","reclaim")]:
+            file=self.proc/"pressure"/name
+            file.write_text("full avg10=5.00 avg60=0.00 avg300=0.00 total=123")
+            with self.assertRaises(capacity.Deferred) as failed:
+                capacity.admit()
+            self.assertEqual(failed.exception.report["reason"],reason)
+            file.unlink()
+        class Pending:
+            calls=[]
+            def communicate(inner,data,timeout):
+                inner.calls.append(data)
+                if len(inner.calls)==2:
+                    (self.proc/"meminfo").write_text("MemAvailable: 409600 kB")
+                raise subprocess.TimeoutExpired("node",timeout)
+        with self.assertRaises(capacity.Deferred) as failed:
+            capacity.communicate(Pending(),b"short-lived",capacity.Watch())
+        self.assertEqual(Pending.calls,[b"short-lived",None])
+        self.assertEqual(failed.exception.report["requiredMiB"],capacity.STOP_MIB)
+
+
 class PreviewTest(unittest.TestCase):
     def setUp(self):
+        # Deterministic even in constrained CI. CapacityTest covers real parsing.
+        admission=patch.object(capacity,"admit")
+        self.admission=admission.start()
+        self.addCleanup(admission.stop)
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root=Path(tmp.name).resolve()
@@ -785,6 +885,44 @@ class PreviewTest(unittest.TestCase):
             self.assertNotIn("secret",a)
             self.assertNotIn("assets",a)
             self.assertFalse(list(self.root.glob("preview-*")))
+
+    def test_split_entrance_pins_the_game_host_and_requires_both_samples(self):
+        import socket
+        spec=self.config["browser"]
+        spec.update(origin="https://portal.preview.example.org",classic=OLD,**{"3d":NEW})
+        with socket.socket() as free:
+            free.bind(("127.0.0.1",0))
+            spec["port"]=free.getsockname()[1]
+        for game in ("wss://portal.preview.example.org:8443","ws://game.example.org","wss://host/path",None):
+            spec["game"]=game
+            self.assertEqual(self.run_check()["stage"],"config")
+        spec["game"]="wss://game.preview.example.org"
+        metrics={v:dict(firstMs=1600,p95=34,reconnectMs=1700) for v in browser.VIEWS}
+        def gateway(jail,listener,params,exercise):
+            self.assertNotEqual(params["socketCookie"],params["cookie"])
+            self.assertEqual(params["game"],spec["game"].lower().replace(":443",""))
+            return exercise()
+        with patch.object(preview,"run",side_effect=gateway),patch.object(browser,"launch",return_value=metrics) as run:
+            self.assertEqual(self.run_check()["stage"],"environment")
+            for row in metrics.values():
+                row.update(entryMs=121,resumeEntryMs=141)
+            a=self.run_check()
+            request=run.call_args.args[0]
+            self.assertEqual(request["games"],[spec["game"]])
+            self.assertEqual(a["mode"],"split")
+            self.assertEqual(a["metrics"],metrics)
+            self.assertNotIn(request["socketCookie"],json.dumps(a))
+            spec["game"]="wss://GAME.preview.example.org:443"
+            self.assertEqual(a["scope"],self.run_check()["scope"])
+            spec["game"]="wss://other.preview.example.org"
+            self.assertNotEqual(a["scope"],self.run_check()["scope"])
+
+    def test_capacity_refusal_precedes_candidate_copy(self):
+        self.admission.side_effect=capacity.Deferred("io")
+        with patch.object(preview,"run") as start:
+            self.assertEqual(self.run_check(),dict(stage="capacity",reason="io",mode="local"))
+            start.assert_not_called()
+        self.assertFalse(list(self.root.glob("preview-*")))
 
     def test_bundled_site_contains_only_synthetic_boot_assets(self):
         import hashlib

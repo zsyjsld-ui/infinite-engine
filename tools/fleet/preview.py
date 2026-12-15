@@ -18,6 +18,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+import capacity
 import login
 from agent import require, origin, sha, digest, LIMIT, TRANSIENT
 
@@ -32,9 +33,12 @@ class Handler(login.Handler):
 
     def do_GET(self):
         s=self.server
-        if s.site.startswith("http://"):
+        separate=self.path=="/line/1/ws" and s.socket_cookie is not None
+        host=urlsplit(s.game).netloc if separate else s.host
+        if s.site.startswith("http://") or separate:
+            prefix="__Host-infinite-ws=" if separate else "infinite-preview="
             cookies=[v.strip().partition("=")[2] for line in self.headers.get_all("Cookie",[])
-                     for v in line.split(";") if v.strip().startswith("infinite-preview=")]
+                     for v in line.split(";") if v.strip().startswith(prefix)]
             cookie=cookies[0] if len(cookies)==1 else ""
         else:
             cookie=self.credential()
@@ -44,8 +48,9 @@ class Handler(login.Handler):
             proof=self.headers.get("X-Infinite-Preview","")
             allowed=proof.isascii() and hmac.compare_digest(proof,s.assets)
         else:
-            allowed=cookie.isascii() and hmac.compare_digest(cookie,s.cookie)
-        if self.headers.get_all("Host")!=[s.host] or self.headers.get("Authorization") or not allowed:
+            expected=s.socket_cookie if separate else s.cookie
+            allowed=cookie.isascii() and hmac.compare_digest(cookie,expected)
+        if self.headers.get_all("Host")!=[host] or self.headers.get_all("Authorization") or not allowed:
             self.reply(403,{},{})
             return
         if self.path in (login.SESSION,login.PROBE):
@@ -111,7 +116,8 @@ class Entrance(login.Server):
         self.capacity=threading.BoundedSemaphore(16)
         self.site=params["origin"]
         self.host=urlsplit(self.site).netloc
-        self.game="ws"+self.site[4:]
+        self.game=params.get("game") or "ws"+self.site[4:]
+        self.socket_cookie=params.get("socketCookie")
         self.cookie=params["cookie"]
         self.assets=params["assets"]
         self.build=params["build"]
@@ -172,8 +178,10 @@ def run(jail,listener,params,exercise):
             result=exercise()
             proc.stdin.write(b"STOP\n")
             proc.stdin.flush()
-            if proc.wait(timeout=45)!=0 or not proc.stdout.readline(32).strip().isdigit():
-                return dict(stage="cleanup")
+            code=proc.wait(timeout=45)
+            if code or not proc.stdout.readline(32).strip().isdigit():
+                reason={41:"presence",23:"health",24:"shutdown"}.get(code,"worker")
+                return dict(stage="cleanup",reason=reason)
             return result
         finally:
             if proc.poll() is None:
@@ -191,9 +199,14 @@ def check(folder,config,build,baseline,measure):
     stage="config"
     try:
         spec=config["browser"]
-        require(spec["auto"] is True and set(spec)<={"auto","origin","port","channel","classic","3d"},
+        require(spec["auto"] is True and set(spec)<={"auto","origin","game","port","channel","classic","3d"},
                 "请核对临时验收配置")
         external="origin" in spec
+        game=spec.get("game")
+        if "game" in spec:
+            host,game_port=login.endpoint(game)
+            require(external and host!=urlsplit(spec["origin"]).hostname,"请使用独立的 WSS 测试域名")
+            game="wss://"+host+(":"+str(game_port) if game_port!=443 else "")
         channel=spec.get("channel")
         require(channel in (None,"chrome","msedge"),"浏览器配置错误")
         custom="classic" in spec or "3d" in spec
@@ -219,6 +232,8 @@ def check(folder,config,build,baseline,measure):
         with (private/"rehearsal.lock").open("a") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
             require(shutil.disk_usage(private).free>source.stat().st_size+2*1024**3,"验收空间不足")
+            # The browser checks again after the candidate has booted.
+            capacity.admit()
             with tempfile.TemporaryDirectory(prefix="preview-",dir=private) as tmp:
                 jail=Path(tmp)
                 stage="version"
@@ -241,17 +256,25 @@ def check(folder,config,build,baseline,measure):
                     secret=secrets.token_hex(32)
                     params=dict(origin=site,build=build,secret=secret,assets=secrets.token_hex(32),
                                 cookie=login.issue(login.key(secret),account,1,ttl=200))
-                    request=dict(origin=site,games=["ws"+site[4:]],slot=1,account=str(account),
+                    request=dict(origin=site,games=[game or "ws"+site[4:]],slot=1,account=str(account),
                                  build=build,cookie=params["cookie"],local=not external,**pins)
+                    if game:
+                        # A second hostname receives no login or asset credential.
+                        params["game"]=game
+                        params["socketCookie"]=request["socketCookie"]=secrets.token_hex(32)
                     if not custom:
                         request["assets"]=params["assets"]
                     if channel:
                         request["channel"]=channel
                     scope=["preview",site if external else "loopback",custom,channel]
+                    if game:
+                        scope.append(game)
                     stage="startup"
                     result=run(jail,listener,params,lambda:measure(request,scope,baseline))
                     stage="cleanup"
         return result
+    except capacity.Deferred as error:
+        return error.report
     except subprocess.TimeoutExpired:
         return dict(stage="timeout")
     except TRANSIENT+(AttributeError,):

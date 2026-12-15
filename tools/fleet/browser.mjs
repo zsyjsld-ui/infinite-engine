@@ -28,7 +28,13 @@ async function scene(cfg,mode) {
     });
     await context.addCookies([{name:local?'infinite-preview':'__Host-infinite',value:cfg.cookie,
       url:origin+'/',httpOnly:true,secure:!local,sameSite:'Strict'}]);
-    // Keep the native WSS connection. Retain only a way to interrupt it.
+    if(cfg.socketCookie) {
+      const game=new URL(cfg.games[0]);
+      check(!local && game.protocol==='wss:' && game.hostname!==new URL(origin).hostname);
+      await context.addCookies([{name:'__Host-infinite-ws',value:cfg.socketCookie,
+        url:'https://'+game.host+'/',httpOnly:true,secure:true,sameSite:'Strict'}]);
+    }
+    // Keep the native socket. Retain only a way to interrupt it.
     await context.addInitScript(()=>{
       const Native=WebSocket;
       let current;
@@ -41,7 +47,8 @@ async function scene(cfg,mode) {
     const page=await context.newPage();
     const network=await context.newCDPSession(page);
     await network.send('Network.enable');
-    let error, grants=0, connected=0, lease, epoch, last, closed=0;
+    const entry=[];
+    let error, grants=0, connected=0, lease, epoch, last, closed=0, issued;
     const fail=reason=>{error??=reason};
     page.on('pageerror',()=>fail('script'));
     page.on('crash',()=>fail('script'));
@@ -52,16 +59,20 @@ async function scene(cfg,mode) {
       const headers=response.headers();
       if(headers['x-infinite-build']!==cfg.build) return fail('version');
       if(!headers['cache-control']?.includes('no-store')) return fail('login');
+      issued=performance.now();
       grants++;
     });
     page.on('websocket',ws=>{
       const target=new URL(ws.url());
       if(target.pathname!=='/line/'+cfg.slot+'/ws') return;
-      if(!cfg.games.includes(target.origin) || target.protocol!==(local?'ws:':'wss:')) return fail('socket');
+      if(target.search || target.hash || !cfg.games.includes(target.origin) || target.protocol!==(local?'ws:':'wss:')) return fail('socket');
       if(!grants || grants!==connected+1) return fail('login');
       let sent=false, welcome=false;
       last=ws;
-      ws.on('close',()=>closed++);
+      // Report an unreachable game relay before a retry is mistaken for
+      // a duplicated session grant. The deliberate disconnect happens later.
+      ws.on('socketerror',()=>{if(!welcome) fail('socket')});
+      ws.on('close',()=>{closed++;if(!welcome) fail('socket')});
       ws.on('framesent',({payload:p})=>{
         if(sent) return;
         sent=true;
@@ -77,6 +88,7 @@ async function scene(cfg,mode) {
           p.readBigUInt64LE(8)<=(epoch??0n)) return fail('ticket');
         epoch=p.readBigUInt64LE(8);
         welcome=true;
+        entry.push(elapsed(issued));
         connected++;
       });
     });
@@ -169,7 +181,9 @@ async function scene(cfg,mode) {
     await picture();
     assertHealthy();
     check(connected===2 && closed===1 && !last.isClosed());
-    return {firstMs,p95,reconnectMs};
+    const metrics={firstMs,p95,reconnectMs};
+    if(cfg.socketCookie) Object.assign(metrics,{entryMs:entry[0],resumeEntryMs:entry[1]});
+    return metrics;
   } finally {
     await context.close();
   }

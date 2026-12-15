@@ -107,11 +107,26 @@ export function browserSummary(b) {
   if(b.status==='disabled') return '浏览器验收未配置，本批仅验证隔离服务端。';
   if(b.status==='waiting') return '隔离检查通过后将验证浏览器接入。';
   if(b.status==='skipped') return '前置检查未通过，浏览器验收未运行。';
-  const scope=b.mode==='local'?'本机临时环境 · 未测公网。':b.mode==='public'?'临时 HTTPS 入口。':'';
+  const scope={local:'本机临时环境 · 未测公网。',public:'临时 HTTPS 入口。',split:'独立登录与 WSS 入口。'}[b.mode]||'';
   if(b.status==='running') return scope+(b.mode==='local'?
     '正在隔离开服并验证双视角进图和重连。':'正在通过测试入口检查 HTTPS 登录、WSS、双视角首屏和断线重连。');
   const labels={classic:'经典 2.5D','3d':'自由视角 3D'};
   if(b.status!=='passed') {
+    if(b.stage==='capacity') {
+      const reason={
+        memory:'可用内存 '+b.availableMiB+' MiB，至少需要 '+b.requiredMiB+' MiB。请释放内存后重试。',
+        cpu:'CPU 持续繁忙，请在低峰重试。',
+        steal:'虚拟 CPU 被持续抢占，请错峰重试或更换宿主。',
+        reclaim:'内存回收压力较高，请释放内存后重试。',
+        io:'磁盘读写持续阻塞，请等待磁盘恢复。',
+        measurement:'无法读取资源指标，请检查 Linux 进程和内存统计权限。',
+      };
+      return scope+'资源服保护已拦截本次验收。'+(reason[b.reason]||'请检查资源服负载后重试。');
+    }
+    if(b.stage==='cleanup' && b.reason) {
+      const detail={presence:'角色未确认离线',health:'分线未恢复健康',shutdown:'未收到停服确认'};
+      return scope+'临时环境未正常结束。'+(detail[b.reason]||'隔离进程异常退出')+'，请检查资源服状态后重试。';
+    }
     const key={firstMs:'首屏',p95:'帧间隔 P95',reconnectMs:'重连'}[b.metric];
     const value=b.metrics?.[b.view]?.[b.metric];
     const why=key && value?' '+key+' '+value+' 毫秒'+(b.previous?'，上次 '+b.previous+' 毫秒':'')+'。':'';
@@ -123,13 +138,16 @@ export function browserSummary(b) {
       config:'请核对临时测试服配置、入口地址和资源摘要。',
       version:'候选程序与目标程序不符，请核对已登记文件和入口响应。',
     };
+    if(b.mode==='split') previewAdvice.socket='请检查独立 WSS 域名、证书、代理及到临时服的回程隧道。';
     const advice=(b.mode==='local' && localAdvice[b.stage]) || (b.mode && previewAdvice[b.stage]) || entryAdvice[b.stage];
     return scope+(labels[b.view]||'浏览器')+'未通过。'+(advice||'请检查验收环境。')+why;
   }
   return scope+'浏览器验收通过。'+(b.mode?'临时环境已清理。':'')+Object.entries(labels).map(([id,name])=>{
     const m=b.metrics[id];
-    return name+' 首屏 '+(m.firstMs/1000).toFixed(2)+' 秒，帧间隔 P95 '+m.p95+' 毫秒，重连 '+(m.reconnectMs/1000).toFixed(2)+' 秒。';
-  }).join(' ');
+    const link=b.mode==='split'?'\n领票到入场　首次 '+m.entryMs+' 毫秒，重连 '+m.resumeEntryMs+' 毫秒':'';
+    return '\n'+name+'　首屏 '+(m.firstMs/1000).toFixed(2)+' 秒，重连 '+(m.reconnectMs/1000).toFixed(2)+' 秒'+
+      '\n帧间隔 P95 '+m.p95+' 毫秒'+link;
+  }).join('');
 }
 
 export function acceptanceSummary(check,name) {
