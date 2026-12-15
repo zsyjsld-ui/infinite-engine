@@ -60,7 +60,9 @@ async fn local_only_authenticated_and_bounded() {
     assert!(reply.contains(r#"["zone \"A\""]"#));
     let reply=get("/api/0/state",key.expose(),"localhost").await;
     assert!(reply.contains(r#""id":7"#) && !reply.contains("cluster_secret"));
-    for field in ["warningKind", "motionQuality", "effort", "packingPressure", "delayed", "late", "thinned", "sizing", "paceSeconds", "batch"] {
+    assert!(reply.contains(r#""ingress":{"base":512,"limit":512,"reduced":false"#));
+    assert!(reply.contains(r#""active":0,"bans":0,"invalid":0,"rate":0,"untracked":0}"#));
+    for field in ["warningKind", "motionQuality", "effort", "packingPressure", "delayed", "late", "thinned", "sizing", "paceSeconds", "batch", "checkpoints", "recovery"] {
         assert!(reply.contains(&format!("\"{field}\":")), "{field}");
     }
     assert!(get("/health.mjs","","localhost").await.contains("export function assess"));
@@ -109,7 +111,9 @@ async fn fixed_tunnel_updates_local_switches_once_and_never_exports_credentials(
 async fn edits_preview_validate_compare_and_apply_only_after_reopening() {
     let f=Fixture::new();
     let mut config=f.config();
-    let p=Prepared::load(&f.0,&mut config).unwrap();
+    let mut p=Prepared::load(&f.0,&mut config).unwrap();
+    // A random revision can itself contain the numbers edited below.
+    p.saved.revision=72_001_500;
     let rev=p.saved.revision;
     let edge=Arc::new(Host::start(config.clone()).await.unwrap());
     let Source::Local(local)=p.edge("demo",&edge).source else {unreachable!()};
@@ -117,10 +121,11 @@ async fn edits_preview_validate_compare_and_apply_only_after_reopening() {
         assert_eq!(local.checked("live",&format!("{rev}/{op}"),||false).await,Err(code));
         assert_eq!(edge.owner_pacing(),0);
     }
-    let line=format!("{rev}\n{}",crate::DeploymentProfile::new(1,1500,None,7200).unwrap());
-    for (cmd,code) in [(line.replace("7200","9900"),422),
-        (line.replace("1500","0"),400),(format!("{line}port = 42"),400)] {
-        assert_eq!(local.handle("save",&cmd).await.unwrap_err(),code);
+    let profile=crate::DeploymentProfile::new(1,1500,None,7200).unwrap().to_string();
+    let line=format!("{rev}\n{profile}");
+    for (edit,code) in [(profile.replace("7200","9900"),422),
+        (profile.replace("1500","0"),400),(format!("{profile}port = 42"),400)] {
+        assert_eq!(local.handle("save",&format!("{rev}\n{edit}")).await.unwrap_err(),code);
     }
     let data=local.handle("preview",&line).await.unwrap();
     assert!(data.contains("total_egress_kbps = 5000") && !f.file().exists());

@@ -105,6 +105,13 @@ export function assess(n) {
   if(live) {
     const r=live, pressure=[r.pressure,r.recovery?.pressure];
     const has = code=>pressure.includes(code);
+    const g=r.ingress;
+    if(g?.active>0)
+      add(48,'已临时限制异常来源','查看节点设置中的签名错误和超速断开。限制会自动解除，若影响正常玩家，请核对共享出口和代理配置。');
+    if(g?.recent>=32)
+      add(51,'新连接拒绝较多','近一分钟拒绝 '+g.recent+' 次。请区分集中重连、容量已满和来源限流，再核对代理流量。');
+    if(g?.reduced)
+      add(28,'已调低新连接上限','计算或出口持续承压，负载稳定后自动恢复。已接入玩家继续使用原连接。');
     const e=r.entry;
     if(e?.mode==='Returning' || e?.mode==='Slow') {
       const scope=e.lanes?.length?'分线 '+e.lanes.join('、')+' ':'';

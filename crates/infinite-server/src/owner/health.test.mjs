@@ -104,6 +104,33 @@ test('parked, joining and unconfirmed stops are never presented as active or sim
 
 import {aggregate} from './host.mjs';
 
+test('ingress counters count active partitions once and avoid stale or partial totals',()=>{
+  const counters={base:512,limit:512,reduced:false,reductions:2,opens:900,recent:4,
+    source:1,global:2,capacity:3,denied:4,active:0,bans:3,invalid:40,rate:2,untracked:0};
+  const lane=(slot,ingress)=>({epoch:'42',slot,ingress,out:0,cpu:0,players:2});
+  const n={setup:{partitions:[lane(1,counters),lane(2,{...counters,limit:256,reduced:true,active:1}),
+    {...lane(3,counters),epoch:'0'}]},live:{ingress:counters}};
+  aggregate(n);
+  const g=n.live.ingress;
+  assert.equal(g.base,1024);
+  assert.equal(g.limit,768);
+  assert.equal(g.recent,8);
+  assert.deepEqual(g.lanes,[2]);
+  assert.equal(g.active,1);
+  assert.equal(assess(n).result.title,'已临时限制异常来源');
+  n.setup.partitions[1].ingress=null;
+  aggregate(n);
+  assert.equal(n.live.ingress,null);
+});
+
+test('historical counts alone do not leave an incident after recovery',()=>{
+  const past={recent:0,active:0,bans:48,rate:86,reductions:20,invalid:360,denied:99};
+  assert.equal(state({ingress:past}).color,'green');
+  assert.equal(state({ingress:{...past,reduced:true}}).color,'blue');
+  assert.equal(state({ingress:{...past,recent:32}}).color,'amber');
+  assert.equal(state({ingress:{...past,active:4},failed:1}).title,'存档写入失败');
+});
+
 test('partition totals share one uplink and expose a missing writer',()=>{
   const archive={pending:4,oldest:50,failed:0,waiting:3,rate:2,deferred:1,storage:'Healthy'};
   const shard={players:6,epoch:'5',out:500,cpu:2200,archive};
@@ -165,9 +192,11 @@ test('shared entry pressure identifies affected slots without summing host count
   assert.deepEqual(entrySummary(null),[]);
 });
 
-test('map failure wins over bandwidth advice even when role storage is healthy',()=>{
+test('map failure wins over ingress and bandwidth advice even when role storage is healthy',()=>{
   const rows=[[2,18,1,'Application',65000,10,false],[3,19,1,'Confirmed',0,0,false]];
-  const bad=host({checkpoints:{count:2,blocked:1,rows},warningKind:'LocalLimit'});
+  const bad=host({checkpoints:{count:2,blocked:1,rows},warningKind:'LocalLimit',
+    ingress:{active:1,recent:40,reduced:true}});
+  assert.ok(assess(bad).issues.some(i=>i.title==='已临时限制异常来源'));
   const issue=fleet([host({}),bad],['A','B']).result;
   assert.equal(issue.index,1);
   assert.equal(issue.color,'red');

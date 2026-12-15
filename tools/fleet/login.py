@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Loopback session broker. No SSH, deployment, voter or owner credentials."""
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
@@ -8,6 +9,7 @@ import http.client
 import http.server
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -153,9 +155,142 @@ class Node:
             conn.close()
 
 
+class RequestBudget:
+    """Charge only verified identities, before discovery or a node request.
+
+    The one-second limit bounds the four-second history as well. No token
+    strings, IP headers or unverified account numbers are retained.
+    """
+    def __init__(self, per_second, concurrent):
+        self.per_second = per_second
+        self.concurrent = concurrent
+        self.lock = threading.Lock()
+        self.starts = deque()
+        self.recent = deque()
+        self.counts = Counter()
+        self.active = set()
+        self.busy = 0
+        self.rejected = 0
+
+    def reserve(self, account):
+        now = time.monotonic()
+        while self.starts and self.starts[0] <= now - 1:
+            self.starts.popleft()
+        while self.recent and self.recent[0][0] <= now - 4:
+            _, old = self.recent.popleft()
+            self.counts[old] -= 1
+            if not self.counts[old]:
+                del self.counts[old]
+        if self.busy >= self.concurrent or len(self.starts) >= self.per_second:
+            return 1
+        if account is not None:
+            if account in self.active:
+                return 1
+            if self.counts[account] >= 4:
+                return 4
+            self.active.add(account)
+            self.counts[account] += 1
+            self.recent.append((now, account))
+        self.starts.append(now)
+        self.busy += 1
+        return 0
+
+    def run(self, account, operation, *args):
+        with self.lock:
+            retry = self.reserve(account)
+            if retry:
+                self.rejected += 1
+                return 429, {"Retry-After":str(retry), "X-Reconnect-Ms":str(retry*1000)}, {}
+        try:
+            return operation(*args)
+        finally:
+            with self.lock:
+                self.busy -= 1
+                self.active.discard(account)
+
+
+class SourceProtection:
+    """The trusted local proxy must replace X-Infinite-Source on public requests.
+    Forwarding chains and arbitrary client identifiers are never trusted.
+    """
+    WINDOW, MIN_SPAN, STRIKES, PAUSE, CAPACITY = 30, 2, 8, 60, 4096
+
+    def __init__(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("proxySource must be boolean")
+        self.enabled = enabled
+        self.lock = threading.Lock()
+        self.watching = OrderedDict()
+        self.blocked = OrderedDict()
+        self.bans = self.denied = self.untracked = 0
+
+    @staticmethod
+    def source(headers):
+        values = headers.get_all("X-Infinite-Source", [])
+        if len(values) != 1 or len(values[0]) > 45 or "%" in values[0]:
+            return None
+        try:
+            ip = ipaddress.ip_address(values[0])
+        except ValueError:
+            return None
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.packed[:8]
+
+    def expire(self, now):
+        for table in (self.watching, self.blocked):
+            while table and next(iter(table.values()))[0] <= now:
+                table.popitem(last=False)
+
+    def snapshot(self):
+        with self.lock:
+            self.expire(time.monotonic())
+            return dict(enabled=self.enabled, active=len(self.blocked), bans=self.bans,
+                        denied=self.denied, untracked=self.untracked)
+
+    def request(self, headers, secret, token, operation, *args):
+        if not self.enabled:
+            return operation(token, *args)
+        peer = self.source(headers)
+        if peer is None:
+            return 400, {}, {}
+        with self.lock:
+            now = time.monotonic()
+            self.expire(now)
+            if peer in self.blocked:
+                self.denied += 1
+                seconds = max(1, math.ceil(self.blocked[peer][0] - now))
+                return 429, {"Retry-After":str(seconds), "X-Reconnect-Ms":str(seconds*1000)}, {}
+        result = operation(token, *args)
+        if result[0] != 401 or not token:
+            return result
+        # Missing, expired or wrong-purpose but authentically signed tokens
+        # are ordinary login failures, not evidence against a shared address.
+        if len(token) <= 128 and token.isascii() and hmac.compare_digest(
+                sign(secret, token.rpartition(".")[0]), token):
+            return result
+        with self.lock:
+            now = time.monotonic()
+            self.expire(now)
+            if peer in self.blocked:
+                return result
+            if peer not in self.watching and len(self.watching)+len(self.blocked) >= self.CAPACITY:
+                self.untracked += 1
+                return result
+            until, count = self.watching.get(peer, (now+self.WINDOW, 0))
+            if count+1 >= self.STRIKES and now-(until-self.WINDOW) >= self.MIN_SPAN:
+                del self.watching[peer]
+                self.blocked[peer] = (now+self.PAUSE,)
+                self.bans += 1
+            else:
+                self.watching[peer] = (until, count+1)
+        return result
+
+
 class Broker:
     def __init__(self, cfg):
         self.secret = key(cfg["secret"])
+        self.sources = SourceProtection(cfg.get("proxySource", False))
         self.nodes = [Node(row) for row in cfg["nodes"]]
         n = len(self.nodes)
         self.starter = cfg.get("starter")
@@ -177,6 +312,10 @@ class Broker:
         self.pool = ThreadPoolExecutor(max_workers=16)
         self.locks = {i:threading.Lock() for i in range(1,9)}
         self.cache = {}
+        # Keep maintenance polls and optional route comparisons independent
+        # of signed game tickets. Leave capacity in the 32-worker HTTP server.
+        self.budgets = {SESSION:RequestBudget(256, 24), PROBE:RequestBudget(256, 4),
+                        CHOICES:RequestBudget(16, 4)}
         self.pick_lock = threading.Lock()
         self.next_node = 0
         self.next_slot = {node.id:0 for node in self.nodes}
@@ -238,12 +377,16 @@ class Broker:
                     ms=sorted(s["ms"] for s in good)[len(good)//2] if good else None,
                     jitter=sorted(s["jitter"] for s in good)[len(good)//2] if good else None,
                     miss=round(sum(s["miss"] for s in samples)*100/(3*len(samples))))
-        return {"group":self.group,"quality":out}
+        return {"group":self.group,"quality":out,"sources":self.sources.snapshot(),
+                "limited":{path:budget.rejected for path,budget in self.budgets.items()}}
 
     def compare(self, token):
         slots = choices(self.secret,token)
         if not slots:
             return 401, {}, {}
+        return self.budgets[CHOICES].run(None, self._compare, slots)
+
+    def _compare(self, slots):
         # The discovery pool is separate so its callers cannot deadlock the probe tasks.
         with ThreadPoolExecutor(max_workers=len(slots)) as workers:
             rows = []
@@ -277,7 +420,11 @@ class Broker:
         """Trusted account service only, before binding a new role.
         This is a hint, never a reservation or a login capability.
         """
-        _, _, result = self.compare(issue_choices(self.secret, slots))
+        # Trusted in-process placement must not compete for the public quota.
+        allowed = choices(self.secret, issue_choices(self.secret, slots))
+        if not allowed:
+            return None
+        _, _, result = self._compare(allowed)
         rows = result.get("choices", [])
         return rows[0]["slot"] if rows else None
 
@@ -290,6 +437,9 @@ class Broker:
         if not player:
             return 401, {}, {}
         account, slot = player
+        return self.budgets[path].run(account, self._handle, account, slot, path)
+
+    def _handle(self, account, slot, path):
         route = self.route(slot)
         if not route:
             return FAIL
@@ -339,7 +489,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/internal/quality":
             self.reply(200, {}, self.server.broker.summary())
             return
-        self.reply(*self.server.broker.handle(self.credential(), self.path.split("?", 1)[0]))
+        broker=self.server.broker
+        self.reply(*broker.sources.request(self.headers,broker.secret,self.credential(),
+                                           broker.handle,self.path.split("?", 1)[0]))
 
     def do_POST(self):
         size = self.headers.get_all("Content-Length", [])
@@ -353,7 +505,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except ValueError:
             self.reply(400, {}, {})
             return
-        self.reply(*self.server.broker.report(self.credential(), sample))
+        broker=self.server.broker
+        self.reply(*broker.sources.request(self.headers,broker.secret,self.credential(),
+                                           broker.report,sample))
 
     def reply(self, code, headers, data):
         body = json.dumps(data).encode()
@@ -404,10 +558,15 @@ def reload_starter(server,path):
             new=Broker(cfg)
             previous={p.id:vars(p) for p in old.nodes}
             if not (new.starter==old.starter and old.secret==new.secret and old.group==new.group and
+                    new.sources.enabled==old.sources.enabled and
                     all(p.id not in previous or vars(p)==previous[p.id] for p in new.nodes)
                     and set(previous)<={p.id for p in new.nodes}):
                 new.pool.shutdown()
                 continue
+            # Existing and newly started requests must share one admission
+            # window even while a previous node request is still in flight.
+            new.budgets=old.budgets
+            new.sources=old.sources
             server.broker=new
             # Existing handler references keep the old executor alive until completion.
         except ERRORS:

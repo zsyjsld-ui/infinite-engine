@@ -1,9 +1,11 @@
 """Linux, no privileges or network required. Synthetic releases and node state."""
 import copy
+from email.message import Message
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -380,11 +382,13 @@ class ReleaseTest(unittest.TestCase):
         self.assertFalse((self.folder/"login.json").exists())
         fleet.initialize(cfg,self.folder)
         cfg["group"]=GROUP
+        cfg["proxySource"]=True
         fleet.prepare(cfg,self.folder)
         cfg["nodes"]["2"]="node2"
         cfg["routes"]["2"]=["10.0.0.2","wss://two.example.org"]
         fleet.prepare(cfg,self.folder)
         data=json.loads((self.folder/"login.json").read_text())
+        self.assertIs(data["proxySource"],True)
         self.assertEqual(first["key"],data["nodes"][0]["key"])
         with self.assertRaises(ValueError):
             login.Broker(dict(data,starter=None))
@@ -943,6 +947,253 @@ class LoginTest(unittest.TestCase):
         self.b=login.Broker(self.cfg)
         self.addCleanup(self.b.pool.shutdown)
         self.token=login.issue(self.b.secret,77,2)
+
+    def test_ticket_limit_uses_verified_account_across_slots_and_keeps_probes_separate(self):
+        calls=[]
+        node=self.b.nodes[0]
+        self.b.route=lambda slot:(node,dict(epoch="3",maintenance=False))
+        def request(slot,account,path):
+            calls.append((slot,account))
+            return 200,{},dict(mapEpoch="3",token="one")
+        node.request=request
+        grant=lambda account,slot:self.b.handle(login.issue(self.b.secret,account,slot),login.SESSION)
+        with patch.object(login.time,"monotonic",return_value=1) as clock:
+            for _ in range(8):
+                self.assertEqual(self.b.handle(self.token+"!",login.SESSION)[0],401)
+            for i in range(4):
+                self.assertEqual(grant(77,i+1)[0],200)
+            self.assertEqual(grant(77,5),(429,{"Retry-After":"4","X-Reconnect-Ms":"4000"},{}))
+            self.assertEqual(len(calls),4)
+            self.assertEqual(self.b.handle(self.token,login.PROBE)[0],200)
+            self.assertEqual(grant(88,2)[0],200)
+            self.assertEqual(self.b.summary()["limited"][login.SESSION],1)
+            clock.return_value=5
+            self.assertEqual(grant(77,5)[0],200)
+            self.assertEqual(set(self.b.budgets[login.SESSION].counts),{77})
+
+    def test_concurrent_duplicates_and_errors_release_the_account(self):
+        entered,release=threading.Event(),threading.Event()
+        other=login.issue(self.b.secret,78,2)
+        def request(slot,account,path):
+            if account==77:
+                entered.set()
+                self.assertTrue(release.wait(5))
+                raise OSError("node unavailable")
+            return login.FAIL
+        node=self.b.nodes[0]
+        node.request=request
+        self.b.route=lambda slot:(node,dict(epoch="3",maintenance=False))
+        first=self.b.pool.submit(self.b.handle,self.token,login.SESSION)
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(self.b.handle(self.token,login.SESSION)[0],429)
+            self.assertEqual(self.b.handle(other,login.SESSION),login.FAIL)
+        finally:
+            release.set()
+        with self.assertRaises(OSError):
+            first.result(5)
+        node.request=lambda *args:login.FAIL
+        self.assertEqual(self.b.handle(self.token,login.SESSION),login.FAIL)
+
+    def test_bounded_history_and_overload_recover_without_retries_extending_the_window(self):
+        budget=login.RequestBudget(2,1)
+        with patch.object(login.time,"monotonic",return_value=0) as clock:
+            for i in range(10):
+                clock.return_value=i
+                def check():
+                    self.assertEqual(budget.run(999,lambda:login.FAIL)[0],429)
+                    return login.FAIL
+                self.assertEqual(budget.run(i*2,check),login.FAIL)
+                self.assertEqual(budget.run(i*2+1,lambda:login.FAIL),login.FAIL)
+                self.assertEqual(budget.run(999,lambda:login.FAIL)[0],429)
+                self.assertLessEqual(len(budget.recent),8)
+                self.assertNotIn(999,budget.counts)
+            self.assertEqual((budget.busy,len(budget.active),budget.rejected),(0,0,20))
+
+    def test_public_choice_limit_preserves_internal_placement_and_game_entry(self):
+        self.b.budgets[login.CHOICES]=login.RequestBudget(1,1)
+        self.b.route=lambda slot:(self.b.nodes[0],dict(epoch="3",maintenance=False))
+        self.b.nodes[0].request=lambda *a:(200,{},dict(mapEpoch="3",token="one"))
+        pick=login.issue_choices(self.b.secret,[2])
+        with patch.object(login.time,"monotonic",return_value=0):
+            self.assertEqual(self.b.handle(self.token,login.CHOICES)[0],401)
+            self.assertEqual(self.b.handle(pick,login.CHOICES)[0],200)
+            self.assertEqual(self.b.handle(pick,login.CHOICES)[0],429)
+            self.assertEqual(self.b.select_slot([2]),2)
+            self.assertEqual(self.b.handle(self.token,login.SESSION)[0],200)
+
+    def test_login_http_returns_no_store_and_retry_hints_without_a_ticket(self):
+        self.b.route=lambda slot:(self.b.nodes[0],dict(epoch="3",maintenance=False))
+        self.b.nodes[0].request=lambda *args:(200,{},dict(mapEpoch="3",token="one"))
+        with login.Server(self.b,0) as server:
+            thread=threading.Thread(target=server.serve_forever,args=(0.02,))
+            thread.start()
+            def get(headers):
+                conn=login.http.client.HTTPConnection(*server.server_address,timeout=3)
+                try:
+                    conn.request("GET",login.SESSION,headers=headers)
+                    result=conn.getresponse()
+                    return result.status,result.headers,json.loads(result.read())
+                finally:
+                    conn.close()
+            try:
+                # The same verified account shares its allowance across
+                # cookie and bearer credentials and arbitrary forwarding headers.
+                for _ in range(4):
+                    self.assertEqual(get({"Cookie":login.COOKIE+"="+self.token})[0],200)
+                status,headers,data=get({"Authorization":"Bearer "+self.token,
+                                         "X-Forwarded-For":"192.0.2.1"})
+                self.assertEqual((status,data),(429,{}))
+                self.assertEqual(headers["Cache-Control"],"no-store")
+                self.assertEqual(headers["Retry-After"],"4")
+                self.assertEqual(headers["X-Reconnect-Ms"],"4000")
+                self.assertEqual(get({"Authorization":"Bearer "+login.issue(self.b.secret,78,2)})[0],200)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_proxy_identity_is_opt_in_strict_and_normalized(self):
+        with self.assertRaises(ValueError):
+            login.Broker(dict(self.cfg,proxySource="true"))
+        headers=Message()
+        headers["X-Forwarded-For"]="192.0.2.1"
+        def request():
+            return self.b.sources.request(headers,self.b.secret,"bad",self.b.handle,login.SESSION)[0]
+        self.assertEqual(request(),401)
+        self.assertFalse(self.b.sources.watching)
+        self.b.sources=login.SourceProtection(True)
+        self.assertEqual(request(),400)
+        def get(address):
+            del headers["X-Infinite-Source"]
+            headers["X-Infinite-Source"]=address
+            return self.b.sources.source(headers)
+        for value in ("","example.org","192.0.2.1, 192.0.2.2","fe80::1%1","[::1]"):
+            self.assertIsNone(get(value))
+        self.assertEqual(get("192.0.2.1"),get("::ffff:192.0.2.1"))
+        self.assertEqual(get("2001:db8::1"),get("2001:db8::2"))
+        self.assertNotEqual(get("2001:db8::1"),get("2001:db8:1::1"))
+        headers["X-Infinite-Source"]="192.0.2.1"
+        self.assertEqual(request(),400)
+
+    def test_proxy_pause_is_temporary_local_and_not_triggered_by_expiry_or_a_burst(self):
+        self.b.sources=login.SourceProtection(True)
+        self.b.sources.CAPACITY=1
+        headers=Message()
+        headers["X-Infinite-Source"]="192.0.2.1"
+        def ask(token,path=login.SESSION):
+            return self.b.sources.request(headers,self.b.secret,token,self.b.handle,path)
+        expired=login.sign(self.b.secret,"IEPLAY1.1.77.2")
+        with patch.object(login.time,"monotonic",return_value=10) as clock:
+            for i in range(12):
+                clock.return_value=10+i
+                for token in ("",expired,login.issue_choices(self.b.secret,[1,2])):
+                    self.assertEqual(ask(token)[0],401)
+            self.assertFalse(self.b.sources.watching)
+            for _ in range(10):
+                self.assertEqual(ask("invalid")[0],401)
+            clock.return_value=23
+            self.assertEqual(ask("invalid",login.CHOICES)[0],401)
+            self.assertEqual(ask(self.token),(429,{"Retry-After":"60","X-Reconnect-Ms":"60000"},{}))
+            headers.replace_header("X-Infinite-Source","192.0.2.2")
+            self.assertEqual(ask("invalid")[0],401)
+            headers.replace_header("X-Infinite-Source","::ffff:192.0.2.1")
+            clock.return_value=82.7
+            self.assertEqual(ask(self.token,login.PROBE)[1]["Retry-After"],"1")
+            self.assertEqual(self.b.summary()["sources"],dict(enabled=True,active=1,bans=1,denied=2,untracked=1))
+            clock.return_value=83
+            self.assertEqual(ask("invalid")[0],401)
+            self.assertEqual(self.b.summary()["sources"]["active"],0)
+
+    def test_public_http_routes_share_proxy_pause_but_local_monitor_stays_available(self):
+        self.b.sources=login.SourceProtection(True)
+        # Timing is covered above. Avoid sleeping or changing the clock used
+        # by the HTTP server and its worker threads.
+        self.b.sources.MIN_SPAN=0
+        with login.Server(self.b,0) as server:
+            thread=threading.Thread(target=server.serve_forever,args=(0.02,))
+            thread.start()
+            def request(path,ip=None,token="invalid"):
+                headers={"Authorization":"Bearer "+token}
+                if ip:
+                    headers["X-Infinite-Source"]=ip
+                body=None
+                if path==login.QUALITY:
+                    headers["Content-Type"]="application/json"
+                    body="{}"
+                conn=login.http.client.HTTPConnection(*server.server_address,timeout=3)
+                try:
+                    conn.request("POST" if body else "GET",path,body,headers)
+                    result=conn.getresponse()
+                    return result.status,result.headers,json.loads(result.read())
+                finally:
+                    conn.close()
+            try:
+                self.assertEqual(request(login.SESSION)[0],400)
+                ip="192.0.2.1"
+                for path in (login.QUALITY,login.SESSION,login.PROBE,login.CHOICES)*2:
+                    self.assertEqual(request(path,ip)[0],401)
+                for path in (login.QUALITY,login.SESSION):
+                    status,headers,body=request(path,ip,self.token)
+                    self.assertEqual((status,body,headers["Cache-Control"]),(429,{},"no-store"))
+                    self.assertEqual(int(headers["Retry-After"])*1000,int(headers["X-Reconnect-Ms"]))
+                self.assertEqual(request(login.SESSION,"192.0.2.2")[0],401)
+                status,_,body=request("/internal/quality")
+                self.assertEqual((status,body["sources"]["active"],body["sources"]["denied"]),(200,1,2))
+                self.assertNotIn(ip,json.dumps(body))
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_portal_filters_login_counters_and_clears_stale_data_without_probes(self):
+        data=self.b.summary()
+        data["sources"].update(address="private",bans=3)
+        data["limited"].update(secret="private")
+        data["limited"][login.SESSION]=5
+        filtered=dict(enabled=False,active=0,bans=3,denied=0,untracked=0,sessions=5,maintenance=0,choices=0)
+        self.assertEqual(web.login_counts(data),filtered)
+        self.assertIsNone(web.login_counts({"quality":{}}))
+        for v in (-1,True,2**53,"private"):
+            self.assertIsNone(web.login_counts(dict(data,sources=dict(data["sources"],active=v))))
+        board=web.Board.__new__(web.Board)
+        board.config={"group":GROUP}
+        board.lock=threading.RLock()
+        existing=dict(backup=dict(ok=True),drill=dict(status="passed"),
+                      acceptance=dict(status="failed",stage="reconnect"))
+        board.data=copy.deepcopy(existing)
+        def poll(status,group):
+            with patch.object(web.http.client,"HTTPConnection") as conn, patch.object(web.time,"sleep",side_effect=StopIteration):
+                reply=conn.return_value.getresponse.return_value
+                reply.status=status
+                reply.read.return_value=json.dumps(dict(data,group=group))
+                with self.assertRaises(StopIteration):
+                    board.quality()
+                return board.data["loginLimits"]
+        self.assertEqual(poll(200,GROUP),filtered)
+        self.assertIsNone(poll(503,GROUP))
+        self.assertIsNone(poll(200,"other"))
+        self.assertEqual({k:board.data[k] for k in existing},existing)
+
+    def test_adding_a_worker_preserves_admission_history(self):
+        from types import SimpleNamespace
+        cfg=dict(self.cfg,starter=1,group=GROUP)
+        broker=login.Broker(cfg)
+        self.addCleanup(broker.pool.shutdown)
+        server=SimpleNamespace(broker=broker)
+        budget=broker.budgets[login.SESSION]
+        cfg["nodes"].append(dict(id=4,ip="10.0.0.4",key="4"*64,wss="wss://game4.example.org"))
+        source=SimpleNamespace(read_text=lambda:json.dumps(cfg))
+        with patch.object(login.time,"monotonic",return_value=10):
+            for _ in range(4):
+                budget.run(77,lambda:login.FAIL)
+            with patch.object(login.time,"sleep",side_effect=[None,StopIteration]):
+                with self.assertRaises(StopIteration):
+                    login.reload_starter(server,source)
+            self.addCleanup(server.broker.pool.shutdown)
+            self.assertEqual(len(server.broker.nodes),4)
+            self.assertIs(server.broker.budgets[login.SESSION],budget)
+            self.assertIs(server.broker.sources,broker.sources)
+            server.broker.route=lambda slot:self.fail("quota reset during reload")
+            self.assertEqual(server.broker.handle(self.token,login.SESSION)[0],429)
 
     def test_public_login_cannot_select_account_or_other_slot(self):
         for invalid in ("",self.token+"!",self.token.replace(".77.",".88."),

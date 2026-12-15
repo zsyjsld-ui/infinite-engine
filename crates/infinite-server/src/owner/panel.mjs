@@ -150,6 +150,52 @@ function replicas() {
   const n=nodes[+$('replica').value];
   $('replicas').innerHTML=n?.replicas ? n.replicas.map((seq,j)=>`<div class="details"><div><b>副本 0${j+1}</b><small>${seq===null?'检查线路、密钥和磁盘':(n.setup?.partitions?.length?'各分线最小序号 ':'日志序号 ')+esc(seq)}</small></div>${seq===null?pill('未响应','red'):pill('已响应')}</div>`).join('') : `<div class="body muted">${!n?'节点不可达':n.world?'等待副本采样…':'此节点未配置副本监测'}</div>`;
 }
+let loginLimits;
+function securityOverview(stale) {
+  const active=nodes.filter(n=>n?.live);
+  const observed=active.map(n=>n.live.ingress).filter(Boolean);
+  const incomplete=observed.length!==active.length || nodes.some(n=>!n);
+  const b=stale?null:loginLimits;
+  $('brokerCounts').hidden=!b;
+  if(b) {
+    const state=b.enabled?pill('来源保护已开启',b.active?'amber':'green'):pill('来源保护未开启','grey');
+    $('brokerCounts').innerHTML='<b>登录入口</b>'+state+
+      '<span>累计限流 · 登录 '+num(b.sessions)+' 次 · 维护查询 '+num(b.maintenance)+' 次 · 选线 '+num(b.choices)+' 次</span>'+
+      (b.enabled?'<span>临时封禁 '+num(b.active)+' 条 · 累计封禁 '+num(b.bans)+' 次 · 拦截 '+num(b.denied)+' 次</span>':'')+
+      (b.untracked?pill('来源记录已满 '+num(b.untracked)+' 次','amber'):'');
+  }
+  $('security').hidden=!observed.length && !b;
+  const sum=key=>observed.reduce((s,g)=>s+g[key],0);
+  const limited=observed.filter(g=>g.reduced).length;
+  $('securityState').innerHTML=stale?pill(stale.label,'grey'):incomplete?pill('数据不完整','grey'):
+    sum('active')||b?.active?pill('临时限制中','amber'):limited?pill('自动限流中','blue'):
+    sum('recent')?pill('近期有拦截','blue'):pill('监测中');
+  $('securityMetrics').innerHTML=observed.length?[
+    ['近一分钟拒绝连接',num(sum('recent'))+' 次'],['当前临时封禁',num(sum('active'))+' 条'],
+    ['自动限流节点',limited+' / '+observed.length],['累计超速断开',num(sum('rate'))+' 次']
+  ].map(row=>detailPair(...row)).join(''):'';
+  $('securityNote').textContent=observed.length?
+    '统计 '+observed.length+' 个活动节点。封禁按分线分别计数。打开服务器组的「详情」查看限流原因和分线数据。':'暂未收到活动节点的防护数据。';
+}
+function ingressDetails(node,stale) {
+  const g=node?.live?.ingress;
+  $('ingress').hidden=!g;
+  if(!g) return;
+  $('ingressState').innerHTML=stale?pill(stale.label,'grey'):g.reduced?pill('已调低上限','blue'):
+    g.active?pill('临时限制中','amber'):pill('监测中');
+  $('ingressMetrics').innerHTML=[
+    ['每秒新连接上限',num(g.limit)+' / '+num(g.base)],['近一分钟拒绝连接',num(g.recent)],
+    ['当前临时封禁',num(g.active)],['累计触发封禁',num(g.bans)],
+    ['来源超限',num(g.source)],['总速率超限',num(g.global)],['并发已满',num(g.capacity)],
+    ['封禁期间拦截',num(g.denied)],['票据签名错误',num(g.invalid)],['超速断开',num(g.rate)],
+    ['自动收紧次数',num(g.reductions)],['来源记录已满次数',num(g.untracked)]
+  ].map(row=>detailPair(...row)).join('');
+  $('ingressLanes').innerHTML=(node.setup?.partitions??[]).filter(l=>l.epoch!=='0' && l.ingress).map(l=>{
+    const x=l.ingress;
+    return '<p><b>分线 '+num(l.slot)+'</b>'+ (x.reduced?pill('已收紧','blue'):pill('原额度'))+
+      '<span>每秒上限 '+num(x.limit)+'</span><span>近一分钟拒绝 '+num(x.recent)+' 次</span><span>临时封禁 '+num(x.active)+' 条</span></p>';
+  }).join('');
+}
 function render() {
   const s=history.at(-1);
   if(!s) return;
@@ -171,6 +217,7 @@ function render() {
     card('重连排队',num(s.waiting),'人',s.open+' 个活动节点 · '+nodes.length+' 个已配置','queue','amber');
   $('size').textContent=nodes.length;
   $('list').innerHTML=`<table class="nodes"><thead><tr>${['节点 / 角色','健康状态','活跃玩家 / 试算','计算占用','出口 / 额度 (Mbps)','重连排队','操作'].map(t=>'<th>'+t+'</th>').join('')}</tr></thead><tbody>${nodes.map((n,i)=>row(n,i,stale)).join('')}</tbody></table>`;
+  securityOverview(stale);
   chart(); replicas(); quick.render();
   $('incidents').innerHTML=alertList(snapshot.issues.filter(e=>e.rank>=40),true)||
     '<div class="entry muted">'+(stale?'等待刷新后确认':verdict.color==='grey'?'等待有效数据':'未发现活动告警')+'</div>';
@@ -271,6 +318,7 @@ function details() {
   }
   mapRecovery(r?.checkpoints);
   archiveRecovery(r?.recovery?.archives);
+  ingressDetails(n,stale);
   snapshotTransfers(n?.transfers);
   machineBudget(n?.machine);
   $('about').innerHTML=[['当前状态',role(n)],['地图代次',n?.setup?.partitions?.length?'见开服组网':r?.epoch!=='0' && r?r.epoch:'—'],['已开放分线',r?.recovery?num(r.recovery.open)+' / '+num(r.recovery.total):'—'],
@@ -424,7 +472,10 @@ async function refresh(){
   }
   finally {refreshing=false;$('refresh').disabled=false}
 }
-const releaseView=releases({$,api,confirmChange});
+const releaseView=releases({$,api,confirmChange,onLoginLimits:counts=>{
+  loginLimits=counts;
+  securityOverview(outdated());
+}});
 const pair=pairing({$,api,confirmChange,refresh,record,pill,busy:()=>setup.busy() || saving});
 const setup=wizard({$,api,confirmChange,esc,pill,icon,serialize,refresh,record,pair});
 const quick=quickPanel({$,update,navigate,serialize,labels,units,read:i=>{

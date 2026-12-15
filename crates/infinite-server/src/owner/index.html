@@ -46,6 +46,12 @@
         <div class="head"><h2>服务器组 <span id="size"></span></h2><span id="health"></span></div>
         <div id="list"></div>
       </article>
+      <article class="panel fleet security" id="security" hidden>
+        <div class="head"><h2>网络防护</h2><span id="securityState"></span></div>
+        <div class="securityMetrics" id="securityMetrics"></div>
+        <div id="brokerCounts" hidden></div>
+        <div class="archiveNote" id="securityNote"></div>
+      </article>
       <article id="backupBox" class="panel" hidden>
         <div class="head"><h2>异地备份</h2><span id="backupBadge"></span></div>
         <div class="body">
@@ -234,6 +240,12 @@
         <div class="head"><h2>地图恢复点</h2><span id="mapSummary" class="pill"></span></div>
         <div id="mapChecks" tabindex="0" aria-label="各地图快照状态"></div>
         <div class="archiveNote" id="mapNote"></div>
+      </article>
+      <article class="panel security" id="ingress" hidden>
+        <div class="head"><h2>连接入口防护</h2><span id="ingressState"></span></div>
+        <div class="securityMetrics" id="ingressMetrics"></div>
+        <div id="ingressLanes"></div>
+        <div class="archiveNote">除近一分钟和当前状态外，按活动分线自启动以来累计。同一来源在多条分线触发时会分别计数。临时限制 60 秒，只影响新连接。</div>
       </article>
       <article class="panel" id="archiveRecovery" hidden>
         <div class="head"><h2>本代角色恢复</h2><span id="archiveMode" class="pill"></span></div>

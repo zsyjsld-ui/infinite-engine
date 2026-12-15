@@ -96,7 +96,7 @@ export function acceptanceSummary(check,name) {
 }
 
 // The portal may only request reviewed files from the private staging area.
-export function releases({$,api,confirmChange}) {
+export function releases({$,api,confirmChange,onLoginLimits}) {
   let view, storage, starter=false, pending=false, revision=0;
   const span=(text,style='')=>{
     const el=document.createElement('span');
@@ -114,6 +114,7 @@ export function releases({$,api,confirmChange}) {
   };
   function render(s) {
     view=s;
+    onLoginLimits(s?.stale?null:s?.loginLimits);
     $('backupBox').hidden=!starter;
     $('drillBox').hidden=!starter || !s?.drill;
     if(starter && s?.drill) {
