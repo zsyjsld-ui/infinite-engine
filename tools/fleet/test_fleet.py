@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import acceptance
+import browser
 import agent
 import fleet
 import login
@@ -538,6 +539,88 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn("pending",json.loads(b.journal.read_text()))
         self.assertEqual(result["current"],OLD)
         self.assertFalse(self.changes)
+
+    def browser_setup(self):
+        self.config["browser"]={"origin":"https://preview.example.org",
+            "games":["wss://play.example.org"],"account":123,"slot":1,"classic":OLD,"3d":NEW}
+        key=self.folder/"browser.key"
+        key.write_text("9"*64)
+        key.chmod(0o600)
+        return key
+
+    def test_browser_failure_visible_before_any_switch_and_no_cookie_in_journal(self):
+        self.browser_setup()
+        b=self.board()
+        self.publish_on(b)
+        def inspect(request):
+            self.assertEqual(login.identity(bytes.fromhex("9"*64),request["cookie"]),(123,1))
+            self.assertEqual(request["build"],b.snapshot()["versions"][0]["sha"])
+            self.assertEqual(b.snapshot()["acceptance"]["browser"]["status"],"running")
+            return dict(stage="display",view="3d",secret="private")
+        with patch.object(browser,"launch",side_effect=inspect) as run:
+            b.command(GROUP+"/"+b.snapshot()["nonce"]+"/rollout/v2")
+            b.worker.join(5)
+            b.refresh()
+        self.assertEqual(run.call_count,1)
+        self.assertEqual(b.snapshot()["acceptance"]["browser"],
+                         dict(status="failed",view="3d",stage="display"))
+        self.assertFalse(self.changes)
+        self.assertNotIn("pending",json.loads(b.journal.read_text()))
+        for secret in ("IEPLAY1","private","9"*64):
+            self.assertNotIn(secret,b.journal.read_text()+json.dumps(b.snapshot()))
+
+    def test_browser_budget_compares_only_with_a_completed_switch(self):
+        self.browser_setup()
+        self.config["public"]=str(self.folder/"assets")
+        metrics={k:dict(firstMs=1900,p95=31,reconnectMs=3000) for k in browser.VIEWS}
+        with patch.object(browser,"launch",return_value=metrics) as run:
+            self.ctrl.rollout(NEW)
+            baseline=copy.deepcopy(self.ctrl.state["browserBaseline"])
+            self.assertEqual(baseline["metrics"],metrics)
+            self.changes.clear()
+            slow=copy.deepcopy(metrics)
+            slow["3d"]["p95"]=75
+            run.return_value=slow
+            with self.assertRaises(fleet.AcceptanceError):
+                self.ctrl.rollout(OLD)
+            result=self.ctrl.state["acceptance"]["browser"]
+            self.assertEqual((result["stage"],result["view"],result["metric"],result["previous"]),
+                             ("performance","3d","p95",31))
+            self.assertEqual(self.ctrl.state["browserBaseline"],baseline)
+            self.assertFalse(self.changes)
+            self.config["browser"]["origin"]="https://different.example.org"
+            self.assertNotIn("stage",browser.check(self.folder,self.config,OLD,baseline))
+            slow["classic"]["firstMs"]=15001
+            self.assertEqual(browser.check(self.folder,self.config,OLD,{})["stage"],"performance")
+
+    def test_browser_rejects_incomplete_reports_and_isolation_failures(self):
+        import subprocess
+        key=self.browser_setup()
+        self.config["public"]=str(self.folder/"assets")
+        def check():
+            return browser.check(self.folder,self.config,NEW,{})["stage"]
+        with patch.object(browser,"launch") as run:
+            key.chmod(0o644)
+            self.assertEqual(check(),"config")
+            key.chmod(0o600)
+            live=self.folder/"login.json"
+            live.write_text(json.dumps(dict(secret="9"*64)))
+            self.assertEqual(check(),"config")
+            live.write_text(json.dumps(dict(secret="8"*64)))
+            self.config["browser"]["origin"]="http://example.org"
+            self.assertEqual(check(),"config")
+            self.config["browser"]["origin"]="https://preview.example.org"
+            run.assert_not_called()
+            for invalid in ({},None,{"stage":"unexpected"},{"classic":{"firstMs":True}}):
+                run.return_value=invalid
+                self.assertEqual(check(),"environment")
+            run.side_effect=subprocess.TimeoutExpired("node",115)
+            self.assertEqual(check(),"timeout")
+            self.gate.return_value="save"
+            with self.assertRaises(fleet.AcceptanceError):
+                self.ctrl.rollout(NEW)
+            self.assertEqual(self.ctrl.state["acceptance"]["browser"]["status"],"skipped")
+            self.assertFalse(self.changes)
 
     def test_preflight_rechecks_the_source_before_the_first_stop(self):
         def lose_node(*args):

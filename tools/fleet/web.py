@@ -47,8 +47,11 @@ class Observed(fleet.Controller):
         return rows
 
     def report(self,record):
-        self.board.update(acceptance=record,message="正在隔离验收目标版本，游戏服继续运行" if
-                          record["status"]=="running" else "玩家验收已完成")
+        message="玩家验收已完成"
+        if record["status"]=="running":
+            message=("正在验证浏览器测试入口，游戏服继续运行" if record["browser"]["status"]=="running"
+                     else "正在隔离验收目标版本，游戏服继续运行")
+        self.board.update(acceptance=record,message=message)
 
     def call(self, i, op, batch=None):
         if op in ("switch", "restore"):

@@ -289,16 +289,29 @@ class Controller:
             self._switch_batch(batch, rows, expected, baseline)
 
     def report(self,record):
-        print("玩家验收",record["status"],record.get("stage",""),record["version"][:12],flush=True)
+        print("玩家验收",record["status"],record.get("stage",""),record["version"][:12],
+              "浏览器",record["browser"],flush=True)
 
     def accept(self,batch,rows,expected,baseline,vault):
         import acceptance
         node=self.starter or min(next(iter(rows.values()))["members"])
         host=rows[node]
         record=dict(version=batch["new"],scope="backup" if vault else "synthetic",status="running")
+        enabled="browser" in self.config
+        record["browser"]={"status":"waiting" if enabled else "disabled"}
         self.report(record.copy())
         start=time.monotonic()
         stage=acceptance.check(self.path.parent,self.config,self.state["versions"],batch,node,vault,host)
+        if enabled and stage is None:
+            import browser
+            record["browser"]={"status":"running"}
+            self.report(record.copy())
+            result=browser.check(self.path.parent,self.config,batch["new"],self.state.get("browserBaseline",{}))
+            if "stage" in result or "metrics" not in result:
+                stage="browser"
+            record["browser"]=dict(result,status="failed" if stage else "passed")
+        elif enabled:
+            record["browser"]={"status":"skipped"}
         if stage is None:
             # A real boot takes time. Revalidate the source and the pinned
             # recovery point before writing a pending batch or stopping a node.
@@ -352,6 +365,10 @@ class Controller:
             self.restore()
             raise
         self.state.update(current=version, previous=old)
+        # Failed or rolled-back batches must never lower the comparison bar.
+        sample=self.state["acceptance"]["browser"]
+        if sample["status"]=="passed":
+            self.state["browserBaseline"]=dict(sample,version=version)
         del self.state["pending"]
         self.write()
         print("全组健康，已切换至", version)
@@ -368,6 +385,7 @@ def main():
     release.add_argument("tag")
     release.add_argument("binary", type=Path)
     sub.add_parser("rollout").add_argument("tag")
+    sub.add_parser("check-browser").add_argument("tag")
     args = p.parse_args()
     c = json.loads(args.config.read_text())
     origin(c["origin"])
@@ -389,6 +407,12 @@ def main():
             version = publish(public, args.tag, args.binary, state)
             fleet.write()
             print(args.tag, c["origin"]+"/assets/releases/"+version+"/launch", version)
+        elif args.action == "check-browser":
+            import browser
+            require("pending" not in state and "browser" in c,"请先配置浏览器测试入口并完成中断批次")
+            report=browser.check(folder,c,state["versions"][args.tag],state.get("browserBaseline",{}))
+            print(json.dumps(report))
+            require("stage" not in report,"浏览器验收未通过")
         elif args.action == "rollout":
             fleet.rollout(state["versions"][args.tag])
         elif args.action == "rollback":

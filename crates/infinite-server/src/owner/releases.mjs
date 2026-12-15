@@ -76,8 +76,44 @@ const playerAdvice={
   reconnect:'断线重连失败，请检查新票据、旧连接释放和角色接管。',
   save:'未能读回已保存的测试角色，请检查存档格式和停服写入。',
   resume:'角色恢复后无法重新进图，请检查角色数据及会话代次。',
+  browser:'请先处理下方浏览器验收提示。',
   changed:'验收期间节点或恢复点发生变化，请刷新后重试。'
 };
+
+const entryAdvice={
+  config:'请检查专用测试入口、资源摘要、测试账号和密钥权限。',
+  environment:'请检查 Node.js、Playwright、浏览器及沙箱运行环境。',
+  page:'无法打开 HTTPS 页面，请检查域名、证书和页面路径。',
+  login:'登录失败，请检查测试账号授权、登录入口和禁止缓存设置。',
+  version:'登录入口报告的构建与目标程序不符，请核对预发布版本。',
+  assets:'资源加载或版本校验失败，请核对资源清单和文件。',
+  socket:'未建立目标 WSS 连接，请检查分线地址、证书和代理。',
+  ticket:'角色、入场票据或重连代次异常，请检查接入服务。',
+  display:'首屏未正常绘制，请检查画面、视角切换和角色同步。',
+  script:'客户端脚本或页面进程异常，请检查测试页面。',
+  reconnect:'断线后未恢复，请检查重签票据和重连路径。',
+  performance:'体验指标超出预算，请检查版本变化和验收机负载。',
+  timeout:'浏览器验收超时，请检查测试入口和验收机负载。'
+};
+
+export function browserSummary(b) {
+  if(!b) return '';
+  if(b.status==='disabled') return '浏览器验收未配置，本批仅验证隔离服务端。';
+  if(b.status==='waiting') return '隔离检查通过后将验证浏览器接入。';
+  if(b.status==='skipped') return '前置检查未通过，浏览器验收未运行。';
+  if(b.status==='running') return '正在通过测试入口检查 HTTPS 登录、WSS、双视角首屏和断线重连。';
+  const labels={classic:'经典 2.5D','3d':'自由视角 3D'};
+  if(b.status!=='passed') {
+    const key={firstMs:'首屏',p95:'帧间隔 P95',reconnectMs:'重连'}[b.metric];
+    const value=b.metrics?.[b.view]?.[b.metric];
+    const why=key && value?' '+key+' '+value+' 毫秒'+(b.previous?'，上次 '+b.previous+' 毫秒':'')+'。':'';
+    return (labels[b.view]||'浏览器')+'未通过。'+(entryAdvice[b.stage]||'请检查验收环境。')+why;
+  }
+  return '浏览器验收通过。'+Object.entries(labels).map(([id,name])=>{
+    const m=b.metrics[id];
+    return name+' 首屏 '+(m.firstMs/1000).toFixed(2)+' 秒，帧间隔 P95 '+m.p95+' 毫秒，重连 '+(m.reconnectMs/1000).toFixed(2)+' 秒。';
+  }).join(' ');
+}
 
 export function acceptanceSummary(check,name) {
   const scope=check.scope==='backup'?'异地备份':'现用版本生成的隔离测试存档';
@@ -168,6 +204,7 @@ export function releases({$,api,confirmChange,onLoginLimits}) {
       const check=acceptanceSummary(s.acceptance,label(s,s.acceptance.version));
       $('acceptanceTitle').textContent=check.title;
       $('acceptanceDetail').textContent=check.detail;
+      $('browserDetail').textContent=browserSummary(s.acceptance.browser);
     }
     $('releaseRows').replaceChildren(...s.nodes.map(n=>{
       const row=document.createElement('div');

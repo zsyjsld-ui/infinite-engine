@@ -216,7 +216,7 @@ test('map failure wins over ingress and bandwidth advice even when role storage 
   assert.equal(state({checkpoints:{count:1,blocked:0,rows:[rows[1]]}}).color,'green');
 });
 
-import {backupSummary,drillSummary,acceptanceSummary} from './releases.mjs';
+import {backupSummary,drillSummary,acceptanceSummary,browserSummary} from './releases.mjs';
 
 test('backup age comes from the last verified batch and progress estimates only this lane',()=>{
   const b={ok:true,active:true,at:100,age:300,transfer:{
@@ -251,6 +251,19 @@ test('rehearsal distinguishes an actual boot from history and blocked attempts',
     assert.doesNotMatch(view.detail,/预计恢复/);
   }
   assert.match(drillSummary({status:'failed',stage:'isolation'}).tip,/命名空间/);
+});
+
+test('a skipped browser check never implies the public entry passed',()=>{
+  assert.equal(browserSummary(undefined),'');
+  assert.match(browserSummary({status:'disabled'}),/未配置/);
+  assert.match(browserSummary({status:'skipped'}),/未运行/);
+  assert.match(browserSummary({status:'running'}),/HTTPS.*WSS/);
+  const sample={firstMs:1254,p95:34,reconnectMs:2211};
+  const metrics={classic:sample,'3d':{...sample,firstMs:1680}};
+  assert.match(browserSummary({status:'passed',metrics}),/2.5D.*1.25 秒.*34 毫秒.*3D.*1.68 秒/);
+  const bad={status:'failed',stage:'performance',view:'3d',metric:'p95',metrics,previous:12};
+  assert.match(browserSummary(bad),/3D.*未通过.*P95 34 毫秒.*上次 12/);
+  assert.match(browserSummary({...bad,stage:'version'}),/目标程序不符/);
 });
 
 test('release checks separate tested content from deployment and name the failing step',()=>{
