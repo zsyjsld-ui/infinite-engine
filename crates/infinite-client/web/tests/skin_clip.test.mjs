@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readSkinClip,prepareSkin,sampleSkin,localIndices} from '../skin-clip.mjs';
 import {createSkinBatch} from '../skin-batch.mjs';
+import {prepareCrowdWorld} from '../../examples/crowd-world.mjs';
 import {GroundView} from '../ground-view.mjs';
 import {makeWebGL2Mock} from './webgl-mock.mjs';
 
@@ -271,4 +272,44 @@ test('large buffers and pose rows respect slice boundaries and clean up cancelle
   assert.equal(stats.deleted,9);
   first.dispose();
   assert.equal(stats.deleted,18);
+});
+
+test('cold world overlaps model loading, retains one batch and releases partial preparations',async()=>{
+  const asset=await prepareSkin(readSkinClip(fixture()));
+  for (const mode of ['ready','static','cancel','invalid','failed-link']) {
+    const {gl,stats}=device(), ctrl=new AbortController();
+    const noop=()=>{};
+    let links=0,checks=0;
+    const canvas={getContext:()=>gl,ownerDocument:{createElement:()=>({getContext:()=>null})}};
+    Object.assign(gl,{uniform2f:noop,uniformMatrix2fv:noop,drawArraysInstanced:noop,
+      disable:noop,linkProgram(){links++;},
+      getProgramParameter(){checks++;return mode!=='failed-link'||checks!==2;}});
+    const loadAsset=async signal=>{
+      assert.equal(signal,ctrl.signal);
+      assert.equal(links,2);
+      assert.equal(checks,0);
+      if(mode==='invalid')throw Error('invalid model');
+      if(mode==='cancel')ctrl.abort();
+      return asset;
+    };
+    const options=mode==='static'?{asset}:{loadAsset,signal:ctrl.signal};
+    const pending=prepareCrowdWorld(canvas,{},options);
+    if(mode==='cancel'||mode==='invalid'||mode==='failed-link') {
+      if(mode==='cancel')await assert.rejects(pending,{name:'AbortError'});
+      else await assert.rejects(pending,mode==='invalid'?/invalid model/:/link failed/);
+      assert.equal(stats.deleted,mode==='failed-link'?11:mode==='invalid'?5:2);
+      continue;
+    }
+    const renderer=await pending;
+    const first=renderer.skinStats;
+    assert.equal(first.joints,asset.clip.count);
+    assert.equal(renderer.poseBudget,18);
+    const uploaded=stats.uploads.length;
+    await renderer.setSkin(asset);
+    assert.equal(renderer.skinStats,first);
+    assert.equal(stats.uploads.length,uploaded);
+    assert.equal(links,3);
+    renderer.dispose();
+    assert.equal(stats.deleted,16);
+  }
 });

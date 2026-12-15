@@ -222,3 +222,47 @@ test('a different raw source never inherits the previous partial allocation',asy
     assert.equal(view.cache.queuedCount,0);
   }
 });
+
+test('cold labels share the initial RGBA upload and later names use individual tiles',async t=>{
+  const previous=globalThis.OffscreenCanvas;
+  t.after(()=>{
+    if (previous===undefined) delete globalThis.OffscreenCanvas;
+    else globalThis.OffscreenCanvas=previous;
+  });
+  let checks=0,tiles=0,deleted=0,drawn=0;
+  const reads=[],uploads=[];
+  const {canvas,gl}=makeWebGL2Mock();
+  const ctx={
+    measureText:()=>({width:84}),clearRect(){},save(){},restore(){},beginPath(){},rect(){},clip(){},
+    strokeText(){},fillText(){drawn++;},
+    getImageData(x,y,w,h){
+      const data=new Uint8ClampedArray(w*h*4);
+      reads.push({w,h,data});
+      return {data};
+    },
+  };
+  globalThis.OffscreenCanvas=class {getContext(){return ctx;}};
+  gl.getProgramParameter=()=>{assert.ok(drawn>0);checks++;return true;};
+  gl.texImage2D=(...args)=>uploads.push(args);
+  gl.texSubImage2D=()=>tiles++;
+  gl.deleteProgram=()=>deleted++;
+  const labels=[{text:'1234'},{text:'队员0'},...Array.from({length:40},(_,i)=>({text:'队员'+i}))];
+  const prepared=await SpriteView.prepare(canvas,undefined,{labels});
+  assert.equal(checks,1);
+  assert.equal(drawn,24);
+  const view=new SpriteView(canvas,{},null,{}, {prepared});
+  assert.equal(view.labelEntries.size,24);
+  assert.equal(reads.length,1);
+  const upload=uploads.at(-1);
+  assert.equal(upload.length,9);
+  assert.deepEqual(upload.slice(3,5),[512,512]);
+  assert.ok(upload[8] instanceof Uint8Array);
+  assert.equal(upload[8].buffer,reads[0].data.buffer);
+  assert.equal(tiles,0);
+  await view.prepareLabels([{text:'队员0\n队员23'},{text:'新队员'}]);
+  assert.equal(tiles,1);
+  assert.equal(reads[1].h,18);
+  ctx.fillText=()=>{throw Error('canvas lost');};
+  await assert.rejects(SpriteView.prepare(canvas,undefined,{labels}),/canvas lost/);
+  assert.equal(deleted,1);
+});

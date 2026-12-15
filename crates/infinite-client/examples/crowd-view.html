@@ -71,9 +71,9 @@
   const get=id=>document.getElementById(id);
   const small=crowdScene(100,true);
   let large, {scene,options}=small;
-  const prepared=await SpriteView.prepare(get('base'),undefined,{primeSurface:true});
+  const labels=battleFrame(options,scene.spawn,0).worldOverlay.labels;
+  const prepared=await SpriteView.prepare(get('base'),undefined,{primeSurface:true,labels});
   const view=new SpriteView(get('base'),scene,null,{}, {prepared});
-  await view.prepareLabels(battleFrame(options,scene.spawn,0).worldOverlay.labels);
   const refreshHealth=attachHealth(get('health-check'),view);
   document.addEventListener('visibilitychange',()=>view.pauseMeasurements());
   const camera={yaw:0,pitch:30};
@@ -106,19 +106,24 @@
     if (!file) return;
     e.target.value='';
     reading?.abort();
+    if (preparing) {
+      preparing.abort();
+      preparing=null;
+      get('point').value='';
+    }
     const request=reading=new AbortController();
     get('asset').textContent='后台读取骨骼与动作…';
     try {
       if (file.size>32*1024*1024) throw Error('请使用 32 MiB 以内的 GLB');
+      if (!view.worldRenderer) return await mode(true,file);
       const next=await loadSkin(await file.arrayBuffer(),{signal:request.signal});
       if (request!==reading) return;
       asset=next;
       selector.disabled=false;
       selector.value='shared';
       if (view.worldRenderer) applySkin();
-      else mode(true);
     } catch (error) {
-      if (request===reading) get('asset').textContent=error.message;
+      if (request===reading && !request.signal.aborted) get('asset').textContent=error.message;
     }
   };
   selector.onchange=()=>{
@@ -126,8 +131,12 @@
     else mode(true);
   };
   let preparing, travel;
-  async function mode(active) {
-    if (active && preparing) return;
+  async function mode(active,file) {
+    if (active && preparing && !file) return;
+    if (!active) {
+      reading?.abort();
+      get('asset').textContent=asset?'模型已保留，切换到自由视角可查看':'';
+    }
     preparing?.abort();
     preparing=null;
     if (Boolean(view.worldRenderer)!==active) {
@@ -136,9 +145,20 @@
         message='';
         if (active) get('point').value='正在准备自由视角…';
         const labels=active ? battleFrame(options,scene.spawn,0).worldOverlay.labels : [];
+        let pending;
+        const loadAsset=file ? async signal=>{
+          pending=await loadSkin(await file.arrayBuffer(),{signal});
+          return pending;
+        } : undefined;
         const renderer=active ? await prepareCrowdWorld(get('world'),camera,{labels,signal:request.signal,
-          surface:view.canvas,scale:view.renderScale}) : null;
+          surface:view.canvas,scale:view.renderScale,
+          asset:selector.value==='off'?null:asset,loadAsset,direct:!file && selector.value==='direct'}) : null;
         if (request.signal.aborted) { renderer?.dispose(); return; }
+        if (pending) {
+          asset=pending;
+          selector.disabled=false;
+          selector.value='shared';
+        }
         if (renderer) renderer.onError=e=>{ message=e.message; mode(false); };
         view.setWorldRenderer(renderer);
         if (renderer) applySkin();
@@ -146,6 +166,7 @@
       } catch (e) {
         if (request.signal.aborted) return;
         message=e.message;
+        if (file) get('asset').textContent=message;
         active=false;
       } finally {
         if (preparing===request) preparing=null;

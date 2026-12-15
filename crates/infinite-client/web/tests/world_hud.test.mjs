@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WorldHud } from '../world-hud.mjs';
+import { rasterGlyph, height, width } from '../hud-glyphs.mjs';
 import { GroundView } from '../ground-view.mjs';
 import { makeWebGL2Mock } from './webgl-mock.mjs';
 
@@ -27,7 +28,7 @@ function make() {
     getImageData:(_,y,w,h)=>({data:new Uint8ClampedArray(w*h*4)})};
   const hud=new WorldHud(gl,{createElement:()=>({getContext:()=>ink})});
   hud.begin(ground);
-  return {hud,stats};
+  return {hud,stats,gl,ink};
 }
 
 test('rotated warnings, particles, bars and scores share one ordered instance stream',()=>{
@@ -95,4 +96,68 @@ test('oversized full-detail bursts preserve draw order with a bounded upload buf
   assert.equal(hud.flush(),3);
   assert.deepEqual(stats.draws,[[4,4096],[4,4096],[4,808]]);
   assert.equal(hud.data.length,4096*12);
+});
+
+test('tight glyph uploads cover both original masks with aligned rows and unchanged bearings',()=>{
+  const {ink}=make();
+  for (const text of ['7','队员','−632','abcde']) {
+    ink.getImageData=(left,top,w,h)=>{
+      const data=new Uint8ClampedArray(4*w*h);
+      for (let y=0;y<h;y++) for (let x=0;x<w;x++)
+        data[(y*w+x)*4+3]=(left+x+(top+y)*7)&255;
+      return {data};
+    };
+    const g=rasterGlyph(ink,text,12);
+    assert.ok(g.cols%8===0 && g.mask.length===g.cols*g.rows);
+    assert.ok(g.mask.length<width*height*2);
+    assert.deepEqual(g,rasterGlyph(ink,text,12,new Uint8Array(width*height*2)));
+    assert.equal(g.advance,8*text.length);
+    for (const dy of [0,height]) for (let y=-g.h;y<g.h;y++) for (let x=-g.w;x<g.w;x++) {
+      const u=width/2+x,v=height/2+y+dy;
+      assert.equal(g.mask[(v-g.top)*g.cols+u-g.left],(u+v*7)&255);
+    }
+  }
+});
+
+test('warmup transfers only bounded glyph hints and falls back on worker failure or timeout',async t=>{
+  const previous={Worker:globalThis.Worker,OffscreenCanvas:globalThis.OffscreenCanvas};
+  t.after(()=>{for(const [key,v] of Object.entries(previous)){
+    if (v===undefined) delete globalThis[key]; else globalThis[key]=v;
+  }});
+  globalThis.OffscreenCanvas=class {};
+  for (const mode of ['success','blocked','timeout','cancel','bad-shader']) {
+    const {gl,ink,stats,hud}=make();
+    hud.dispose();
+    const ctrl=new AbortController();
+    let stopped=0,readbacks=0;
+    const original=ink.getImageData;
+    const doc={createElement:()=>({getContext:()=>({...ink,getImageData(...args){
+      readbacks++;return original(...args);
+    }})})};
+    globalThis.Worker=class {
+      postMessage(hints) {
+        assert.equal(hints.length,37);
+        assert.equal(hints[0].text,'+');
+        assert.ok(!JSON.stringify(hints).includes('PRIVATE'));
+        if(mode==='success')this.onmessage({data:hints.map(h=>rasterGlyph(ink,h.text,h.size))});
+        if(mode==='blocked')this.onerror({});
+        if(mode==='cancel')setImmediate(()=>ctrl.abort());
+      }
+      terminate(){stopped++;}
+    };
+    if (mode==='bad-shader') gl.getProgramParameter=()=>false;
+    const labels=[label('−123'),...Array.from({length:300},(_,i)=>({...label('队员'+i),id:'PRIVATE'}))];
+    const pending=WorldHud.prepare(gl,doc,{labels,signal:ctrl.signal});
+    if (mode==='cancel') await assert.rejects(pending,{name:'AbortError'});
+    else if (mode==='bad-shader') await assert.rejects(pending,/link failed/);
+    else {
+      const next=await pending;
+      assert.equal(readbacks,mode==='success'?0:37);
+      assert.equal(next.entries.size,37);
+      assert.equal(stats.uploads,37);
+      next.dispose();
+    }
+    assert.equal(stopped,1);
+    assert.equal(stats.freed,mode==='bad-shader'?5:8);
+  }
 });

@@ -1,8 +1,9 @@
+import { rasterGlyph, width, height } from './hud-glyphs.mjs';
 import { stage, link, linked, prepareProgram } from './staging.mjs';
 
 // Final orthographic WebGL2 pass. All positions are CSS pixels. A single
 // instance buffer preserves the order of rings, particles, bars and text.
-const columns=16, slots=256, width=112, height=40;
+const columns=16, slots=256;
 const numberRun=/^[+−-]?[0-9]{2,8}$/;
 const vertex=`#version 300 es
 layout(location=0) in vec4 box;
@@ -52,42 +53,86 @@ void main() {
 }`;
 
 
+function glyphHints(labels) {
+  // Limit speculative work. Resolve reusable digits before names.
+  const sizes=new Set();
+  const names=new Map();
+  for (let i=0;i<Math.min(256,labels.length);i++) {
+    const {text,scale=1}=labels[i];
+    const size=Math.round(scale*12);
+    if (typeof text!=='string' || !text || text.length>32 || !(size>=1 && size<=26)) continue;
+    if (numberRun.test(text)) {
+      if (sizes.size<2) sizes.add(size);
+    } else if (names.size<24) names.set(size+'/'+text,{text,size});
+  }
+  const result=[];
+  for (const size of sizes) {
+    for (const text of '+−-0123456789')
+      result.push({text,size,key:size*65536+text.charCodeAt(0)});
+  }
+  for (const [key,{text,size}] of names) result.push({text,size,key});
+  return result;
+}
+
+// Only send bounded glyph strings and font sizes, never scene objects.
+// Worker failure, a blocked module or unsupported canvas leaves the original
+// staged canvas path available. Do not strand a cancelled view on a worker.
+function prepareGlyphs(hints,signal) {
+  if (hints.length<12 || typeof Worker!=='function' || typeof OffscreenCanvas!=='function') return;
+  let stop;
+  const result=new Promise(resolve=>{
+    let worker,timer;
+    stop=()=>{
+      clearTimeout(timer);
+      worker?.terminate();
+      worker=null;
+      signal?.removeEventListener('abort',stop);
+      resolve(null);
+    };
+    try {
+      worker=new Worker(new URL('./hud-worker.mjs',import.meta.url),{type:'module'});
+      worker.onmessage=({data})=>{
+        if (data?.length===hints.length) resolve(data);
+        stop();
+      };
+      worker.onmessageerror=stop;
+      worker.onerror=e=>{e.preventDefault?.();stop();};
+      signal?.addEventListener('abort',stop,{once:true});
+      timer=setTimeout(stop,250);
+      worker.postMessage(hints);
+    } catch { stop(); }
+  });
+  return {result,stop};
+}
+
 export class WorldHud {
   // Prepare on a dedicated world context before showing the first battle.
   static async prepare(gl,document,{labels=[],signal}={}) {
-    const program=await prepareProgram(gl,()=>link(gl,vertex,fragment),signal);
-    const hud=new WorldHud(gl,document,program);
+    signal?.throwIfAborted();
+    const hints=glyphHints(labels);
+    const pending=prepareGlyphs(hints,signal);
+    let hud;
     try {
-      await stage(hud.prime(labels),{signal});
+      const program=await prepareProgram(gl,()=>link(gl,vertex,fragment),signal);
+      hud=new WorldHud(gl,document,program);
+      const glyphs=await pending?.result;
+      await stage(hud.prime(labels,glyphs,hints),{signal});
       signal?.throwIfAborted();
       return hud;
     } catch (error) {
-      hud.dispose();
+      hud?.dispose();
       throw error;
+    } finally {
+      pending?.stop();
     }
   }
 
-  *prime(labels) {
-    // Limit speculative work. Resolve reusable digits before names.
-    const sizes=new Set();
-    const names=new Map();
-    for (let i=0;i<Math.min(256,labels.length);i++) {
-      const {text,scale=1}=labels[i];
-      const size=Math.round(scale*12);
-      if (typeof text!=='string' || !text || text.length>32 || !(size>=1 && size<=26)) continue;
-      if (numberRun.test(text)) {
-        if (sizes.size<2) sizes.add(size);
-      } else if (names.size<24) names.set(size+'/'+text,{text,size});
-    }
+  *prime(labels,glyphs,hints=glyphHints(labels)) {
     this.remaining=64;
-    for (const size of sizes) {
-      for (const ch of '+−-0123456789') {
-        this.bake(ch,size,size*65536+ch.charCodeAt(0));
-        yield;
-      }
-    }
-    for (const [key,{text,size}] of names) {
-      this.bake(text,size,key);
+    for (let i=0;i<hints.length;i++) {
+      const {text,size,key}=hints[i];
+      if (!glyphs) this.bake(text,size,key);
+      else if (glyphs[i]) this.store(key,glyphs[i]);
       yield;
     }
     // Exercise the actual VAO and blending path outside the visible clip.
@@ -179,14 +224,11 @@ export class WorldHud {
     const ctx=this.ink;
     if (!ctx || !this.remaining || text.length>32 || size<1 || size>26) return;
     this.remaining--;
-    ctx.font='bold '+size+'px system-ui';
-    ctx.textAlign='center';
-    ctx.textBaseline='middle';
-    ctx.lineWidth=3;
-    const m=ctx.measureText(text);
-    const w=Math.ceil(Math.max(m.actualBoundingBoxLeft,m.actualBoundingBoxRight))+5;
-    const h=Math.ceil(Math.max(m.actualBoundingBoxAscent,m.actualBoundingBoxDescent))+5;
-    if (!(w<=width/2 && h<=height/2)) return;
+    const glyph=rasterGlyph(ctx,text,size,this.mask);
+    if (glyph) return this.store(key,glyph);
+  }
+
+  store(key,{w,h,advance,cols,rows,left,top,mask}) {
     // Common digits may be in use on every frame. Skip them instead of
     // leaving the eviction cursor stuck behind a permanently hot slot.
     let slot=this.next;
@@ -197,15 +239,13 @@ export class WorldHud {
     this.next=(slot+1)%slots;
     this.entries.delete(this.keys[slot]);
     this.keys[slot]=key;
-    ctx.clearRect(0,0,width,height*2);
-    ctx.strokeText(text,width/2,height/2);
-    ctx.fillText(text,width/2,height*1.5);
-    const data=ctx.getImageData(0,0,width,height*2).data;
-    for (let i=0;i<this.mask.length;i++) this.mask[i]=data[i*4+3];
     const x=(slot%columns)*width,y=Math.floor(slot/columns)*height*2;
     const gl=this.gl;
-    gl.texSubImage2D(gl.TEXTURE_2D,0,x,y,width,height*2,gl.RED,gl.UNSIGNED_BYTE,this.mask);
-    const entry={w,h,advance:m.width,frame:0,x:x+width/2-w,y:y+height/2-h};
+    // A skin upload may have used unit zero during a staged warmup.
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,this.texture);
+    gl.texSubImage2D(gl.TEXTURE_2D,0,x+left,y+top,cols,rows,gl.RED,gl.UNSIGNED_BYTE,mask);
+    const entry={w,h,advance,frame:0,x:x+width/2-w,y:y+height/2-h};
     this.entries.set(key,entry);
     return entry;
   }

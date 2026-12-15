@@ -1152,7 +1152,10 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 ```
 
 - `prepareScene` 默认在批次间约每 5 ms 让出主线程。准备期保持静态物件不变。索引只适用于原场景对象。若宿主确定静态布局未变，可以像百人示例一样保留最近一张地图的索引，返回时直接使用。编辑静态物件后丢弃旧索引并调用 `refreshSceneGeometry()`。缓存索引会保留场景引用。
-- 场景可选填 `preloadLabels`，例如 `[{"text":"传送点"}]`。自定义视图可调用 `await view.prepareLabels(labels, {signal})`，最多预写 24 行常用文字。三维示例通过 `prepareCrowdWorld(canvas, camera, {labels, signal})` 在独立隐藏画布准备模型占位和战斗信息着色器、数字与名字。预热和分批提交会占用时间，建议与资源请求并行。评测时分别记录最长帧间隔和从请求到目标场景首帧的总时间。
+- 场景可选填 `preloadLabels`，例如 `[{"text":"传送点"}]`。经典视图启动时已知名字的宿主可调用 `SpriteView.prepare(canvas, signal, {primeSurface:true, labels})`，让文字排版和程序链接重叠。最多检查 256 项，预写 24 行含非 ASCII 字符的文字，沿用初始的 512 × 512 RGBA 纹理上传。将返回值交给同一画布的一个视图使用。稍后才取得的名字可用 `await view.prepareLabels(labels, {signal})` 分批更新。
+- [百人示例](../crates/infinite-client/examples/crowd-view.html) 用独立隐藏画布准备三维视图。可传入 `prepareCrowdWorld(canvas, camera, {surface, labels, signal, loadAsset})`，其中 `surface` 是已显示的参考画布，`loadAsset(signal)` 返回骨骼资源或其 Promise。已有解码结果可直接传 `asset` 代替加载函数。首次加载和世界、战斗信息程序的链接并行，全部就绪后调用 `view.setWorldRenderer(renderer)`。失败或取消时释放已完成部分，继续绘制原场景。加载函数应响应取消。切换成功后再次传入相同资源和模式会复用已上传的模型。
+- 部署时将 `hud-worker.mjs` 和 `hud-glyphs.mjs` 保留在 `world-hud.mjs` 同目录下。候选字形达到 12 个且支持模块 Worker 和 OffscreenCanvas 时，预热任务在后台生成单通道遮罩，最多两种字号的数字和符号、24 个名字，共 50 项。Worker 被拦截、失败或等待超过 250 ms 时改用主线程分批生成。正常绘制仍限制每帧新增 4 个字形。
+- 评测冷启动时分别记录首帧绘制提交时间、浏览器合成帧间隔，以及 GPU 进程中命令提交与呈现调用的耗时。检查首帧后的连续绘制和切图，避免把等待挪到后面。浏览器的显示事件可能包含加载背景，不能据此确定游戏内容实际到达屏幕的时间。
 - 换图默认释放三维适配器。确认适配器能跨图使用时，给 `switchScene` 的第二个参数加 `keepWorldRenderer: true`，可保留着色器、已上传的模型和字形。分区请求、可见范围、角色和镜头历史仍会重置。宿主负责取消自己的旧地图业务请求。
 - 为减少[刚释放又重新加载相同资源](https://docs.unity3d.com/Packages/com.unity.addressables@1.21/manual/MemoryManagement.html#avoid-asset-churn)的开销，切图时可接续落点仍需要的解码、排队和分行上传。内置客户端只对同一清单下的资源和同一不可变原始图集使用此机制，后者也可保留下一地图明确固定的图集。独立宿主如需接续版本化图片，创建 `SpriteView` 时在第四个参数同时提供 `assetVersion: release.version` 和 `readAsset: release.read.bind(release)`。该视图存活期间，读取器必须始终绑定到指定版本。自定义 `fetchBitmap` 或无版本读取器不接续在途网络图片。切换不会重置本帧的上传限额。
 - 场景原始图集即使标记 `pinned` 也遵守上传队列。只有同名且复用同一个明确标记 `immutable: true` 的原始纹理描述对象时才跨图保留已上传纹理。不得改写其字节、尺寸或格式。显式 `registerRawTexture` 仍为同步接口。二维上传预算独立于模型上传，均按数据传输量计，不能限制驱动一次分配的耗时。

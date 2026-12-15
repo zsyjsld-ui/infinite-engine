@@ -72,6 +72,9 @@ export async function prepareProgram(gl,start,signal) {
   const ext=gl.getExtension?.('KHR_parallel_shader_compile');
   const program=start();
   try {
+    // Submit sibling programs in the same turn before the first status
+    // read. Without parallel linking, even a link check can block.
+    await Promise.resolve();
     // Retire even cancelled links only after the outstanding query completes.
     while (ext && !gl.getProgramParameter(program,ext.COMPLETION_STATUS_KHR)) {
       if (gl.isContextLost()) throw Error('WebGL context lost');

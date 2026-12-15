@@ -244,6 +244,84 @@ function createCanvas2D(width, height) {
   return null;
 }
 
+function* primeLabels(sheet,labels,view) {
+  let count = 0;
+  for (let i = 0; i < Math.min(256, labels.length) && count < 24; i++) {
+    const text = labels[i]?.text;
+    if (typeof text !== 'string' || text.length > 64) continue;
+    for (const line of text.split('\n')) {
+      if (!line || sheet.labelEntries.has(line) || !/[^\x20-\x7e−]/.test(line)) continue;
+      rasterLabel(sheet,line,view);
+      yield;
+      if (++count >= 24) return;
+    }
+  }
+}
+
+// A new sheet can be filled during shader compilation. A live view must
+// still publish each entry before yielding to the next frame.
+function rasterLabel(sheet,text,view) {
+  const { ctx } = sheet.labelSurface;
+  ctx.font = 'bold 12px system-ui, sans-serif';
+  const measuredW = Math.min(240, Math.max(8, Math.ceil(ctx.measureText(text).width) + 6));
+  const lineH = 18;
+  if (sheet.labelShelfX + measuredW + 2 > 512) {
+    sheet.labelShelfX = 2;
+    sheet.labelShelfY += sheet.labelShelfH + 2;
+    sheet.labelShelfH = 0;
+  }
+  if (sheet.labelShelfY + lineH + 2 > 512) {
+    // Flush any buffered vertices referencing old label atlas regions BEFORE resetting shelf!
+    if (view?.used > 0) view.flush();
+    sheet.labelEntries.clear();
+    ctx.clearRect(0, 0, 512, 512);
+    sheet.labelShelfX = 2;
+    sheet.labelShelfY = 2;
+    sheet.labelShelfH = 0;
+  }
+  const x = sheet.labelShelfX;
+  const y = sheet.labelShelfY;
+  ctx.clearRect(x, y, measuredW, lineH);
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(10,16,12,0.92)';
+  ctx.fillStyle = '#ffffff';
+  ctx.textBaseline = 'middle';
+  // A full sheet upload must respect the same crop as a live tile.
+  if (!view) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, measuredW, lineH);
+    ctx.clip();
+  }
+  ctx.strokeText(text, x + 3, y + lineH / 2);
+  ctx.fillText(text, x + 3, y + lineH / 2);
+  if (!view) ctx.restore();
+
+  if (view) {
+    const img = ctx.getImageData(x, y, measuredW, lineH);
+    const gl = view.gl;
+    if (typeof gl.texSubImage2D === 'function') {
+      gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
+      gl.bindTexture(gl.TEXTURE_2D, view.labelTexture.texture);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, measuredW, lineH, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
+    }
+  }
+
+  const entry = {
+    u0: x / 512,
+    v0: y / 512,
+    u1: (x + measuredW) / 512,
+    v1: (y + lineH) / 512,
+    w: measuredW,
+    h: lineH,
+  };
+  sheet.labelShelfX += measuredW + 2;
+  sheet.labelShelfH = Math.max(sheet.labelShelfH, lineH);
+  sheet.labelEntries.set(text, entry);
+  return entry;
+}
+
 function spriteContext(canvas) {
   // Painter order resolves sprite depth. The 3D adapter owns another canvas.
   const gl = canvas.getContext('webgl2', {alpha:false,depth:false,antialias:false,preserveDrawingBuffer:false});
@@ -393,17 +471,35 @@ export class SpriteView {
     signal?.throwIfAborted();
   }
 
-  static async prepare(canvas, signal, {primeSurface=false}={}) {
+  static async prepare(canvas, signal, {primeSurface=false,labels}={}) {
     signal?.throwIfAborted();
     const prime=primeSurface && sizeSurface(canvas,canvas);
     const gl = spriteContext(canvas);
+    // Give a companion canvas requested in the same turn a chance to
+    // acquire its context before this program enters the driver queue.
+    if (!prime) {
+      await Promise.resolve();
+      signal?.throwIfAborted();
+    }
     if (prime) {
       // Let the browser compose the loading backdrop while the shader
       // and boot bundle are in flight. Never wait on presentation.
       gl.clearColor(.08,.13,.1,1);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
-    return {gl,program:await prepareProgram(gl, () => spriteProgram(gl), signal)};
+    const pending=prepareProgram(gl, () => spriteProgram(gl), signal);
+    if (!labels?.length || !gl.texSubImage2D) return {gl,program:await pending};
+    const sheet={labelSurface:createCanvas2D(512,512),labelEntries:new Map(),
+      labelShelfX:2,labelShelfY:2,labelShelfH:0};
+    if (!sheet.labelSurface) return {gl,program:await pending};
+    const [link,ink]=await Promise.allSettled([pending,stage(primeLabels(sheet,labels),{signal})]);
+    if (link.status==='rejected') throw link.reason;
+    if (ink.status==='rejected' || signal?.aborted) {
+      gl.deleteProgram(link.value);
+      signal?.throwIfAborted();
+      throw ink.reason;
+    }
+    return {gl,program:link.value,sheet};
   }
 
   constructor(canvas, scene, onUpload = null, cacheOptions = {}, {prepared, geometry} = {}) {
@@ -539,12 +635,15 @@ export class SpriteView {
     this.groundCache = null;
     this.stream = new ViewStream(cacheOptions.warmAsset);
     this.actorSurfaceTextures = new Map();
-    this.labelSurface = createCanvas2D(512, 512);
-    this.labelEntries = new Map();
-    this.labelShelfX = 2;
-    this.labelShelfY = 2;
-    this.labelShelfH = 0;
-    this.labelTexture = this.labelSurface ? this.upload(new Uint8Array(512 * 512 * 4), 512, 512, 'rgba') : null;
+    const sheet=prepared?.sheet;
+    this.labelSurface = sheet?.labelSurface ?? createCanvas2D(512, 512);
+    this.labelEntries = sheet?.labelEntries ?? new Map();
+    this.labelShelfX = sheet?.labelShelfX ?? 2;
+    this.labelShelfY = sheet?.labelShelfY ?? 2;
+    this.labelShelfH = sheet?.labelShelfH ?? 0;
+    this.labelTexture = this.labelSurface ? this.upload(this.labelEntries.size
+      ? new Uint8Array(this.labelSurface.ctx.getImageData(0,0,512,512).data.buffer)
+      : new Uint8Array(512 * 512 * 4), 512, 512, 'rgba') : null;
 
     if (prepared) {
       // A clipped quad primes the actual blend, layout and sampler bindings.
@@ -1652,77 +1751,12 @@ export class SpriteView {
   // hints bounded and leave the baked ASCII and numeric fast path alone.
   async prepareLabels(labels, options) {
     if (!this.labelTexture || !this.gl.texSubImage2D) return;
-    const view = this;
-    function* prime() {
-      let count = 0;
-      for (let i = 0; i < Math.min(256, labels.length) && count < 24; i++) {
-        const text = labels[i]?.text;
-        if (typeof text !== 'string' || text.length > 64) continue;
-        for (const line of text.split('\n')) {
-          if (!line || view.labelEntries.has(line) || !/[^\x20-\x7e−]/.test(line)) continue;
-          view.#getOrRasterizeCjkLabel(line);
-          yield;
-          if (++count >= 24) return;
-        }
-      }
-    }
-    await stage(prime(), options);
+    await stage(primeLabels(this,labels,this),options);
   }
 
   #getOrRasterizeCjkLabel(text) {
     if (!this.labelSurface || !this.labelTexture) return null;
-    const cached = this.labelEntries.get(text);
-    if (cached) return cached;
-
-    const { ctx } = this.labelSurface;
-    ctx.font = 'bold 12px system-ui, sans-serif';
-    const measuredW = Math.min(240, Math.max(8, Math.ceil(ctx.measureText(text).width) + 6));
-    const lineH = 18;
-    if (this.labelShelfX + measuredW + 2 > 512) {
-      this.labelShelfX = 2;
-      this.labelShelfY += this.labelShelfH + 2;
-      this.labelShelfH = 0;
-    }
-    if (this.labelShelfY + lineH + 2 > 512) {
-      // Flush any buffered vertices referencing old label atlas regions BEFORE resetting shelf!
-      if (this.used > 0) this.flush();
-      this.labelEntries.clear();
-      ctx.clearRect(0, 0, 512, 512);
-      this.labelShelfX = 2;
-      this.labelShelfY = 2;
-      this.labelShelfH = 0;
-    }
-    const x = this.labelShelfX;
-    const y = this.labelShelfY;
-    ctx.clearRect(x, y, measuredW, lineH);
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = 'rgba(10,16,12,0.92)';
-    ctx.fillStyle = '#ffffff';
-    ctx.textBaseline = 'middle';
-    ctx.strokeText(text, x + 3, y + lineH / 2);
-    ctx.fillText(text, x + 3, y + lineH / 2);
-
-    const img = ctx.getImageData(x, y, measuredW, lineH);
-    const gl = this.gl;
-    if (typeof gl.texSubImage2D === 'function') {
-      gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
-      gl.bindTexture(gl.TEXTURE_2D, this.labelTexture.texture);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, measuredW, lineH, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
-    }
-
-    const entry = {
-      u0: x / 512,
-      v0: y / 512,
-      u1: (x + measuredW) / 512,
-      v1: (y + lineH) / 512,
-      w: measuredW,
-      h: lineH,
-    };
-    this.labelShelfX += measuredW + 2;
-    this.labelShelfH = Math.max(this.labelShelfH, lineH);
-    this.labelEntries.set(text, entry);
-    return entry;
+    return this.labelEntries.get(text) ?? rasterLabel(this,text,this);
   }
 
   #drawBakedString(text, centerX, topY, scale, r, g, b, a) {

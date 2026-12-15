@@ -51,27 +51,36 @@ function worldProgram(gl) {
 
 // The hidden world canvas is dedicated to this adapter. Keep the classic
 // view running until both shaders and the first overlay are ready.
-export async function prepareCrowdWorld(canvas,camera,{labels,signal,surface,scale}={}) {
+export async function prepareCrowdWorld(canvas,camera,{labels,signal,surface,scale,asset,loadAsset,direct=false}={}) {
   signal?.throwIfAborted();
   sizeSurface(canvas,surface,scale);
   const gl=worldContext(canvas);
-  const [base,hud]=await Promise.allSettled([
+  // Decode on the worker while the world and overlay programs link.
+  // All three jobs own their GL objects until the whole view is ready.
+  async function prepareModel() {
+    const value=loadAsset ? await loadAsset(signal) : asset;
+    if (value) return createSkinBatch(gl,value,{direct,signal,shareGeometry:true});
+  }
+  const [base,hud,model]=await Promise.allSettled([
     prepareProgram(gl,()=>worldProgram(gl),signal),
     WorldHud.prepare(gl,canvas.ownerDocument,{labels,signal}),
+    prepareModel(),
   ]);
   try {
     signal?.throwIfAborted();
     if (base.status==='rejected') throw base.reason;
     if (hud.status==='rejected') throw hud.reason;
-    return crowdWorld(canvas,camera,{program:base.value,batch:hud.value});
+    if (model.status==='rejected') throw model.reason;
+    return crowdWorld(canvas,camera,{program:base.value,batch:hud.value,skin:model.value});
   } catch (error) {
     if (base.status==='fulfilled') gl.deleteProgram(base.value);
     if (hud.status==='fulfilled') hud.value.dispose();
+    if (model.status==='fulfilled') model.value?.dispose();
     throw error;
   }
 }
 
-export function crowdWorld(canvas, camera = {yaw:0,pitch:30}, {program,batch}={}) {
+export function crowdWorld(canvas, camera = {yaw:0,pitch:30}, {program,batch,skin}={}) {
   const gl=worldContext(canvas);
   program ??= linked(gl,worldProgram(gl));
   gl.useProgram(program);
@@ -100,10 +109,11 @@ export function crowdWorld(canvas, camera = {yaw:0,pitch:30}, {program,batch}={}
     gl.bufferData(gl.ARRAY_BUFFER,groups[0].data,gl.DYNAMIC_DRAW,0,3);
     gl.drawArraysInstanced(gl.TRIANGLES,0,3,1);
   }
-  let hud, skin, loading, currentAsset, currentDirect;
+  let hud, loading, currentAsset=skin?.asset, currentDirect=skin?.direct;
   return {
     canvas,camera,timingContext:gl,chunkCapacity:12,previewCapacity:8,
-    actorBounds:{radius:9,maxY:31},
+    actorBounds:skin?.bounds ?? {radius:9,maxY:31},
+    poseBudget:skin ? 18 : undefined,skinStats:skin?.stats,
     async setSkin(asset,direct=false) {
       loading?.abort();
       const request=loading=new AbortController();
