@@ -139,7 +139,7 @@ export class StagedResourceLoader {
 
   // Only immutable, pinned resources may be reused without revalidation.
   // Keep preview failures out of boot progress and retry counters.
-  async previewMapBundle(mapId, {signal,compact=false,onScene,cacheOnly} = {}) {
+  async previewMapBundle(mapId, {signal,compact=false,onScene,cacheOnly,task} = {}) {
     const release=this.release;
     if (!release || !Number.isInteger(mapId) || mapId<0 || mapId>0xffffffff) return null;
     const base='/maps/'+mapId;
@@ -149,14 +149,17 @@ export class StagedResourceLoader {
     if (sceneBytes>(compact?128:512)*1024 || sceneBytes+mapBytes>budget) {
       // Avoid speculative multi-megabyte JSON parsing on the render thread.
       cacheOnly?.();
-      const used=await release.warmPrefix(json,budget,{signal});
-      if (used===sceneBytes) await release.warmPrefix(map,budget-used,{signal});
+      const used=await release.warmPrefix(json,budget,{signal,task});
+      if (used===sceneBytes) await release.warmPrefix(map,budget-used,{signal,task});
       return null;
     }
-    const options={signal,background:true};
+    const options={signal,background:true,task};
     const data=await release.read(json,options);
+    if (task) await task.wait(signal);
     signal?.throwIfAborted();
+    const start=performance.now();
     const scene=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));
+    if (task && !task.promoted) task.charge(performance.now()-start);
     if (!scene || scene.mapId!=null && scene.mapId!==mapId) return null;
     const [mapBuffer,geometry]=await Promise.all([release.read(map,options),onScene?.(scene)]);
     signal?.throwIfAborted();

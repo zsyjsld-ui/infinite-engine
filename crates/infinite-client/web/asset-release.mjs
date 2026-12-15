@@ -75,7 +75,7 @@ export class AssetRelease {
     this.queue = [];
     this.active = 0;
     this.assembling = 0;
-    this.generation = 0;
+    this.preload = null;
   }
 
   snapshot() {
@@ -158,7 +158,7 @@ export class AssetRelease {
 
   sizeOf(path) { return this.#file(path).size; }
 
-  async read(path, {signal, background=false} = {}) {
+  async read(path, {signal, background=false, task} = {}) {
     signal?.throwIfAborted();
     const file = this.#file(path);
     if (file.size + this.assembling > MAX_FILE) throw Error('资源组装内存不足');
@@ -169,10 +169,12 @@ export class AssetRelease {
       try {
         while (!stopped && cursor < file.blocks.length) {
           const index = cursor++;
+          if (background && task) await task.wait(signal);
           signal?.throwIfAborted();
-          if (background && (this.active>=this.limit-1 || this.queue.length || globalThis.document?.hidden))
+          const optional=background && !task?.promoted;
+          if (optional && (this.active>=this.limit-1 || this.queue.length || globalThis.document?.hidden))
             throw Error('Background asset slot unavailable');
-          const bytes = await this.#block(file,index,background);
+          const bytes = await this.#block(file,index,optional);
           signal?.throwIfAborted();
           out.set(bytes, index * BLOCK);
         }
@@ -198,10 +200,11 @@ export class AssetRelease {
 
   // Warm a bounded prefix of a large map without allocating its decoded
   // representation. Never queue behind current demand or consume its last slot.
-  async warmPrefix(path, budget, {signal} = {}) {
+  async warmPrefix(path, budget, {signal,task} = {}) {
     const file = this.#file(path);
     let loaded = 0;
     for (let i=0;i<file.blocks.length;i++) {
+      if (task) await task.wait(signal);
       signal?.throwIfAborted();
       if (this.active>=this.limit-1 || this.queue.length || globalThis.document?.hidden) break;
       const size = Math.min(BLOCK,file.size-i*BLOCK);
@@ -215,8 +218,10 @@ export class AssetRelease {
 
   // Warm at most one block at a time. Never assemble an optional model.
   // A new scene retires pending work after the current shared block.
-  async prefetch(paths = [], connection = globalThis.navigator?.connection) {
-    const generation = ++this.generation;
+  async prefetch(paths = [], connection = globalThis.navigator?.connection, budget) {
+    this.preload?.abort();
+    const {signal}=this.preload=new AbortController();
+    const task=budget?.preview();
     if (!Array.isArray(paths) || connection?.saveData || /2g/.test(connection?.effectiveType)) return;
     let remaining = 8 * 1024 * 1024;
     for (const path of new Set(paths.slice(0,32))) {
@@ -225,11 +230,15 @@ export class AssetRelease {
         if (file.size > remaining) continue;
         remaining -= file.size;
         for (let i = 0; i < file.blocks.length; i++) {
-          if (generation !== this.generation || globalThis.document?.hidden) return;
+          if (task) await task.wait(signal);
+          if (signal.aborted || globalThis.document?.hidden) return;
           await this.#block(file, i, true);
         }
         this.counters.preloaded++;
-      } catch { this.counters.preloadFailures++; }
+      } catch {
+        if (signal.aborted) return;
+        this.counters.preloadFailures++;
+      }
     }
   }
 }

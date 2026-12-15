@@ -5,7 +5,7 @@ import { attachHealth } from './health-panel.mjs';
 import { inputPoint, viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
 import { SoundScheduler } from './audio.mjs';
-import { SceneTravel, canPredict, primeArrival } from './scene-travel.mjs';
+import { SceneTravel, canPredict, primeArrival, estimateTravel } from './scene-travel.mjs';
 import { StagedResourceLoader } from './resource-loader.mjs';
 import {
   PointerGestureController,
@@ -35,19 +35,19 @@ let lastStatusText = '';
 let packetWorkMs = 0, refreshHealth = null;
 let decodeRingIdx = 0, frameMsRingIdx = 0, sampleRingIdx = 0;
 
-async function stageDestination(target,signal,landing,budgetMs) {
-  const geometry = await prepareScene(target,{signal,budgetMs});
-  primeArrival(view,geometry,{signal,landing,release:loader.release});
+async function stageDestination(target,signal,landing,task) {
+  const geometry = await prepareScene(target,{signal,task});
+  primeArrival(view,geometry,{signal,landing,release:loader.release,task});
   return geometry;
 }
 
-const travel = new SceneTravel(async (mapId,{signal,landing,cacheOnly})=>{
+const travel = new SceneTravel(async (mapId,{signal,landing,cacheOnly,task})=>{
   const compact = view.cache.maxBytes <= 64*1024*1024;
-  const onScene = target => stageDestination(target,signal,landing,3);
+  const onScene = target => stageDestination(target,signal,landing,task);
   return mapId === boot.scene.mapId
     ? {scene:boot.scene,mapBuffer:boot.mapBuffer,geometry:await onScene(boot.scene)}
-    : loader.previewMapBundle(mapId,{signal,compact,onScene,cacheOnly});
-});
+    : loader.previewMapBundle(mapId,{signal,compact,onScene,cacheOnly,task});
+},{estimate:id=>estimateTravel(id,boot.scene,loader.release)});
 
 function hintScene(mapId,landing) {
   if (mapId===activeMapId || scene.prefetchAhead===false || !canPredict(view) ||
@@ -1203,6 +1203,7 @@ globalThis.infiniteDiagnostics = () => ({
   timing: timing(),
   loader: loader?.snapshot() ?? null,
   sceneTravel: {...travel.stats},
+  resourceBudget: view?.resourceBudget?.snapshot() ?? null,
   audio: sound?.snapshot() ?? null,
   controls: {
     wasdEnabled: keyboard?.wasdEnabled ?? false,
@@ -1316,6 +1317,7 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
       if (generation !== connection) return;
     }
     view = initialView;
+    travel.budget = view.resourceBudget;
     sound = new SoundScheduler({ soundManifest: nextScene.sounds ?? null, fetchArrayBuffer:readAsset });
   }
 
@@ -1323,7 +1325,7 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
   if (loader.release) {
     // Reuse the same verified bytes for GPU textures, audio and custom views.
     const hints = Array.isArray(scene.preloadAssets) ? scene.preloadAssets : [];
-    void loader.release.prefetch(hints);
+    void loader.release.prefetch(hints,undefined,view.resourceBudget);
   }
   client = nextClient;
   worldInteraction.setView(view);

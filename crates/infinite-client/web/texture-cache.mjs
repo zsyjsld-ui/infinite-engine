@@ -213,7 +213,12 @@ export class BoundedTextureCache {
     }
   }
 
-  request(url, highPriority = false, raw = null, viewOnly = false) {
+  // Takes ownership of a decoded arrival image, even on a resident hit.
+  request(url, highPriority = false, raw = null, viewOnly = false, prepared = null) {
+    if (prepared && (!url || raw || this.textures.has(url))) {
+      prepared.close();
+      prepared=null;
+    }
     if (!url) return null;
     if (highPriority) this.pinned.add(url);
     let item = this.textures.get(url);
@@ -229,7 +234,7 @@ export class BoundedTextureCache {
         failCount: 0,
       };
       this.textures.set(url, item);
-      this.#enqueue(item, raw);
+      this.#enqueue(item, raw, prepared);
     } else if (item.failed && !item.queued && !item.uploading && this.frame >= (item.retryAtFrame ?? 0)) {
       item.failed = false;
       item.queued = true;
@@ -257,20 +262,21 @@ export class BoundedTextureCache {
     return item.texture ? item : null;
   }
 
-  #enqueue(item, raw) {
-    if (!raw) {
+  #enqueue(item, raw, prepared) {
+    if (!raw && !prepared) {
       (item.priority ? this.highQueue : this.normalQueue).push(item);
       this.pump();
       return;
     }
     // Scene-owned byte arrays need no download or extra decoded allocation.
     // Retain their original format even when reloading after eviction.
-    const estimatedBytes = raw.width * raw.height * (raw.format === 'indexed8' ? 1 : 4);
+    const bitmap=raw ?? prepared;
+    const estimatedBytes = bitmap.width * bitmap.height * (raw?.format === 'indexed8' ? 1 : 4);
     item.queued = false;
     item.uploading = true;
     this.readyBytes += estimatedBytes;
     (item.priority ? this.highReadyUploads : this.normalReadyUploads)
-      .push({item, bitmap:raw, estimatedBytes, raw:true});
+      .push({item, bitmap, estimatedBytes, raw:Boolean(raw)});
     // Never delete textures referenced by geometry still awaiting drawArrays.
     this.flushUploads(false);
   }

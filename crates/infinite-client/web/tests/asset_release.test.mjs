@@ -7,6 +7,7 @@ import { publish, stagePage } from '../../examples/publish-assets.mjs';
 import { BoundedTextureCache } from '../texture-cache.mjs';
 import { SoundScheduler } from '../audio.mjs';
 import { AssetCache } from '../asset-cache.mjs';
+import { ResourceBudget } from '../resource-budget.mjs';
 import { AssetRelease } from '../asset-release.mjs';
 import { BLOCK, blockPath, validateManifest } from '../asset-format.mjs';
 import { StagedResourceLoader } from '../resource-loader.mjs';
@@ -299,6 +300,62 @@ test('map prediction only consumes bounded pinned content without affecting fore
   assert.equal(await target.previewMapBundle(4,{compact:true,onScene:()=>assert.fail('large parse')}),null);
   const bytes=target.release.snapshot().networkBytes-start;
   assert.ok(bytes>=BLOCK && bytes<=2*BLOCK);
+});
+
+test('pressure between verified blocks suspends map and prefix reads until recovery or abort',async t=>{
+  const {put,build,open,calls,fetcher}=setup(t);
+  const payload=Buffer.concat([Buffer.alloc(BLOCK,8),Buffer.alloc(12,9)]);
+  put('pair.bin',payload);
+  const pin=build();
+  for (const prefix of [true,false]) {
+    const budget=new ResourceBudget(()=>0);
+    const ctrl=new AbortController();
+    const reader=await open(pin,{cache:new AssetCache(),fetcher:async(...args)=>{
+      const result=await fetcher(...args);
+      if (args[0].includes('/blocks/')) budget.sample({continuous:true,gap:16,cpu:16});
+      return result;
+    }});
+    const opts={signal:ctrl.signal,background:true,task:budget.preview()};
+    const start=calls.length;
+    const blocked=Promise.withResolvers();
+    const wait=opts.task.wait.bind(opts.task);
+    opts.task.wait=signal=>{
+      const promise=wait(signal);
+      if (budget.snapshot().waiting) blocked.resolve();
+      return promise;
+    };
+    const load=prefix ? reader.warmPrefix('pair.bin',2*BLOCK,opts) : reader.read('pair.bin',opts);
+    await Promise.race([load,blocked.promise]);
+    assert.equal(budget.snapshot().waiting,1);
+    assert.equal(calls.length,start+1);
+    if (prefix) {
+      ctrl.abort();
+      await assert.rejects(load,{name:'AbortError'});
+      assert.equal(calls.length,start+1);
+    } else {
+      for (let i=0;i<3;i++) budget.sample({continuous:true,gap:16,cpu:3});
+      assert.deepEqual(Buffer.from(await load),payload);
+      assert.equal(calls.length,start+2);
+    }
+    assert.equal(reader.assembling,0);
+    assert.equal(budget.snapshot().waiting,0);
+  }
+});
+
+test('paused preload lists retire on scene change and never stall a foreground read',async t=>{
+  const {open,build,calls}=setup(t);
+  const release=await open(build());
+  const budget=new ResourceBudget();
+  budget.sample({continuous:true,gap:16,cpu:16});
+  const before=calls.length;
+  const old=release.prefetch(['map.bin'],{},budget);
+  assert.equal(budget.snapshot().waiting,1);
+  assert.equal(Buffer.from(await release.read('maps/2/map.bin')).toString(),'second');
+  await release.prefetch([]);
+  await old;
+  assert.equal(budget.snapshot().waiting,0);
+  assert.equal(calls.length,before+1);
+  assert.equal(release.snapshot().preloadFailures,0);
 });
 
 test('background reads reserve the final slot and stop requesting new blocks after cancellation',async t=>{

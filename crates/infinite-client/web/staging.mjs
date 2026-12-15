@@ -11,17 +11,24 @@ export function yieldTask() {
   return new Promise(resolve=>setTimeout(resolve,0));
 }
 
-export async function stage(steps,{signal,budgetMs=5,pause=yieldTask}={}) {
-  signal?.throwIfAborted();
-  let start=performance.now();
+const now=()=>performance.now();
+
+export async function stage(steps,{signal,budgetMs=5,pause=yieldTask,task}={}) {
   for (;;) {
-    const next=steps.next();
-    if (next.done) return next.value;
-    if (performance.now()-start>=budgetMs) {
-      await pause();
-      signal?.throwIfAborted();
-      start=performance.now();
+    signal?.throwIfAborted();
+    const background=task && !task.promoted;
+    const limit=background ? task.remaining() : budgetMs;
+    if (background && limit<=0) {
+      await task.wait(signal);
+      continue;
     }
+    const clock=background ? task.budget.clock : now;
+    const start=clock();
+    let next;
+    do next=steps.next(); while (!next.done && clock()-start<limit);
+    if (background) task.charge(clock()-start);
+    if (next.done) return next.value;
+    if (!background) await pause();
   }
 }
 

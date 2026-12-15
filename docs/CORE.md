@@ -1136,7 +1136,31 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 - 内置网页客户端只跨图复用当前页面锁定版本的校验资源及本次已加载的初始地图。没有版本清单时，其他地图沿用正式请求。预测不执行目标应用代码，不修改 WASM 地图，也不发起登录。目标不符或准备失败时正常按需加载。匹配且仍在准备的任务最多等 32 ms 后改走正式加载，已经在途的同一资源块可以合并。
 - 普通设备每个候选最多准备 4 MiB 的场景和地图数据，其中 JSON 上限为 512 KiB。纹理缓存预算不超过 64 MiB 时分别收紧到 1 MiB 和 128 KiB。超限只预取预算内的完整校验块，不在预测阶段解析大 JSON。每次只取一块并保留前景并发。可见贴图等另取至多 3 个首块，紧凑配置下最多 1 个，每块上限 512 KiB。正式加载仍校验内容。
 - 经典视角先请求主角待机图、落点附近地表和可见装饰，再处理其他固定图集。三维视角按镜头投影确定可见范围，优先加载中心分区，保留原绘制顺序。适配器只有能跨图复用资源时才设置 `reuseAcrossMaps: true`。实现 `previewChunk(targetScene, key, signal)` 可在隔离的分区缓存中预先加载，键须含内容版本，`releaseChunk` 负责清理。默认最多 4 个，`previewCapacity` 可调整到 1 至 8 个，紧凑配置最多 1 个。仅相同适配器和相同准备结果可以接手。
-- 自定义客户端可用 `SceneTravel` 管理单个候选，调用 `view.primeScene(geometry, {signal, landing, keepWorldRenderer:true})` 准备落点，确认后传入同一份 `geometry` 调用 `switchScene`。部署需同时提供 `scene-travel.mjs`。内置网页客户端的 `infiniteDiagnostics().sceneTravel` 记录启动、命中、接续、取消、跳过和失败次数。
+- 自定义客户端可用 `SceneTravel` 管理单个候选，调用 `view.primeScene(geometry, {signal, landing, keepWorldRenderer:true})` 准备落点，确认后传入同一份 `geometry` 调用 `switchScene`。部署需同时提供 `scene-travel.mjs` 和 `resource-budget.mjs`。内置网页客户端的 `infiniteDiagnostics().sceneTravel` 记录启动、命中、接续、取消、跳过和失败次数。
+
+#### 按帧余量准备资源
+
+内置网页客户端默认启用。做法参考 [Unity 的异步上传时间片](https://docs.unity3d.com/cn/6000.0/ScriptReference/QualitySettings-asyncUploadTimeSlice.html)和 [Unreal 的目的地流送源](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine)。引擎在浏览器主线程上根据当前视图的实测开销调整预算。固定画质时仍会保护当前帧。
+
+- **何时开始**　按锁定版本里场景与地图的合计字节估算提前量。未知大小按 1.6 秒计算，余量紧张时最多提前 3 秒，仍受 640 像素上限约束。初始地图已在内存且没有需要预备的可见资源时，路过入口不做准备。选定目标仍可主动提示。远端小图也可能需要多次往返，保留预测。
+- **每帧做多少**　用帧间隔、绘制与更新耗时、网络解码耗时和可用的 GPU 计时估算余量。场景构建分批共享每帧最多 5 ms，给输入和显示预留时间。错过刷新或计算过重时暂停，连续两帧平稳后每帧最多增回 1 ms。只有实际绘制才补充预算。同步步骤、单次 JSON 解析和已经发出的请求无法中途抢占，可能超出预算。
+- **谁先用**　暂停时不再启动新的预测资源块、落点分区或前方视野预取。当前场景必需的贴图与正式加载仍可继续。确认跳转会唤醒对应任务，即使旧场景已经停止绘制。首次启动和未命中时的正式场景构建沿用独立分批，不等待空闲帧。
+- **落点首图**　经典视角可在空闲时提前解码一张已校验的单块 PNG。要求使用内置图片解码器，宽高分别不超过 2048 像素，按 RGBA 估算最多占用 1 MiB，同时不超过纹理缓存预算的 1/32 和单帧上传字节上限。每个视图同时最多预解码一张。确认目标前不上传，取消或切换目标时释放。大图和其他格式继续沿用原有路径。
+- **如何检查**　`infiniteDiagnostics().resourceBudget` 中的 `frameMs` 是估计的刷新间隔，`sliceMs` 是本帧预算。可结合暂停次数 `pauses`、累计推迟次数 `deferrals`、因正式切图唤醒的任务数 `promotions` 和当前等待数 `waiting` 排查长时间未命中。关闭 `scene.prefetchAhead` 可以对照测试。
+
+自定义客户端把同一个 `task` 传给预览读取、场景准备和落点准备。省略预算时仍可使用固定时间片。下例只展示远端地图的分支，`loader` 已锁定资源版本，`boot` 为初始加载结果，宿主持续调用 `view.draw`。
+
+```js
+const travel = new SceneTravel((id, {signal, landing, cacheOnly, task}) =>
+  loader.previewMapBundle(id, {
+    signal, cacheOnly, task, compact: view.cache.maxBytes <= 64 * 1024 * 1024,
+    async onScene(scene) {
+      const geometry = await prepareScene(scene, {signal, task});
+      primeArrival(view, geometry, {signal, landing, task, release: loader.release});
+      return geometry;
+    }
+  }), {budget: view.resourceBudget, estimate: id => estimateTravel(id, boot.scene, loader.release)});
+```
 
 在[百人同屏示例](../crates/infinite-client/examples/crowd-view.html)中，将鼠标移到“大地图”或用键盘聚焦，看到“落点已准备”后再切换。触屏可直接点选并接续准备。示例由本地生成地图，不要求网络资源清单。比较命中和未命中时，同时记录接近入口期间与切换后的帧间隔，并记录可见地表加载完成的时间。
 

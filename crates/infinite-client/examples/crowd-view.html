@@ -32,6 +32,7 @@
   <nav>
     <label id="destination"><input id="map" type="checkbox"> 大地图</label>
     <output id="preview" aria-live="polite"></output>
+    <output id="stream"></output>
     <label>横向移动 <input id="travel" type="range" min="1024" max="15360" value="8192" disabled></label>
     <button id="health-check">一键体检</button>
     <select id="tier" aria-label="负载档位">
@@ -153,19 +154,19 @@
     get('flat').setAttribute('aria-pressed',String(!active));
     get('orbit').setAttribute('aria-pressed',String(active));
   }
-  async function buildMap(signal,budgetMs) {
-    const next=await prepareLandscape(true,true,{signal,budgetMs});
-    next.geometry=await prepareScene(next.scene,{signal,budgetMs});
+  async function buildMap(signal,task) {
+    const next=await prepareLandscape(true,true,{signal,task});
+    next.geometry=await prepareScene(next.scene,{signal,task});
     signal.throwIfAborted();
     return next;
   }
 
-  const previews=new SceneTravel(async (_id,{signal})=>{
-    const next=await buildMap(signal,3);
-    view.primeScene(next.geometry,{signal,keepWorldRenderer:true});
+  const previews=new SceneTravel(async (_id,{signal,task})=>{
+    const next=await buildMap(signal,task);
+    view.primeScene(next.geometry,{signal,keepWorldRenderer:true,task});
     get('preview').value='落点已准备';
     return next;
-  });
+  },{budget:view.resourceBudget});
   function predict() {
     if (large || get('map').checked || !canPredict(view) || previews.job) return;
     get('preview').value='预加载中…';
@@ -184,7 +185,7 @@
     get('point').value='准备场景中…';
     try {
       if (active && !large) {
-        const next=await previews.take(1,{signal,waitMs:1500}) ?? await buildMap(signal,5);
+        const next=await previews.take(1,{signal,waitMs:1500}) ?? await buildMap(signal);
         signal.throwIfAborted();
         large=next;
         get('preview').value=previews.stats.hits ? '预加载命中' :
@@ -236,6 +237,9 @@
       const fps=start ? Math.round(frames*1000/(now-start))+' FPS' : '采样中';
       get('stats').value=[fps,view.drawCalls+' 批',Math.round(view.renderScale*100)+'% 分辨率',
         view.ground ? '旋转 '+camera.yaw+'° · 俯角 '+camera.pitch+'°' : view.drawnSprites+' 层'].join('   /   ');
+      const {sliceMs,pauses}=view.resourceBudget.snapshot();
+      get('stream').value=(sliceMs>0 ? '预加载预算 '+sliceMs.toFixed(1)+' ms/帧' : '预加载暂停')+
+        ' · 避让 '+pauses+' 次';
       const stats=view.combatStats;
       get('combat').value=stats ? '特效 '+stats.kept+'/'+stats.input+' · 粒子 '+stats.particlesOut+'/'+stats.particlesIn+
         ' · 文字 '+stats.labelsOut+'/'+stats.labelsIn+' · 血条 '+stats.barsOut+'/'+stats.barsIn :

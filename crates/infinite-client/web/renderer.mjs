@@ -29,6 +29,7 @@ import {
 } from './world-interaction.mjs';
 import { SceneGrid, ViewStream, overlaps } from './scene-grid.mjs';
 import { ClientHealth } from './client-health.mjs';
+import { ResourceBudget } from './resource-budget.mjs';
 import { GpuTime } from './gpu-time.mjs';
 import { ActorBudget, FrameBudget, SceneResidency } from './scene-residency.mjs';
 import { GroundView } from './ground-view.mjs';
@@ -579,6 +580,7 @@ export class SpriteView {
     this.gpuTime = new GpuTime();
     this.uploadMs = this.uploaded = 0;
     this.frameBudget = new FrameBudget();
+    this.resourceBudget = new ResourceBudget();
     this.actorBudget = new ActorBudget();
     this.worldRenderer = null;
     this.ground = null;
@@ -679,7 +681,7 @@ export class SpriteView {
 
   // A candidate owns separate chunk jobs. Only a matching scene and
   // adapter can adopt them, even when the next map reuses the same keys.
-  primeScene(geometry,{landing,signal,keepWorldRenderer=false,compact=false}={}) {
+  primeScene(geometry,{landing,signal,keepWorldRenderer=false,compact=false,task}={}) {
     signal?.throwIfAborted();
     this.#retireArrival();
     const renderer=keepWorldRenderer ? this.worldRenderer : null;
@@ -692,7 +694,14 @@ export class SpriteView {
     incoming.timer.unref?.();
     if (renderer?.previewChunk && renderer.loadChunk && plan.keys.length) {
       const cache=incoming.cache=new SceneResidency({
-        load:(key,job)=>renderer.previewChunk(geometry.scene,key,job),
+        load:async(key,job)=>{
+          if (task) await task.wait(job);
+          job.throwIfAborted();
+          const start=performance.now();
+          const result=renderer.previewChunk(geometry.scene,key,job);
+          if (task && !task.promoted) task.charge(performance.now()-start);
+          return result;
+        },
         release:value=>renderer.releaseChunk?.(value),
         capacity:renderer.chunkCapacity ?? 32,concurrency:1,
       });
@@ -709,6 +718,7 @@ export class SpriteView {
     clearTimeout(item.timer);
     item.signal?.removeEventListener('abort',item.abort);
     if (geometry && item.geometry===geometry && item.renderer===renderer) return item;
+    item.image?.bitmap.close();
     item.cache?.dispose();
   }
 
@@ -835,7 +845,11 @@ export class SpriteView {
     this.#configureBudget();
     this.cache.beginFrame(this.frame, scene.player);
     this.refreshSceneGeometry(geometry);
-    this.#ingestSceneCatalogs(scene, previousRaw, geometry, incoming?.plan);
+    try {
+      this.#ingestSceneCatalogs(scene, previousRaw, geometry, incoming);
+    } finally {
+      incoming?.image?.bitmap.close();
+    }
     if (!this.worldRenderer) {
       for (const clip of Object.values(scene.player ?? {})) {
         if (clip?.texture) this.texture(clip.texture, true);
@@ -847,7 +861,7 @@ export class SpriteView {
     return this.hitFlashes.trigger(actorId, nowMs, baseOpacity);
   }
 
-  #ingestSceneCatalogs(scene, previousRaw, geometry, plan) {
+  #ingestSceneCatalogs(scene, previousRaw, geometry, incoming) {
     if (scene?.palettes && typeof scene.palettes === 'object') {
       for (const [id, spec] of Object.entries(scene.palettes)) {
         const bytes = spec instanceof Uint8Array ? spec : spec?.bytes;
@@ -863,9 +877,15 @@ export class SpriteView {
     }
     if (this.worldRenderer) return;
     if (geometry) {
-      const arrival = plan ?? arrivalPlan(geometry, {width:this.canvas.clientWidth,
+      const arrival = incoming?.plan ?? arrivalPlan(geometry, {width:this.canvas.clientWidth,
         height:this.canvas.clientHeight,zoom:this.zoom});
-      for (const path of arrival.paths) this.texture(path,true,true);
+      for (const path of arrival.paths) {
+        if (incoming?.image?.path===path && !scene.rawTextures?.[path]) {
+          const {bitmap}=incoming.image;
+          incoming.image=null;
+          this.cache.request(path,true,null,true,bitmap);
+        } else this.texture(path,true,true);
+      }
     }
     if (scene?.rawTextures && typeof scene.rawTextures === 'object') {
       for (const [key,spec] of Object.entries(scene.rawTextures)) {
@@ -908,7 +928,7 @@ export class SpriteView {
     if (!this.stream.warm) return;
     const pause = this.adaptiveQuality && (this.health.networkBusy ||
       this.tuning === 'memory' || this.tuning === 'assets');
-    const enabled = !pause && !this.chunkCache?.jobs.size && this.scene.prefetchAhead !== false && options.continuous !== false &&
+    const enabled = !pause && this.resourceBudget.sliceMs>0 && !this.chunkCache?.jobs.size && this.scene.prefetchAhead !== false && options.continuous !== false &&
       this.qualityLevel < 2 && !this.cache.queuedCount && !this.cache.loading;
     const ahead = this.stream.predict(position,now,box,options.epoch,enabled);
     if (!ahead) return;
@@ -2001,6 +2021,7 @@ export class SpriteView {
   pauseMeasurements() {
     this.gpuTime.reset();
     this.health.reset();
+    this.resourceBudget.reset();
     this.uploadMs = this.uploaded = 0;
     this.lastDrawNow = null;
   }
@@ -2017,7 +2038,7 @@ export class SpriteView {
       this.gpuTime.end();
     }
     const cache = this.cache;
-    this.health.sample({
+    const sample = {
       continuous: continuous && this.width > 0 && this.height > 0,
       gap, gpu, cpu:Math.max(0,performance.now()-start) + (options.workMs ?? 0),
       decode:options.decodeMs ?? 0, link:options.link,
@@ -2026,7 +2047,9 @@ export class SpriteView {
       textureBytes:cache.textureBytes, textureLimit:cache.maxBytes,
       evicted:cache.evictions-(this.lastEvictions ?? cache.evictions),
       uploaded:this.uploaded, uploadMs:this.uploadMs,
-    });
+    };
+    this.health.sample(sample);
+    this.resourceBudget.sample(sample);
     this.lastEvictions = cache.evictions;
     this.uploadMs = this.uploaded = 0;
   }
