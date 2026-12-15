@@ -31,6 +31,7 @@ export { prepareScene } from './scene-geometry.mjs';
 import { ViewStream, overlaps } from './scene-grid.mjs';
 import { ClientHealth } from './client-health.mjs';
 import { ResourceBudget } from './resource-budget.mjs';
+import { LandingTextures } from './landing-textures.mjs';
 import { GpuTime, TransitionMonitor } from './gpu-time.mjs';
 import { ActorBudget, FrameBudget, SceneResidency } from './scene-residency.mjs';
 import { GroundView } from './ground-view.mjs';
@@ -402,6 +403,10 @@ export class SpriteView {
     this.lastDrawNow = null;
     this.hitFlashes = new HitFlashTracker();
     this.frame = 0;
+    // Keep the view's shape stable across the first prediction and cut.
+    this.incoming = this.redirect = this.deferredCatalog = null;
+    this.catalogIndex = 0;
+    this.preparedFrame = -1;
     this.drawCalls = 0;
     this.drawnSprites = 0;
     this.drawnLabels = 0;
@@ -602,6 +607,11 @@ export class SpriteView {
     const plan=arrivalPlan(geometry,{width:this.canvas.clientWidth,height:this.canvas.clientHeight,
       zoom:this.zoom,camera:renderer ? renderer.camera ?? {} : null,landing});
     const incoming=this.incoming={geometry,renderer,plan,signal};
+    if (!renderer && task?.remaining && task.charge && !task.promoted && geometry.scene.prefetchAhead!==false &&
+        (this.pinnedReader || Array.from(plan.paths).some(path=>geometry.scene.rawTextures?.[path]?.immutable))) {
+      incoming.task=task;
+      incoming.compact=compact;
+    }
     incoming.abort=()=>{ if (this.incoming===incoming) this.#retireArrival(); };
     signal?.addEventListener('abort',incoming.abort,{once:true});
     incoming.timer=setTimeout(incoming.abort,10000);
@@ -622,6 +632,8 @@ export class SpriteView {
       const limit=compact ? 1 : Math.max(1,Math.min(8,renderer.previewCapacity ?? 4));
       cache.update(plan.keys.slice(0,Math.min(cache.capacity,limit)));
     }
+    // A ready redirect can arrive before the next animation callback.
+    if (incoming.task) this.#prepareTextures();
     return plan;
   }
 
@@ -632,6 +644,7 @@ export class SpriteView {
     clearTimeout(item.timer);
     item.signal?.removeEventListener('abort',item.abort);
     if (geometry && item.geometry===geometry && item.renderer===renderer) return item;
+    item.textures?.dispose();
     item.image?.bitmap.close();
     item.cache?.dispose();
   }
@@ -726,6 +739,8 @@ export class SpriteView {
   switchScene(scene, {geometry, keepWorldRenderer = false} = {}) {
     if (geometry && geometry.scene !== scene) throw Error('Different prepared scene');
     const start=performance.now();
+    const mode=this.redirect?.expires>=start ? this.redirect.mode : this.resourceBudget.landingMode;
+    this.deferredCatalog=null;
     const incoming=this.#retireArrival(geometry,keepWorldRenderer ? this.worldRenderer : null);
     if (keepWorldRenderer && this.worldRenderer) this.#resetRenderer(this.worldRenderer,incoming?.cache);
     else this.setWorldRenderer(null);
@@ -777,18 +792,28 @@ export class SpriteView {
     this.#configureBudget();
     this.cache.beginFrame(this.frame, scene.player);
     this.refreshSceneGeometry(geometry);
+    if (!this.worldRenderer && mode!=='immediate') this.deferredCatalog=[];
     try {
       this.#ingestSceneCatalogs(scene, previousRaw, geometry, incoming, arrival);
     } finally {
+      incoming?.textures?.dispose();
       incoming?.image?.bitmap.close();
     }
     if (!this.worldRenderer) {
       for (const clip of Object.values(scene.player ?? {})) {
-        if (clip?.texture) this.texture(clip.texture, true);
+        if (!clip?.texture) continue;
+        if (this.deferredCatalog && clip!==scene.player.idle && !arrival?.paths.has(clip.texture))
+          this.deferredCatalog.push(clip.texture);
+        else this.texture(clip.texture,true);
       }
     }
     const gl=this.worldRenderer ? this.worldRenderer.timingContext : this.gl;
-    this.health.transition=this.transition.start(gl,start,performance.now());
+    const record=this.health.transition=this.transition.start(gl,start,performance.now());
+    record.mode=mode;
+    record.preparedTextures=incoming?.adopted ?? 0;
+    record.remainingTextures=record.deferredTextures=this.deferredCatalog?.length ?? 0;
+    this.catalogIndex=0;
+    if (!record.deferredTextures) this.deferredCatalog=null;
   }
 
   triggerHitFlash(actorId, nowMs = performance.now(), baseOpacity = 1) {
@@ -810,6 +835,7 @@ export class SpriteView {
       }
     }
     if (this.worldRenderer) return;
+    if (incoming?.textures) incoming.adopted=incoming.textures.adopt(scene,incoming);
     if (geometry) {
       const arrival = plan ?? arrivalPlan(geometry, {width:this.canvas.clientWidth,
         height:this.canvas.clientHeight,zoom:this.zoom});
@@ -824,7 +850,8 @@ export class SpriteView {
     if (scene?.rawTextures && typeof scene.rawTextures === 'object') {
       for (const [key,spec] of Object.entries(scene.rawTextures)) {
         if (spec?.pinned && spec.bytes instanceof Uint8Array && spec.width > 0 && spec.height > 0) {
-          this.texture(key, true);
+          if (this.deferredCatalog && !plan?.paths.has(key)) this.deferredCatalog.push(key);
+          else this.texture(key,true);
         }
       }
     }
@@ -1953,7 +1980,9 @@ export class SpriteView {
     }
   }
 
-  pauseMeasurements() {
+  pauseMeasurements({redirect=false}={}) {
+    // connect() resets sampling before a redirect reaches switchScene.
+    this.redirect=redirect ? {mode:this.resourceBudget.landingMode,expires:performance.now()+250} : null;
     this.gpuTime.reset();
     this.transition.reset();
     this.cache.gpuBusy=false;
@@ -1963,6 +1992,57 @@ export class SpriteView {
     this.lastDrawNow = null;
   }
 
+  #finishCatalog() {
+    const list=this.deferredCatalog;
+    if (!list || this.worldRenderer) return;
+    // This is ordinary queue work. A real on-screen request can
+    // still promote a pending entry while the GPU is busy.
+    const start=performance.now();
+    const end=Math.min(list.length,this.catalogIndex+(this.cache.gpuBusy ? 1 : 4));
+    while (this.catalogIndex<end) {
+      this.texture(list[this.catalogIndex++],!this.cache.gpuBusy);
+      if (performance.now()-start>=.75) break;
+    }
+    if (this.health.transition) this.health.transition.remainingTextures=list.length-this.catalogIndex;
+    if (this.catalogIndex>=list.length) this.deferredCatalog=null;
+  }
+
+  #prepareTextures(sample) {
+    const incoming=this.incoming;
+    const task=incoming?.task;
+    if (!task || task.promoted || incoming.signal?.aborted || this.worldRenderer) return;
+    const cache=this.cache;
+    if (cache.textureBytes+cache.readyBytes+(incoming.textures?.bytes ?? 0)>cache.targetBytes) {
+      incoming.textures?.dispose();
+      incoming.task=null;
+      return;
+    }
+    const staged=incoming.textures;
+    if (staged && staged.cursor>=staged.keys.length &&
+        (!this.pinnedReader || !incoming.image || staged.assets.has(incoming.image.path))) return;
+    if (sample?.continuous===false || globalThis.document?.hidden || this.preparedFrame===this.frame ||
+        this.qualityLevel>=2 || this.resourceBudget.landingMode!=='staged' ||
+        cache.gpuBusy || cache.queuedCount || cache.loading || task.remaining()<.5 ||
+        this.tuning==='memory' || this.tuning==='assets' || this.health.networkBusy) return;
+    this.preparedFrame=this.frame;
+    const t=performance.now();
+    try {
+      const textures=incoming.textures ??= new LandingTextures(cache,incoming,this.scene,incoming.compact);
+      textures.advance(incoming,task,this.pinnedReader);
+    } catch {
+      // Speculative failure cannot prevent foreground use of the original.
+      incoming.textures?.dispose();
+      incoming.task=null;
+    }
+    const cost=performance.now()-t;
+    task.charge(cost);
+    if (sample) {
+      sample.cpu+=cost;
+      sample.uploadMs=this.uploadMs;
+      sample.uploaded=this.uploaded;
+    }
+  }
+
   draw(position, now, options = {}) {
     const start = performance.now();
     const gap = this.lastDrawNow === null ? 0 : now-this.lastDrawNow;
@@ -1970,9 +2050,13 @@ export class SpriteView {
     const context = this.worldRenderer ? this.worldRenderer.timingContext : this.gl;
     if (globalThis.document?.hidden) this.transition.reset();
     const gpuBusy=this.cache.gpuBusy=this.transition.pending(context);
-    const gpu = this.gpuTime.begin(context,now);
+    const cut=this.transition.record;
+    // Query initialization can require a driver round trip. Leave the
+    // first pressured submission to the real draw and the existing fence.
+    const gpu = cut && !cut.frames && cut.mode!=='immediate' ? null : this.gpuTime.begin(context,now);
     try {
       this.#draw(position,now,options);
+      if (this.deferredCatalog && this.width>0 && this.height>0 && !globalThis.document?.hidden && cut?.frames!==0) this.#finishCatalog();
     } finally {
       this.gpuTime.end();
     }
@@ -1992,13 +2076,14 @@ export class SpriteView {
       if (this.health.run) this.health.run.transition=this.transition.record;
       if (this.width>0 && this.height>0) {
         if (!this.transition.record.frames) sample.switchMs=this.transition.record.switchMs;
-        const streaming=cache.queuedCount>0 || cache.loading>0 || !!this.stream.warm ||
+        const streaming=!!this.deferredCatalog || cache.queuedCount>0 || cache.loading>0 || !!this.stream.warm ||
           this.resourceBudget.waiters.size>0 || !!this.chunkCache?.jobs.size;
         this.transition.submitted(context,end,sample,streaming);
       } else this.transition.reset();
     }
-    this.health.sample(sample);
     this.resourceBudget.sample(sample);
+    if (this.incoming?.task) this.#prepareTextures(sample);
+    this.health.sample(sample);
     this.lastEvictions = cache.evictions;
     this.uploadMs = this.uploaded = 0;
   }

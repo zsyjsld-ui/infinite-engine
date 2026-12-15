@@ -1094,6 +1094,20 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 未标记 `pinned` 的场景原始图集首次使用时上传，被淘汰后按原格式从场景字节恢复。主角和选中对象优先。等待上传的图像达到两帧预算、缓存上限四分之一或 32 张时，暂停普通解码。正在解码的图片仍可能完成，前景资源保留插队机会。对于 WebGL2 大图集，按整行分段写入，每次最多 1 MiB，单行超过预算时允许推进一行。每帧累计最多 24 次传输，累计提交耗时达到 3 ms 后推迟剩余任务。完整上传后才允许采样。仅支持整图上传的自定义缓存仍允许超大图集独占一帧。预算不包括场景源字节、应用自己的模型、独立画布和浏览器驱动开销。切图取消旧队列，已经在途的共享资源块可完成，迟到的旧位图立即关闭。连续切图可以更换主角固定图集，同一帧内共用原有上传额度。
 
+#### 按实时负载安排切图
+
+权威跳转仍立即接管已就绪的地图。客户端只调整可以提前或延后执行的渲染工作。部署时请同时更新 `web/landing-textures.mjs`。可在 `infiniteDiagnostics().clientHealth.transition` 查看最近一次切图。
+
+| `mode` | 触发条件 | 做法 |
+| --- | --- | --- |
+| `immediate` | 余量充足，或近期没有有效采样 | 直接请求原有图集 |
+| `staged` | 连续 3 帧 CPU 工作与解码达到帧预算的 20%，单帧达到 70%，或帧间隔超过预算的 1.5 倍 | 用剩余时间提前准备落点，推迟非首帧的常驻图集和备用动作 |
+| `gpu` | 最近一次 GPU 计时达到帧预算的 75% 或 GPU 完成标记持续积压 | 暂停预测上传，保留按需请求和分帧处理 |
+
+- GPU 压力保持 6 帧。压力消退后再观察 8 帧，避免频繁切换。超过 250 ms 的旧判断失效，页面隐藏、断线重连会重置。两种承压模式都将新的 GPU 计时查询推迟到首帧之后，仍保留首帧完成标记。部分 [WebGL 查询可能阻塞主线程](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices)。
+- 参考 [Three.js 的纹理预初始化](https://threejs.org/docs/pages/WebGLRenderer.html)，二维预测只提前上传实际落点需要的 `immutable` 原始图集和已锁定资源版本的预解码位图。每帧最多尝试两次，已用 0.75 ms 后停止追加，共享原有时间、次数和字节预算。暂存上限取纹理预算的 1/64 和 256 KiB 中较小者，紧凑模式再限制到 64 KiB。不会为预测淘汰当前地图的资源。取消、切换至不同目标或资源标识不匹配时释放暂存。可变图集按需加载。三维继续使用适配器自己的分区预览。
+- 主角待机、落点与当前绘制请求优先。其他常驻请求从第二帧起每帧最多补 4 项，检测到 GPU 积压时最多 1 项，用时达到 0.75 ms 后停止追加。实际需要时可以提前请求。连续切图会丢弃旧清单。`preparedTextures` 是接收的暂存纹理数，`deferredTextures` 和 `remainingTextures` 分别是延后请求总数与尚未发出的数量。计数归零后仍可能有下载或上传在途。
+
 #### 切图后的 GPU 负载与长帧
 
 - 切图后的前 12 个绘制帧使用当前视角的 WebGL2 上下文，最多保留一个 [GPU 完成标记](https://developer.mozilla.org/en-US/docs/Web/API/WebGL2RenderingContext/fenceSync)。首帧提交后插入一次，有后续资源工作时才继续插入。仅在后续帧以 [零超时](https://developer.mozilla.org/en-US/docs/Web/API/WebGL2RenderingContext/clientWaitSync) 查询。不会等待 GPU，也不强制刷新。只在同一标记连续两次未完成时开始避让。第四次仍未完成、上下文切换或接口不可用时停止本轮检查。
@@ -1161,7 +1175,7 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 - 普通设备每个候选最多准备合计 4 MiB 的场景和地图数据，其中超过 512 KiB 的 JSON 仅在后台线程可用时解析。纹理缓存预算不超过 64 MiB 时分别收紧到 1 MiB 和 128 KiB。预编译地图按 ISC1 文件大小计算总量，只对元数据应用 512 KiB 或 128 KiB 的解析限制。超限时只预取预算内的完整校验块，不在预测阶段解析大 JSON。每次只取一块并保留前景并发。可见贴图等另取至多 3 个首块，紧凑配置下最多 1 个，每块上限 512 KiB。正式加载仍校验内容。
 - 经典视角先请求主角待机图、落点附近地表和可见装饰，再处理其他固定图集。三维视角按镜头投影确定可见范围，优先加载中心分区，保留原绘制顺序。适配器只有能跨图复用资源时才设置 `reuseAcrossMaps: true`。实现 `previewChunk(targetScene, key, signal)` 可在隔离的分区缓存中预先加载，键须含内容版本，`releaseChunk` 负责清理。默认最多 4 个，`previewCapacity` 可调整到 1 至 8 个，紧凑配置最多 1 个。仅相同适配器和相同准备结果可以接手。
 - 只有确认切图的权威消息才可触发接管。内置网页在收到消息后优先同步取走已经就绪的匹配场景。在 WASM 实例、几何数据和当前模式的模块都可复用且没有待准备标签时，可在同一回调中切换地图。面板及应用扩展仍按地图重新创建。地图数据就绪不保证所有三维分区、贴图或显示器画面已经就绪。
-- 自定义客户端可用 `SceneTravel` 管理单个候选，调用 `view.primeScene(geometry, {signal, landing, keepWorldRenderer:true})` 准备落点，确认后传入同一份 `geometry` 调用 `switchScene`。部署需同时提供 `scene-travel.mjs` 和 `resource-budget.mjs`。内置网页客户端的 `infiniteDiagnostics().sceneTravel` 记录启动、命中、接续、取消、跳过和失败次数。
+- 自定义客户端可用 `SceneTravel` 管理单个候选，将 `view.resourceBudget` 作为 `budget` 传给 `SceneTravel`，在准备回调中调用 `view.primeScene(geometry, {signal, landing, task, keepWorldRenderer:true})`，确认后传入同一份 `geometry` 调用 `switchScene`。缺少回调提供的 `task` 时跳过二维预测上传。部署需同时提供 `scene-travel.mjs`、`resource-budget.mjs` 和 `landing-textures.mjs`。内置网页客户端的 `infiniteDiagnostics().sceneTravel` 记录启动、命中、接续、取消、跳过和失败次数。
 
 若独立宿主在一帧开始时收到切图消息，可在绘制前调用 `takeReady`。命中立即返回并消费一次，未命中返回 `null` 且不取消候选。继续调用异步 `take` 处理等待、取消和超时。原有只用 `await travel.take(...)` 的代码仍有效。
 

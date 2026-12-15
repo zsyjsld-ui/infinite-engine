@@ -13,6 +13,8 @@ export class ResourceBudget {
     this.fastFrames=this.normalFrames=this.lightFrames=this.cooldown=0;
     this.sliceMs=this.left=2;
     this.deadline=Infinity;
+    this.cpuFrames=this.splitFrames=this.gpuHold=0;
+    this.measuredAt=-Infinity;
   }
 
   sample({gap,cpu,decode=0,gpu,gpuBusy,continuous,switchMs}) {
@@ -37,6 +39,13 @@ export class ResourceBudget {
       const frame=this.frameMs;
       const work=Number.isFinite(cpu+decode) ? Math.max(0,cpu+decode) : frame;
       const busy=Math.max(work,Number.isFinite(gpu) ? gpu : 0);
+      // A cold landing adds catalog and first-use work on top of a normal
+      // draw. Keep this forecast separate from the upload time allowance.
+      this.measuredAt=this.clock();
+      this.cpuFrames=work>=frame*.2 ? this.cpuFrames+1 : 0;
+      this.gpuHold=gpuBusy || gpu>=frame*.75 ? 6 : Math.max(0,this.gpuHold-1);
+      if (this.cpuFrames>=3 || work>=frame*.7 || gap>frame*1.5 || this.gpuHold) this.splitFrames=8;
+      else if (this.splitFrames) this.splitFrames--;
       this.lightFrames=work<=2 && gap>=14 && gap<20 && busy<frame*.75 && !gpuBusy
         ? this.lightFrames+1 : 0;
       if (gpuBusy || gap>frame*1.5 || busy>=frame*.83) {
@@ -63,6 +72,12 @@ export class ResourceBudget {
     }
   }
 
+  // Never carry pressure across a long pause, reconnect or hidden tab.
+  get landingMode() {
+    if (!this.splitFrames || this.clock()-this.measuredAt>250) return 'immediate';
+    return this.gpuHold ? 'gpu' : 'staged';
+  }
+
   // Only a sustained light load warrants avoiding cold worker startup.
   // Sample before a redirect resets the current view's measurements.
   get lightLoad() { return this.lightFrames>=12; }
@@ -76,7 +91,7 @@ export class ResourceBudget {
 
   snapshot() {
     const {frameMs,sliceMs,pauses,deferrals,promotions}=this;
-    return {frameMs,sliceMs,pauses,deferrals,promotions,waiting:this.waiters.size};
+    return {frameMs,sliceMs,pauses,deferrals,promotions,waiting:this.waiters.size,landingMode:this.landingMode};
   }
 
   preview() { return new Preview(this); }

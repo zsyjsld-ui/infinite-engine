@@ -371,7 +371,7 @@ async function connect(handover = null) {
   continuousFrame = false;
   packetWorkMs = 0;
   const lightLoad=view?.resourceBudget?.lightLoad;
-  view?.pauseMeasurements?.();
+  view?.pauseMeasurements?.({redirect:!!handover});
   lifecycle('connect');
 
   if (!handover) {
