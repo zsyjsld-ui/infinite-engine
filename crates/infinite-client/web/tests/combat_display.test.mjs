@@ -162,3 +162,47 @@ test('personal feedback stays inside the top edge while the actor is visible',()
   assert.ok(display.labels[0].screenY>display.bars[0].screenY+12);
   assert.equal(combatDisplay(view,frame,{x:140,y:-10},500).worldOverlay.labels.length,0);
 });
+
+test('procedural effects sample admitted indices once, preserve protected circles and support full detail',()=>{
+  const view=mock(2), calls=[];
+  const fx={kind:'particles',x:150,y:100,sourceId:'other',cosmetic:true,circleCount:20};
+  const outside={...fx,x:-400};
+  const me={...fx,x:220,sourceId:'me'};
+  const array={...fx,x:360,critical:true,circles:[{x:9}]};
+  const data={owner:'me',vfx:[fx,outside],worldOverlay:{vfx:[me,array]},
+    sampleCircle(v,i){calls.push([v,i]);return {x:i,radius:1};}};
+  const out=combatDisplay(view,data,{x:0,y:0},0);
+  assert.equal(out.vfx.length,1);
+  assert.deepEqual(out.vfx[0].circles.map(c=>c.x),[0,6,13]);
+  assert.equal(out.worldOverlay.vfx[0].circles.length,20);
+  assert.equal(out.worldOverlay.vfx[1],array);
+  assert.equal(calls.length,23);
+  assert.ok(calls.every(([item])=>item===fx||item===me));
+  assert.equal(view.combatStats.particlesIn,61);
+  assert.equal(view.combatStats.particlesOut,24);
+  assert.equal(fx.circles,undefined);
+  calls.length=0;
+  view.scene.combatBudget=false;
+  const full=combatDisplay(view,data,{},0);
+  assert.equal(full.vfx[1].circles.length,20);
+  assert.equal(calls.length,60);
+  for (const circleCount of [1.5,-1,Infinity,4097]) {
+    assert.throws(()=>combatDisplay(view,{...data,vfx:[{...fx,circleCount}]},{},0),RangeError);
+  }
+});
+
+test('the hundred-actor burst retains identical particle positions and colours to the eager replay',()=>{
+  const {scene,options}=crowdScene(100,true);
+  for (const level of [0,1,2]) for (const budget of [true,false]) {
+    const display=battleFrame(options,scene.spawn,760,224);
+    const eager=structuredClone(display.worldOverlay);
+    for (const v of eager.vfx) if (v.circleCount) {
+      v.circles=Array.from({length:v.circleCount},(_,i)=>display.sampleCircle(v,i));
+    }
+    const view=mock(level);
+    view.scene.combatBudget=budget;
+    const actual=combatDisplay(view,display,scene.spawn,760).worldOverlay;
+    const expected=combatDisplay(view,{...display,worldOverlay:eager},scene.spawn,760).worldOverlay;
+    assert.deepEqual(actual,expected);
+  }
+});

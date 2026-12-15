@@ -71,6 +71,10 @@ function present(report,restart) {
       element(row,'td',value>0 && value<0.1 ? value.toFixed(3) : value.toFixed(1));
     }
   }
+  if (report.cpuLimitedFrames)
+    element(panel,'p','主线程持续繁忙，已在 '+report.cpuLimitedFrames+' 帧中减少次要工作。');
+  if (report.delayedFrames)
+    element(panel,'p','有 '+report.delayedFrames+' 个长帧间隔超出上次提交耗时至少 80 ms。请结合浏览器性能跟踪检查后台任务和画面呈现。');
   const cut=report.transition;
   if (cut?.frames>1) {
     const checks=cut.fenceChecks ? ' · GPU 等待期间限制次要上传 '+cut.pacedFrames+' 帧' : '';

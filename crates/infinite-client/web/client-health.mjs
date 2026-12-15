@@ -14,7 +14,7 @@ export const explain = code => descriptions[code] ?? descriptions.waiting;
 
 function windowStats() {
   return {frames:0, elapsed:0, slow:0, long:0, busy:0, gpu:0, gpuSlow:0, backlog:0,
-    uploadStalls:0, evictions:0, over:0, network:0, delayed:0, peakQueue:0, peakBuffered:0,
+    delayedFrames:0, cpuLimitedFrames:0, uploadStalls:0, evictions:0, over:0, network:0, delayed:0, peakQueue:0, peakBuffered:0,
     peakTextures:0, peakReady:0, uploaded:0, worstGap:0, consecutive:0, longest:0};
 }
 
@@ -23,6 +23,8 @@ function collect(s,f) {
   s.elapsed += f.gap;
   s.worstGap = Math.max(s.worstGap,f.gap);
   if (f.gap > 24) s.slow++;
+  if (f.delayed) s.delayedFrames++;
+  if (f.cpuLimited) s.cpuLimitedFrames++;
   if (f.gap >= 50) {
     s.long++;
     s.longest = Math.max(s.longest,++s.consecutive);
@@ -89,6 +91,7 @@ function summarize(run) {
     version:1, activeMs:s.elapsed, frames:s.frames, modes:[...run.modes],
     transition:run.transition ? {...run.transition} : null,
     fps:1000*s.frames/s.elapsed, longFrames:s.long, longestRun:s.longest,
+    delayedFrames:s.delayedFrames, cpuLimitedFrames:s.cpuLimitedFrames,
     timing, peakQueue:s.peakQueue, peakBufferedBytes:s.peakBuffered, peakTextureBytes:s.peakTextures,
     peakWaitingBytes:s.peakReady, uploadBytes:s.uploaded, evictions:s.evictions,
     minScale:run.minScale, maxLevel:run.maxLevel, strategies:run.strategies,

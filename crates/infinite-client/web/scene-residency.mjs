@@ -133,12 +133,16 @@ export class SceneResidency {
 // change simulation time or request more entities as the camera turns.
 export class FrameBudget {
   constructor() { this.level = this.pixelLevel = this.slow = this.fast = 0; }
-  sample(dtMs, health) {
+  sample(dtMs, health, cpuLimited=false) {
     if (!Number.isFinite(dtMs) || dtMs <= 0 || dtMs > 500) {
       this.fast = this.slow = 0;
       return this.level;
     }
-    this.slow = dtMs > 24 ? this.slow + dtMs : Math.max(0,this.slow - dtMs);
+    // Do not turn one suspended callback into a sustained downshift.
+    // Confirmed CPU overruns can trim peripheral animation early, without
+    // a resize. Keep monitoring for independent GPU pressure as usual.
+    if (cpuLimited && dtMs>24 && this.level===0) this.level=1;
+    this.slow = dtMs > 24 ? this.slow + Math.min(dtMs,50) : Math.max(0,this.slow - dtMs);
     this.fast = dtMs < 19 ? this.fast + dtMs : 0;
     if (this.slow >= 600 || this.fast >= 4000) {
       // A strategy change or sampling reset alone must not resize a canvas.

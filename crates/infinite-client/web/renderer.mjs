@@ -675,6 +675,10 @@ export class SpriteView {
     this.#applyLevel(this.adaptiveQuality ? this.frameBudget.level : 0);
   }
 
+  get cpuLimited() {
+    return this.adaptiveQuality && this.resourceBudget.cpuLimited;
+  }
+
   get resourcePressure() {
     return this.appliedPressure ?? (this.tuning === 'assets' || this.tuning === 'memory' ? this.tuning : null);
   }
@@ -774,7 +778,19 @@ export class SpriteView {
     if (renderer && (!renderer.canvas || renderer.canvas === this.canvas ||
         typeof renderer.render !== 'function')) throw new TypeError('Expected a separate world canvas and render()');
     const settings = renderer?.loadChunk ? {
-      load: (key,signal) => renderer.loadChunk(key,signal),
+      load: (key,signal) => {
+        // Only measure dispatch. Decoding later on the main thread still
+        // contributes to observed frame pressure.
+        nextChunks.quickStart=false;
+        const start=this.resourceBudget.clock();
+        try {
+          const job=renderer.loadChunk(key,signal);
+          nextChunks.quickStart=job instanceof Promise && this.resourceBudget.clock()-start<.75;
+          return job;
+        } finally {
+          if (!nextChunks.quickStart && nextChunks.overlap) nextChunks.concurrency=1;
+        }
+      },
       release: value => renderer.releaseChunk?.(value),
       onError: (key,error) => renderer.onChunkError?.(key,error),
       capacity: renderer.chunkCapacity ?? 32,
@@ -1005,7 +1021,15 @@ export class SpriteView {
   #visibleChunks(box,now) {
     const cache = this.chunkCache;
     if (!cache) return null;
-    cache.concurrency = Math.min(this.cache.maxConcurrent,2);
+    // A CPU downshift can serialize the entire visible set behind one
+    // outstanding async read. Overlap only cheap foreground starts within
+    // the host's original limit. Never raise a preview or texture budget.
+    cache.overlap=this.adaptiveQuality && this.qualityLevel>0 && !this.pixelLevel &&
+      this.cache.maxConcurrent===1 && this.baseConcurrency>=2 && cache.capacity>=2 &&
+      cache.quickStart && cache.jobs.size>0 && !cache.backoff.size &&
+      !this.cache.gpuBusy && !this.cache.loading && !this.cache.queuedCount &&
+      !this.resourcePressure && !this.health.networkBusy && !this.health.issues.includes('gpu');
+    cache.concurrency = cache.overlap ? 2 : Math.min(this.cache.maxConcurrent,2);
     const keys = [], order = this.firstChunks ? [] : null;
     for (const part of this.chunkGrid.query(box.left,box.top,box.right,box.bottom)) {
       if (!part?.key || !overlaps(part,box)) continue;
@@ -2065,9 +2089,10 @@ export class SpriteView {
     // This is ordinary queue work. A real on-screen request can
     // still promote a pending entry while the GPU is busy.
     const start=performance.now();
-    const end=Math.min(list.length,this.catalogIndex+(this.cache.gpuBusy ? 1 : 4));
+    const limited=this.cache.gpuBusy || this.cpuLimited;
+    const end=Math.min(list.length,this.catalogIndex+(limited ? 1 : 4));
     while (this.catalogIndex<end) {
-      this.texture(list[this.catalogIndex++],!this.cache.gpuBusy);
+      this.texture(list[this.catalogIndex++],!limited);
       if (performance.now()-start>=.75) break;
     }
     if (this.health.transition) this.health.transition.remainingTextures=list.length-this.catalogIndex;
@@ -2120,7 +2145,9 @@ export class SpriteView {
     const cut=this.transition.record;
     // Keep driver state reads off the first submission, including an
     // immediate landing, and off frames with an outstanding fence.
-    const gpu = gap>0 && continuous && !this.transition.misses ? this.gpuTime.begin(context,now) : null;
+    const delayed=continuous && this.resourceBudget.delayed(gap);
+    if (delayed) this.resourceBudget.sliceMs=this.resourceBudget.left=0;
+    const gpu = gap>0 && continuous && !delayed && !this.transition.misses ? this.gpuTime.begin(context,now) : null;
     try {
       this.#draw(position,now,options);
       if (this.deferredCatalog && this.width>0 && this.height>0 && !globalThis.document?.hidden && cut?.frames!==0) this.#finishCatalog();
@@ -2131,7 +2158,7 @@ export class SpriteView {
     const end = performance.now();
     const sample = {
       continuous: continuous && this.width > 0 && this.height > 0,
-      gap, gpu, gpuBusy, cpu:Math.max(0,end-start) + (options.workMs ?? 0),
+      gap, gpu, gpuBusy, delayed, cpuLimited:this.cpuLimited, cpu:Math.max(0,end-start) + (options.workMs ?? 0),
       decode:options.decodeMs ?? 0, link:options.link,
       world:!!this.ground, scale:this.renderScale, level:this.qualityLevel, tuning:this.tuning,
       resourcePressure:this.resourcePressure, foreground:foregroundBusy(this), networkBusy:this.health.networkBusy,
@@ -2182,7 +2209,7 @@ export class SpriteView {
     this.lastDrawNow = now;
     if (this.adaptiveQuality) {
       const continuous = options.continuous !== false && !globalThis.document?.hidden;
-      const level = this.frameBudget.sample(continuous ? dtSeconds * 1000 : 0, this.health);
+      const level = this.frameBudget.sample(continuous ? dtSeconds * 1000 : 0, this.health, this.cpuLimited);
       if (level !== this.qualityLevel || this.pixelLevel !== this.frameBudget.pixelLevel ||
           this.tuning !== this.health.strategy || this.appliedPressure !== this.health.resourcePressure)
         this.#applyLevel(level);

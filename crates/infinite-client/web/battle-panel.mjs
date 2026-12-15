@@ -161,7 +161,7 @@ export class BattlePanel {
 
     const effects = document.createElement('style');
     effects.textContent =
-      '.battle-damage{position:absolute;left:50%;top:-12px;color:#ffd36b;font:bold 20px system-ui;white-space:nowrap}.battle-progress{height:7px;background:#26382c;border-radius:4px;overflow:hidden}.battle-progress i{display:block;height:100%;background:#f1c56a;width:0}.battle-batch{color:#f1cf83;min-height:20px}@media(max-width:768px){#battle-panel{bottom:64px;right:8px;width:240px;max-height:42vh;font-size:12px}}';
+      '.battle-damage{position:absolute;left:50%;top:-12px;color:#ffd36b;font:bold 20px system-ui;white-space:nowrap}.battle-progress{height:7px;background:#26382c;border-radius:4px;overflow:hidden}.battle-progress i{display:block;height:100%;background:#f1c56a;transform-origin:left;transform:scaleX(0)}.battle-batch{color:#f1cf83;min-height:20px}@media(max-width:768px){#battle-panel{bottom:64px;right:8px;width:240px;max-height:42vh;font-size:12px}}';
     document.head.append(effects);
     this.styles.push(effects);
 
@@ -1113,9 +1113,13 @@ export class BattlePanel {
 
     const pose = this.presentation.pose(ownerId, now);
     const batch = this.presentation.lastBatch;
-    this.panel.querySelector('.battle-progress i').style.width = pose?.windup
-      ? `${(pose.progress / 0.72) * 100}%`
-      : '0%';
+    // Keep the progress indicator off the layout path before the canvas
+    // reads its dimensions. Only the visual fill changes.
+    const fill=pose?.windup ? pose.progress / 0.72 : 0;
+    if (fill!==this.progressFill) {
+      this.panel.querySelector('.battle-progress i').style.transform='scaleX('+fill+')';
+      this.progressFill=fill;
+    }
     const batchText =
       now - this.presentation.cancelledAt < 1200
         ? '前摇已取消'
@@ -1247,37 +1251,19 @@ export class BattlePanel {
         ? `${this.buttons.get(target.id)?.textContent ?? '目标'} ${vital.health.current}/${vital.health.maximum}`
         : (this.scene.lifecycle ? '已倒下 · 等待尸体回收' : '已倒下 · 等待恢复');
 
-      if (this.scene.statuses) {
-        const states = byEntity.get(target.id)?.statuses ?? [];
-        if (states.length) {
-          text +=
-            '\n' +
-            states
-              .map(
-                r =>
-                  (r.words[0] === 11 ? '灼烧' : r.words[0] === 12 ? '中毒' : '持续伤害') +
-                  ' ' +
-                  Math.max(0, (r.words[4] + r.words[5] * 4294967296 - ms) / 1000).toFixed(1) +
-                  's',
-              )
-              .join(' / ');
+      const effects=byEntity.get(target.id);
+      if (effects) {
+        // Only reuse passive countdown text from the same replica. HP,
+        // target changes, positions and combat feedback are always live.
+        const cached=view?.cpuLimited && !isSelected && ms>=effects.at && ms-effects.at<100 &&
+          effects.showStatuses===this.scene.statuses && effects.showControls===this.scene.controls;
+        if (!cached) {
+          effects.at=ms;
+          effects.showStatuses=this.scene.statuses;
+          effects.showControls=this.scene.controls;
+          effects.suffix=this.#statusText(effects,ms);
         }
-      }
-      if (this.scene.controls) {
-        const states = byEntity.get(target.id)?.controls ?? [];
-        if (states.length) {
-          text +=
-            '\n' +
-            states
-              .map(
-                r =>
-                  (['减速', '冻结', '眩晕', '麻痹', '石化'][r.words[6] - 5] ?? '控制') +
-                  ' ' +
-                  Math.max(0, (r.words[4] + r.words[5] * 4294967296 - ms) / 1000).toFixed(1) +
-                  's',
-              )
-              .join(' / ');
-        }
+        text+=effects.suffix;
       }
 
       ov.labels.push({
@@ -1296,6 +1282,43 @@ export class BattlePanel {
     }
 
     this.extension?.render?.(view, remotes, sample, now, this);
+  }
+
+  #statusText(effects,ms) {
+    let text='';
+    if (this.scene.statuses) {
+      const states = effects.statuses;
+      if (states.length) {
+        text +=
+          '\n' +
+          states
+            .map(
+              r =>
+                (r.words[0] === 11 ? '灼烧' : r.words[0] === 12 ? '中毒' : '持续伤害') +
+                ' ' +
+                Math.max(0, (r.words[4] + r.words[5] * 4294967296 - ms) / 1000).toFixed(1) +
+                's',
+            )
+            .join(' / ');
+      }
+    }
+    if (this.scene.controls) {
+      const states = effects.controls;
+      if (states.length) {
+        text +=
+          '\n' +
+          states
+            .map(
+              r =>
+                (['减速', '冻结', '眩晕', '麻痹', '石化'][r.words[6] - 5] ?? '控制') +
+                ' ' +
+                Math.max(0, (r.words[4] + r.words[5] * 4294967296 - ms) / 1000).toFixed(1) +
+                's',
+            )
+            .join(' / ');
+      }
+    }
+    return text;
   }
 
   renderOrdnance(_view, remoteByIdOrArray, sample, now) {
@@ -1395,7 +1418,7 @@ export class BattlePanel {
       const disabled = !this.client.ready || !s;
       if (button.disabled !== disabled) button.disabled = disabled;
       button.classList.toggle('primed', this.selectedSkillId === skillNum);
-      if (button.dataset.treatment) button.hidden = !s;
+      if (button.dataset.treatment && button.hidden !== !s) button.hidden = !s;
       if (s) {
         const w = s.words;
         const left = Math.max(0, (w[7] + w[8] * 4294967296 - serverNow) / 1000);
@@ -1431,7 +1454,7 @@ export class BattlePanel {
         };
         buttons.append(button);
       }
-      button.disabled = !this.client.ready;
+      if (button.disabled !== !this.client.ready) button.disabled = !this.client.ready;
     }
     for (const b of [...buttons.children]) {
       if (!live.has(b.dataset.key)) b.remove();

@@ -292,3 +292,35 @@ test('scheduled network protection defers speculative reads only and resumes on 
   assert.deepEqual(reads,['east']);
   assert.equal(view.renderScale,1);
 });
+
+test('early CPU relief leaves pixels intact, accounts for separate gaps and resets on a cut',()=>{
+  const {scene,options}=crowdScene(2);
+  for (const adaptiveQuality of [true,false]) {
+    const {canvas}=makeWebGL2Mock(800,500);
+    const view=new SpriteView(canvas,scene,null,{adaptiveQuality});
+    let now=0;
+    const draw=dt=>view.draw(scene.spawn,now+=dt,{...options,workMs:26});
+    draw(0);
+    view.health.start(1000);
+    for(let i=0;i<4;i++)draw(32);
+    assert.equal(view.qualityLevel,0);
+    assert.equal(view.cpuLimited,adaptiveQuality);
+    draw(32);
+    assert.equal(view.qualityLevel,adaptiveQuality?1:0);
+    let queries=0;
+    view.gpuTime.begin=()=>{queries++;return null;};
+    draw(451);
+    assert.equal(queries,0);
+    assert.equal(view.qualityLevel,adaptiveQuality?1:0);
+    for(let i=0;i<13;i++)draw(32);
+    assert.equal(queries,13);
+    const report=view.health.report;
+    assert.equal(report.delayedFrames,1);
+    assert.equal(report.cpuLimitedFrames,adaptiveQuality?15:0);
+    assert.equal(report.timing.gap.max,451);
+    assert.equal(report.minScale,1);
+    view.switchScene(scene);
+    assert.equal(view.cpuLimited,false);
+    assert.equal(view.resourceBudget.delayed(450),false);
+  }
+});

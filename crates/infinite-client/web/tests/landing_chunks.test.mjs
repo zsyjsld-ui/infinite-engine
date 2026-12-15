@@ -180,3 +180,46 @@ test('direct cutover wakes suspended work without waiting for another old frame'
   assert.equal(budget.waiters.size,0);
   assert.equal(view.chunkCache.cache.size,3);
 });
+
+test('CPU downshift overlaps cheap visible promises without increasing preview or texture limits',async()=>{
+  for (const mode of ['overlap','expensive','network','explicit','memory','gpu','capacity','fixed']) {
+    const jobs=[], starts=[];
+    let clock=0;
+    const scene=map();
+    const {canvas}=makeWebGL2Mock(640,480);
+    const view=new SpriteView(canvas,scene,null,{maxConcurrent:mode==='explicit'?1:2,
+      adaptiveQuality:mode!=='fixed'});
+    view.resourceBudget=new ResourceBudget(()=>clock);
+    view.frameBudget.level=2;
+    view.setWorldRenderer({canvas:{},camera:{yaw:32,pitch:30},chunkCapacity:mode==='capacity'?1:4,
+      loadChunk(key){
+        starts.push(key);
+        const job=Promise.withResolvers();
+        jobs.push(()=>job.resolve(key));
+        if(mode==='expensive' || starts.length===2) clock+=1;
+        return job.promise;
+      },render(){}});
+    if (mode==='fixed') view.cache.maxConcurrent=1;
+    view.draw(scene.spawn,1);
+    await turn();
+    assert.deepEqual(starts,['center']);
+    if (mode==='network') view.health.networkBusy=true;
+    if (mode==='memory') view.health.resourcePressure='memory';
+    if (mode==='gpu') view.health.issues=['gpu'];
+    view.draw(scene.spawn,33);
+    await turn();
+    assert.equal(view.cache.maxConcurrent,1);
+    assert.equal(starts.length,mode==='overlap'?2:1,mode);
+    // The second dispatch spent a full millisecond. Only a single
+    // outstanding job is now allowed to remain, with no extra refill.
+    if (mode==='overlap') {
+      assert.equal(view.chunkCache.concurrency,1);
+      jobs.shift()();
+      await turn();
+      assert.equal(starts.length,2);
+    }
+    view.setWorldRenderer(null);
+    for(const done of jobs) done();
+    await turn();
+  }
+});

@@ -631,9 +631,25 @@ test('BattlePanel coalesces ITB2 receiveBatch, keeps non-combat NPCs & Appearing
   assert.doesNotMatch(label('4:1','actor').text,/眩晕/);
   assert.match(label('5:1','actor').text,/眩晕/);
 
+  // Only passive timer text is eligible for short reuse. A changed vital,
+  // selection or fresh component snapshot is visible immediately.
+  const limited={cpuLimited:true,left:0,top:0,width:800,height:600,zoom:1};
+  const passive=label('5:1','actor').text;
+  panel.selected='4:1';
+  mockNow+=90;
+  panel.render(limited,visible,ownerAtOrigin,mockNow);
+  assert.equal(label('5:1','actor').text,passive);
+  panel.vitalById.get('5:1').health.current=81;
+  panel.render(limited,visible,ownerAtOrigin,mockNow);
+  assert.match(label('5:1','actor').text,/81\/100/);
+  panel.selected='5:1';
+  panel.render(limited,visible,ownerAtOrigin,mockNow);
+  assert.notEqual(label('5:1','actor').text.split('\n')[1],passive.split('\n')[1]);
+  panel.selected='4:1';
+
   // An in-place replacement with the same sample time and row count must
   // invalidate the grouping. Timer text still advances between snapshots.
-  const render = () => panel.render({left:0,top:0,width:800,height:600,zoom:1},visible,ownerAtOrigin,mockNow);
+  const render = () => panel.render(limited,visible,ownerAtOrigin,mockNow);
   const first = label('4:1','actor').text;
   mockNow += 200;
   render();

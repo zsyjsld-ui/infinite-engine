@@ -136,11 +136,41 @@ function warningAreas(view,options,now) {
   return areas;
 }
 
+// Hosts can describe deterministic particles without allocating a list for
+// every candidate. Existing concrete arrays always take precedence.
+function circleCount(v,sample) {
+  if (v.circles!=null) return v.circles.length;
+  if (!sample || v.circleCount==null) return 0;
+  if (!Number.isInteger(v.circleCount) || v.circleCount<0 || v.circleCount>4096)
+    throw RangeError('Expected 0 to 4096 procedural circles per effect');
+  return v.circleCount;
+}
+
+function sampleCircles(v,sample,count,n) {
+  const circles=[];
+  for (let j=0;j<n;j++) circles.push(sample(v,Math.floor(j*count/n)));
+  return circles;
+}
+
+function fullEffects(options) {
+  const sample=options.sampleCircle;
+  if (!sample) return options;
+  const expand=list=>list?.map(v=>{
+    const count=v && !v.circles && circleCount(v,sample);
+    return count ? {...v,circles:sampleCircles(v,sample,count,count)} : v;
+  });
+  const overlay=options.worldOverlay;
+  return {...options,vfx:expand(options.vfx),
+    worldOverlay:overlay ? {...overlay,vfx:expand(overlay.vfx)} : overlay};
+}
+
 function filterEffects(view,options,now,stats,warnings) {
   const overlay=options.worldOverlay;
   const main=options.vfx ?? [], extra=overlay?.vfx ?? [];
   if (!main.length && !extra.length) return options;
   const total=main.length+extra.length;
+  const sample=options.sampleCircle;
+  let generated;
   const work=scratchFor(view,total);
   const {width,height,effectiveZoom:zoom,qualityLevel:level}=view;
   const area=width*height;
@@ -153,7 +183,7 @@ function filterEffects(view,options,now,stats,warnings) {
   for (let i=0;i<total;i++) {
     const v=i<main.length ? main[i] : extra[i-main.length];
     if (!v || !Number.isFinite(v.x) || !Number.isFinite(v.y)) continue;
-    const circles=v.circles?.length ?? 0;
+    const circles=circleCount(v,sample);
     stats.input++;
     stats.particlesIn+=circles;
     const known=presetRadius.has(v.kind);
@@ -192,7 +222,7 @@ function filterEffects(view,options,now,stats,warnings) {
   for (let k=0;k<work.length;k++) {
     const i=order[k];
     const v=i<main.length ? main[i] : extra[i-main.length];
-    const r=work.x[i], circles=v.circles?.length ?? 0;
+    const r=work.x[i], circles=circleCount(v,sample);
     const span=clamp(r/zoom,36,96);
     const key=v.mergeKey ?? v.clip ?? v.kind;
     const grouped=dense && (typeof key==='string' || typeof key==='number');
@@ -217,11 +247,16 @@ function filterEffects(view,options,now,stats,warnings) {
     const n=Math.min(circles,particles,dense ? [8,5,3][level] : circles);
     if (circles && n===0 && !v.frame && !v.clip) continue;
     let cost=4*r*r;
+    if (cost>pixels) continue;
+    // Resolve only after projection, grouping and count limits. Save the
+    // exact samples used for pixel accounting until ordered submission.
+    const resolved=n && !v.circles ? sampleCircles(v,sample,circles,n) : null;
     for (let j=0;j<n;j++) {
-      const c=v.circles[Math.floor(j*circles/n)];
+      const c=resolved ? resolved[j] : v.circles[Math.floor(j*circles/n)];
       cost+=(2*Math.max(1,c.radius ?? 2)*zoom)**2;
     }
     if (!Number.isFinite(cost) || cost>pixels) continue;
+    if (resolved) (generated ??= [])[i]=resolved;
     if (grouped) accepted[groups++]=i;
     pixels-=cost;
     count++;
@@ -234,9 +269,11 @@ function filterEffects(view,options,now,stats,warnings) {
     const n=keep[i];
     if (n<0) continue;
     const v=i<main.length ? main[i] : extra[i-main.length];
-    const circles=v.circles?.length ?? 0;
+    const circles=circleCount(v,sample);
     const output=i<main.length ? a : b;
-    if (n===circles) output.push(v);
+    if (circles && !v.circles) {
+      output.push({...v,circles:generated?.[i] ?? sampleCircles(v,sample,circles,n)});
+    } else if (n===circles) output.push(v);
     else {
       const sampled=[];
       for (let j=0;j<n;j++) sampled.push(v.circles[Math.floor(j*circles/n)]);
@@ -380,7 +417,7 @@ export function combatDisplay(view,options,position,now,actorDetails=null) {
   if (view.scene.combatBudget===false || !(options.vfx?.length || overlay?.vfx?.length ||
       overlay?.labels?.length || overlay?.bars?.length)) {
     view.combatStats=null;
-    return options;
+    return fullEffects(options);
   }
   const stats=view.combatStats={input:0,kept:0,protected:0,merged:0,optionalPixels:0,
     particlesIn:0,particlesOut:0,barsIn:0,barsOut:0,labelsIn:0,labelsOut:0};

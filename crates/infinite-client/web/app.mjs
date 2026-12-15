@@ -33,7 +33,7 @@ let showBlocked = false, diagnostics = false, goal = null, lastSample;
 let dragGoal = null, pendingRoute = null, lastTime = performance.now();
 let hidden = document.hidden, pendingStop = false, continuousFrame = false, hudCollapsed = false;
 let lastStatusText = '';
-let packetWorkMs = 0, refreshHealth = null;
+let packetWorkMs = 0, refreshHealth = null, metricsAt = -Infinity;
 let decodeRingIdx = 0, frameMsRingIdx = 0, sampleRingIdx = 0;
 
 async function stageDestination(target,indexed,{signal,landing,task}={}) {
@@ -755,7 +755,10 @@ function draw(now) {
         $('status').textContent = nextStatus;
       }
 
-      if (diagnostics) {
+      // Keep the underlying samples at full rate. Updating diagnostic text
+      // must not compete with input and rendering on an overloaded frame.
+      if (diagnostics && (!view.cpuLimited || now-metricsAt>=200)) {
+        metricsAt=now;
         $('metrics').textContent = `服务 tick ${s.tick} / 输入 ${s.intent}\n预测待确认 ${s.pending} / 本地工作 ${s.navigationWork}\n纠正峰值 ${metrics.maxReplayPx.toFixed(2)} px\n显示滞后 ${displayLagPx.toFixed(2)} px / 恢复失败 ${s.displayFailures}\n收 / 发 ${(metrics.receivedBytes / 1024).toFixed(1)} / ${(metrics.sentBytes / 1024).toFixed(1)} KiB\n渲染 ${view.ground ? '3D' : '2.5D'} ${Math.round((view.renderScale ?? 1) * 100)}% / 待上传 ${((view.cache?.readyBytes ?? 0) / 1048576).toFixed(1)} MiB\n绘制 ${view.drawCalls} 批 / 裁剪 ${view.culledCount} / 纹理 ${(view.textureBytes / 1048576).toFixed(1)} MiB (驱逐 ${view.evictions})\nWASM ${(client.e.memory.buffer.byteLength / 1048576).toFixed(2)} MiB / 音效 ${sound?.metrics.played ?? 0}`;
       }
 
@@ -1188,6 +1191,7 @@ $('diagnostics').onclick = () => {
   sound?.unlock();
   sound?.play('ui');
   diagnostics = !diagnostics;
+  metricsAt = -Infinity;
   $('metrics').style.display = diagnostics ? 'block' : 'none';
   $('export').hidden = !diagnostics;
   if (!diagnostics) $('trace').hidden = true;
@@ -1240,6 +1244,7 @@ globalThis.infiniteDiagnostics = () => ({
         })),
         failures: view.failures,
         qualityLevel: view.qualityLevel,
+        cpuLimited: view.cpuLimited,
         renderScale: view.renderScale,
         decodedBytes: view.cache?.readyBytes ?? 0,
         textureBudget: view.cache?.maxBytes,

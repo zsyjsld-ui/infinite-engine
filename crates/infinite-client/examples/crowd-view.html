@@ -252,7 +252,9 @@
     const battle=get('battle').checked;
     get('budget').disabled=!battle;
     scene.combatBudget=get('budget').checked;
+    const begin=performance.now();
     const display=battle ? battleFrame(options,scene.spawn,now) : options;
+    display.workMs=performance.now()-begin;
     view.draw(scene.spawn,now,display);
     refreshHealth();
     frames++;

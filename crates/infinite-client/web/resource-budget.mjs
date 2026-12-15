@@ -22,6 +22,15 @@ export class ResourceBudget {
     this.deadline=Infinity;
     this.cpuFrames=this.splitFrames=this.gpuHold=0;
     this.measuredAt=-Infinity;
+    this.overruns=this.recovery=0;
+    this.cpuLimited=false;
+    this.lastCost=null;
+  }
+
+  // Measured submission work is only part of the interval to the next
+  // draw. Never attribute the rest to a particular driver or process.
+  delayed(gap) {
+    return this.lastCost!=null && gap>=100 && gap-this.lastCost>=80;
   }
 
   sample({gap,cpu,decode=0,gpu,gpuBusy,continuous,switchMs,resourcePressure,foreground,networkBusy}) {
@@ -46,6 +55,17 @@ export class ResourceBudget {
       const frame=this.frameMs;
       const work=Number.isFinite(cpu+decode) ? Math.max(0,cpu+decode) : frame;
       const busy=Math.max(work,Number.isFinite(gpu) ? gpu : 0);
+      // Use observed work, not just slow callback cadence on a capped
+      // display. Leave room for input and composition after a heavy run.
+      if (work>=frame*.85 && Number.isFinite(cpu+decode)) {
+        this.recovery=0;
+        if (++this.overruns>=4) this.cpuLimited=true;
+      } else {
+        this.overruns=0;
+        // A moderate but steady workload must not starve previews forever.
+        this.recovery+=work<frame*.68 ? 1 : .25;
+        if (this.recovery>=8) this.cpuLimited=false;
+      }
       // A cold landing adds catalog and first-use work on top of a normal
       // draw. Keep this forecast separate from the upload time allowance.
       this.measuredAt=this.clock();
@@ -70,9 +90,10 @@ export class ResourceBudget {
       this.left=this.sliceMs;
       this.deadline=this.clock()+Math.max(0,frame-work-2);
     }
+    this.lastCost=continuous && Number.isFinite(cpu) ? Math.max(0,cpu) : null;
     // Revoke any unspent slice too. Promotion bypasses this check for the
     // requested destination without waking unrelated asset prefetches.
-    if (resourcePressure || foreground || networkBusy) this.sliceMs=this.left=0;
+    if (this.cpuLimited || resourcePressure || foreground || networkBusy) this.sliceMs=this.left=0;
     if (this.left>0 && this.waiters.size && !this.waking) {
       this.waking=true;
       setTimeout(()=>{
@@ -101,7 +122,7 @@ export class ResourceBudget {
 
   snapshot() {
     const {frameMs,sliceMs,pauses,deferrals,promotions}=this;
-    return {frameMs,sliceMs,pauses,deferrals,promotions,waiting:this.waiters.size,landingMode:this.landingMode};
+    return {frameMs,sliceMs,pauses,deferrals,promotions,cpuLimited:this.cpuLimited,waiting:this.waiters.size,landingMode:this.landingMode};
   }
 
   preview() { return new Preview(this); }

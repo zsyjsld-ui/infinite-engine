@@ -265,3 +265,34 @@ test('a paused 3D preview releases its waiter on disposal and promotes only the 
   assert.deepEqual(calls,['home']);
   assert.equal(view.chunkCache.get('home'),'home');
 });
+
+test('persistent CPU pressure defers optional work through brief recoveries, independently of frame cadence',()=>{
+  const b=new ResourceBudget(()=>0);
+  const sample=(n,f)=>{for(let i=0;i<n;i++)b.sample({...frame,...f});};
+  sample(12,{gap:34,gpu:16});
+  assert.equal(b.cpuLimited,false);
+  sample(3,busy);
+  assert.equal(b.cpuLimited,false);
+  sample(1,frame);
+  sample(4,busy);
+  assert.equal(b.snapshot().cpuLimited,true);
+  sample(7,frame);
+  assert.equal(b.preview().remaining(),0);
+  sample(1,frame);
+  assert.equal(b.cpuLimited,false);
+  assert.ok(b.preview().remaining()>0);
+  sample(6,busy);
+  sample(32,{cpu:12});
+  assert.equal(b.cpuLimited,false);
+  assert.ok(b.preview().remaining()>0);
+  sample(6,busy);
+  sample(1,{continuous:false});
+  assert.equal(b.cpuLimited,false);
+  assert.equal(b.delayed(450),false);
+  sample(1,{cpu:411});
+  assert.equal(b.delayed(450),false);
+  sample(1,{cpu:22});
+  assert.equal(b.delayed(450),true);
+  b.reset();
+  assert.equal(b.delayed(450),false);
+});

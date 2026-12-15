@@ -109,6 +109,13 @@ function* landscapeSteps(spatialIndex, markers) {
   return {scene,options,move};
 }
 
+function spark(effect,index) {
+  const {phase:t,heal}=effect;
+  const angle=index*Math.PI/8+t, radius=9+24*t;
+  return {x:Math.cos(angle)*radius,y:Math.sin(angle)*radius-20,
+    radius:1.5,color:heal?0x5bf298:0xffcf68,alpha:0.9-0.6*t};
+}
+
 // Identical input for budget on/off and both camera modes. A fixed phase
 // lets profilers replay the same dense spell sequence at any frame rate.
 export function battleFrame(options,position,now,phase=now) {
@@ -131,18 +138,12 @@ export function battleFrame(options,position,now,phase=now) {
     const effect={x,y,sourceId:id,cosmetic:true,startedAt:now-t*900,durationMs:900};
     vfx.push({...effect,layer:'ground',kind:'ice-wave',scale:1.1,alpha:0.68});
     vfx.push({...effect,kind:heal?'star-heal':'firework-burst',scale:0.65,alpha:0.74});
-    const circles=[];
-    for (let j=0;j<16;j++) {
-      const angle=j*Math.PI/8+t, radius=9+24*t;
-      circles.push({x:Math.cos(angle)*radius,y:Math.sin(angle)*radius-20,
-        radius:1.5,color:heal?0x5bf298:0xffcf68,alpha:0.9-0.6*t});
-    }
-    vfx.push({...effect,kind:'sparks',circles});
+    vfx.push({...effect,kind:'sparks',circleCount:16,phase:t,heal});
   }
   const {x,y}=position;
   vfx.push({x:x+22,y:y+3,kind:'firework-burst',sourceId:'p2',danger:true,radius:48,
     scale:0.9,startedAt:now-260,durationMs:620,tint:[1,0.21,0.08]});
   vfx.push({x:x-76+phase%720/10,y,kind:'fireball',sourceId:'p3',targetId:owner});
   const flights=[{x:x+22,y:y+3,blast:true,radius:48}];
-  return {...options,worldOverlay:{...options.worldOverlay,selectedTargetId:selected,bars,labels,vfx,flights}};
+  return {...options,sampleCircle:spark,worldOverlay:{...options.worldOverlay,selectedTargetId:selected,bars,labels,vfx,flights}};
 }
