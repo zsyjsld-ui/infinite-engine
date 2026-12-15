@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from agent import Refused, require, origin, digest, sha, sync, LIMIT, TRANSIENT
+from agent import Refused, require, origin, digest, sha, sync, LIMIT, TRANSIENT, acceptance_scope
 
 
 def remote(alias, request):
@@ -178,6 +178,10 @@ class BackupError(Refused):
     """A new upgrade cannot start until a verified recovery point is available."""
 
 
+class AcceptanceError(Refused):
+    """The candidate has not passed this transaction's player journey."""
+
+
 class Controller:
     def __init__(self, config, journal, rpc=remote):
         self.nodes = {int(k): v for k,v in config["nodes"].items()}
@@ -199,8 +203,10 @@ class Controller:
         q = {"op": op, "id": i, "group": self.group}
         if batch:
             q.update({k: batch[k] for k in ("old", "new", "tx")})
-        if op=="switch" and self.starter:
-            q["backup"]=batch["backup"]
+        if op=="switch":
+            q["accepted"]=batch["accepted"]
+            if self.starter:
+                q["backup"]=batch["backup"]
         return self.rpc(self.nodes[i], q)
 
     def inspect(self):
@@ -270,6 +276,7 @@ class Controller:
         baseline = rows
         rows = self.wait(expected, baseline)
         with ExitStack() as locks:
+            vault=None
             if self.starter:
                 from vault import Vault
                 try:
@@ -277,7 +284,49 @@ class Controller:
                     batch["backup"] = locks.enter_context(vault.release_point(rows[self.starter]))
                 except TRANSIENT as e:
                     raise BackupError("异地备份校验未通过，请检查备份时间、分线及存档历史") from e
+            rows=self.accept(batch,rows,expected,baseline,vault)
             self._switch_batch(batch, rows, expected, baseline)
+
+    def report(self,record):
+        print("玩家验收",record["status"],record.get("stage",""),record["version"][:12],flush=True)
+
+    def accept(self,batch,rows,expected,baseline,vault):
+        import acceptance
+        node=self.starter or min(next(iter(rows.values()))["members"])
+        host=rows[node]
+        record=dict(version=batch["new"],scope="backup" if vault else "synthetic",status="running")
+        self.report(record.copy())
+        start=time.monotonic()
+        stage=acceptance.check(self.path.parent,self.config,self.state["versions"],batch,node,vault,host)
+        if stage is None:
+            # A real boot takes time. Revalidate the source and the pinned
+            # recovery point before writing a pending batch or stopping a node.
+            try:
+                rows=self.inspect()
+                healthy(rows,self.group,expected,self.starter)
+                require(all(all(r[k]==baseline[i][k] for k in ("members","slots","armed"))
+                            for i,r in rows.items()),"节点配置已改变")
+            except TRANSIENT:
+                stage="changed"
+            if stage is None and vault:
+                try:
+                    with vault.release_point(rows[node]) as point:
+                        require(point==batch["backup"],"恢复点变化")
+                except TRANSIENT:
+                    stage="backup"
+        elif not stage:
+            stage="isolation"
+        record.update(status="failed" if stage else "passed",at=int(time.time()),
+                      ms=max(1,int((time.monotonic()-start)*1000)))
+        if stage:
+            record["stage"]=stage
+        self.state["acceptance"]=record
+        self.write()
+        self.report(record)
+        if stage:
+            raise AcceptanceError("玩家验收未通过，已在停服前拦截。请查看服务端版本中的验收结果。")
+        batch["accepted"]=acceptance_scope(batch)
+        return rows
 
     def _switch_batch(self, batch, rows, expected, baseline):
         old,version = batch["old"],batch["new"]

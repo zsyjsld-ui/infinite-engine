@@ -33,6 +33,10 @@ class Observed(fleet.Controller):
         self.board.observed(rows)
         return rows
 
+    def report(self,record):
+        self.board.update(acceptance=record,message="正在隔离验收目标版本，游戏服继续运行" if
+                          record["status"]=="running" else "玩家验收已完成")
+
     def call(self, i, op, batch=None):
         if op in ("switch", "restore"):
             step = len(batch["touched"])
@@ -108,6 +112,9 @@ class Board:
         import rehearsal
         with self.lock:
             paused=self.data["busy"] or self.data["recover"]
+            if paused:
+                self.update(drill=dict(status="waiting",stage="upgrade"))
+                return
             host=self.drill_host if time.monotonic()-self.at<=60 else None
         try:
             result=rehearsal.schedule(self.config_path,host,paused,lambda d:self.update(drill=d))
@@ -190,7 +197,7 @@ class Board:
             if len(available)==16:
                 break
         fingerprint = hashlib.sha256(json.dumps(c.state,sort_keys=True).encode()).hexdigest()
-        return dict(revision=fingerprint, versions=[dict(name=k,sha=v) for k,v in reversed(list(releases.items()))][:96],
+        return dict(revision=fingerprint, acceptance=c.state.get("acceptance"), versions=[dict(name=k,sha=v) for k,v in reversed(list(releases.items()))][:96],
                     previous=c.state.get("previous"), inbox=available, recover="pending" in c.state)
 
     def refresh(self):
@@ -288,9 +295,10 @@ class Board:
                 else:
                     try:
                         c.rollout(target, baseline_version=expected["current"])
-                    except fleet.BackupError as error:
-                        with self.lock:
-                            self.update(backup=dict(self.data.get("backup",{}),ok=False))
+                    except (fleet.AcceptanceError,fleet.BackupError) as error:
+                        if isinstance(error,fleet.BackupError) or c.state["acceptance"]["stage"]=="backup":
+                            with self.lock:
+                                self.update(backup=dict(self.data.get("backup",{}),ok=False))
                         result=str(error)
                         return
                     except TRANSIENT:

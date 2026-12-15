@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import acceptance
 import agent
 import fleet
 import login
@@ -36,6 +37,11 @@ class ReleaseTest(unittest.TestCase):
         self.changes = []
         self.path = self.folder / "journal"
         self.ctrl = fleet.Controller(self.config,self.path,self.rpc)
+        # This suite simulates the external nodes, including their binaries.
+        # Exercise the real gate and its protocol checks in PlayerCheckTest.
+        gate=patch.object(acceptance,"check",return_value=None)
+        self.gate=gate.start()
+        self.addCleanup(gate.stop)
         sleep = patch.object(fleet.time,"sleep")
         sleep.start()
         self.addCleanup(sleep.stop)
@@ -515,12 +521,66 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(agent.Refused):
                 fleet.healthy(rows,GROUP,dict.fromkeys(rows,OLD))
 
+    def test_failed_journey_is_visible_and_never_starts_a_batch(self):
+        b=self.board()
+        self.publish_on(b)
+        self.gate.return_value="reconnect"
+        b.command(GROUP+"/"+b.snapshot()["nonce"]+"/rollout/v2")
+        b.worker.join(5)
+        b.refresh()
+        result=b.snapshot()
+        self.assertEqual((result["acceptance"]["status"],result["acceptance"]["stage"]),("failed","reconnect"))
+        self.assertIn("停服前拦截",result["message"])
+        self.assertNotIn("pending",json.loads(b.journal.read_text()))
+        self.assertEqual(result["current"],OLD)
+        self.assertFalse(self.changes)
+
+    def test_preflight_rechecks_the_source_before_the_first_stop(self):
+        def lose_node(*args):
+            self.rows[2]["ready"]=False
+        self.gate.side_effect=lose_node
+        with self.assertRaises(fleet.AcceptanceError):
+            self.ctrl.rollout(NEW)
+        self.assertEqual(self.ctrl.state["acceptance"]["stage"],"changed")
+        self.assertFalse(self.changes)
+        self.assertNotIn("pending",self.ctrl.state)
+
+    def test_starter_rechecks_the_exact_pinned_point_after_acceptance(self):
+        b=self.starter_board()
+        v,item=self.seed(b)
+        def damage(*args):
+            with (v.root/"publication.lock").open("a") as f:
+                with self.assertRaises(BlockingIOError):
+                    vault.fcntl.flock(f,vault.fcntl.LOCK_EX|vault.fcntl.LOCK_NB)
+            (v.blocks/item["lanes"][0]["blocks"][0]).write_bytes(b"broken")
+        self.gate.side_effect=damage
+        self.publish_on(b)
+        b.update(backup=dict(active=True,ok=True,at=item["start"]))
+        b.command(GROUP+"/"+b.snapshot()["nonce"]+"/rollout/v2")
+        b.worker.join(5)
+        b.refresh()
+        self.assertEqual(b.snapshot()["acceptance"]["stage"],"backup")
+        self.assertFalse(b.snapshot()["backup"]["ok"])
+        self.assertFalse(self.changes)
+        self.assertNotIn("pending",json.loads(b.journal.read_text()))
+
+    def test_agent_rejects_missing_or_cross_batch_checks(self):
+        request=dict(op="switch",id=1,group=GROUP,old=OLD,new=NEW,tx="a"*32)
+        with patch.object(agent,"ROOT",self.folder),patch.object(agent,"status",return_value=self.rows[1]), \
+                patch.object(agent,"installed",return_value=OLD),patch.object(agent,"stop") as stop:
+            for scope in (None,agent.acceptance_scope(dict(request,tx="b"*32)),
+                          agent.acceptance_scope(dict(request,new=OLD))):
+                with self.assertRaisesRegex(agent.Refused,"玩家验收"):
+                    agent.dispatch(dict(request,accepted=scope))
+            stop.assert_not_called()
+
     def test_worker_first_primary_last_and_manual_rollback(self):
         self.ctrl.rollout(NEW)
         self.assertEqual(self.changes,[("switch",i) for i in (4,3,2,1)])
         self.ctrl.rollout(self.ctrl.state["previous"])
         self.assertEqual(self.ctrl.state["current"],OLD)
         self.assertEqual(self.ctrl.state["previous"],NEW)
+        self.assertEqual(self.gate.call_count,2)
 
     def test_lost_ack_and_interrupted_reverse_rollback(self):
         def ambiguous(alias,q):
@@ -549,6 +609,7 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(agent.Refused):
                 agent.dispatch(request)
             request["backup"].update(identity=OLD,at=100)
+            request["accepted"]=agent.acceptance_scope(request)
             # Good at preflight, stale after hashing the local binary.
             with patch.object(agent,"digest",side_effect=[OLD,NEW,NEW]), \
                     patch.object(agent.time,"time",side_effect=[399,401]):
@@ -567,6 +628,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_node_health_rejection_automatically_restores(self):
         request=dict(op="switch",id=1,group=GROUP,old=OLD,new=NEW,tx="a"*32)
+        request["accepted"]=agent.acceptance_scope(request)
         with patch.object(agent,"ROOT",self.folder),patch.object(agent,"status",return_value=self.rows[1]), \
                 patch.object(agent,"installed",side_effect=[OLD,NEW]), \
                 patch.object(agent,"digest",side_effect=[OLD,NEW]), \
@@ -574,6 +636,112 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(agent.Refused):
                 agent.dispatch(request)
             self.assertEqual([c.args[1] for c in activate.call_args_list],[NEW,OLD])
+
+
+class PlayerCheckTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("INFINITE_TEST_LAUNCH"),"requires a trusted Linux launch binary")
+    def test_isolated_player_journey_with_real_binaries(self):
+        candidate=Path(os.environ["INFINITE_TEST_LAUNCH"])
+        current=Path(os.environ.get("INFINITE_TEST_PREVIOUS",candidate))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp).resolve()
+            public=folder/"assets"
+            public.mkdir()
+            db=dict(versions={})
+            old=fleet.publish(public,"old",current,db)
+            new=fleet.publish(public,"new",candidate,db)
+            stage=acceptance.check(folder,dict(public=str(public)),db["versions"],
+                                   dict(old=old,new=new),1,None,{})
+            self.assertIsNone(stage)
+            self.assertFalse(list(folder.glob("acceptance-*")))
+
+    def test_wrong_map_account_or_epoch_cannot_enter(self):
+        import base64,struct
+        payload=struct.pack("<4sBBHQQQIII32s",b"NC01",7,1,1,17,9,3,2,2,5,bytes(32))
+        grant=dict(token=base64.b64encode(payload).decode(),nodeId=2,mapId=5,channelId=1,mapEpoch="3")
+        lane=dict(map=5,epoch="3",channel=1)
+        self.assertEqual(acceptance.ticket(grant,2,lane,17),payload)
+        for edit in (dict(mapId=6),dict(channelId=2),dict(mapEpoch="4"),dict(nodeId=3)):
+            with self.assertRaises(agent.Refused):
+                acceptance.ticket(dict(grant,**edit),2,lane,17)
+        with self.assertRaises(agent.Refused):
+            acceptance.ticket(grant,2,lane,18)
+        hello=bytearray(96)
+        struct.pack_into("<4sB3xQQQ",hello,0,b"NB01",128,5,17,10)
+        struct.pack_into("<II",hello,32,50,16)
+        hello[72]=14
+        self.assertEqual(acceptance.welcome(hello,17),5)
+        for body,account in ((hello,18),(hello[:95],17),(bytes(96),17)):
+            with self.assertRaises(agent.Refused):
+                acceptance.welcome(body,account)
+
+    def test_both_owner_formats_need_a_complete_movement_payload(self):
+        inner=b"NM04\x81\0\0\0"
+        regular=b"NB01\x81"+bytes(39)+len(inner).to_bytes(4,"little")+inner
+        compact=b"NB01\x83\0\0\0\x60\0\x08"+inner
+        self.assertFalse(acceptance.owner(b"NB01\x82"+bytes(27)))
+        for frame in (regular,compact):
+            self.assertTrue(acceptance.owner(frame))
+            for damaged in (frame[:8],frame[:-1],frame[:-8]+bytes(8)):
+                with self.assertRaises(agent.Refused):
+                    acceptance.owner(damaged)
+
+    def test_loopback_console_allows_large_archives_only_within_vault_limits(self):
+        from io import BytesIO
+        from unittest.mock import Mock
+        child=Mock(stdout=BytesIO(("http://127.0.0.1:8010/\n"+OLD+"\n").encode()))
+        child.poll.return_value=None
+        call=rehearsal.console(child)
+        with patch.object(rehearsal.http.client,"HTTPConnection") as client:
+            reply=client.return_value.getresponse.return_value
+            reply.status=200
+            for name,limit in (("archive",vault.MAX_INDEX),("archive-block",vault.STABLE_BLOCK),
+                               ("0/state",65536)):
+                reply.length=limit
+                reply.read.return_value=bytes(limit)
+                self.assertEqual(len(call(name)),limit)
+                reply.length+=1
+                with self.assertRaises(agent.Refused):
+                    call(name)
+
+    def test_saved_role_requires_the_exact_session_in_a_complete_checkpoint(self):
+        import hashlib,struct
+        row=struct.pack("<QBQQ",1,1,88,17)+bytes(13)+b"IOP1data"
+        image=b"IK\x01\x00"+bytes(56)+struct.pack("<I",1)+bytes([1,2,17,len(row)])+row
+        image+=hashlib.sha256(image).digest()
+        acceptance.saved_role(image,2,17,88)
+        for args in ((2,17,89),(2,18,88),(1,17,88)):
+            with self.assertRaises(agent.Refused):
+                acceptance.saved_role(image,*args)
+        with self.assertRaises(agent.Refused):
+            acceptance.saved_role(image[:-1]+bytes([image[-1]^1]),2,17,88)
+
+    def test_both_builds_are_verified_and_a_failed_map_check_cannot_be_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            private=Path(tmp)
+            public=private/"assets"
+            public.mkdir()
+            db=dict(versions={})
+            source=private/"test-program"
+            for tag in ("old","new"):
+                source.write_bytes(b"\x7fELF\2\1"+bytes(12)+b">\0"+tag.encode())
+                fleet.publish(public,tag,source,db)
+            batch=db["versions"].copy()
+            def run():
+                return acceptance.check(private,dict(public=str(public)),db["versions"],batch,1,None,{})
+            def boot(root,node,players):
+                self.assertTrue(players)
+                self.assertEqual(agent.digest(root/"previous"),batch["old"])
+                self.assertEqual(agent.digest(root/"launch"),batch["new"])
+                return 32,None
+            with patch.object(rehearsal,"boot",side_effect=boot) as child,patch.object(rehearsal,"runtime"), \
+                    patch.object(rehearsal.shutil,"disk_usage",return_value=type("Disk",(),{"free":5*1024**3})):
+                self.assertEqual(run(),"map")
+                candidate=public/"releases"/batch["new"]/"launch"
+                candidate.write_bytes(b"changed")
+                self.assertEqual(run(),"version")
+                self.assertEqual(child.call_count,1)
+                self.assertFalse(list(private.glob("acceptance-*")))
 
 
 class BackupTest(unittest.TestCase):

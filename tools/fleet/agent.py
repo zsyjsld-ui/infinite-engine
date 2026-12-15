@@ -231,6 +231,12 @@ def activate(request, version):
     return wait_ready(request, version)
 
 
+def acceptance_scope(q):
+    # The SSH controller attests one transaction. A previous pass cannot be
+    # reused for another release, group or selected backup.
+    return dict(group=q["group"],old=q["old"],new=q["new"],tx=q["tx"],backup=q.get("backup"))
+
+
 def dispatch(q):
     op = q["op"]
     require(op in ("status", "stage", "switch", "restore"), "不支持的操作")
@@ -268,6 +274,7 @@ def dispatch(q):
             fetch(new, cache(new))
         require(digest(cache(new)) == new, "待升级版本校验失败")
         return s
+    require(q.get("accepted")==acceptance_scope(q),"缺少本次玩家验收记录，请更新资源服管理工具")
     require(digest(cache(old)) == old and digest(cache(new)) == new, "未完成版本预检")
     journal = {k: q[k] for k in ("id", "group", "old", "new", "tx")}
     require(re.fullmatch("[0-9a-f]{32}", journal["tx"]), "无效升级批次")

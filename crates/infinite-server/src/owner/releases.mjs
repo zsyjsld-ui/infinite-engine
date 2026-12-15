@@ -67,6 +67,34 @@ export function drillSummary(d) {
   return {label,tone,detail,time,tip};
 }
 
+const playerAdvice={
+  ...drillAdvice,
+  version:'请核对已发布的运行版和目标版程序及其摘要。',
+  login:'登录验收失败，请检查账号授权、登录服务和分线票据。',
+  enter:'角色进图失败，请检查游戏连接、角色身份和初始同步。',
+  map:'切图验收失败，请检查目标地图、分线入口和返回原图的授权。',
+  reconnect:'断线重连失败，请检查新票据、旧连接释放和角色接管。',
+  save:'未能读回已保存的测试角色，请检查存档格式和停服写入。',
+  resume:'角色恢复后无法重新进图，请检查角色数据及会话代次。',
+  changed:'验收期间节点或恢复点发生变化，请刷新后重试。'
+};
+
+export function acceptanceSummary(check,name) {
+  const scope=check.scope==='backup'?'异地备份':'现用版本生成的隔离测试存档';
+  if(check.status==='running') return {
+    title:'升级前验收中 · '+name,
+    detail:scope+' · 正在验证登录、角色进图、切图、重连和存档恢复，线上服务继续运行。'
+  };
+  const passed=check.status==='passed';
+  const when=new Date(check.at*1000).toLocaleString();
+  return {
+    title:'最近验收'+(passed?'通过':'未通过')+' · '+name,
+    detail:when+' · '+scope+' · '+duration(Math.ceil(check.ms/1000))+'。'+
+      (passed?'登录、角色进图、切图、断线重连及存档恢复均通过。':
+        '已在停服前拦截。'+(playerAdvice[check.stage]||'请检查资源服验收环境。'))
+  };
+}
+
 // The portal may only request reviewed files from the private staging area.
 export function releases({$,api,confirmChange}) {
   let view, storage, starter=false, pending=false, revision=0;
@@ -134,6 +162,12 @@ export function releases({$,api,confirmChange}) {
     $('releaseBadge').replaceChildren(span(state,'pill '+(frozen?'blue':ok?'green':'amber')));
     $('releaseTitle').textContent=s.current?'当前版本 '+label(s,s.current):'正在核对各机版本';
     $('releaseHint').textContent=s.message;
+    $('acceptanceBox').hidden=!s.acceptance;
+    if(s.acceptance) {
+      const check=acceptanceSummary(s.acceptance,label(s,s.acceptance.version));
+      $('acceptanceTitle').textContent=check.title;
+      $('acceptanceDetail').textContent=check.detail;
+    }
     $('releaseRows').replaceChildren(...s.nodes.map(n=>{
       const row=document.createElement('div');
       const current=n.id===s.active;
@@ -189,6 +223,7 @@ export function releases({$,api,confirmChange}) {
     const lines=['服务器组 '+s.group+' · '+s.nodes.length+' 台'];
     if(item) lines.push(item.name+' · SHA-256 '+item.sha);
     if(op==='rollback') lines.push('目标版本 '+label(s,s.previous)+' · '+s.previous);
+    if(!file && !restore) lines.push('切换前将隔离验证玩家登录、进图、切图、重连和存档恢复。未通过时保持原服运行。');
     lines.push(file?'仅发布到资源服，暂不重启游戏服。':
       restore?'按相反顺序恢复中断批次的旧程序，保留存档。':
       starter?'首台游戏服重启期间全组停服。请确认备份时间及存档兼容性，安排维护时段。':

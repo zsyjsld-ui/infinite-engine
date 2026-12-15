@@ -1,4 +1,5 @@
 """Boot a checked copy of the starter in a disposable Linux namespace."""
+from contextlib import contextmanager
 import ctypes
 import fcntl
 import encodings.idna  # preload before chroot
@@ -25,7 +26,7 @@ if __name__=="__main__":
 import agent
 import fleet
 from agent import require, sha, TRANSIENT
-from vault import Vault, digest
+from vault import Vault, digest, MAX_INDEX, STABLE_BLOCK
 
 DAY=86400
 RETRY=900
@@ -72,7 +73,8 @@ def console(child):
             client.request("GET" if body is None else "POST","/api/"+path,body,
                            headers={"Origin":url[:-1],"Authorization":"Bearer "+key})
             reply=client.getresponse()
-            require(reply.status==200 and reply.length is not None and reply.length<=65536,"演练请求失败")
+            limit={"archive":MAX_INDEX,"archive-block":STABLE_BLOCK}.get(path,65536)
+            require(reply.status==200 and reply.length is not None and reply.length<=limit,"演练请求失败")
             return reply.read()
         finally:
             client.close()
@@ -111,25 +113,36 @@ def confirm(call,state,root,header):
     require(expected==setup["backupId"],"演练历史不符")
 
 
-def worker(node):
+def worker(node,players=False):
     stage=20
-    try:
-        isolate()
-        stage=21
+    def step(value):
+        nonlocal stage
+        stage=value
+
+    @contextmanager
+    def server(binary,first):
+        step(21)
         root=Path("/data")/f"node-{node}"
-        header=(root/"recover/index").read_text().splitlines()[0]
-        count=int(header.split()[3])
-        require(2<=count<=8 and not (root/"membership").exists(),"需要空目录")
-        cmd=["/launch","--partitioned","--node",str(node),"--data","/data",
+        index=root/"recover/index"
+        header=index.read_text().splitlines()[0] if index.exists() else None
+        require(bool(header)==(not players or not Path("/previous").is_file()),"缺少受检备份或原版程序")
+        count=int(header.split()[3]) if header else 4
+        require(2<=count<=8 and (root/"membership").exists()!=first,"演练目录状态异常")
+        cmd=[binary,"--partitioned","--node",str(node),"--data","/data",
              "--port","0","--voter","127.0.0.1:0","--pair-port","0","--seconds",str(TIMEOUT)]
+        if players:
+            # The probe reads back a whole checkpoint over loopback.
+            cmd.extend(["--entry-key","/entry","--game-mbps","100"])
         with subprocess.Popen(cmd,stdout=subprocess.PIPE,env=ENV) as child:
             try:
                 call=console(child)
                 state=json.loads(call("0/state"))
-                require(state["id"]==node and not state.get("live"),"节点已开服")
-                stage=22
-                call("deploy","0/"+state["version"])
-                stage=23
+                require(state["id"]==node,"节点身份不符")
+                if first:
+                    require(not state.get("live"),"节点已开服")
+                    step(22)
+                    call("deploy","0/"+state["version"])
+                step(23)
                 stable=0
                 deadline=time.monotonic()+90
                 while stable<3:
@@ -137,17 +150,30 @@ def worker(node):
                     time.sleep(.5)
                     state=json.loads(call("0/state"))
                     stable=stable+1 if healthy(state,node,count) else 0
-                confirm(call,state,root,header)
+                if header:
+                    confirm(call,state,root,header)
                 require(healthy(json.loads(call("0/state")),node,count),"开服未稳定")
-                # Save the ready instant before shutdown, report only on clean exit.
-                ready=time.monotonic_ns()
-                stage=24
+                yield call,state
+                if players:
+                    step(23)
+                    require(healthy(json.loads(call("0/state")),node,count),"玩家离开后分线异常")
+                step(24)
                 Path("/data/STOP").touch(exist_ok=False)
                 require(child.wait(timeout=40)==0 and not Path("/data/STOP").exists(),"未正常停服")
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+    try:
+        if players:
+            import acceptance
+        isolate()
+        if players:
+            acceptance.journey(node,step,server)
+            ready=time.monotonic_ns()
+        else:
+            with server("/launch",True):
+                ready=time.monotonic_ns()
         print(ready,flush=True)
         return 0
     except TRANSIENT+(IndexError,AttributeError):
@@ -172,10 +198,10 @@ def runtime(root):
                 break
 
 
-def boot(root,node):
+def boot(root,node,*,players=False):
     cmd=["unshare","--user","--map-root-user","--net","--ipc","--pid","--fork",
          "--kill-child","--mount-proc",sys.executable,"-I","-B",str(Path(__file__).resolve()),
-         "--worker",str(node)]
+         "--players" if players else "--worker",str(node)]
     with subprocess.Popen(cmd,cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL,env=ENV,start_new_session=True) as proc:
         try:
@@ -286,6 +312,6 @@ def schedule(config,host,paused,notify):
 
 
 if __name__=="__main__":
-    if len(sys.argv)!=3 or sys.argv[1]!="--worker":
+    if len(sys.argv)!=3 or sys.argv[1] not in ("--worker","--players"):
         raise SystemExit("Start the private web controller to schedule rehearsals.")
-    raise SystemExit(worker(int(sys.argv[2])))
+    raise SystemExit(worker(int(sys.argv[2]),sys.argv[1]=="--players"))

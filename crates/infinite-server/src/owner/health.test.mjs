@@ -187,7 +187,7 @@ test('map failure wins over bandwidth advice even when role storage is healthy',
   assert.equal(state({checkpoints:{count:1,blocked:0,rows:[rows[1]]}}).color,'green');
 });
 
-import {backupSummary,drillSummary} from './releases.mjs';
+import {backupSummary,drillSummary,acceptanceSummary} from './releases.mjs';
 
 test('backup age comes from the last verified batch and progress estimates only this lane',()=>{
   const b={ok:true,active:true,at:100,age:300,transfer:{
@@ -222,4 +222,18 @@ test('rehearsal distinguishes an actual boot from history and blocked attempts',
     assert.doesNotMatch(view.detail,/预计恢复/);
   }
   assert.match(drillSummary({status:'failed',stage:'isolation'}).tip,/命名空间/);
+});
+
+test('release checks separate tested content from deployment and name the failing step',()=>{
+  const check={status:'running',scope:'backup',ms:18342,at:123};
+  assert.match(acceptanceSummary(check,'next').detail,/异地备份.*线上服务继续运行/);
+  const good=acceptanceSummary({...check,status:'passed',scope:'synthetic'},'v2');
+  assert.match(good.title,/最近验收通过.*v2/);
+  assert.match(good.detail,/隔离测试存档.*19 秒.*断线重连/);
+  for(const [stage,reason] of Object.entries({login:'登录',enter:'进图',map:'切图',
+    reconnect:'重连',save:'读回',resume:'恢复',changed:'发生变化'})) {
+    const result=acceptanceSummary({...check,status:'failed',stage},'v2');
+    assert.match(result.title,/未通过/);
+    assert.ok(result.detail.includes(reason) && result.detail.includes('停服前拦截'));
+  }
 });

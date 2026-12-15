@@ -133,6 +133,11 @@ class Vault:
             fcntl.flock(lock,fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
             yield
 
+    @staticmethod
+    def point(item,identity):
+        return dict(at=item["start"],identity=identity,
+                    digest=digest("\n".join(r["digest"] for r in item["lanes"]).encode()))
+
     @contextmanager
     def release_point(self,host):
         with self.publication():
@@ -145,8 +150,7 @@ class Vault:
             require(type(item.get("finish")) is int and item["start"]<=item["finish"]<=time.time(),
                     "备份时间异常")
             require(0<=time.time()-item["start"]<=300,"异地备份超过五分钟，请等待新备份")
-            yield dict(at=item["start"],identity=identity,
-                       digest=digest("\n".join(r["digest"] for r in item["lanes"]).encode()))
+            yield self.point(item,identity)
 
     def generations(self):
         if not self.path.exists():
