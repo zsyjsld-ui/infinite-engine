@@ -24,6 +24,21 @@ pub(super) fn decode<const N:usize>(s:&str)->Checked<[u8;N]> {
 fn checksum(bytes:&[u8])->String {plan::hex(&Sha256::digest(bytes))}
 
 impl Station {
+    fn backup_prefix(&self,m:&Mounted)->String {
+        format!("IEB1 {} {} {} {}",m.plan.label,plan::hex(&self.manifest),m.groups.len(),
+            plan::hex(&m.group.history_id()))
+    }
+
+    // Bind an export to the installed manifest and all ordered lane histories.
+    pub(super) fn backup_id(&self,m:&Mounted)->String {
+        let mut key=self.backup_prefix(m);
+        for group in &m.groups {
+            key.push(' ');
+            key.push_str(&plan::hex(&group.history_id()));
+        }
+        checksum(key.as_bytes())
+    }
+
     pub(in crate::owner) async fn capture(self:&Arc<Self>,input:&str)->Checked<String> {
         let (label,n)=input.split_once('/').ok_or(400u16)?;
         let lane=n.parse::<usize>().map_err(|_|400u16)?;
@@ -33,8 +48,7 @@ impl Station {
             let m=state.mounted.as_ref().filter(|m|m.plan.starter() && !m.extra()
                 && m.plan.label==label && matches!(m.phase,Phase::Running|Phase::Parked)).ok_or(409u16)?;
             let g=m.groups.get(lane).ok_or(400u16)?;
-            (g.clone(), format!("IEB1 {label} {} {} {}",plan::hex(&self.manifest),m.groups.len(),
-                plan::hex(&m.group.history_id())))
+            (g.clone(),self.backup_prefix(m))
         };
         let confirmed=if lane_group.relocated(1) {lane_group.inspect().await} else {[None;3]};
         let out=self.export.clone();

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {assess,fleet,freshness} from './health.mjs';
+import {assess,fleet,freshness,mapStatus} from './health.mjs';
 
 import {installationScript} from './pair.mjs';
 
@@ -163,4 +163,26 @@ test('shared entry pressure identifies affected slots without summing host count
   assert.equal(assess(n).issues.filter(i=>i.title.includes('中断')).length,1);
   assert.equal(state({entry:{mode:'Open',ends:{peer:200,replaced:125}}}).rank,0);
   assert.deepEqual(entrySummary(null),[]);
+});
+
+test('map failure wins over bandwidth advice even when role storage is healthy',()=>{
+  const rows=[[2,18,1,'Application',65000,10,false],[3,19,1,'Confirmed',0,0,false]];
+  const bad=host({checkpoints:{count:2,blocked:1,rows},warningKind:'LocalLimit'});
+  const issue=fleet([host({}),bad],['A','B']).result;
+  assert.equal(issue.index,1);
+  assert.equal(issue.color,'red');
+  assert.match(issue.title,/地图 18.*槽位 2.*采集出错/);
+  assert.match(issue.action,/1 分 5 秒前.*连续失败 10 次.*暂缓升级/);
+  const name=issue.title;
+  rows[0][4]=90000;
+  assert.equal(assess(bad).result.title,name);
+  for(const state of ['Application','Missing','InvalidSize','Overdue','Unavailable','Unconfirmed']) {
+    const m=mapStatus([2,18,1,state,null,1,true]);
+    assert.equal(m.color,'red');
+    assert.ok(m.action);
+    assert.match(m.detail,/尚无确认/);
+  }
+  assert.equal(mapStatus([2,18,1,'Skipped',null,0,false]).label,'未提供快照');
+  assert.equal(mapStatus([2,18,1,'Skipped',3000,0,false]).label,'沿用上次');
+  assert.equal(state({checkpoints:{count:1,blocked:0,rows:[rows[1]]}}).color,'green');
 });

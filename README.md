@@ -17,7 +17,7 @@
 
 ## 构建与测试
 
-需要 Rust / Cargo **1.85 或更高版本**（edition 2024）。完整验证还需要 Node.js 22+ 和 Rust 的 `wasm32-unknown-unknown` 编译目标。
+需要 Rust / Cargo **1.85 或更高版本**（edition 2024）。完整验证还需要 Node.js 22+ 和 Rust 的 `wasm32-unknown-unknown` 编译目标。Linux 上还会使用 Python 3 运行服主工具的离线测试，测试只访问临时目录和模拟节点。
 
 ~~~sh
 # 依次检查默认配置、WebTransport、Rust 工作区、Release WASM 和网页客户端测试

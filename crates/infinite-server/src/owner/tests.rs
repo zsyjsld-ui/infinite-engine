@@ -188,3 +188,16 @@ async fn discovery_follows_only_valid_local_pairings_and_forgets_removed_peers()
         }
     }
 }
+
+#[test]
+fn bounded_map_summary_prioritizes_unhealthy_slots_and_counts_all() {
+    use crate::quorum::world::CheckpointState;
+    let mut rows:Vec<_>=(1..=1000).map(|slot|CheckpointHealth {
+        slot, map:slot.into(), channel:1, required:false, state:CheckpointState::Confirmed,
+        confirmed_age_ms:Some(100),consecutive_failures:0,
+    }).collect();
+    rows.last_mut().unwrap().state=CheckpointState::Overdue;
+    let report=checkpoint_json(rows);
+    assert!(report.starts_with(r#"{"count":1000,"blocked":1,"rows":[[1000,1000,1,"Overdue""#));
+    assert!(report.len()<17*1024 && report.ends_with("]]}"));
+}

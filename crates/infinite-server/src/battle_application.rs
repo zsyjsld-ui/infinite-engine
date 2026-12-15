@@ -23,6 +23,9 @@ impl GuestProfile {
     }
 }
 pub trait BattleApplication:Send{
+    /// Opt in at mount time for dynamic worlds that require an image on
+    /// every capture. An unchanged complete image can be returned again.
+    fn requires_world_checkpoint(&self) -> bool { false }
     /// Capture a complete, versioned application image for a replicated
     /// world. None retains the previous image. Do no I/O under the shard lock.
     fn world_checkpoint(&mut self, _runtime: &BattleRuntime) -> Result<Option<Vec<u8>>,String> {

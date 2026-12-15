@@ -220,6 +220,9 @@ async fn starter_recovery_checks_every_lane_and_reopens_the_original_history() {
     }).await.unwrap();
     let epochs=first.active_worlds().iter().map(World::epoch).collect::<Vec<_>>();
     for w in first.active_worlds() {w.checkpoint().await.unwrap();}
+    let state=local(&all[0]).snapshot().unwrap();
+    assert!(state.contains(r#""checkpoints":{"count":4,"blocked":0,"rows":["#));
+    let mut histories=Vec::new();
     let label=first.0.state.lock().unwrap().mounted.as_ref().unwrap().plan.label.clone();
     assert!(first.0.capture("invalid/0").await.is_err());
     let dir=target.0.join("2/recover");
@@ -238,8 +241,13 @@ async fn starter_recovery_checks_every_lane_and_reopens_the_original_history() {
             image.extend(chunk);
         }
         assert_eq!(hash,plan::hex(&Sha256::digest(&image)));
+        histories.push(std::str::from_utf8(image.split(|&b|b==b'\n').next().unwrap())
+            .unwrap().split_whitespace().nth(6).unwrap().to_owned());
         fs::write(dir.join(format!("{lane}.ieb")),image).unwrap();
     }
+    let key=format!("{} {}",index.lines().next().unwrap(),histories.join(" "));
+    let backup_id=plan::hex(&Sha256::digest(key.as_bytes()));
+    assert!(state.contains(&format!(r#""backupId":"{backup_id}""#)));
     fs::write(dir.join("index"),index).unwrap();
     first.stop_candidate(LIMIT).await.unwrap();
     let (second,entry)=target.with_partitions(2,12,true).await.unwrap();

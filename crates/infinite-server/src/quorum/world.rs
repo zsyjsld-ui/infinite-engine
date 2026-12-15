@@ -11,6 +11,9 @@ use base64ct::{Base64,Encoding};
 mod entry;
 pub use entry::LoginKey;
 mod images;
+mod checkpoints;
+use checkpoints::Checkpoints;
+pub use checkpoints::{CheckpointHealth, CheckpointState};
 pub(crate) mod reconnect;
 pub use reconnect::{Stats as ReconnectStats,Retry as ReconnectRetry,Pressure as ReconnectPressure};
 use images::{Images,CONTROL};
@@ -101,6 +104,7 @@ pub struct World {
     db:CriticalClient,
     fence:Arc<Fence>,
     slots:Arc<Vec<ArchiveSpec>>,
+    checkpoints:Arc<Checkpoints>,
     commands:mpsc::Sender<Command>,
     queue:Arc<reconnect::Gate>,
     recovery:players::Recovery,
@@ -114,6 +118,9 @@ impl World {
 
     /// Route only the declared slots to this generation.
     pub fn archives(&self)->&[ArchiveSpec] {&self.slots}
+
+    /// Per-slot application image status for this generation, separate from role archives.
+    pub fn checkpoint_health(&self)->Vec<CheckpointHealth> {self.checkpoints.snapshot()}
 
     pub(crate) fn host(&self)->Option<Arc<UnifiedEdgeHost>> {
         self.host.upgrade().filter(|_|self.fence.ready())
@@ -239,7 +246,7 @@ impl Drop for Owner {
 }
 
 impl Failover<World> {
-    pub(crate) fn observe_host(&self) -> impl Fn() -> Result<Option<(Arc<UnifiedEdgeHost>,u64,ReconnectStats,ArchiveRecoveryStats)>,()> + Send + Sync + use<> {
+    pub(crate) fn observe_host(&self) -> impl Fn() -> Result<Option<(Arc<UnifiedEdgeHost>,u64,World)>,()> + Send + Sync + use<> {
         let watch=self.state.clone();
         move || {
             watch.has_changed().map_err(|_|())?;
@@ -247,7 +254,7 @@ impl Failover<World> {
             let Some(session)=guard.as_ref() else { return Ok(None) };
             let world=&session.client;
             if !world.fence.ready() { return Ok(None); }
-            Ok(world.host.upgrade().map(|h|(h,world.epoch(),world.reconnect_stats(),world.archive_recovery())))
+            Ok(world.host.upgrade().map(|h|(h,world.epoch(),world.clone())))
         }
     }
 
@@ -325,6 +332,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
         .chain_update(config.edge.cluster_secret).chain_update(history)
         .chain_update(term.to_le_bytes()).finalize().into();
     let host=Arc::new(UnifiedEdgeHost::start_world(config.edge,fence.clone(),queue.clone()).await.map_err(Error::Archive)?);
+    let mut required=Vec::with_capacity(slots.len());
     for map in config.maps {
         let a=map.archive;
         let key=ChannelKey { map:a.map,channel:a.channel };
@@ -338,15 +346,18 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
         };
         let archive=archives.take(a.slot).ok_or(Error::Stopped)?;
         let (target,load)=(host.clone(),load.clone());
-        tokio::task::spawn_blocking(move || {
+        let needs_image=tokio::task::spawn_blocking(move || {
             let (spec,app)=load(&image).map_err(Error::Archive)?;
+            let required=app.requires_world_checkpoint();
             if spec.map.hash!=a.hash { return Err(Error::Configuration); }
             target.mount_archived_world_shard(HostedWorldMapShard {
                 map_id:a.map,channel_id:a.channel,map_epoch:epoch,demand:map.demand,
             },spec,app,archive).map_err(Error::Archive)?;
-            Ok::<_,Error>(())
+            Ok::<_,Error>(required)
         }).await.map_err(|_|Error::Stopped)??;
+        required.push(needs_image);
     }
+    let checkpoints=Arc::new(Checkpoints::new(slots.clone(),required,config.checkpoint_interval));
     let inventory=host.control_inventory().ok_or(Error::Stopped)?;
     if inventory.node!=node || inventory.maps.len()!=slots.len() || slots.iter().any(|a|
         inventory.maps.get(&ChannelKey{map:a.map,channel:a.channel})!=Some(&epoch)) {
@@ -355,7 +366,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     let (commands,rx)=mpsc::channel(8);
     let ws=config.public_ws.unwrap_or_else(||host.ws_endpoint().to_owned()).into();
     let client=World {host:Arc::downgrade(&host),db:db.clone(),fence:fence.clone(),
-        slots:slots.clone(),queue:queue.clone(),recovery:archives.recovery.clone(),commands,epoch,node,ws};
+        slots,checkpoints:checkpoints.clone(),queue:queue.clone(),recovery:archives.recovery.clone(),commands,epoch,node,ws};
     let service=client.clone();
     host.set_http_handler(Some(async_http_handler(move |request| {
         let (service,auth,other,origins)=(service.clone(),authorize.clone(),fallback.clone(),origins.clone());
@@ -399,7 +410,7 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     let guard=Running(fence.clone());
     let task=tokio::spawn(async move {
         let _stop=guard;
-        drive(host,slots,images,rx,config.checkpoint_interval).await;
+        drive(host,checkpoints,images,rx,config.checkpoint_interval,&_stop.0).await;
     });
     Ok((Owner {task,pump,_store:store,fence},client))
 }
@@ -409,21 +420,10 @@ impl Drop for Running {
     fn drop(&mut self) { self.0.revoke(); }
 }
 
-async fn capture(host:&Arc<UnifiedEdgeHost>,slots:&[ArchiveSpec],images:&mut Images)->Result<(),Error> {
-    for &a in slots {
-        let target=host.clone();
-        let result=tokio::task::spawn_blocking(move || {
-            target.with_world_map_shard_mut(a.map,a.channel,|shard|shard.world_checkpoint())
-        }).await.map_err(|_|Error::Stopped)?.ok_or(Error::Stopped)?.map_err(Error::Archive)?;
-        if let Some(bytes)=result { images.save(a.slot,&bytes).await?; }
-    }
-    Ok(())
-}
-
-async fn drive(host:Arc<UnifiedEdgeHost>,slots:Arc<Vec<ArchiveSpec>>,mut images:Images,
-    mut commands:mpsc::Receiver<Command>,period:Duration)
+async fn drive(host:Arc<UnifiedEdgeHost>,checkpoints:Arc<Checkpoints>,mut images:Images,
+    mut commands:mpsc::Receiver<Command>,period:Duration,fence:&Fence)
 {
-    let mut timer=tokio::time::interval_at(tokio::time::Instant::now()+period,period);
+    let mut timer=tokio::time::interval_at(tokio::time::Instant::now()+checkpoints.first_delay(),period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut monitor=tokio::time::interval(BEAT);
     let mut draining=false;
@@ -449,8 +449,8 @@ async fn drive(host:Arc<UnifiedEdgeHost>,slots:Arc<Vec<ArchiveSpec>>,mut images:
             Some(Command::Save(tx))=>Some(tx),
             None=>None,
         };
-        let result=capture(&host,&slots,&mut images).await;
-        if let Err(e)=&result { eprintln!("地图快照未确认，保留上次完整版本。{e:?}"); }
+        let result=checkpoints.capture(&host,fence,&mut images).await;
+        if let Err(e)=&result { eprintln!("部分地图快照未确认，请检查对应恢复点。{e:?}"); }
         if let Some(tx)=reply { let _=tx.send(result); }
     }
 }

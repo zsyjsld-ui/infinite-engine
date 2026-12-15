@@ -50,6 +50,35 @@ export function pathsOf(n) {
   });
 }
 
+const mapCauses = {
+  Application:['采集出错','请检查该地图的存档回调和服务日志。'],
+  InvalidSize:['快照大小异常','请检查地图快照是否为空或超过 2 MiB。'],
+  Missing:['缺少必需快照','请检查地图是否按要求返回完整快照。'],
+  Unavailable:['无法读取地图','请核对地图挂载状态和服务日志。'],
+  Unconfirmed:['写入未确认','请检查副本连接、磁盘和存档容量。'],
+  Overdue:['采集超时','请检查地图长帧、上一张地图的写入和副本延迟。'],
+};
+
+function ageText(ms) {
+  if(!Number.isFinite(ms)) return '本次接管后尚无确认记录';
+  const s=Math.floor(ms/1000);
+  const ago=s<1?'刚刚':s<60?s+' 秒前':s<3600?Math.floor(s/60)+' 分 '+s%60+' 秒前':
+    Math.floor(s/3600)+' 小时 '+Math.floor(s%3600/60)+' 分前';
+  return '上次确认在'+ago;
+}
+
+// Same order as owner::checkpoint_json. Timestamps stay out of incident IDs.
+export function mapStatus([slot,map,channel,state,age,failures,required]) {
+  const name='地图 '+map+' · 分线 '+channel+' · 槽位 '+slot;
+  const detail=ageText(age)+(failures?' · 连续失败 '+failures+' 次':'');
+  const problem=mapCauses[state];
+  if(problem) return {name,detail,label:problem[0],action:problem[1],color:'red'};
+  if(state==='Confirmed') return {name,detail,label:'已确认',color:'green'};
+  if(state==='Skipped' && !required)
+    return {name,detail,label:age==null?'未提供快照':'沿用上次',color:'grey'};
+  return {name,detail,label:'等待首次确认',color:'blue',action:'请等待完整快照写入。'};
+}
+
 export function assess(n) {
   const issues = [];
   const add = (...args) => issues.push(finding(...args));
@@ -88,6 +117,13 @@ export function assess(n) {
     const errors=['read','send','timeout','queue'].reduce((v,k)=>v+(e?.ends?.[k]??0),0);
     if(errors>=Math.max(3,Math.ceil((r.players??0)/10)))
       add(60,'近期连接中断较多','近两分钟记录 '+errors+' 次。查看连接结束分类，核对线路和服务器排队。');
+    const checks=r.checkpoints;
+    if(checks?.blocked>0 && checks.rows?.length) {
+      const first=mapStatus(checks.rows[0]);
+      const more=checks.blocked>1?' 等 '+checks.blocked+' 张地图':'';
+      add(first.color==='red'?97:30,first.name+more+' · '+first.label,
+        first.detail+'。'+first.action+'暂缓升级，不要强制关机。');
+    }
     if(r.failed>0) add(99,'存档写入失败','暂缓新增玩家，优先检查磁盘空间、写权限和存档服务。');
     else if(r.overdue) add(96,'存档检查点超时','检查磁盘延迟和待写队列，确认积压开始下降。');
     else if(r.storage==='Paused') add(83,'存档积压，已暂停新增','优先恢复磁盘写入，等存档保护解除后再接入。');

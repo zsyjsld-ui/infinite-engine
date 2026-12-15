@@ -94,7 +94,25 @@ function progressive(fetchBitmap) {
 }
 const sheet=(format='indexed8')=>({format,width:513,height:15,bytes:new Uint8Array(513*15*(format==='indexed8'?1:4))});
 
-test('odd width R8 sheets obey byte limits and publish once, with a foreground escape between slices',()=>{
+test('an expensive row upload defers the foreground texture until the next frame',t=>{
+  let now=0;
+  t.mock.method(performance,'now',()=>now);
+  const {view,gl}=progressive();
+  const upload=gl.texSubImage2D;
+  t.mock.method(gl,'texSubImage2D',(...args)=>{now+=3;upload(...args);});
+  view.scene.rawTextures.large=sheet();
+  view.scene.rawTextures.hero={width:1,height:1,bytes:new Uint8Array(4)};
+  assert.equal(view.texture('large'),null);
+  assert.equal(view.cache.frameUploadMs,3);
+  assert.equal(view.texture('hero',true),null);
+  assert.equal(view.cache.readyRevision,0);
+  view.cache.beginFrame(1);
+  assert.ok(view.texture('hero',true));
+});
+
+test('odd width R8 sheets obey byte limits and publish once, with a foreground escape between slices',t=>{
+  // Isolate byte budgeting from host scheduling pauses during the mock upload.
+  t.mock.method(performance,'now',()=>0);
   const {view,uploads,stores,flags,gl}=progressive();
   const raw=view.scene.rawTextures;
   raw.large=sheet();

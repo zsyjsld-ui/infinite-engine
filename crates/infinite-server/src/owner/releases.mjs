@@ -19,12 +19,13 @@ export function releases({$,api,confirmChange}) {
     view=s;
     $('backupBox').hidden=!starter;
     const backup=s?.backup, age=Math.floor(Date.now()/1000)-backup?.at;
-    const recent=backup?.at && age>=-60 && age<=300;
+    const recent=backup?.at && age>=0 && age<=300;
     if(starter) {
       const healthy=recent && backup.ok;
-      const status=backup?.active?'正在校验':healthy?'已校验':backup?.ok?'备份较旧':'需要检查';
+      const status=healthy?(backup.active?'已有可用备份 · 更新中':'已校验'):
+        backup?.active?'等待有效备份':backup?.ok?'备份较旧':'需要检查';
       $('backupBadge').replaceChildren(span(status,'pill '+(healthy?'green':backup?.active?'blue':'amber')));
-      $('backupDetail').textContent=backup?.at?'上次完整备份 · '+new Date(backup.at*1000).toLocaleString()+
+      $('backupDetail').textContent=backup?.at?'上次采集开始 · '+new Date(backup.at*1000).toLocaleString()+
         ' · '+backup.lanes+' 条分线':'尚未确认完整备份';
       const distributed=storage?.hosts?.length===3;
       const layout=!storage?'暂时无法确认副本位置。':storage.pending?
@@ -48,7 +49,7 @@ export function releases({$,api,confirmChange}) {
     $('releaseBox').hidden=!s;
     if(!s) return;
     const frozen=pending || s.busy || s.stale, paused=s.recover && !s.busy;
-    const ok=s.ready && !paused && (!starter || recent && (backup.ok || backup.active));
+    const ok=s.ready && !paused && (!starter || recent && backup.ok===true);
     const state=s.stale?'已过期':frozen?'执行中':paused?'需要恢复':ok?'全组就绪':'等待检查';
     $('releaseBadge').replaceChildren(span(state,'pill '+(frozen?'blue':ok?'green':'amber')));
     $('releaseTitle').textContent=s.current?'当前版本 '+label(s,s.current):'正在核对各机版本';

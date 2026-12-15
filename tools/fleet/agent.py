@@ -138,6 +138,13 @@ def status():
     sound_host = (not state["stopped"] and s["phase"] == "running" and not s["hostError"] and
              (not live or sound(live) and not live["maintenance"]) and
              all(sound(p["archive"]) and not p["maintenance"] for p in active))
+    # Per-map image failures are independent of the role archive counters.
+    if live or active:
+        maps=(live or {}).get("checkpoints") or {}
+        sound_host = sound_host and maps.get("blocked")==0 and maps.get("count",0)>0
+        if parts:
+            sound_host = sound_host and maps.get("count")==len(active) and sorted(
+                row[0] for row in maps.get("rows",[]))==sorted(p["slot"] for p in active)
     storage=s.get("storage") or {}
     hosts=storage.get("hosts") or s["members"]
     missing = [n for n,v in zip(hosts,copies) if v is None] if len(hosts)==len(copies)==3 else (
@@ -146,7 +153,7 @@ def status():
     if starter:
         require(s["members"]==[state["id"]] and not s["extra"] and len(parts)>=2,"异常的单机存档配置")
     ready = sound_host and not missing and not storage.get("pending")
-    return dict(starter=starter,localReady=sound_host, missing=missing, id=state["id"], group=s["group"], members=s["members"], extra=s["extra"],
+    return dict(starter=starter,backupId=s.get("backupId"),localReady=sound_host, missing=missing, id=state["id"], group=s["group"], members=s["members"], extra=s["extra"],
                 workers=s["workers"], armed=control.get("armed", False),
                 primary=control.get("primary", 0), version=installed(), ready=ready,
                 slots=[p["slot"] for p in parts] or [0],
@@ -205,6 +212,10 @@ def cache(version):
 def activate(request, version):
     binary = cache(version)
     require(digest(binary) == version, "本地版本校验失败")
+    # SSH, local verification and scheduling can consume the remaining age
+    # window. An interrupted batch can still restore its exact old binary.
+    if request.get("backup") and version == request["new"]:
+        require(0<=time.time()-request["backup"]["at"]<=300, "异地备份已过期，请等待新备份")
     stop()
     tmp = ROOT / ".next"
     tmp.unlink(missing_ok=True)
@@ -238,6 +249,11 @@ def dispatch(q):
             (q["id"], q["group"], old), "节点身份、健康或基线版本已变")
     if s.get("starter"):
         require(not s["workers"] and sorted(s["slots"])==sorted(s["owners"]),"请先安全退出并移除扩容宿主")
+        if op=="switch":
+            point=q.get("backup") or {}
+            require(sha(point.get("identity"))==s.get("backupId") and sha(point.get("digest"))
+                    and type(point.get("at")) is int and 0<=time.time()-point["at"]<=300,
+                    "请核对异地备份、存档历史和两机时间")
     if op == "stage":
         cache(old).parent.mkdir(mode=0o700, exist_ok=True)
         if not cache(old).exists():

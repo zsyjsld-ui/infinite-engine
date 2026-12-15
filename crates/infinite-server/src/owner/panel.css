@@ -249,3 +249,7 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 #releaseBox span,#changes p,#releaseBox button{overflow-wrap:anywhere;white-space:normal}
 .releaseHash{font:13px ui-monospace,monospace}
 @media(max-width:620px){#releaseRows div{grid-template-columns:1fr auto}#releaseRows .pill{justify-self:end}#releaseRows .muted{grid-column:1;grid-row:2}#releaseBox button{flex:1 1 auto}}
+
+#mapChecks{max-height:22rem;overflow:auto}
+#mapRecovery .archiveNote{padding-top:12px}
+#mapRecovery .head{flex-wrap:wrap;gap:8px}

@@ -86,7 +86,8 @@ impl Station {
             if let Some(s)=lane.active() {
                 let host=s.client.host()?;
                 let storage=host.storage_health();
-                if host.in_maintenance() || host.world_stopping() || storage.failed_archives>0 ||
+                if s.client.checkpoint_health().iter().any(|c|c.blocks_release()) ||
+                    host.in_maintenance() || host.world_stopping() || storage.failed_archives>0 ||
                     storage.checkpoint_overdue() || storage.phase!=crate::capacity::StoragePhase::Healthy {return None}
                 let demand=self.config.maps[i].demand;
                 let measured=host.owner_capacity().0.map_or(0,|v|u64::from(v.compute_bps)*cpu/10000);

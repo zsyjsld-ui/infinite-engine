@@ -127,12 +127,17 @@ impl Services {
     }
 
     pub fn observe(&self)->Result<Option<Active>,()> {
+        let mut active=None;
         for s in &self.lanes {
-            if let Some((host,_,stats,archives))=s.observe_host()()? {
-                return Ok(Some(Active {host,epoch:self.generation(),recovery:Some((stats,archives))}))
+            if let Some((host,_,world))=s.observe_host()()? {
+                let node=active.get_or_insert_with(||Active {
+                    host,epoch:self.generation(),checkpoints:Vec::new(),
+                    recovery:Some((world.reconnect_stats(),world.archive_recovery())),
+                });
+                node.checkpoints.extend(world.checkpoint_health());
             }
         }
-        Ok(None)
+        Ok(active)
     }
 
     pub fn maintain(&self,epoch:u64,pause:bool)->Result<(),u16> {

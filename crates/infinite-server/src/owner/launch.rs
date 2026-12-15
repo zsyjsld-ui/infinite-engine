@@ -286,7 +286,9 @@ impl Station {
         let partitions=self.partition_json(&state);
         let paths=self.paths.lock().unwrap().json(group);
         let storage=self.spread.json(ids);
-        format!(r#"{{"phase":"{phase}","paths":{paths},"starter":{starter},"storage":{storage},"partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
+        let backup_id=state.mounted.as_ref().filter(|_|starter)
+            .map_or_else(String::new,|m|self.backup_id(m));
+        format!(r#"{{"phase":"{phase}","paths":{paths},"starter":{starter},"backupId":"{backup_id}","storage":{storage},"partitions":{partitions},"hostError":{error},"workers":{workers:?},"revision":"{rev}","epoch":"{epoch}","extra":{extra},"group":"{group}","members":{ids:?},"match":"{}","address":"{}","maps":{},"port":{}}}"#,
             &self.manifest_tag()[..16],self.address,self.config.maps.len(),self.config.edge.bind_addr.port())
     }
 

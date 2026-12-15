@@ -78,11 +78,18 @@ class Board:
                 past=store.generations()
                 if past:
                     state.update(at=past[0]["start"],lanes=len(past[0]["lanes"]))
+                    # Never infer recoverability from the age of the directory.
+                    # A damaged previous generation must not prevent repair.
+                    try:
+                        store.verify(past[0])
+                        state["ok"]=True
+                    except TRANSIENT:
+                        pass
                 self.update(backup=state.copy())
                 item=store.capture(tunnel(portal))
                 state.update(at=item["start"],lanes=len(item["lanes"]),sent=item["sent"],ok=True)
             except TRANSIENT:
-                pass
+                state["ok"]=False
             state["active"]=False
             self.update(backup=state)
             time.sleep(60 if state["ok"] else 15)
@@ -201,7 +208,7 @@ class Board:
             if op in ("rollout","rollback"):
                 if self.config.get("starter"):
                     b=s.get("backup",{})
-                    require((b.get("active") or b.get("ok")) and 0<=time.time()-b.get("at",0)<=300,
+                    require(b.get("ok") is True and 0<=time.time()-b.get("at",0)<=300,
                             "请先完成一次异地备份")
                 require(s["ready"] and target and target!=s["current"], "不可切换")
             self.update(busy=True,active=0,done=0,ready=False,nonce=secrets.token_hex(16),
@@ -230,6 +237,11 @@ class Board:
                 else:
                     try:
                         c.rollout(target, baseline_version=expected["current"])
+                    except fleet.BackupError as error:
+                        with self.lock:
+                            self.update(backup=dict(self.data.get("backup",{}),ok=False))
+                        result=str(error)
+                        return
                     except TRANSIENT:
                         if c.restored:
                             result="切换检查未通过，已自动恢复旧版。请检查失败节点的启动日志。"

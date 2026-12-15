@@ -45,12 +45,16 @@ def tunnel(portal):
 
 
 class Vault:
-    def __init__(self,config):
-        cfg=json.loads(config.read_text())
+    def __init__(self,config,folder=None):
+        if folder is None:
+            cfg=json.loads(config.read_text())
+            folder=config.resolve().parent
+        else:
+            cfg=config
+            folder=folder.resolve(strict=True)
         self.group=cfg["group"]
         require(re.fullmatch("[0-9a-f]{12}",self.group) and str(cfg.get("starter")) in cfg["nodes"],
                 "需要单机存档组")
-        folder=config.resolve().parent
         public=Path(cfg["public"]).resolve(strict=True)
         self.public=public
         self.root=folder/"backups"/self.group
@@ -66,6 +70,29 @@ class Vault:
         with (self.root/"backup.lock").open("a") as f:
             fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
             yield
+
+    @contextmanager
+    def publication(self,exclusive=False):
+        # A switch may use a verified generation while the next one downloads.
+        # Only replacing the catalogue and pruning its blocks must wait.
+        with (self.root/"publication.lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield
+
+    @contextmanager
+    def release_point(self,host):
+        with self.publication():
+            entries=self.generations()
+            require(entries,"尚无完整异地备份")
+            item=entries[0]
+            require(len(item["lanes"])==len(host["slots"]),"备份分线不完整")
+            identity=self.verify(item)
+            require(identity==host.get("backupId"),"备份与主机存档历史或配置不一致")
+            require(type(item.get("finish")) is int and item["start"]<=item["finish"]<=time.time(),
+                    "备份时间异常")
+            require(0<=time.time()-item["start"]<=300,"异地备份超过五分钟，请等待新备份")
+            yield dict(at=item["start"],identity=identity,
+                       digest=digest("\n".join(r["digest"] for r in item["lanes"]).encode()))
 
     def generations(self):
         if not self.path.exists():
@@ -93,22 +120,29 @@ class Vault:
         Path(tmp.name).replace(self.blocks/key)
 
     def verify(self,item):
-        prefix=item["prefix"].split()
+        prefix=item["prefix"].split(" ")
+        histories=[]
         require(len(prefix)==5 and prefix[:2]==["IEB1",self.group] and
-                2<=len(item["lanes"])==int(prefix[3])<=8,"组号或分线不一致")
+                sha(prefix[2]) and re.fullmatch("[0-9a-f]{32}",prefix[4]) and
+                2<=len(item["lanes"])<=8 and prefix[3]==str(len(item["lanes"])),"组号或分线不一致")
         for lane,row in enumerate(item["lanes"]):
             check=hashlib.sha256()
             for i,key in enumerate(row["blocks"]):
                 path=self.blocks/sha(key)
-                require(not path.is_symlink() and 0<path.stat().st_size<=BLOCK,"损坏的分块")
+                require(not path.is_symlink() and path.is_file() and 0<path.stat().st_size<=BLOCK,"损坏的分块")
                 data=path.read_bytes()
                 require(digest(data)==key,"备份校验未通过")
                 if i==0:
-                    h=data.split(b"\n",1)[0].decode("ascii").split()
-                    require(h[:5]==prefix and len(h)==10 and h[5]==str(lane)
-                            and int(h[7])==row["seq"],"存档头不匹配")
+                    header,sep,_=data.partition(b"\n")
+                    h=header.decode("ascii").split(" ")
+                    require(sep and h[:5]==prefix and len(h)==10 and h[5]==str(lane)
+                            and re.fullmatch("[0-9a-f]{32}",h[6]) and h[7]==str(row["seq"])
+                            and 0<=row["seq"]<2**64 and h[8].isdigit() and 0<int(h[8])<2**128
+                            and sha(h[9]),"存档头不匹配")
+                    histories.append(h[6])
                 check.update(data)
             require(row["blocks"] and check.hexdigest()==row["digest"],"分线摘要异常")
+        return digest(" ".join(prefix+histories).encode("ascii"))
 
     def capture(self,pull,pause=time.sleep):
         with self.locked():
@@ -169,11 +203,12 @@ class Vault:
             if previous and previous["lanes"]==item["lanes"]:
                 saved=saved[1:]
             current=[item]+saved[:KEEP-1]
-            fleet.save(self.path,current)
-            live={k for entry in current for r in entry["lanes"] for k in r["blocks"]}
-            for path in self.blocks.iterdir():
-                if re.fullmatch("[0-9a-f]{64}",path.name) and path.name not in live and path.is_file():
-                    path.unlink()
+            with self.publication(exclusive=True):
+                fleet.save(self.path,current)
+                live={k for entry in current for r in entry["lanes"] for k in r["blocks"]}
+                for path in self.blocks.iterdir():
+                    if re.fullmatch("[0-9a-f]{64}",path.name) and path.name not in live and path.is_file():
+                        path.unlink()
             return item
 
     def export(self,folder,generation=0):

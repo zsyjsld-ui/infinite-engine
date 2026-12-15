@@ -1,4 +1,5 @@
 // Run from any directory with Rust 1.85+, the wasm32 target and Node.js 22+.
+// Linux also runs the local-only Python 3 fleet tests.
 // Set CARGO_NET_OFFLINE=true to use a populated local Cargo cache.
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
@@ -26,6 +27,7 @@ run(process.execPath, '--check', 'crates/infinite-server/src/owner/panel.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/releases.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/wizard.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/pair.mjs');
+if (process.platform === 'linux') run('python3', '-B', 'tools/fleet/test_fleet.py', '-v');
 cargo('check', '--workspace', '--all-targets');
 cargo('test', '-p', 'infinite-server', '--lib');
 cargo('test', '-p', 'infinite-server', '--example', 'deploy_check');

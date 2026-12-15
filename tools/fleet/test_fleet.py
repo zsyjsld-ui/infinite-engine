@@ -71,20 +71,131 @@ class ReleaseTest(unittest.TestCase):
             storage["pending"]=True
             self.assertFalse(agent.status()["ready"])
 
+    def starter_board(self):
+        self.config=dict(group=GROUP,starter=1,nodes={"1":"node1"})
+        self.rows={1:dict(self.rows[1],members=[1],workers=[],armed=False,primary=0,
+                         starter=True,owners=[1,2])}
+        b=self.board()
+        return b
+
+    def publish_on(self,b):
+        b.command(GROUP+"/"+b.snapshot()["nonce"]+"/publish/v2")
+        b.worker.join(5)
+        b.refresh()
+        self.assertTrue(b.snapshot()["ready"])
+
+    def seed(self,b):
+        source=BackupTest()
+        source.seq,source.calls,source.break_last=5,0,False
+        v=vault.Vault(b.config_path)
+        item=v.capture(source.pull,pause=lambda _:None)
+        self.rows[1]["backupId"]=vault.digest((item["prefix"]+(" "+"b"*32)*2).encode())
+        return v,item
+
+    def test_starter_requires_verified_backup_even_during_capture(self):
+        b=self.starter_board()
+        self.publish_on(b)
+        v,item=self.seed(b)
+        (v.blocks/item["lanes"][1]["blocks"][0]).write_bytes(b"damaged")
+        # Neither progress nor a stale green browser snapshot authorizes a switch.
+        for ok in (False,True):
+            b.update(backup=dict(active=True,ok=ok,at=item["start"]))
+            try:
+                b.command(GROUP+"/"+b.snapshot()["nonce"]+"/rollout/v2")
+            except agent.Refused:
+                pass
+            else:
+                b.worker.join(5)
+                b.refresh()
+            self.assertEqual(self.changes,[])
+            self.assertEqual(self.rows[1]["version"],OLD)
+
+    def test_board_revalidates_previous_generation_before_showing_it_as_available(self):
+        b=self.starter_board()
+        v,item=self.seed(b)
+        class ProbeComplete(Exception):
+            pass
+        def sample(expected):
+            def pause_before_pull(portal):
+                state=b.snapshot()["backup"]
+                self.assertTrue(state["active"])
+                self.assertEqual(state["ok"],expected)
+                raise ProbeComplete
+            with patch.object(vault,"tunnel",side_effect=pause_before_pull):
+                with self.assertRaises(ProbeComplete):
+                    b.backups(None)
+        sample(True)
+        (v.blocks/item["lanes"][0]["blocks"][0]).write_bytes(b"bad")
+        sample(False)
+
     def test_one_host_requires_explicit_starter_and_all_lanes(self):
         cfg=dict(self.config,nodes={"1":"node1"})
         with self.assertRaises(agent.Refused):
             fleet.Controller(cfg,self.path)
-        cfg["starter"]=1
-        self.rows={1:dict(self.rows[1],members=[1],workers=[],armed=False,primary=0,
-                          starter=True,owners=[1,2])}
-        ctrl=fleet.Controller(cfg,self.path,self.rpc)
+        b=self.starter_board()
+        ctrl=fleet.Controller(b.config,self.path,self.rpc)
+        with self.assertRaises(fleet.BackupError):
+            ctrl.rollout(NEW)
+        self.assertEqual(self.changes,[])
+        self.seed(b)
         ctrl.rollout(NEW)
         self.assertEqual(self.changes,[("switch",1)])
         for update in (dict(workers=[2]),dict(owners=[1]),dict(starter=False),dict(armed=True)):
             row=dict(self.rows[1],**update)
             with self.assertRaises(agent.Refused):
                 fleet.healthy({1:row},GROUP,{1:NEW},1)
+
+    def test_recheck_after_staging_and_pin_during_switch(self):
+        b=self.starter_board()
+        v,item=self.seed(b)
+        def rpc(alias,q):
+            if q["op"]=="switch":
+                self.assertEqual(q["backup"]["identity"],self.rows[1]["backupId"])
+                self.assertEqual(q["backup"]["at"],item["start"])
+                with (v.root/"publication.lock").open("a") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        vault.fcntl.flock(lock,vault.fcntl.LOCK_EX|vault.fcntl.LOCK_NB)
+            return self.rpc(alias,q)
+        ctrl=fleet.Controller(b.config,self.path,rpc)
+        with patch.object(fleet.time,"time",return_value=item["start"]+301):
+            with self.assertRaises(fleet.BackupError):
+                ctrl.rollout(NEW)
+        with patch.dict(self.rows[1],backupId=NEW):
+            with self.assertRaises(fleet.BackupError):
+                ctrl.rollout(NEW)
+        with patch.dict(self.rows[1],owners=[1,2,3],slots=[1,2,3]):
+            with self.assertRaises(fleet.BackupError):
+                ctrl.rollout(NEW)
+        self.assertEqual(self.changes,[])
+        with v.locked():
+            ctrl.rollout(NEW)
+        self.assertEqual(self.changes,[("switch",1)])
+        def damage(alias,q):
+            if q["op"]=="stage":
+                (v.blocks/item["lanes"][0]["blocks"][0]).write_bytes(b"bad")
+            return self.rpc(alias,q)
+        ctrl.rpc=damage
+        with self.assertRaises(fleet.BackupError):
+            ctrl.rollout(OLD)
+        self.assertEqual(self.changes,[("switch",1)])
+        self.assertNotIn("pending",ctrl.state)
+
+    def test_unhealthy_map_blocks_release_even_if_roles_are_healthy(self):
+        archive=dict(failed=0,overdue=False,blocked=False,storage="Healthy")
+        live=dict(archive,maintenance=False,players=1)
+        parts=[dict(epoch="3",slot=n,players=1,archive=archive,maintenance=False) for n in (1,2)]
+        setup=dict(storage=dict(hosts=[1,1,1]),members=[1],group=GROUP,starter=True,
+                   extra=False,workers=[],phase="running",hostError=0,partitions=parts)
+        state=dict(setup=setup,replicas=[3,3,3],stopped=False,id=1,live=live)
+        with patch.object(agent,"running",return_value=True),patch.object(agent,"installed",return_value=NEW), \
+                patch.object(agent,"api",side_effect=lambda path:state if path=="0/state" else {}):
+            self.assertFalse(agent.status()["ready"])
+            live["checkpoints"]=dict(count=2,blocked=1,rows=[[1],[2]])
+            self.assertFalse(agent.status()["ready"])
+            live["checkpoints"]["blocked"]=0
+            self.assertTrue(agent.status()["ready"])
+            live["checkpoints"]["rows"]=[[1],[3]]
+            self.assertFalse(agent.status()["ready"])
 
     def test_bootstrap_preserves_first_credential_and_checks_login_inventory(self):
         cfg=dict(starter=1,nodes={"1":"node1"},origin="https://assets.example.org",
@@ -257,6 +368,24 @@ class ReleaseTest(unittest.TestCase):
         ctrl.restore()
         self.assertNotIn("pending",ctrl.state)
         self.assertTrue(all(r["version"]==OLD for r in self.rows.values()))
+
+    def test_starter_agent_checks_history_and_deadline_before_stopping(self):
+        request=dict(op="switch",id=1,group=GROUP,old=OLD,new=NEW,tx="a"*32)
+        row=dict(self.rows[1],starter=True,workers=[],owners=[1,2],backupId=OLD)
+        with patch.object(agent,"ROOT",self.folder),patch.object(agent,"status",return_value=row), \
+                patch.object(agent,"installed",return_value=OLD),patch.object(agent,"stop") as stop:
+            with self.assertRaises(agent.Refused):
+                agent.dispatch(request)
+            request["backup"]=dict(identity=NEW,digest=NEW,at=int(agent.time.time()))
+            with self.assertRaises(agent.Refused):
+                agent.dispatch(request)
+            request["backup"].update(identity=OLD,at=100)
+            # Good at preflight, stale after hashing the local binary.
+            with patch.object(agent,"digest",side_effect=[OLD,NEW,NEW]), \
+                    patch.object(agent.time,"time",side_effect=[399,401]):
+                with self.assertRaises(agent.Refused):
+                    agent.dispatch(request)
+            stop.assert_not_called()
 
     def test_stop_not_confirmed_never_replaces_program(self):
         launch=self.folder/"server"

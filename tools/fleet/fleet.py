@@ -2,6 +2,7 @@
 """Private, SSH-operated release controller. Never run inside the public asset tree."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -173,6 +174,10 @@ def healthy(rows, group, expected, starter=None):
         require(len(armed) == 3 and len(primary) == 1 and primary <= voters, "管理主控正在切换")
 
 
+class BackupError(Refused):
+    """A new upgrade cannot start until a verified recovery point is available."""
+
+
 class Controller:
     def __init__(self, config, journal, rpc=remote):
         self.nodes = {int(k): v for k,v in config["nodes"].items()}
@@ -182,6 +187,7 @@ class Controller:
                 "主存档节点未登记")
         require(re.fullmatch("[0-9a-f]{12}", self.group) and (1 if self.starter else 3) <= len(self.nodes) <= 12 and
                 len(self.nodes) == len(set(self.nodes.values())) == len(config["nodes"]), "请核对组号与节点清单")
+        self.config = config
         self.path = journal
         self.rpc = rpc
         self.state = json.loads(journal.read_text()) if journal.exists() else {"versions": {}}
@@ -193,6 +199,8 @@ class Controller:
         q = {"op": op, "id": i, "group": self.group}
         if batch:
             q.update({k: batch[k] for k in ("old", "new", "tx")})
+        if op=="switch" and self.starter:
+            q["backup"]=batch["backup"]
         return self.rpc(self.nodes[i], q)
 
     def inspect(self):
@@ -259,16 +267,30 @@ class Controller:
         print("预下载并校验全组版本，游戏服务继续运行", flush=True)
         with ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(lambda i:self.call(i, "stage", batch), self.nodes))
+        baseline = rows
+        rows = self.wait(expected, baseline)
+        with ExitStack() as locks:
+            if self.starter:
+                from vault import Vault
+                try:
+                    vault = Vault(self.config, self.path.parent)
+                    batch["backup"] = locks.enter_context(vault.release_point(rows[self.starter]))
+                except TRANSIENT as e:
+                    raise BackupError("异地备份校验未通过，请检查备份时间、分线及存档历史") from e
+            self._switch_batch(batch, rows, expected, baseline)
+
+    def _switch_batch(self, batch, rows, expected, baseline):
+        old,version = batch["old"],batch["new"]
         self.state["pending"] = batch
         self.write()
         try:
-            baseline = rows
-            rows = self.wait(expected, baseline)
             while len(batch["touched"]) < len(rows):
                 # Re-evaluate ownership and leadership after each handover.
                 i = min(set(rows)-set(batch["touched"]), key=lambda n: (
                     not rows[n]["extra"], n == rows[n]["primary"], rows[n]["players"],
                     len(rows[n]["owners"]), n))
+                if self.starter and not 0<=time.time()-batch["backup"]["at"]<=300:
+                    raise BackupError("异地备份已过期，请等待新备份")
                 batch["touched"].append(i)
                 self.write()
                 print("切换节点", i, " 进度", len(batch["touched"]), "/", len(rows), flush=True)

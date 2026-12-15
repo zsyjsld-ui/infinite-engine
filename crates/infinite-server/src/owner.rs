@@ -2,7 +2,7 @@
 use std::{io, sync::{Arc,Mutex}, time::{Duration,Instant}};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinSet};
 use crate::{UnifiedEdgeHost as Host, edge_http::json_quote,
-    quorum::{ArchiveRecoveryStats, Failover, Group, world::{World,ReconnectStats}}};
+    quorum::{ArchiveRecoveryStats, Failover, Group, world::{World,ReconnectStats,CheckpointHealth}}};
 
 mod settings;
 mod launch;
@@ -16,6 +16,7 @@ struct Active {
     host: Arc<Host>,
     epoch: u64,
     recovery: Option<(ReconnectStats, ArchiveRecoveryStats)>,
+    checkpoints: Vec<CheckpointHealth>,
 }
 
 struct Local {
@@ -52,14 +53,16 @@ impl Prepared {
 
     pub fn edge(self, name: &str, host: &Arc<Host>) -> Node {
         let weak = Arc::downgrade(host);
-        self.node(name,None,move || Ok(weak.upgrade().map(|host|Active { host, epoch: 0, recovery: None })))
+        self.node(name,None,move || Ok(weak.upgrade().map(|host|Active { host, epoch: 0, recovery: None, checkpoints: vec![] })))
     }
 
     /// Follow the supervisor across elections without holding the host open.
     pub fn world(self, name: &str, group: &Group, service: &Failover<World>) -> Node {
         let current = service.observe_host();
         self.node(name,Some(group.clone()),move || {
-            Ok(current()?.map(|(host,epoch,stats,archives)|Active { host, epoch, recovery: Some((stats,archives)) }))
+            Ok(current()?.map(|(host,epoch,world)|Active { host, epoch,
+                recovery: Some((world.reconnect_stats(),world.archive_recovery())),
+                checkpoints:world.checkpoint_health() }))
         })
     }
 }
@@ -70,6 +73,24 @@ impl Node {
     pub fn tunnel(name: &str, port: u16, key: Key) -> Self {
         Self { name: name.into(), source: Source::Tunnel { port, key } }
     }
+}
+
+// Keep the complete health decision even when a very large world would
+// exceed the 32 KiB management tunnel. Always show affected slots first.
+fn checkpoint_json(mut maps: Vec<CheckpointHealth>) -> String {
+    if maps.is_empty() {return "null".into()}
+    maps.sort_by_key(|m| (!m.blocks_release(),m.slot));
+    let blocked=maps.iter().filter(|m|m.blocks_release()).count();
+    let mut rows=String::new();
+    for m in &maps {
+        let age=m.confirmed_age_ms.map_or_else(||"null".into(),|n|n.to_string());
+        let row=format!(r#"[{},{},{},"{:?}",{age},{},{}]"#,m.slot,m.map,m.channel,
+            m.state,m.consecutive_failures,m.required);
+        if rows.len()+row.len()+1>16*1024 {break}
+        if !rows.is_empty(){rows.push(',')}
+        rows.push_str(&row);
+    }
+    format!(r#"{{"count":{},"blocked":{blocked},"rows":[{rows}]}}"#,maps.len())
 }
 
 impl Local {
@@ -126,7 +147,7 @@ impl Local {
                 r#""warningKind":"{}","motionQuality":"{:?}","effort":"{:?}","packingPressure":{},"delayed":{},"late":{},"thinned":{},"#,
                 r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
                 r#""sizing":{},"maintenance":{},"paceSeconds":{},"batch":{},"#,
-                r#""accepted":{},"timeouts":{},"entry":{},"recovery":{}}}"#),
+                r#""accepted":{},"timeouts":{},"entry":{},"checkpoints":{},"recovery":{}}}"#),
                 host.local_addr(),a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
                 number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
                 number(assessment.map(|s|s.compute_bps)),json_quote(&pressure),
@@ -137,7 +158,7 @@ impl Local {
                 assessment.is_some_and(|v| v.motion_thinned),
                 storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
                 storage.checkpoint_overdue(),storage.memory.blocked,
-                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,host.entry_json(),recovery)
+                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,host.entry_json(),checkpoint_json(a.checkpoints),recovery)
         } else { "null".into() };
         let setup=self.station.as_ref().map(|s|s.status()).unwrap_or_else(||"null".into());
         let transfers=self.group.clone().or_else(||self.station.as_ref().and_then(|s|s.group()))

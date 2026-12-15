@@ -446,3 +446,5 @@ async fn connected_player_can_return_under_load_but_new_grants_wait() {
     first.shutdown().await;
     lab.stop().await;
 }
+
+mod checkpoints;
