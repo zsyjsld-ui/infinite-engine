@@ -1,14 +1,18 @@
 // A hint can only prepare presentation data. Only the authoritative redirect
 // consumes it. Never open an application module, connection or WASM map here.
 import { BLOCK } from './asset-format.mjs';
+import { foregroundBusy } from './resource-budget.mjs';
 
 const valid = id => Number.isInteger(id) && id >= 0 && id <= 0xffffffff;
 
-export function canPredict(view, connection = globalThis.navigator?.connection) {
+function canRetain(view, connection = globalThis.navigator?.connection) {
   return !globalThis.document?.hidden && !connection?.saveData && !/2g/.test(connection?.effectiveType) &&
-    !view?.health?.networkBusy && view?.tuning !== 'assets' && view?.tuning !== 'memory' &&
-    !(view?.qualityLevel >= 2) && !view?.cache?.loading && !view?.cache?.queuedCount &&
-    !view?.chunkCache?.jobs?.size;
+    !view?.health?.networkBusy && !view?.resourcePressure && view?.tuning !== 'assets' && view?.tuning !== 'memory' &&
+    !(view?.cache?.textureBytes > view?.cache?.maxBytes);
+}
+
+export function canPredict(view, connection) {
+  return canRetain(view,connection) && !foregroundBusy(view);
 }
 
 // Only skip automatic work for small local scenes with no arrival assets.
@@ -167,8 +171,12 @@ export class SceneTravel {
     return true;
   }
 
-  update(scene, position, now, {epoch,selected,enabled=true,onlyMap} = {}) {
-    if (!enabled || scene.prefetchAhead===false || (this.previous && this.previous.epoch!==epoch)) {
+  update(scene, position, now, {epoch,selected,enabled=true,onlyMap,view} = {}) {
+    // A foreground request blocks new work. Keep a completed destination
+    // within its original TTL so a short queue cannot force a second load.
+    const busy = foregroundBusy(view);
+    if (!enabled || scene.prefetchAhead===false || (this.previous && this.previous.epoch!==epoch) ||
+        (view && !canRetain(view)) || (busy && !this.job?.ready)) {
       this.cancel();
       this.previous=null;
       return;
@@ -184,6 +192,10 @@ export class SceneTravel {
     if (selected && !selected.policyClosed && portals.includes(selected) &&
         selected.targetMapId!==scene.mapId && valid(selected.targetMapId) &&
         (onlyMap==null || selected.targetMapId===onlyMap)) {
+      if (busy) {
+        if (this.job?.mapId!==selected.targetMapId) this.cancel();
+        return;
+      }
       if (now>=this.retry || (this.job && this.job.source!==selected))
         this.hint(selected.targetMapId,selected.landing,{source:selected,now});
       return;
@@ -193,7 +205,7 @@ export class SceneTravel {
     if (step>256) {this.cancel();return;}
     if (step<1) return;
     if (current && distance(current,position)>distance(current,prev)+1) this.cancel();
-    if (this.job?.explicit || now<this.retry || this.budget?.sliceMs===0) return;
+    if (busy || this.job?.explicit || now<this.retry || this.budget?.sliceMs===0) return;
     let best, nearest=Infinity;
     for (const list of [portals,edges]) {
       for (let i=0;i<Math.min(list.length,128);i++) {

@@ -1,3 +1,10 @@
+// Both the admission check and already-running previews must defer to
+// the same foreground queues. The active chunk cache excludes previews.
+export function foregroundBusy(view) {
+  return view?.qualityLevel >= 2 || view?.cache?.gpuBusy || view?.cache?.loading ||
+    view?.cache?.queuedCount || view?.chunkCache?.jobs?.size;
+}
+
 // One account for speculative work in a view. A real draw replenishes it.
 // Timers may wake a waiter after a draw but never grant more time on their own.
 export class ResourceBudget {
@@ -17,13 +24,13 @@ export class ResourceBudget {
     this.measuredAt=-Infinity;
   }
 
-  sample({gap,cpu,decode=0,gpu,gpuBusy,continuous,switchMs}) {
+  sample({gap,cpu,decode=0,gpu,gpuBusy,continuous,switchMs,resourcePressure,foreground,networkBusy}) {
     if (!continuous || !(gap>0 && gap<=500)) {
       this.reset();
       if (!continuous) this.sliceMs=this.left=0;
-      else if (switchMs!=null && switchMs+cpu+decode>=this.frameMs*.83) {
-        // The first frame has no previous gap. Its measured work still
-        // consumes the landing budget, even with an empty upload queue.
+      else if (gap>500 || gpuBusy || (switchMs ?? 0)+cpu+decode>=this.frameMs*.83) {
+        // Reset stale measurements without granting a fresh preview slice
+        // on a foreground freeze or an expensive first submission.
         this.pauses++;
         this.cooldown=2;
         this.sliceMs=this.left=0;
@@ -63,6 +70,9 @@ export class ResourceBudget {
       this.left=this.sliceMs;
       this.deadline=this.clock()+Math.max(0,frame-work-2);
     }
+    // Revoke any unspent slice too. Promotion bypasses this check for the
+    // requested destination without waking unrelated asset prefetches.
+    if (resourcePressure || foreground || networkBusy) this.sliceMs=this.left=0;
     if (this.left>0 && this.waiters.size && !this.waking) {
       this.waking=true;
       setTimeout(()=>{

@@ -30,6 +30,28 @@ function syncGl() {
 
 const sample={continuous:true,cpu:3,uploadMs:1,gpu:null,gap:16};
 
+test('GPU timer initialization stays off cold draws, immediate landings and unsignalled fences',()=>{
+  const {gl,canvas}=makeWebGL2Mock();
+  Object.assign(gl,syncGl());
+  const {scene,options}=crowdScene(1);
+  const view=new SpriteView(canvas,scene);
+  let queries=0;
+  view.gpuTime.begin=()=>{queries++;return null;};
+  const draw=t=>view.draw(scene.spawn,t,options);
+  draw(0);
+  assert.equal(queries,0);
+  draw(16);
+  assert.equal(queries,1);
+  view.switchScene(scene);
+  draw(32);
+  draw(48);
+  draw(64);
+  assert.equal(queries,1);
+  gl.state=gl.ALREADY_SIGNALED;
+  draw(80);
+  assert.equal(queries,2);
+});
+
 test('a normal one-frame GPU delay never throttles uploads, sustained delay yields without blocking',()=>{
   const gl=syncGl(), monitor=new TransitionMonitor();
   const record=monitor.start(gl,-6,-2);

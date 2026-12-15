@@ -132,8 +132,8 @@ export class SceneResidency {
 // Adapt presentation work with hysteresis. Never thin gameplay events,
 // change simulation time or request more entities as the camera turns.
 export class FrameBudget {
-  constructor() { this.level = 0; this.slow = 0; this.fast = 0; }
-  sample(dtMs) {
+  constructor() { this.level = this.pixelLevel = this.slow = this.fast = 0; }
+  sample(dtMs, health) {
     if (!Number.isFinite(dtMs) || dtMs <= 0 || dtMs > 500) {
       this.fast = this.slow = 0;
       return this.level;
@@ -141,7 +141,15 @@ export class FrameBudget {
     this.slow = dtMs > 24 ? this.slow + dtMs : Math.max(0,this.slow - dtMs);
     this.fast = dtMs < 19 ? this.fast + dtMs : 0;
     if (this.slow >= 600 || this.fast >= 4000) {
-      this.level = Math.max(0, Math.min(2, this.level + (this.slow >= 600 ? 1 : -1)));
+      // A strategy change or sampling reset alone must not resize a canvas.
+      // Re-evaluate even when the actor budget is already at its lowest.
+      if (this.slow >= 600) {
+        this.level = Math.min(2,this.level+1);
+        if (!health?.holdPixels()) this.pixelLevel = Math.min(this.level,this.pixelLevel+1);
+      } else {
+        this.level = Math.max(0,this.level-1);
+        this.pixelLevel = Math.max(0,this.pixelLevel-1);
+      }
       this.slow = this.fast = 0;
     }
     return this.level;

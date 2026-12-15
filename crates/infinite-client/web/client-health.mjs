@@ -64,10 +64,16 @@ function classify(s) {
   return issues.length ? issues : ['stable'];
 }
 
+// The load limiter must remain active even when GPU time or mixed CPU/GPU
+// work determines the headline strategy.
+function resourceIssue(issues) {
+  return issues.includes('memory') ? 'memory' : issues.includes('assets') ? 'assets' : null;
+}
+
 function measurement(duration) {
   const histories = {};
   for (const key of ['gap','cpu','decode','gpu','uploadMs','clockMs','jitterMs']) histories[key] = new Histogram();
-  return {duration, stats:windowStats(),histories, strategies:{}, minScale:1, maxLevel:0,
+  return {duration, stats:windowStats(),histories, strategies:{}, minScale:1, maxLevel:0, scaleChanges:0, limitedFrames:0,
     modes:new Set(), lastEcho:null};
 }
 
@@ -86,6 +92,7 @@ function summarize(run) {
     timing, peakQueue:s.peakQueue, peakBufferedBytes:s.peakBuffered, peakTextureBytes:s.peakTextures,
     peakWaitingBytes:s.peakReady, uploadBytes:s.uploaded, evictions:s.evictions,
     minScale:run.minScale, maxLevel:run.maxLevel, strategies:run.strategies,
+    scaleChanges:run.scaleChanges, limitedFrames:run.limitedFrames,
     issues, advice:issues.map(code=>explain(code)[1]),
   };
 }
@@ -102,10 +109,13 @@ export class ClientHealth {
     this.nextStrategy = null;
     this.pendingMs = 0;
     this.networkBusy = false;
+    this.resourcePressure = null;
+    this.pressureMs = 0;
     this.stats = windowStats();
     if (this.run) {
       this.run.stats.consecutive = 0;
       this.run.lastEcho = null;
+      this.run.lastScale = null;
     }
   }
 
@@ -118,6 +128,14 @@ export class ClientHealth {
 
   cancel() { this.run = null; }
 
+  // Called only on a slow-frame downshift. Use the current window before
+  // a stable strategy exists. Sparse evidence falls back to the last window.
+  holdPixels() {
+    const s = this.stats;
+    const signals = s.frames >= 5 && s.elapsed >= 200 ? classify(s) : this.issues;
+    return !signals.includes('gpu') && (signals.includes('cpu') || !!resourceIssue(signals));
+  }
+
   sample(f) {
     if (!f.continuous || !(f.gap > 0) || !Number.isFinite(f.gap)) {
       this.reset();
@@ -127,9 +145,17 @@ export class ClientHealth {
     if (this.stats.elapsed >= 800) {
       const issues = this.issues = classify(this.stats);
       this.networkBusy = issues.includes('network');
+      const pressure = resourceIssue(issues);
+      // Treat alternating cache and queue pressure as continuous contention.
+      if (!!pressure === !!this.resourcePressure) this.pressureMs = 0;
+      else this.pressureMs += Math.min(this.stats.elapsed,1000);
+      if (this.pressureMs >= (pressure ? 1600 : 3200)) {
+        this.resourcePressure = pressure;
+        this.pressureMs = 0;
+        if (!pressure && (this.strategy === 'memory' || this.strategy === 'assets')) this.strategy = 'balanced';
+      } else if (pressure && this.resourcePressure) this.resourcePressure = pressure;
       const strategy = issues.includes('gpu') && issues.includes('cpu') ? 'balanced' :
-        issues.includes('gpu') ? 'gpu' : issues.includes('memory') ? 'memory' :
-        issues.includes('assets') ? 'assets' : issues.includes('cpu') ? 'cpu' : 'balanced';
+        issues.includes('gpu') ? 'gpu' : pressure ?? (issues.includes('cpu') ? 'cpu' : 'balanced');
       if (strategy !== this.nextStrategy) this.pendingMs = 0;
       this.nextStrategy = strategy;
       this.pendingMs += Math.min(this.stats.elapsed,1000);
@@ -140,6 +166,9 @@ export class ClientHealth {
     if (!run) return;
     collect(run.stats,f);
     run.modes.add(f.world ? '3d' : 'classic');
+    if (run.lastScale != null && run.lastScale !== f.scale) run.scaleChanges++;
+    run.lastScale = f.scale;
+    if (f.resourcePressure) run.limitedFrames++;
     run.minScale = Math.min(run.minScale,f.scale);
     run.maxLevel = Math.max(run.maxLevel,f.level);
     const strategy = f.tuning ?? (f.adaptive ? this.strategy : 'fixed');
@@ -163,6 +192,7 @@ export class ClientHealth {
 
   snapshot() {
     return {strategy:this.strategy, issues:this.issues.slice(),networkBusy:this.networkBusy,
+      resourcePressure:this.resourcePressure,
       transition:this.transition ? {...this.transition} : null,
       elapsedMs:this.run?.stats.elapsed ?? null, report:this.report};
   }

@@ -27,8 +27,39 @@ test('CPU, packet decode, GPU and late frames back off immediately and recover g
     }
     budget.sample({...frame,continuous:false});
     assert.equal(budget.sliceMs,0);
-    budget.sample({...frame,gap:3000});
+    budget.sample({...frame,gap:0});
     assert.equal(budget.sliceMs,2);
+  }
+});
+
+test('a foreground freeze or costly startup cannot restart preview work on the stalled frame',()=>{
+  for (const event of [{gap:501},{gap:3000},{gap:0,cpu:14},{gap:0,gpuBusy:true}]) {
+    const budget=new ResourceBudget(()=>0);
+    budget.sample({...frame,...event});
+    assert.equal(budget.preview().remaining(),0);
+    for (const ms of [0,0,1,2]) {
+      budget.sample(frame);
+      assert.equal(budget.sliceMs,ms);
+    }
+  }
+});
+
+test('resource and foreground pressure pause existing previews but still allow a redirect',async()=>{
+  const budget=new ResourceBudget(()=>0);
+  for (const blocker of [{resourcePressure:'memory'},{resourcePressure:'assets'},
+      {foreground:true},{networkBusy:true}]) {
+    budget.sample(frame);
+    const asset=budget.preview(), destination=budget.preview();
+    assert.ok(asset.remaining()>0);
+    budget.sample({...frame,...blocker});
+    assert.equal(asset.remaining(),0);
+    const pending=asset.wait(), demanded=destination.wait();
+    destination.promote();
+    await demanded;
+    assert.equal(budget.waiters.size,1);
+    budget.sample(frame);
+    await pending;
+    assert.equal(budget.waiters.size,0);
   }
 });
 

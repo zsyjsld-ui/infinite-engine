@@ -84,7 +84,7 @@ function timerGl() {
     QUERY_RESULT_AVAILABLE:3,QUERY_RESULT:4,CURRENT_QUERY:5,
     getExtension(){return this.ext;},
     getQuery(){return this.active;},
-    getParameter(){return this.disjoint;},
+    getParameter(){this.checks++;return this.disjoint;},
     createQuery(){return {};},
     beginQuery(kind,q){this.active=q;},
     endQuery(){this.active=null;},
@@ -96,7 +96,7 @@ function timerGl() {
       return 18000000;
     },
     deleteQuery(){this.deleted++;},
-    results:0,deleted:0,
+    results:0,deleted:0,checks:0,
   };
 }
 
@@ -106,6 +106,7 @@ test('WebGL timer waits asynchronously, discards disjoint and stuck queries and 
   assert.equal(timer.begin({},0),null);
   assert.equal(sample(0),null);
   assert.equal(sample(110),null);
+  assert.equal(gl.checks,1); // No disjoint read while the result is unavailable.
   assert.equal(gl.results,0);
   gl.disjoint=gl.ready=true;
   assert.equal(sample(150),null);
@@ -113,8 +114,7 @@ test('WebGL timer waits asynchronously, discards disjoint and stuck queries and 
   assert.equal(gl.deleted,1);
   gl.disjoint=false;
   assert.equal(sample(260),18);
-  gl.ready=false;
-  assert.equal(sample(1500),null);
+  assert.equal(sample(1500),null); // Even a ready result can be stale.
   assert.equal(gl.results,1);
   timer.reset();
   assert.equal(gl.deleted,4);
@@ -122,6 +122,33 @@ test('WebGL timer waits asynchronously, discards disjoint and stuck queries and 
   assert.equal(sample(1800),null);
   assert.ok(gl.active.external);
   assert.equal(timer.query,null);
+});
+
+test('a stuck timer retires without reading a result or repeatedly checking disjoint',()=>{
+  const timer=new GpuTime(),gl=timerGl();
+  for (const now of [0,120,160,240,500,990]) {
+    assert.equal(timer.begin(gl,now),null);
+    timer.end();
+  }
+  assert.equal(gl.checks,1);
+  assert.equal(gl.deleted,0);
+  timer.begin(gl,1050);
+  timer.end();
+  assert.equal(gl.checks,2);
+  assert.equal(gl.deleted,1);
+  assert.equal(gl.results,0);
+  timer.reset();
+});
+
+test('reports count applied resource limits and only continuous scale changes',()=>{
+  const h=new ClientHealth();
+  h.start(1600);
+  drive(h,25,{resourcePressure:'memory'});
+  drive(h,25,{resourcePressure:'assets',scale:.85});
+  h.reset();
+  drive(h,50,{scale:1});
+  assert.equal(h.report.scaleChanges,1);
+  assert.equal(h.report.limitedFrames,50);
 });
 
 test('the live view handles CPU, GPU, network and fixed-quality policies independently',()=>{
@@ -149,6 +176,80 @@ test('the live view handles CPU, GPU, network and fixed-quality policies indepen
   assert.equal(fixed.tuning,'fixed');
   assert.equal(fixed.renderScale,1);
   assert.equal(fixed.cache.maxConcurrent,4);
+});
+
+test('sustained CPU work reduces animation cost without resizing at startup, cut or recovery',()=>{
+  const {scene,options}=crowdScene(3);
+  const {canvas}=makeWebGL2Mock(800,500);
+  const view=new SpriteView(canvas,scene);
+  let time=0;
+  const draw=(gap,workMs)=>{
+    view.draw(scene.spawn,time+=gap,{...options,workMs});
+    assert.equal(canvas.width,800);
+    assert.equal(view.renderScale,1);
+  };
+  view.health.start(8000);
+  for (let n=0;n<2;n++) {
+    for(let i=0;i<=50;i++) draw(40,18);
+    assert.equal(view.qualityLevel,2);
+    assert.equal(view.tuning,'cpu');
+    if (!n) view.switchScene(scene);
+  }
+  for(let i=0;i<500;i++) draw(16,0);
+  assert.equal(view.qualityLevel,0);
+  assert.equal(view.health.report.scaleChanges,0);
+  assert.equal(view.health.report.maxLevel,2);
+});
+
+test('GPU contention can still lower density after a CPU-only period at the lowest animation rate',()=>{
+  const {scene,options}=crowdScene(2);
+  const {canvas,gl}=makeWebGL2Mock(800,500);
+  Object.assign(gl,timerGl(),{ready:false});
+  const view=new SpriteView(canvas,scene);
+  const draw=i=>view.draw(scene.spawn,i*40,{...options,workMs:20});
+  for (let i=0;i<=60;i++) draw(i);
+  assert.equal(view.qualityLevel,2);
+  assert.equal(view.renderScale,1);
+  view.health.start(2400);
+  gl.ready=true;
+  for (let i=61;i<=120;i++) draw(i);
+  assert.equal(view.renderScale,.7);
+  assert.equal(view.health.report.scaleChanges,2);
+  assert.ok(view.health.report.issues.includes('gpu'));
+});
+
+test('cache and queue limits survive a simultaneous GPU diagnosis and release after recovery',()=>{
+  const {scene,options}=crowdScene(2);
+  const view=new SpriteView(makeWebGL2Mock().canvas,scene,null,{deviceMemory:8});
+  view.draw(scene.spawn,0,options);
+  const h=view.health;
+  drive(h,50,{gpu:18,textureBytes:frame.textureLimit+1});
+  assert.equal(h.resourcePressure,null);
+  drive(h,50,{gpu:18,queued:5});
+  assert.equal(h.strategy,'gpu');
+  assert.equal(h.resourcePressure,'assets');
+  view.frameBudget.level=2;
+  view.draw(scene.spawn,16,options);
+  assert.equal(view.cache.maxConcurrent,1);
+  assert.equal(view.resourceBudget.sliceMs,0);
+  assert.equal(view.cache.maxUploadBytesPerFrame,2*1024*1024);
+  drive(h,50,{gpu:18,textureBytes:frame.textureLimit+1});
+  assert.equal(h.snapshot().resourcePressure,'memory');
+  drive(h,198,{gpu:18});
+  assert.equal(h.resourcePressure,'memory');
+  drive(h,2,{gpu:18});
+  view.draw(scene.spawn,32,options);
+  assert.equal(view.cache.maxConcurrent,2);
+  assert.equal(view.resourcePressure,null);
+});
+
+test('alternating non-resource signals cannot leave an expired cache limit in force',()=>{
+  const h=new ClientHealth();
+  drive(h,100,{queued:8});
+  assert.equal(h.strategy,'assets');
+  for (let i=0;i<4;i++) drive(h,50,i%2 ? {cpu:14} : {gpu:16});
+  assert.equal(h.resourcePressure,null);
+  assert.equal(h.strategy,'balanced');
 });
 
 test('a single severe foreground freeze is reported while hidden time and cutovers are excluded',()=>{

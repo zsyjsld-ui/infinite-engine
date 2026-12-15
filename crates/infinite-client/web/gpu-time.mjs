@@ -112,12 +112,14 @@ export class GpuTime {
       let ms = null;
       if (this.query) {
         const ready = gl.getQueryParameter(this.query,gl.QUERY_RESULT_AVAILABLE);
-        const invalid = gl.getParameter(ext.GPU_DISJOINT_EXT);
-        if (!ready && !invalid && now-this.sent < 1000) {
+        if (!ready && now-this.sent < 1000) {
           this.next = now+32;
           return null;
         }
-        if (ready && !invalid) {
+        // The flag covers the whole interval since the last check. Read
+        // it only when consuming or retiring this query, before reuse.
+        const invalid = gl.getParameter(ext.GPU_DISJOINT_EXT);
+        if (ready && !invalid && now-this.sent < 1000) {
           const ns = gl.getQueryParameter(this.query,gl.QUERY_RESULT);
           if (Number.isFinite(ns) && ns > 0 && ns <= 2e9) ms = ns/1e6;
         }

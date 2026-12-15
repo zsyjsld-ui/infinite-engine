@@ -700,7 +700,7 @@ function draw(now) {
         travel.update(scene, position, now, {
           epoch:s.epoch, selected:battlePanel?.pendingApproach?.target?.portal,
           onlyMap:loader.release ? null : boot.scene.mapId,
-          enabled:!hidden && canPredict(view) && (loader.release!=null || boot.scene.mapId!=null),
+          view, enabled:!hidden && (loader.release!=null || boot.scene.mapId!=null),
         });
       }
       const renderEnd = performance.now();

@@ -30,7 +30,7 @@ import { sceneSteps } from './scene-geometry.mjs';
 export { prepareScene } from './scene-geometry.mjs';
 import { ViewStream, overlaps } from './scene-grid.mjs';
 import { ClientHealth } from './client-health.mjs';
-import { ResourceBudget } from './resource-budget.mjs';
+import { ResourceBudget, foregroundBusy } from './resource-budget.mjs';
 import { LandingTextures } from './landing-textures.mjs';
 import { GpuTime, TransitionMonitor } from './gpu-time.mjs';
 import { ActorBudget, FrameBudget, SceneResidency } from './scene-residency.mjs';
@@ -281,16 +281,30 @@ uniform sampler2D uPalette;
 out vec4 color;
 vec4 readImage() {
   // WebGL2 requires constant indices for sampler arrays.
-  ${IMAGE_UNITS.map((_,i) => i===IMAGE_UNITS.length-1
-    ? `return texture(uImage[${i}], vUv);`
-    : `if (vImage == ${i}) return texture(uImage[${i}], vUv);`).join('\n  ')}
+  switch (vImage) {
+    ${IMAGE_UNITS.map((_,i) => i===IMAGE_UNITS.length-1
+      ? `default: return texture(uImage[${i}], vUv);`
+      : `case ${i}: return texture(uImage[${i}], vUv);`).join('\n    ')}
+  }
 }
 void main() {
   float flash = clamp(max(0.0, max(vColor.r, max(vColor.g, vColor.b)) - 1.0), 0.0, 1.0);
   vec3 baseTint = min(vColor.rgb, vec3(1.0));
+  // One sampler dispatch for all texture formats. Keeping it outside the
+  // format branches avoids inlining the entire sampler array three times.
+  if (vPalette <= -1.5) {
+    if (vPalette > -2.5) {
+      color = vColor;
+    } else {
+      float d = length(vUv);
+      float ring = smoothstep(1.0, 0.86, d) * smoothstep(0.58, 0.72, d);
+      color = vec4(vColor.rgb, vColor.a * ring);
+    }
+    return;
+  }
+  vec4 px = readImage();
   if (vPalette >= 2.0) {
     // realm-assets indexed-v1 semantic GL_RGBA8: R=index, G=RLE alpha, B=kind(0|1|2|3)
-    vec4 px = readImage();
     float kind = floor(px.b * 255.0 + 0.5);
     if (kind < 0.5) { discard; }
     if (kind > 2.5) {
@@ -302,19 +316,12 @@ void main() {
       color = vec4(mix(lut.rgb * baseTint, vec3(1.0), flash), outA * vColor.a);
     }
   } else if (vPalette >= 0.0) {
-    float idx = floor(readImage().r * 255.0 + 0.5);
+    float idx = floor(px.r * 255.0 + 0.5);
     if (idx < 0.5) { discard; }
     vec4 lut = texture(uPalette, vec2((idx + 0.5) / 256.0, vPalette));
     color = vec4(mix(lut.rgb * baseTint, vec3(1.0), flash), lut.a * vColor.a);
-  } else if (vPalette > -1.5) {
-    vec4 t = readImage();
-    color = vec4(mix(t.rgb * baseTint, vec3(1.0), flash), t.a * vColor.a);
-  } else if (vPalette > -2.5) {
-    color = vColor;
   } else {
-    float d = length(vUv);
-    float ring = smoothstep(1.0, 0.86, d) * smoothstep(0.58, 0.72, d);
-    color = vec4(vColor.rgb, vColor.a * ring);
+    color = vec4(mix(px.rgb * baseTint, vec3(1.0), flash), px.a * vColor.a);
   }
 }`);
 }
@@ -569,14 +576,16 @@ export class SpriteView {
     this.#applyLevel(this.adaptiveQuality ? this.frameBudget.level : 0);
   }
 
+  get resourcePressure() {
+    return this.appliedPressure ?? (this.tuning === 'assets' || this.tuning === 'memory' ? this.tuning : null);
+  }
+
   #applyLevel(level) {
     this.qualityLevel = level;
     const mode = this.tuning = this.adaptiveQuality ? this.health.strategy : 'fixed';
-    // Preserve pixel density if work on the main thread or asset uploads
-    // dominate. Reduce actor work independently of the backing surface.
-    const pixels = ['cpu','assets','memory'].includes(mode) ? 0 : level;
-    const loading = mode === 'memory' ? Math.max(level,1) :
-      mode === 'gpu' ? Math.min(1,level) : level;
+    const pixels = this.pixelLevel = this.adaptiveQuality ? this.frameBudget.pixelLevel : 0;
+    this.appliedPressure = this.adaptiveQuality ? this.health.resourcePressure : null;
+    const loading = this.resourcePressure ? Math.max(level,1) : mode === 'gpu' ? Math.min(1,level) : level;
     this.renderScale = [1, 0.85, 0.7][pixels];
     this.cache.setUploadBudget(this.baseUpload / (1 << loading));
     this.cache.maxConcurrent = Math.max(1, Math.floor(this.baseConcurrency / (1 << loading)));
@@ -627,7 +636,7 @@ export class SpriteView {
     if (renderer?.previewChunk && renderer.loadChunk && plan.keys.length) {
       incoming.chunkTask=task;
       const parallel=!compact && this.cache.maxConcurrent>=2 && !this.cache.gpuBusy &&
-        !this.health.networkBusy && this.resourceBudget.landingMode!=='gpu' &&
+        !this.health.networkBusy && !this.resourcePressure && this.resourceBudget.landingMode!=='gpu' &&
         (task?.budget?.sliceMs ?? task?.remaining?.())>=2;
       const cache=incoming.cache=new SceneResidency({
         load:async(key,job)=>{
@@ -912,8 +921,7 @@ export class SpriteView {
 
   #streamAhead(position, now, options, box) {
     if (!this.stream.warm) return;
-    const pause = this.adaptiveQuality && (this.health.networkBusy ||
-      this.tuning === 'memory' || this.tuning === 'assets');
+    const pause = this.adaptiveQuality && (this.health.networkBusy || this.resourcePressure);
     const enabled = !pause && !this.cache.gpuBusy && this.resourceBudget.sliceMs>0 && !this.chunkCache?.jobs.size && this.scene.prefetchAhead !== false && options.continuous !== false &&
       this.qualityLevel < 2 && !this.cache.queuedCount && !this.cache.loading;
     const ahead = this.stream.predict(position,now,box,options.epoch,enabled);
@@ -1528,7 +1536,7 @@ export class SpriteView {
     if (!this.actorSurfaceTextures?.size) return;
     const gl = this.gl;
     for (const [key, entry] of this.actorSurfaceTextures.entries()) {
-      if (this.frame - entry.lastFrame > (this.tuning === 'memory' ? 12 : 90)) {
+      if (this.frame - entry.lastFrame > (this.resourcePressure === 'memory' ? 12 : 90)) {
         if (entry.texture && typeof gl.deleteTexture === 'function') {
           gl.deleteTexture(entry.texture);
         }
@@ -2048,7 +2056,7 @@ export class SpriteView {
     if (sample?.continuous===false || globalThis.document?.hidden || this.preparedFrame===this.frame ||
         this.qualityLevel>=2 || this.resourceBudget.landingMode!=='staged' ||
         cache.gpuBusy || cache.queuedCount || cache.loading || task.remaining()<.5 ||
-        this.tuning==='memory' || this.tuning==='assets' || this.health.networkBusy) return;
+        this.resourcePressure || this.health.networkBusy) return;
     this.preparedFrame=this.frame;
     const t=performance.now();
     try {
@@ -2076,9 +2084,9 @@ export class SpriteView {
     if (globalThis.document?.hidden) this.transition.reset();
     const gpuBusy=this.cache.gpuBusy=this.transition.pending(context);
     const cut=this.transition.record;
-    // Query initialization can require a driver round trip. Leave the
-    // first pressured submission to the real draw and the existing fence.
-    const gpu = cut && !cut.frames && cut.mode!=='immediate' ? null : this.gpuTime.begin(context,now);
+    // Keep driver state reads off the first submission, including an
+    // immediate landing, and off frames with an outstanding fence.
+    const gpu = gap>0 && continuous && !this.transition.misses ? this.gpuTime.begin(context,now) : null;
     try {
       this.#draw(position,now,options);
       if (this.deferredCatalog && this.width>0 && this.height>0 && !globalThis.document?.hidden && cut?.frames!==0) this.#finishCatalog();
@@ -2092,6 +2100,7 @@ export class SpriteView {
       gap, gpu, gpuBusy, cpu:Math.max(0,end-start) + (options.workMs ?? 0),
       decode:options.decodeMs ?? 0, link:options.link,
       world:!!this.ground, scale:this.renderScale, level:this.qualityLevel, tuning:this.tuning,
+      resourcePressure:this.resourcePressure, foreground:foregroundBusy(this), networkBusy:this.health.networkBusy,
       queued:cache.queuedCount, ready:cache.readyBytes, uploadLimit:cache.maxUploadBytesPerFrame,
       textureBytes:cache.textureBytes, textureLimit:cache.maxBytes,
       evicted:cache.evictions-(this.lastEvictions ?? cache.evictions),
@@ -2139,8 +2148,10 @@ export class SpriteView {
     this.lastDrawNow = now;
     if (this.adaptiveQuality) {
       const continuous = options.continuous !== false && !globalThis.document?.hidden;
-      const level = this.frameBudget.sample(continuous ? dtSeconds * 1000 : 0);
-      if (level !== this.qualityLevel || this.tuning !== this.health.strategy) this.#applyLevel(level);
+      const level = this.frameBudget.sample(continuous ? dtSeconds * 1000 : 0, this.health);
+      if (level !== this.qualityLevel || this.pixelLevel !== this.frameBudget.pixelLevel ||
+          this.tuning !== this.health.strategy || this.appliedPressure !== this.health.resourcePressure)
+        this.#applyLevel(level);
     }
     if (options.epoch !== undefined && this.lastCameraEpoch !== options.epoch) {
       this.lastCameraEpoch = options.epoch;

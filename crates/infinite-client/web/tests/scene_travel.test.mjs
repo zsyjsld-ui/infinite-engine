@@ -36,6 +36,45 @@ test('approach warms one nearby destination, reversal and discontinuities cancel
   assert.equal(travel.job,null);
 });
 
+test('a ready destination survives transient foreground demand without admitting more work',async()=>{
+  for (const view of [{qualityLevel:2},{cache:{loading:1}},{cache:{gpuBusy:true}},
+      {cache:{queuedCount:1}},{chunkCache:{jobs:new Set([1])}}]) {
+    const travel=new SceneTravel(id=>({id}));
+    travel.update(scene,point(5),0,{selected:portal});
+    await turn();
+    const timer=travel.job.timer;
+    travel.update(scene,point(15),100,{view});
+    assert.equal(travel.job.timer,timer);
+    assert.deepEqual(travel.takeReady(2),{id:2});
+    travel.update(scene,point(25),2000,{view,selected:portal});
+    assert.equal(travel.job,null);
+    assert.equal(travel.stats.started,1);
+  }
+});
+
+test('resource pressure, policy changes and reversal still retire a completed destination',async()=>{
+  for (const view of [{tuning:'gpu',resourcePressure:'memory'},{resourcePressure:'assets'},
+      {cache:{textureBytes:9,maxBytes:8}},{health:{networkBusy:true}}]) {
+    assert.equal(canPredict(view),false);
+    const travel=new SceneTravel(id=>({id}));
+    travel.update(scene,point(15),0,{selected:portal});
+    await turn();
+    travel.update(scene,point(25),16,{view});
+    assert.equal(travel.job,null);
+  }
+  const travel=new SceneTravel(id=>({id}));
+  const view={qualityLevel:2};
+  travel.update(scene,point(15),0,{selected:portal});
+  await turn();
+  travel.update(scene,point(2),100,{view});
+  assert.equal(travel.job,null);
+  travel.update(scene,point(5),2000,{selected:portal});
+  await turn();
+  const selected={...portal,targetMapId:3};
+  travel.update({...scene,portals:[portal,selected]},point(10),2100,{view,selected});
+  assert.equal(travel.job,null);
+});
+
 test('overlapping exits respect the selected portal, closure and server overrides',async()=>{
   const other={...portal,targetMapId:9};
   const map={...scene,portals:[portal,other]};
