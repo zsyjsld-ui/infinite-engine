@@ -128,6 +128,25 @@ class ReleaseTest(unittest.TestCase):
         (v.blocks/item["lanes"][0]["blocks"][0]).write_bytes(b"bad")
         sample(False)
 
+    def test_progress_never_refreshes_or_revalidates_the_previous_recovery_point(self):
+        b=self.starter_board()
+        _,item=self.seed(b)
+        class Stop(Exception):
+            pass
+        def stream(pull,progress):
+            self.assertTrue(b.snapshot()["backup"]["ok"])
+            b.update(backup=dict(b.snapshot()["backup"],ok=False))
+            progress(dict(stage="transfer",sent=42))
+            status=b.snapshot()["backup"]
+            self.assertEqual(status["transfer"]["sent"],42)
+            self.assertEqual(status["at"],item["start"])
+            self.assertFalse(status["ok"])
+            self.assertGreaterEqual(status["age"],0)
+            raise Stop
+        with patch.object(vault,"tunnel"),patch.object(vault.Vault,"capture",side_effect=stream):
+            with self.assertRaises(Stop):
+                b.backups(None)
+
     def test_one_host_requires_explicit_starter_and_all_lanes(self):
         cfg=dict(self.config,nodes={"1":"node1"})
         with self.assertRaises(agent.Refused):
@@ -439,6 +458,131 @@ class BackupTest(unittest.TestCase):
 
     def capture(self):
         return self.v.capture(self.pull,pause=lambda delay:None)
+
+    def stable_pull(self,op,body):
+        if op=="archive-block":
+            self.calls+=1
+            return self.blocks[int(body.split("/")[1])]
+        self.lane=int(body.split("/")[1])
+        seq=self.seq
+        prefix=f"{GROUP} {OLD} 2 {'a'*32}"
+        head=f"IEB1 {prefix} {self.lane} {'b'*32} {seq} 3 {NEW}\n".encode()
+        self.blocks=[head,b"S"*vault.STABLE_BLOCK,bytes([self.lane])*200]
+        size=sum(map(len,self.blocks))
+        want=vault.digest(b"".join(self.blocks))
+        return (f"IEB2 {prefix} {self.lane} {seq} {size} {want}\n"+
+                "".join(f"{len(b)} {vault.digest(b)}\n" for b in self.blocks)).encode()
+
+    def test_stable_pause_resume_and_no_double_throttling(self):
+        old=self.capture()
+        self.seq=100
+        delays,events=[],[]
+        def busy(op,body):
+            data=self.stable_pull(op,body)
+            if op=="archive-block" and self.lane==1 and body.endswith("/2"):
+                raise vault.Busy()
+            return data
+        with self.assertRaises(vault.Busy):
+            self.v.capture(busy,delays.append,events.append)
+        self.assertEqual(delays,[2,4,8])
+        self.assertEqual(events[-1]["stage"],"paused")
+        self.assertEqual(events[-1]["remaining"],200)
+        self.assertEqual(self.v.generations(),[old])
+        self.calls=0
+        item=self.v.capture(self.stable_pull,self.fail,events.append)
+        self.assertEqual((self.calls,item["sent"]),(1,200))
+        self.assertEqual(events[-1]["stage"],"verify")
+        self.assertEqual(item["sent"]+item["reused"],sum(sum(r["sizes"]) for r in item["lanes"]))
+        self.assertEqual(self.v.capture(self.stable_pull,self.fail)["sent"],0)
+        self.assertEqual(len(self.v.generations()),2)
+        for i in (0,1):
+            dst=self.root/str(i)
+            self.v.export(dst,i)
+            self.assertTrue((dst/"0.ieb").read_bytes().startswith(b"IEB1 "))
+            self.assertTrue((dst/"index").read_text().startswith("IEB1 "))
+
+    def test_upgrade_rebuilds_stable_ranges_locally_after_header_growth(self):
+        self.capture()
+        self.seq=10
+        sent=[]
+        def upgrade(op,body):
+            if op=="archive-block":
+                block=self.blocks[int(body.split("/")[1])]
+                sent.append(block)
+                return block
+            header=self.pull(op,body).splitlines()[0].replace(b"IEB1 ",b"IEB2 ")
+            head,tail=b"".join(self.blocks).split(b"\n",1)
+            self.blocks=[head+b"\n",tail[:80000],tail[80000:]]
+            return header+b"\n"+b"".join(f"{len(b)} {vault.digest(b)}\n".encode() for b in self.blocks)
+        item=self.v.capture(upgrade,self.fail)
+        self.assertEqual(len(sent),1)
+        self.assertTrue(sent[0].startswith(b"IEB1 ") and len(sent[0])<512)
+        self.assertGreaterEqual(item["reused"],4*vault.BLOCK)
+        self.assertEqual(self.v.capture(upgrade,self.fail)["sent"],0)
+
+    def test_retry_only_missing_blocks_and_repair_local_corruption(self):
+        failures=[]
+        def interrupted(op,body):
+            if op=="archive-block" and body.endswith("/1") and not failures:
+                failures.append(body)
+                raise ConnectionResetError()
+            return self.stable_pull(op,body)
+        delays,events=[],[]
+        item=self.v.capture(interrupted,delays.append,events.append)
+        self.assertEqual(delays,[1])
+        self.assertIn("retry",[e["stage"] for e in events])
+        self.assertEqual(self.calls,5)
+        (self.v.blocks/item["lanes"][0]["blocks"][1]).write_bytes(b"?"*vault.STABLE_BLOCK)
+        self.assertEqual(self.v.capture(self.stable_pull,self.fail)["sent"],vault.STABLE_BLOCK)
+
+    def test_malformed_variable_ranges_never_replace_a_generation(self):
+        saved=self.capture()
+        raw=self.stable_pull("archive",GROUP+"/0")
+        for bad in (raw.replace(b"81920 ",b"81921 "),raw.replace(b"81920 ",b"81919 "),
+                    raw.replace(b"81920 ",b"0 "),raw.replace(b"IEB2 ",b"IEB1 "),
+                    raw+b"1 "+NEW.encode()+b"\n",b"\n"*(vault.MAX_BLOCKS+2)):
+            with self.assertRaises(agent.Refused):
+                self.v.capture(lambda *_:bad,self.fail)
+            self.assertEqual(self.v.generations(),[saved])
+        def corrupted(op,body):
+            data=self.stable_pull(op,body)
+            return bytes(len(data)) if op=="archive-block" else data
+        with self.assertRaises(agent.Refused):
+            self.v.capture(corrupted,self.fail)
+        self.assertEqual(self.v.generations(),[saved])
+        row=self.v.capture(self.stable_pull,self.fail)
+        row["lanes"][0]["sizes"][0]+=1
+        fleet.save(self.v.path,[row])
+        with self.assertRaises(agent.Refused):
+            self.v.export(self.root/"broken")
+
+    def test_tunnel_negotiates_with_old_hosts_and_bounds_large_indexes(self):
+        link=self.root/"starter.link"
+        link.write_text("12345/"+OLD)
+        link.chmod(0o600)
+        pull=vault.tunnel(self.root)
+        with patch.object(vault.http.client,"HTTPConnection") as socket:
+            conn=socket.return_value
+            r=conn.getresponse.return_value
+            r.status=200
+            for header,data in [(None,b"IEB1 old"),("stable",b"IEB2 "+bytes(70000))]:
+                r.length=len(data)
+                r.read.return_value=data
+                r.getheader.return_value=header
+                self.assertEqual(pull("archive",GROUP+"/0"),data)
+                self.assertEqual(conn.request.call_args[1]["headers"]["X-Infinite-Archive"],"stable")
+            r.getheader.return_value=None
+            with self.assertRaises(agent.Refused):
+                pull("archive",GROUP+"/0")
+            r.length=vault.MAX_INDEX+1
+            with self.assertRaises(agent.Refused):
+                pull("archive",GROUP+"/0")
+            r.status=409
+            with self.assertRaises(vault.Unavailable):
+                pull("archive",GROUP+"/0")
+            r.status=429
+            with self.assertRaises(vault.Busy):
+                pull("archive-block",NEW+"/1")
 
     def test_incremental_resume_and_no_partial_publication(self):
         first=self.capture()

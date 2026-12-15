@@ -609,7 +609,8 @@ async fn read_more(
 
 #[derive(Clone, Copy)]
 pub(crate) enum Traffic<'a> {
-    Direct,
+    // The management listener selects only low-priority responses.
+    Management(fn(&EdgeHttpResponse) -> bool),
     Game(&'a crate::machine::Meter, &'a std::sync::atomic::AtomicU64),
     Assets(&'a crate::resources::Delivery),
 }
@@ -617,21 +618,16 @@ pub(crate) enum Traffic<'a> {
 impl Traffic<'_> {
     async fn grant(self, limit: usize) -> usize {
         match self {
-            Self::Direct => limit,
             Self::Assets(link) => link.grant(limit).await,
-            Self::Game(meter, _) => loop {
-                let m = &meter.machine;
-                let (n, _) = m.clock.grant(limit, 0, || m.status().bulk_kbps).await;
-                if n != 0 { return n; }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            },
+            Self::Management(_) => crate::machine::process().grant_bulk(limit).await,
+            Self::Game(meter, _) => meter.machine.grant_bulk(limit).await,
         }
     }
 
     fn sent(self, n: usize, bulk: bool, waited: Duration) {
         use std::sync::atomic::Ordering::Relaxed;
         match self {
-            Self::Direct => {}
+            Self::Management(_) => {}
             Self::Assets(link) => link.sent(n, waited),
             Self::Game(meter, total) => {
                 if bulk { meter.files.fetch_add(n as u64, Relaxed); }
@@ -911,6 +907,14 @@ async fn write_http_response(
     let mut bulk = !is_head && (matches!(resp.body, EdgeHttpBody::File { .. })
         || resp.body.content_length() >= FILE_STREAM_CHUNK_BYTES as u64);
     let mut _slot = None;
+    if let Traffic::Management(paced) = traffic {
+        bulk = !is_head && paced(&resp);
+        if bulk && crate::machine::status().bulk_kbps == 0 {
+            resp = EdgeHttpResponse::new(429).with_header("Retry-After", "2")
+                .with_header("Cache-Control", "no-store");
+            bulk = false;
+        }
+    }
     if let Traffic::Game(meter, _) = traffic {
         if bulk {
             _slot = meter.machine.files.clone().try_acquire_owned().ok();

@@ -86,7 +86,13 @@ class Board:
                     except TRANSIENT:
                         pass
                 self.update(backup=state.copy())
-                item=store.capture(tunnel(portal))
+                def progress(transfer):
+                    # A release preflight can invalidate the previous generation
+                    # while we download. Progress alone must never re-enable it.
+                    with self.lock:
+                        self.data["backup"]=dict(self.data["backup"],transfer=transfer)
+                    state["transfer"]=transfer
+                item=store.capture(tunnel(portal),progress=progress)
                 state.update(at=item["start"],lanes=len(item["lanes"]),sent=item["sent"],ok=True)
             except TRANSIENT:
                 state["ok"]=False
@@ -101,6 +107,9 @@ class Board:
     def snapshot(self):
         with self.lock:
             result = self.data.copy()
+            if result.get("backup",{}).get("at"):
+                backup=result["backup"]
+                result["backup"]=dict(backup,age=int(time.time())-backup["at"])
             if not result["busy"] and time.monotonic()-self.at > 60:
                 result.update(ready=False, stale=True, message="检查已过期，请核对版本服务和 SSH 连接")
             return result

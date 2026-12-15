@@ -186,3 +186,24 @@ test('map failure wins over bandwidth advice even when role storage is healthy',
   assert.equal(mapStatus([2,18,1,'Skipped',3000,0,false]).label,'沿用上次');
   assert.equal(state({checkpoints:{count:1,blocked:0,rows:[rows[1]]}}).color,'green');
 });
+
+import {backupSummary} from './releases.mjs';
+
+test('backup age comes from the last verified batch and progress estimates only this lane',()=>{
+  const b={ok:true,active:true,at:100,age:300,transfer:{
+    stage:'transfer',lane:2,count:4,sent:1024,reused:1048576,remaining:2200,rate:1024}};
+  const info=backupSummary(b,9999);
+  assert.ok(info.recent);
+  assert.match(info.transfer,/分线 2\/4.*复用 1.0 MiB.*本线约剩 3 秒/);
+  assert.match(info.risk,/5 分 0 秒.*可能丢失/);
+  for(const age of [301,-1]) assert.equal(backupSummary({...b,age}).recent,false);
+  assert.equal(backupSummary({...b,ok:false}).recent,false);
+  assert.equal(backupSummary({at:100,ok:true},401).recent,false);
+  assert.equal(backupSummary().recent,false);
+  b.transfer.rate=0;
+  assert.match(backupSummary(b).transfer,/估算/);
+  for(const stage of ['paused','retry','verify']) {
+    b.transfer.stage=stage;
+    assert.doesNotMatch(backupSummary(b).transfer,/约剩|估算/);
+  }
+});

@@ -188,6 +188,16 @@ pub(crate) fn process() -> Arc<Machine> {
 }
 
 impl Machine {
+    // Call with a per-write timeout. Re-sample foreground demand even if
+    // an in-flight background response has already started.
+    pub async fn grant_bulk(&self, limit: usize) -> usize {
+        loop {
+            let (n, _) = self.clock.grant(limit, 0, || self.status().bulk_kbps).await;
+            if n != 0 { return n; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub fn register(self: &Arc<Self>, ceiling: u32, cpu_limit: u32, host: bool) -> Meter {
         let load = Load { ceiling, cpu_limit, hosts: u32::from(host), ..Load::default() };
         let sample = Arc::new(Mutex::new(Sample { load, at: Instant::now(), bytes: 0, work_us: 0 }));

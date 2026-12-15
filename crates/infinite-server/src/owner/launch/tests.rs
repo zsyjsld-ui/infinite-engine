@@ -224,20 +224,25 @@ async fn starter_recovery_checks_every_lane_and_reopens_the_original_history() {
     assert!(state.contains(r#""checkpoints":{"count":4,"blocked":0,"rows":["#));
     let mut histories=Vec::new();
     let label=first.0.state.lock().unwrap().mounted.as_ref().unwrap().plan.label.clone();
-    assert!(first.0.capture("invalid/0").await.is_err());
+    assert!(first.0.capture("invalid/0",true).await.is_err());
     let dir=target.0.join("2/recover");
     fs::create_dir_all(&dir).unwrap();
     let mut index=String::new();
     for lane in 0..4 {
-        let head=first.0.capture(&format!("{label}/{lane}")).await.unwrap();
+        let stable=lane!=0;
+        let head=first.0.capture(&format!("{label}/{lane}"),stable).await.unwrap();
         let fields=head.lines().next().unwrap().split(' ').collect::<Vec<_>>();
+        assert_eq!(fields[0],if stable {"IEB2"} else {"IEB1"});
         if lane==0 {index=fields[..5].join(" ")+"\n";}
         let hash=fields[8];
         index.push_str(&format!("{hash}\n"));
         let mut image=Vec::new();
         for (n,line) in head.lines().skip(1).enumerate() {
-            let chunk=first.0.block(&format!("{hash}/{n}")).unwrap();
-            assert_eq!(line,plan::hex(&Sha256::digest(&chunk)));
+            let request=format!("{hash}/{n}");
+            assert!(first.0.block(&request,!stable).is_err());
+            let chunk=first.0.block(&request,stable).unwrap();
+            let digest=plan::hex(&Sha256::digest(&chunk));
+            assert_eq!(line,if stable {format!("{} {digest}",chunk.len())} else {digest});
             image.extend(chunk);
         }
         assert_eq!(hash,plan::hex(&Sha256::digest(&image)));

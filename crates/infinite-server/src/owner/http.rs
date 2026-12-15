@@ -143,7 +143,8 @@ impl Console {
                     conn = listener.accept() => {
                         let Ok((socket,addr)) = conn else {break};
                         if jobs.len()>=48 { continue; }
-                        let work = crate::edge_http::serve_http_connection(socket,addr,handler.clone(),16384,signal.clone(),crate::edge_http::Traffic::Direct);
+                        let work = crate::edge_http::serve_http_connection(socket,addr,handler.clone(),16384,signal.clone(),crate::edge_http::Traffic::Management(|reply|
+                            reply.headers.iter().any(|(name,_)|name=="X-Infinite-Archive")));
                         jobs.spawn(async move { let _ = timeout(Duration::from_secs(35),work).await; });
                     }
                 }
@@ -237,11 +238,20 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
         let site=local.station.as_ref().ok_or(409u16)?;
         let body=r.body_utf8().map_err(|_|400u16)?;
         if body.len()>80 {return Err(400)}
-        return if r.path=="/api/archive" {
-            Ok(Response::text(200,site.capture(body).await?).with_header("Cache-Control","no-store"))
-        } else {
-            Ok(Response::bytes(200,"application/octet-stream",site.block(body)?).with_header("Cache-Control","no-store"))
+        let stable=match r.header("x-infinite-archive") {
+            Some("stable")=>true,
+            None=>false,
+            _=>return Err(400),
+        };
+        if crate::machine::status().bulk_kbps==0 {
+            return Ok(Response::new(429).with_header("Retry-After","2"))
         }
+        let response=if r.path=="/api/archive" {
+            Response::text(200,site.capture(body,stable).await?)
+        } else {
+            Response::bytes(200,"application/octet-stream",site.block(body,stable)?)
+        };
+        return Ok(response.with_header("X-Infinite-Archive",if stable {"stable"} else {"fixed"}))
     }
     if r.path=="/api/seed" && r.method=="POST" {
         return Ok(Response::text(200,pair::seed(r.body_utf8().map_err(|_|400u16)?)?));

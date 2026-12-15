@@ -1,3 +1,40 @@
+function bytes(n) {
+  if(n<1024) return n+' B';
+  if(n<1048576) return (n/1024).toFixed(1)+' KiB';
+  return (n/1048576).toFixed(1)+' MiB';
+}
+
+function duration(n) {
+  if(n<60) return n+' 秒';
+  const m=Math.floor(n/60);
+  return (m<60?m+' 分':Math.floor(m/60)+' 小时 '+m%60+' 分')+' '+n%60+' 秒';
+}
+
+export function backupSummary(b,now=Math.floor(Date.now()/1000)) {
+  // Prefer the resource host's clock. Older boards only supply Unix time.
+  const age=b?.age??(now-b?.at);
+  const verified=b?.ok===true && b.at>0 && Number.isInteger(age) && age>=0;
+  const recent=verified && age<=300;
+  const risk=verified?'恢复点距今 '+duration(age)+'，此后写入和未提交变更可能丢失。'+
+    (recent?'':'已超过 5 分钟，暂停版本切换。'):'尚未确认可用恢复点，暂停版本切换。';
+  const p=b?.transfer;
+  const parts=[];
+  if(p) {
+    if(p.stage==='paused') parts.push('游戏服繁忙，等待带宽');
+    else if(p.stage==='retry') parts.push('连接中断，准备续传');
+    else if(b.active && p.stage==='verify') parts.push('正在校验整批备份');
+    else if(b.active) parts.push('分线 '+p.lane+(p.count?'/'+p.count:''));
+    else if(!b.ok) parts.push('本轮未完成');
+    parts.push('已传 '+bytes(p.sent),'复用 '+bytes(p.reused));
+    if(b.active && p.stage==='transfer' && p.remaining>0) {
+      if(p.rate>0) parts.push(bytes(p.rate)+'/秒','本线约剩 '+duration(Math.ceil(p.remaining/p.rate)));
+      else parts.push('正在估算本线用时');
+    }
+    if(p.legacy) parts.push('旧版限速');
+  }
+  return {recent,risk,transfer:parts.join(' · ')};
+}
+
 // The portal may only request reviewed files from the private staging area.
 export function releases({$,api,confirmChange}) {
   let view, storage, starter=false, pending=false, revision=0;
@@ -18,14 +55,17 @@ export function releases({$,api,confirmChange}) {
   function render(s) {
     view=s;
     $('backupBox').hidden=!starter;
-    const backup=s?.backup, age=Math.floor(Date.now()/1000)-backup?.at;
-    const recent=backup?.at && age>=0 && age<=300;
+    const backup=s?.backup;
+    const {recent,risk,transfer}=backupSummary(backup);
     if(starter) {
-      const healthy=recent && backup.ok;
+      const healthy=recent;
       const status=healthy?(backup.active?'已有可用备份 · 更新中':'已校验'):
-        backup?.active?'等待有效备份':backup?.ok?'备份较旧':'需要检查';
-      $('backupBadge').replaceChildren(span(status,'pill '+(healthy?'green':backup?.active?'blue':'amber')));
-      $('backupDetail').textContent=backup?.at?'上次采集开始 · '+new Date(backup.at*1000).toLocaleString()+
+        backup?.ok?'备份较旧':backup?.active?'等待有效备份':'需要检查';
+      $('backupBadge').replaceChildren(span(status,'pill '+(healthy?'green':backup?.active && !backup.ok?'blue':'amber')));
+      $('backupTransfer').textContent=transfer;
+      $('backupTransfer').hidden=!transfer;
+      $('backupRisk').textContent=risk;
+      $('backupDetail').textContent=backup?.at?'上批采集开始 · '+new Date(backup.at*1000).toLocaleString()+
         ' · '+backup.lanes+' 条分线':'尚未确认完整备份';
       const distributed=storage?.hosts?.length===3;
       const layout=!storage?'暂时无法确认副本位置。':storage.pending?
@@ -33,7 +73,7 @@ export function releases({$,api,confirmChange}) {
       $('backupTip').textContent=layout+(healthy?
         (distributed?'单机离线时先检查剩余两票和分线接管状态。':storage && !storage.pending?
           '首机故障时，须先隔离原机，再用资源服备份恢复。':'请在开服组网查看副本状态。'):backup?.active?
-        '正在从游戏服增量拉取，请等待整批校验完成。':'请检查资源服备份进程、SSH 隧道和可用磁盘。');
+        '请等待整批校验完成。若持续等待带宽，请检查游戏服出口负载。':'请检查资源服备份进程、SSH 隧道和可用磁盘。');
     }
     $('rollout').textContent=starter?'停服升级':'全组滚动升级';
     $('entryBox').hidden=!s?.quality?.length;
@@ -49,7 +89,7 @@ export function releases({$,api,confirmChange}) {
     $('releaseBox').hidden=!s;
     if(!s) return;
     const frozen=pending || s.busy || s.stale, paused=s.recover && !s.busy;
-    const ok=s.ready && !paused && (!starter || recent && backup.ok===true);
+    const ok=s.ready && !paused && (!starter || recent);
     const state=s.stale?'已过期':frozen?'执行中':paused?'需要恢复':ok?'全组就绪':'等待检查';
     $('releaseBadge').replaceChildren(span(state,'pill '+(frozen?'blue':ok?'green':'amber')));
     $('releaseTitle').textContent=s.current?'当前版本 '+label(s,s.current):'正在核对各机版本';

@@ -5,11 +5,59 @@ use infinite_store::{JournalMark, replica::{State as Head, IMAGE_LIMIT}};
 use sha2::{Digest,Sha256};
 
 const BLOCK:usize=64*1024;
+// A small row can take a 64 KiB group just past the target. Keep it whole.
+const STABLE_BLOCK:usize=80*1024;
 type Checked<T>=Result<T,u16>;
 
 pub(super) struct Capture {
     id:String,
     data:Vec<u8>,
+    stable:bool,
+    ends:Vec<usize>,
+}
+
+impl Capture {
+    fn new(mut data:Vec<u8>,image:&[u8],blocks:Vec<std::ops::Range<usize>>,stable:bool)->Self {
+        let offset=data.len();
+        data.extend_from_slice(image);
+        let mut ends=Vec::new();
+        if stable {
+            // Join the variable IEB1 line to the replica envelope. Restart
+            // splitting at every record boundary, even after oversized rows.
+            for r in blocks {
+                let mut start=offset+r.start;
+                let end=offset+r.end;
+                while end-start>STABLE_BLOCK {
+                    start+=STABLE_BLOCK;
+                    ends.push(start);
+                }
+                ends.push(end);
+            }
+        } else {
+            ends.extend((BLOCK..data.len()).step_by(BLOCK));
+            ends.push(data.len());
+        }
+        Self{id:checksum(&data),data,stable,ends}
+    }
+
+    fn block(&self,n:usize)->Checked<&[u8]> {
+        let end=*self.ends.get(n).ok_or(409u16)?;
+        let start=if n==0 {0} else {self.ends[n-1]};
+        Ok(&self.data[start..end])
+    }
+
+    fn index(&self,prefix:&str,lane:usize,seq:u64)->Checked<String> {
+        // IEB2 only describes the transfer. The file and restore index stay IEB1.
+        let tag=if self.stable {"IEB2"} else {"IEB1"};
+        let mut index=format!("{tag}{} {lane} {seq} {} {}\n",&prefix[4..],self.data.len(),self.id);
+        for n in 0..self.ends.len() {
+            let block=self.block(n)?;
+            if self.stable {index.push_str(&format!("{} ",block.len()));}
+            index.push_str(&checksum(block));
+            index.push('\n');
+        }
+        Ok(index)
+    }
 }
 
 pub(super) fn decode<const N:usize>(s:&str)->Checked<[u8;N]> {
@@ -39,7 +87,7 @@ impl Station {
         checksum(key.as_bytes())
     }
 
-    pub(in crate::owner) async fn capture(self:&Arc<Self>,input:&str)->Checked<String> {
+    pub(in crate::owner) async fn capture(self:&Arc<Self>,input:&str,stable:bool)->Checked<String> {
         let (label,n)=input.split_once('/').ok_or(400u16)?;
         let lane=n.parse::<usize>().map_err(|_|400u16)?;
         let guard=self.exporting.clone().try_lock_owned().map_err(|_|409u16)?;
@@ -56,27 +104,24 @@ impl Station {
             let _guard=guard;
             // Only one image in memory, no per-request accumulation.
             out.lock().unwrap().take();
-            let (s,mut image)=lane_group.capture(confirmed).map_err(|_|503u16)?;
-            let mut data=format!("{prefix} {lane} {} {} {} {}\n",plan::hex(&s.mark.history),s.mark.sequence,
+            let image=lane_group.capture(confirmed).map_err(|_|503u16)?;
+            let s=image.head;
+            let header=format!("{prefix} {lane} {} {} {} {}\n",plan::hex(&s.mark.history),s.mark.sequence,
                 s.accepted,plan::hex(&s.mark.digest)).into_bytes();
-            data.append(&mut image);
-            let id=checksum(&data);
-            let mut index=format!("{prefix} {lane} {} {} {id}\n",s.mark.sequence,data.len());
-            for block in data.chunks(BLOCK) {
-                index.push_str(&checksum(block));
-                index.push('\n');
-            }
-            *out.lock().unwrap()=Some(Capture{id,data});
+            let capture=Capture::new(header,&image.bytes,image.blocks,stable);
+            drop(image.bytes);
+            let index=capture.index(&prefix,lane,s.mark.sequence)?;
+            *out.lock().unwrap()=Some(capture);
             Ok(index)
         }).await.map_err(|_|500u16)?
     }
 
-    pub(in crate::owner) fn block(&self,input:&str)->Checked<Vec<u8>> {
+    pub(in crate::owner) fn block(&self,input:&str,stable:bool)->Checked<Vec<u8>> {
         let (id,n)=input.split_once('/').ok_or(400u16)?;
-        let at=n.parse::<usize>().ok().and_then(|n|n.checked_mul(BLOCK)).ok_or(400u16)?;
+        let at=n.parse::<usize>().map_err(|_|400u16)?;
         let export=self.export.lock().unwrap();
-        let c=export.as_ref().filter(|c|c.id==id && at<c.data.len()).ok_or(409u16)?;
-        Ok(c.data[at..(at+BLOCK).min(c.data.len())].to_vec())
+        let c=export.as_ref().filter(|c|c.id==id && c.stable==stable).ok_or(409u16)?;
+        Ok(c.block(at)?.to_vec())
     }
 }
 
@@ -132,4 +177,59 @@ pub(super) fn restore(dir:&Path,manifest:[u8;32],groups:Vec<Group>)->Checked<()>
         g.seed(dir,lane,state,&image).map_err(|_|500u16)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infinite_store::{RecordKey,Records,replica};
+    use std::collections::HashSet;
+
+    #[test]
+    fn stable_archive_survives_sequence_rollover_and_record_growth() {
+        compare_layouts(256);
+    }
+
+    #[test]
+    #[ignore = "12 MiB transfer comparison"]
+    fn archive_transfer_volume() {
+        compare_layouts(3072);
+    }
+
+    fn compare_layouts(records:u64) {
+        let mut rows=Records::new();
+        for id in 0..records {
+            rows.insert(RecordKey{table:2,id},id.to_le_bytes().repeat(512).into());
+        }
+        let mut seen:[HashSet<[u8;32]>;2]=Default::default();
+        for (seq,len) in [(98,0),(99,4096),(100,4096),(101,4097)] {
+            if len!=0 {rows.insert(RecordKey{table:2,id:0},vec![seq as u8;len].into());}
+            let mark=JournalMark{history:[1;16],sequence:seq,digest:[seq as u8;32]};
+            let image=replica::image(mark,&rows).unwrap();
+            let header=format!("IEB1 {:012x} {:064x} 4 {:032x} 0 {:032x} {seq} 3 {seq:064x}\n",1,2,1,1).into_bytes();
+            let mut sent=[0;2];
+            for (i,stable) in [false,true].into_iter().enumerate() {
+                let c=Capture::new(header.clone(),&image,replica::image_blocks(&rows),stable);
+                assert_eq!(c.ends.last(),Some(&c.data.len()));
+                for n in 0..c.ends.len() {
+                    let block=c.block(n).unwrap();
+                    assert!(!block.is_empty() && block.len()<=STABLE_BLOCK);
+                    if seen[i].insert(Sha256::digest(block).into()) {sent[i]+=block.len();}
+                }
+            }
+            println!("seq={seq} fixed={} stable={}",sent[0],sent[1]);
+            if seq>=100 {
+                assert!(sent[0]>=image.len());
+                assert!(sent[1]<=STABLE_BLOCK+512);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_ranges_restart_at_the_next_record() {
+        let n=2*STABLE_BLOCK+1;
+        let c=Capture::new(vec![0;20],&vec![1;n+16],vec![0..8,8..n+8,n+8..n+16],true);
+        assert_eq!(c.ends,[28,28+STABLE_BLOCK,28+2*STABLE_BLOCK,28+n,36+n]);
+        assert!(c.block(usize::MAX).is_err());
+    }
 }

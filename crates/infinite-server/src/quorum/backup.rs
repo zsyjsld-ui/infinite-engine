@@ -1,10 +1,16 @@
 //! Read an agreed local prefix without starting an election or extending a lease.
 use super::*;
 
+pub(crate) struct ArchiveImage {
+    pub head: State,
+    pub bytes: Vec<u8>,
+    pub blocks: Vec<std::ops::Range<usize>>,
+}
+
 impl Group {
     pub(crate) fn history_id(&self) -> [u8;16] { self.history }
 
-    pub(crate) fn capture(&self,confirmed:[Option<State>;3]) -> Result<(State,Vec<u8>),Error> {
+    pub(crate) fn capture(&self,confirmed:[Option<State>;3]) -> Result<ArchiveImage,Error> {
         if self.layout!=Layout::World {return Err(Error::Configuration)}
         let mut samples=Vec::with_capacity(2);
         for (index,link) in self.tail.local.iter().enumerate() {
@@ -14,18 +20,14 @@ impl Group {
             if guard.retired_to().is_some() || s.accepted==0 || s.promise!=s.accepted {continue}
             let rows=guard.snapshot(s.promise,s.mark)?;
             drop(guard);
-            for (prior,data) in &samples {
-                if *prior==s && *data==rows {
-                    let image=replica::image(s.mark,&rows)?;
-                    return Ok((s,image))
-                }
-            }
+            let local=samples.iter().any(|(prior,data)|*prior==s && *data==rows);
             // With only the first local voter left, require a second identity
             // to report this exact accepted journal prefix over the signed RPC.
-            if index==0 && self.relocated(1) && confirmed[1..].contains(&Some(s)) {
-                let image=replica::image(s.mark,&rows)?;
-                replica::verify(&image,s.mark,self.layout.domain())?;
-                return Ok((s,image))
+            if local || (index==0 && self.relocated(1) && confirmed[1..].contains(&Some(s))) {
+                drop(samples);
+                let bytes=replica::image(s.mark,&rows)?;
+                if !local {replica::verify(&bytes,s.mark,self.layout.domain())?;}
+                return Ok(ArchiveImage {head:s,bytes,blocks:replica::image_blocks(&rows)})
             }
             samples.push((s,rows));
         }
