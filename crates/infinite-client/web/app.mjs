@@ -2,6 +2,7 @@ import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
 import { SessionPool, watchSocket } from './session.mjs';
 import { SpriteView, prepareScene } from './renderer.mjs';
 import { attachHealth } from './health-panel.mjs';
+import { FramePacer, playing, startFrameLoop, watchFrameInput } from './frame-pacing.mjs';
 import { inputPoint, viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
 import { SoundScheduler } from './audio.mjs';
@@ -24,6 +25,8 @@ let boot, wasmModule, wasmInstance = null, activeMapId;
 let activeModules;
 let applyMapDeltaFn = null;
 let client, view, scene, socket, session, heartbeat, ping, reconnectTimer;
+const pacer = new FramePacer();
+watchFrameInput(pacer);
 const transport = new AdaptiveTransport();
 const sessions = SessionPool.fromPage();
 let socketWatch, stopMaintenance, maintenance = false;
@@ -33,6 +36,7 @@ let showBlocked = false, diagnostics = false, goal = null, lastSample;
 let dragGoal = null, pendingRoute = null, lastTime = performance.now();
 let hidden = document.hidden, pendingStop = false, continuousFrame = false, hudCollapsed = false;
 let lastStatusText = '';
+let callbackRing=0;
 let packetWorkMs = 0, refreshHealth = null, metricsAt = -Infinity;
 let decodeRingIdx = 0, frameMsRingIdx = 0, sampleRingIdx = 0;
 
@@ -68,6 +72,7 @@ const metrics = {
   decodeMs: [],
   frameMs: [],
   frameCosts: [],
+  callbackGaps: [],
   lifecycle: [],
   samples: [],
   errors: [],
@@ -143,9 +148,10 @@ function timing() {
   const f = metrics.frameCosts;
   return {
     scope:
-      'Recent bounded samples. CPU excludes browser layout/composite/GPU; frameGap is rAF spacing, not GPU duration. Background/resume gaps are separate, not discarded.',
+      'Recent bounded samples. CPU covers drawn callbacks without browser layout/composite/GPU. frameGap tracks callbacks and drawGap includes intentional skipped slots. Background/resume gaps are separate, not discarded.',
     frames: f.length,
-    frameGapMs: distribution(f.filter(x => x.continuous).map(x => x.gapMs)),
+    frameGapMs: distribution(metrics.callbackGaps),
+    drawGapMs: distribution(f.filter(x => x.continuous).map(x => x.gapMs)),
     resumeGapMs: distribution(f.filter(x => !x.continuous).map(x => x.gapMs)),
     sampleMs: distribution(f.map(x => x.sampleMs)),
     remotesMs: distribution(f.map(x => x.remotesMs)),
@@ -179,6 +185,7 @@ function send(kind, x = 0, y = 0) {
   try {
     const inputAt = performance.now();
     if (!client?.send(socket, kind, x, y, Math.round(inputAt * 1000))) return false;
+    if (kind !== 3) pacer.wake();
     performanceCapture?.command(connection, client.seq, kind, lastSample, inputAt);
     if (kind !== 3) {
       pendingStop = false;
@@ -490,6 +497,7 @@ async function connect(handover = null) {
       }
 
       for (const update of updates) {
+        pacer.receive(update,battlePanel?.state?.owner?.id);
         if (update.result === 1 && applyMapDeltaFn) {
           applyMapDeltaFn(scene, null, true);
         }
@@ -624,15 +632,12 @@ async function connect(handover = null) {
 }
 
 function draw(now) {
-  const dt = now - lastTime;
-  lastTime = now;
   if (client?.ready && !hidden) {
     try {
       const begin = performance.now();
       const s = client.sample(us());
       const sampleEnd = performance.now();
       lastSample = s;
-      metrics.frames++;
       metrics.maxRawPx = Math.max(metrics.maxRawPx, s.rawError / 16);
       metrics.maxReplayPx = Math.max(metrics.maxReplayPx, s.replayError / 16);
       const displayLagPx =
@@ -646,6 +651,21 @@ function draw(now) {
       keyboard?.syncHeldDirection(s);
       keyboard?.tick(now, document.activeElement);
 
+      // Keep prediction, acknowledgements and held controls on every
+      // callback. Only the presentation path below may skip a slot.
+      if (!continuousFrame) pacer.reset();
+      else if (pacer.lastCallback!=null)
+        callbackRing=pushRing(metrics.callbackGaps,now-pacer.lastCallback,2048,callbackRing);
+      const active=playing(s,battlePanel) || gestures?.activeDrag || gestures?.primaryHold ||
+        gestures?.pinching || joystick?.active || skillPad?.active || keyboard?.heldMoveKeys.size || keyboard?.skillHold ||
+        (performanceCapture && !performanceFinished);
+      if (!pacer.due(now,view,active,scene.dynamicFrameRate ?? scene.adaptiveQuality ?? true)) {
+        gestures?.tick(now);
+        return;
+      }
+      const dt=now-lastTime;
+      lastTime=now;
+      metrics.frames++;
       const remoteBegin = performance.now();
       const remotes = client
         .remotes(us())
@@ -653,11 +673,13 @@ function draw(now) {
       const remoteEnd = performance.now();
       battlePanel?.prepareRemotes?.(remotes);
       metrics.remotes = remotes;
+      if (remotes.some(r=>r.motion?.moving)) pacer.observeMotion();
 
       if (s.motion?.moving) sound?.play('step', now);
       const position = { x: s.presentation.x / 16, y: s.presentation.y / 16 };
       const serverNowMs = battlePanel?.serverNow?.(now) ?? now;
       battlePanel?.render(view, remotes, s, now);
+      if (battlePanel?.visibleProjectileCount) pacer.observeMotion();
       const extOverlay = worldInteraction.collectExtensionOverlays(now, {
         position,
         sample: s,
@@ -678,6 +700,8 @@ function draw(now) {
       const decodeMs = packetWorkMs;
       packetWorkMs = 0;
       view.draw(position, now, {
+        paced: pacer.target>0,
+        callbackGapMs: pacer.callbackGap,
         continuous: continuousFrame,
         workMs: performance.now() - begin,
         decodeMs,
@@ -728,7 +752,8 @@ function draw(now) {
             facing: view.animation.angle,
             rawPx: s.rawError / 16,
             replayPx: s.replayError / 16,
-            frameGapMs: dt,
+            frameGapMs: pacer.callbackGap,
+            drawGapMs: dt,
           },
           4096,
           sampleRingIdx,
@@ -829,8 +854,8 @@ function draw(now) {
     }
   } else {
     continuousFrame = false;
+    if (pacer.target) pacer.reset();
   }
-  requestAnimationFrame(draw);
 }
 
 keyboard = new ClassicKeyboardController({
@@ -1128,6 +1153,7 @@ addEventListener('blur', () => {
 function visibility(next) {
   if (hidden===next) return;
   hidden = next;
+  pacer.reset();
   sound?.setHidden(hidden);
   performanceCapture?.visibilityChanged(hidden);
   packetWorkMs = 0;
@@ -1231,6 +1257,7 @@ globalThis.infiniteDiagnostics = () => ({
   sceneTravel: {...travel.stats},
   resourceBudget: view?.resourceBudget?.snapshot() ?? null,
   textureMemory: view?.memorySnapshot?.() ?? null,
+  framePacing: pacer.snapshot(),
   audio: sound?.snapshot() ?? null,
   controls: {
     wasdEnabled: keyboard?.wasdEnabled ?? false,
@@ -1376,6 +1403,7 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
 
   activeModules=modules;
   scene = nextScene;
+  pacer.reset();
   if (loader.release && !hidden) {
     // Reuse the same verified bytes for GPU textures, audio and custom views.
     const hints = Array.isArray(scene.preloadAssets) ? scene.preloadAssets : [];
@@ -1489,7 +1517,7 @@ try {
   if (initVp.hudCollapsedDefault && $('hud-toggle')) {
     $('hud-toggle').click();
   }
-  requestAnimationFrame(draw);
+  startFrameLoop(pacer,draw);
   await connect();
 } catch (e) {
   $('loading').textContent = '启动失败：' + e.message;

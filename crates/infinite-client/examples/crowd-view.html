@@ -51,6 +51,7 @@
     <output id="stream"></output>
     <label>横向移动 <input id="travel" type="range" min="1024" max="15360" value="8192" disabled></label>
     <button id="health-check">一键体检</button>
+    <label><input id="pacing" type="checkbox" checked> 空闲省电</label>
     <select id="tier" aria-label="负载档位">
       <option value="">自动适配</option><option value="0">原始画质</option>
       <option value="1">模拟中等压力</option><option value="2">模拟高压力</option>
@@ -76,11 +77,13 @@
   <small id="gaps"></small>
   <output id="details"></output><br>
   <output id="memory"></output><br>
+  <output id="pace"></output><br>
   <output id="skin-stats"></output><br>
   <small>大地图由本机生成，三维分区异步就绪。模拟档位只改变绘制预算。帧率受屏幕刷新率、浏览器限速和窗口可见性影响。示例不加载游戏素材。</small>
 </main>
 <script type="module">
   import {attachHealth} from '../web/health-panel.mjs';
+  import {FramePacer,startFrameLoop,watchFrameInput} from '../web/frame-pacing.mjs';
   import {SceneTravel,canPredict} from '../web/scene-travel.mjs';
   import {SpriteView,prepareScene} from '../web/renderer.mjs';
   import {crowdScene,prepareLandscape,battleFrame} from './crowd-view.mjs';
@@ -98,9 +101,12 @@
   }, {prepared});
   const refreshHealth=attachHealth(get('health-check'),view);
   let start=0,frames=0,peak=0,stalls=0,last=null;
+  const pacer=new FramePacer();
+  watchFrameInput(pacer);
   view.setHidden(document.hidden);
   function resetTiming(hidden=document.hidden) {
     view.setHidden(hidden);
+    pacer.reset();
     last=null;
     start=frames=peak=stalls=0;
   }
@@ -192,6 +198,7 @@
         }
         if (renderer) renderer.onError=e=>{ message=e.message; mode(false); };
         view.setWorldRenderer(renderer);
+        pacer.wake();
         if (renderer) applySkin();
         else if (asset) get('asset').textContent='模型已保留，切换到自由视角可查看';
       } catch (e) {
@@ -280,7 +287,6 @@
       last=null;
       start=frames=0;
       refreshHealth();
-      requestAnimationFrame(frame);
       return;
     }
     if (last!=null) {
@@ -289,14 +295,19 @@
       if (gap>=100) stalls++;
     }
     last=now;
+    const battle=get('battle').checked;
+    if (!pacer.due(now,view,battle,get('pacing').checked)) {
+      return;
+    }
     const tier=get('tier').value;
     options.continuous=!document.hidden;
     if (tier!=='') view.frameBudget.level=Number(tier);
-    const battle=get('battle').checked;
     get('budget').disabled=!battle;
     scene.combatBudget=get('budget').checked;
     const begin=performance.now();
     const display=battle ? battleFrame(options,scene.spawn,now) : options;
+    display.paced=pacer.target>0;
+    display.callbackGapMs=pacer.callbackGap;
     display.workMs=performance.now()-begin;
     view.draw(scene.spawn,now,display);
     refreshHealth();
@@ -318,6 +329,8 @@
       const workload=view.ground ? view.triangles+' 三角形'+(chunks?.wanted.size?' · 可见分区就绪 '+ready+'/'+chunks.wanted.size:'')
         : '场景候选 '+(view.decorCandidates+view.groundCandidates)+' / '+((scene.decor?.length ?? 0)+(scene.groundImages?.length ?? 0));
       get('details').value='角色 全 / 中 / 低  '+view.actorBudget.counts.join(' / ')+'　'+workload;
+      get('pace').value=pacer.target ? (pacer.target===15 ? '静止' : '观察')+' · 目标 '+pacer.target+' FPS' :
+        '跟随浏览器刷新';
       const memory=view.memorySnapshot();
       const size=bytes=>bytes<1048576 ? Math.ceil(bytes/1024)+' KiB' :
         Number((bytes/1048576).toFixed(1))+' MiB';
@@ -331,8 +344,7 @@
       start=now;
       frames=0;
     }
-    requestAnimationFrame(frame);
   }
-  requestAnimationFrame(frame);
+  startFrameLoop(pacer,frame);
 </script>
 </html>

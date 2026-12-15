@@ -2280,7 +2280,10 @@ export class SpriteView {
   draw(position, now, options = {}) {
     if (this.hidden || (this.contextLost && !this.worldRenderer)) return;
     const start = performance.now();
-    const gap = this.lastDrawNow === null ? 0 : now-this.lastDrawNow;
+    const elapsed = this.lastDrawNow === null ? 0 : now-this.lastDrawNow;
+    // Scheduled idle slots are not slow frames. Preserve the largest real
+    // callback delay, including missed refreshes, for load detection.
+    const gap = options.callbackGapMs>0 ? Math.min(elapsed,options.callbackGapMs) : elapsed;
     const continuous = options.continuous !== false && !globalThis.document?.hidden;
     const context = this.worldRenderer ? this.worldRenderer.timingContext : this.gl;
     if (globalThis.document?.hidden) this.transition.reset();
@@ -2292,7 +2295,7 @@ export class SpriteView {
     if (delayed) this.resourceBudget.sliceMs=this.resourceBudget.left=0;
     const gpu = gap>0 && continuous && !delayed && !this.transition.misses ? this.gpuTime.begin(context,now) : null;
     try {
-      this.#draw(position,now,options);
+      this.#draw(position,now,options,gap);
       if (this.deferredCatalog && this.width>0 && this.height>0 && !globalThis.document?.hidden && cut?.frames!==0) this.#finishCatalog();
     } finally {
       this.gpuTime.end();
@@ -2321,12 +2324,14 @@ export class SpriteView {
     }
     this.resourceBudget.sample(sample);
     if (this.incoming?.task) this.#prepareTextures(sample);
-    this.health.sample(sample);
+    // Browsers may change callback cadence when the canvas is static.
+    // Do not learn an active quality profile from an idle workload.
+    if (!options.paced) this.health.sample(sample);
     this.lastEvictions = cache.evictions;
     this.uploadMs = this.uploaded = 0;
   }
 
-  #draw(position, now, options) {
+  #draw(position, now, options, gap) {
     const scene = this.scene;
     const gl = this.gl;
     this.frame++;
@@ -2352,7 +2357,7 @@ export class SpriteView {
     this.lastDrawNow = now;
     if (this.adaptiveQuality) {
       const continuous = options.continuous !== false && !globalThis.document?.hidden;
-      const level = this.frameBudget.sample(continuous ? dtSeconds * 1000 : 0, this.health, this.cpuLimited);
+      const level = this.frameBudget.sample(continuous && !options.paced ? gap : 0, this.health, this.cpuLimited);
       if (level !== this.qualityLevel || this.pixelLevel !== this.frameBudget.pixelLevel ||
           this.tuning !== this.health.strategy || this.appliedPressure !== this.health.resourcePressure)
         this.#applyLevel(level);

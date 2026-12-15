@@ -480,6 +480,7 @@ export class BattlePanel {
     this.worldOverlay.expressions.length = 0;
     this.pendingHitFlashIds.length = 0;
     this.presentation.reset();
+    this.personalWindup = false;
     this.events = [];
     this.hits = 0;
     this.selected = null;
@@ -512,7 +513,10 @@ export class BattlePanel {
     this.battleStateCalls++;
     this.lastUpdateAt = performance.now();
     this.vitalById.clear();
+    this.personalWindup = false;
+    const owner=this.state.owner.id;
     for (const v of this.state.vitals) {
+      if (v.windup && (v.id===owner || v.windup.target===owner)) this.personalWindup=true;
       this.vitalById.set(v.id, v);
     }
 

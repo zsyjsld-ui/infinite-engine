@@ -59,9 +59,9 @@ test('session retries recover without a page reload or another render loop', asy
   const modules = {
     './client.mjs': `export { AdaptiveTransport, targetRadius } from '${new URL('../client.mjs', import.meta.url)}';` +
       'export class NativeClient {setDatagramMode(){} disconnect(){} resetMap(){} configureSecurity(){} ready=false; receive(){this.ready=true;return globalThis.nextDecodedPacket()} remotes(){return []} sample(){return globalThis.onSample()}}',
-    './renderer.mjs': 'export function prepareScene() {} export class SpriteView {static prepare() {} queue=[];animation={angle:0};switchScene(){} worldPoint(x,y){return {x,y}} screenPoint(x,y){return {x,y}} draw(_p,_n,opts){globalThis.onDraw(opts)}}',
-    './audio.mjs': 'export class SoundScheduler {unlock(){} play(){} setHidden(){}}',
-    './resource-loader.mjs': 'export class StagedResourceLoader {async loadBootBundle(){return {scene:{},wasmBuffer:new Uint8Array([0,97,115,109,1,0,0,0])}}}',
+    './renderer.mjs': 'export function prepareScene() {} export class SpriteView {static prepare() {} queue=[];remoteAnimation=new Map();animation={angle:0};switchScene(){} worldPoint(x,y){return {x,y}} screenPoint(x,y){return {x,y}} draw(_p,_n,opts){globalThis.onDraw(opts)}}',
+    './audio.mjs': 'export class SoundScheduler {unlock(){} play(){} setHidden(){} snapshot(){}}',
+    './resource-loader.mjs': 'export class StagedResourceLoader {snapshot(){} async loadBootBundle(){return {scene:{},wasmBuffer:new Uint8Array([0,97,115,109,1,0,0,0])}}}',
   };
   const hooks=registerHooks({resolve(specifier,ctx,next){
     if(ctx.parentURL?.endsWith('/app.mjs') && Object.hasOwn(modules,specifier))
@@ -188,6 +188,18 @@ test('session retries recover without a page reload or another render loop', asy
   assert.equal(lastDrawOptions.continuous,false);
   frames.shift()(60316);
   assert.equal(lastDrawOptions.continuous,true);
+  // A quiet player still samples prediction on every browser callback.
+  // Skipped presentation slots must never create another network session.
+  const beforeSamples=samples,beforeDraws=draws;
+  for (let i=1;i<=720;i++) frames.shift()(60316+i*1000/60);
+  assert.equal(samples-beforeSamples,720);
+  assert.ok(draws-beforeDraws<400);
+  assert.equal(globalThis.infiniteDiagnostics().framePacing.targetFps,15);
+  const idleDraws=draws;
+  winListeners.get('pointerdown')({type:'pointerdown'});
+  frames.shift()(72317);
+  assert.equal(draws,idleDraws+1);
+  assert.equal(frames.length,1);
   assert.equal(sockets.length,2);
 
   assert.equal(el("error").textContent,undefined);

@@ -537,6 +537,17 @@ test('BattlePanel coalesces ITB2 receiveBatch, keeps non-combat NPCs & Appearing
     },
   ]);
   assert.equal(panel.battleStateCalls, 1);
+  assert.equal(panel.personalWindup,false);
+  // A state-only snapshot can announce an incoming attack before any hit.
+  const attacker=mockState.vitals[2];
+  attacker.windup={target:'1:1',startMs:600,hitMs:960};
+  panel.receive({result:3});
+  assert.equal(panel.personalWindup,true);
+  attacker.windup={target:'5:1',startMs:610,hitMs:970};
+  panel.receive({result:3});
+  assert.equal(panel.personalWindup,false);
+  delete attacker.windup;
+  panel.receive({result:3});
 
   // 2. remoteVisible preserves healthless NPC ('2:1') and Appearing summon ('3:1', opacity 0.4), hides offline player ('6:1')!
   const remotes = [
