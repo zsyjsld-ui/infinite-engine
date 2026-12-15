@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import acceptance
 import browser
+import preview
+import preview_site
 import agent
 import fleet
 import login
@@ -723,6 +725,138 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(agent.Refused):
                 agent.dispatch(request)
             self.assertEqual([c.args[1] for c in activate.call_args_list],[NEW,OLD])
+
+
+class PreviewTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name).resolve()
+        self.public=self.root/"assets"
+        self.public.mkdir()
+        self.config=dict(public=str(self.public),browser=dict(auto=True))
+        self.db=dict(versions={})
+        program=self.root/"trusted"
+        program.write_bytes(b"\x7fELF\2\1"+bytes(12)+b">\0preview")
+        self.build=fleet.publish(self.public,"preview",program,self.db)
+
+    def run_check(self):
+        return browser.check(self.root,self.config,self.build,{})
+
+    def test_bad_configuration_or_changed_release_cannot_launch(self):
+        with patch.object(preview,"run") as start:
+            for spec in (dict(port=8923),dict(origin="http://localhost"),dict(account=1),
+                         dict(origin="https://test.example.org",classic=OLD),dict(auto=False)):
+                self.config["browser"]={"auto":True,**spec}
+                self.assertIn(self.run_check()["stage"],("config","bundle"))
+            self.config["browser"]=dict(auto=True)
+            (self.public/"releases"/self.build/"launch").write_bytes(b"changed")
+            self.assertEqual(self.run_check()["stage"],"version")
+            start.assert_not_called()
+            self.assertFalse(list(self.root.glob("preview-*")))
+
+    def test_custom_preview_is_private_and_never_reuses_its_identity(self):
+        import socket
+        spec=dict(auto=True,origin="https://preview.example.org",classic=OLD,**{"3d":NEW})
+        self.config["browser"]=spec
+        metrics={v:dict(firstMs=1500,p95=30,reconnectMs=2000) for v in browser.VIEWS}
+        def ready(jail,listener,params,exercise):
+            self.assertEqual(listener.getsockname(),("127.0.0.1",spec["port"]))
+            self.assertFalse((jail/"data").exists())
+            self.assertFalse((jail/"preview.map").exists())
+            self.assertEqual(agent.digest(jail/"launch"),self.build)
+            self.assertEqual(login.identity(login.key(params["secret"]),params["cookie"])[1],1)
+            return exercise()
+        with socket.socket() as occupied,patch.object(preview,"run",side_effect=ready) as child, \
+                patch.object(browser,"launch",return_value=metrics) as launch:
+            occupied.bind(("127.0.0.1",0))
+            spec["port"]=occupied.getsockname()[1]
+            self.assertEqual(self.run_check()["stage"],"endpoint")
+            child.assert_not_called()
+            occupied.close()
+            for _ in range(2):
+                report=self.run_check()
+                self.assertEqual(report["metrics"],metrics)
+                self.assertEqual(report["mode"],"public")
+                self.assertNotIn("cookie",json.dumps(report))
+            a,b=[c.args[0] for c in launch.call_args_list]
+            for key in ("cookie","account"):
+                self.assertNotEqual(a[key],b[key])
+            self.assertNotIn("secret",a)
+            self.assertNotIn("assets",a)
+            self.assertFalse(list(self.root.glob("preview-*")))
+
+    def test_bundled_site_contains_only_synthetic_boot_assets(self):
+        import hashlib
+        client=self.root/"client"
+        (client/"web").mkdir(parents=True)
+        (client/"examples").mkdir()
+        (client/"examples/crowd-world.mjs").write_bytes(b"// world")
+        (client/"web/index.html").write_bytes(b'<canvas id="world"></canvas>')
+        (client/"web/app.mjs").write_bytes(b"// client")
+        (client/"web/secret.json").write_bytes(b"private")
+        (client/"client.wasm").write_bytes(b"\0asm"+bytes(524288))
+        (self.root/"preview-world.mjs").write_bytes(b"// extension")
+        preview_site.pack(client,client/"client.wasm",self.root/"preview-client")
+        jail=self.root/"work"
+        jail.mkdir(mode=0o700)
+        with patch.object(preview_site,"HERE",self.root):
+            pins=preview_site.prepare(jail)
+        self.assertNotEqual(pins["classic"],pins["3d"])
+        self.assertFalse(list(jail.rglob("secret.json")))
+        site=jail/"site"
+        for mode,pin in pins.items():
+            self.assertIn(pin,(site/mode/"index.html").read_text())
+            raw=(site/"assets/releases"/(pin+".json")).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(),pin)
+            files=json.loads(raw)["files"]
+            self.assertEqual(len(files["/client.wasm"]["blocks"]),2)
+            self.assertEqual(files["/map.bin"]["blocks"],
+                             [hashlib.sha256((jail/"preview.map").read_bytes()).hexdigest()])
+
+    @unittest.skipUnless(os.environ.get("INFINITE_TEST_PREVIEW"),"requires preview-capable launch and WASM")
+    def test_real_temporary_entry_is_scoped_and_disappears_after_failure(self):
+        import http.client,socket,subprocess
+        from urllib.parse import urlsplit
+        self.build=fleet.publish(self.public,"new",Path(os.environ["INFINITE_TEST_PREVIEW"]),self.db)
+        requests=[]
+        def probe(request):
+            site=urlsplit(request["origin"])
+            self.assertTrue(request["local"])
+            self.assertEqual((site.scheme,site.hostname),("http","127.0.0.1"))
+            def fetch(path,**headers):
+                conn=http.client.HTTPConnection(site.hostname,site.port,timeout=3)
+                try:
+                    conn.request("GET",path,headers=headers)
+                    r=conn.getresponse()
+                    return r.status,r.headers,r.read()
+                finally:
+                    conn.close()
+            auth={"Cookie":"infinite-preview="+request["cookie"]}
+            self.assertEqual(fetch("/classic/")[0],403)
+            self.assertEqual(fetch("/internal/quality",**auth)[0],404)
+            self.assertEqual(fetch("/classic/",**auth)[0],200)
+            manifest="/assets/releases/"+request["classic"]+".json"
+            self.assertEqual(fetch(manifest,**auth)[0],403)
+            self.assertEqual(fetch(manifest,**{"X-Infinite-Preview":request["assets"]})[0],200)
+            status,headers,payload=fetch("/session",**auth)
+            self.assertEqual(status,200)
+            self.assertEqual(headers["X-Infinite-Build"],self.build)
+            self.assertEqual(json.loads(payload)["ws"],request["games"][0]+"/line/1/ws")
+            if requests:
+                self.assertEqual(fetch("/session",Cookie="infinite-preview="+requests[0]["cookie"])[0],403)
+            requests.append(request)
+            if len(requests)==1:
+                return dict(stage="display",view="3d")
+            raise subprocess.TimeoutExpired("node",115)
+        with patch.object(browser,"launch",side_effect=probe):
+            for expected in ("display","timeout"):
+                self.assertEqual(self.run_check()["stage"],expected)
+                self.assertFalse(list(self.root.glob("preview-*")))
+                site=urlsplit(requests[-1]["origin"])
+                with socket.socket() as s:
+                    s.settimeout(1)
+                    self.assertNotEqual(s.connect_ex((site.hostname,site.port)),0)
 
 
 class PlayerCheckTest(unittest.TestCase):

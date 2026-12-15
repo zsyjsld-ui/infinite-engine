@@ -1,4 +1,4 @@
-"""Opt-in, private browser preflight for an independently staged HTTPS build."""
+"""Browser preflight for a temporary preview or an operator's HTTPS site."""
 import hashlib
 import json
 import os
@@ -19,7 +19,7 @@ MARGIN={"firstMs":1500,"p95":20,"reconnectMs":1500}
 
 
 def launch(request):
-    # The child receives only a short-lived synthetic account cookie on stdin.
+    # Transfer short-lived browser credentials only over stdin.
     # Keep the private fleet folder and inherited deployment credentials out.
     script=Path(__file__).resolve().with_suffix(".mjs")
     env={k:os.environ[k] for k in ("PATH","HOME","LANG","PLAYWRIGHT_BROWSERS_PATH") if k in os.environ}
@@ -42,6 +42,10 @@ def check(folder,config,build,baseline):
     stage="config"
     try:
         spec=config["browser"]
+        if isinstance(spec,dict) and "auto" in spec:
+            import preview
+            result=preview.check(folder,config,build,baseline,measure)
+            return dict(result,mode="public" if "origin" in spec else "local")
         require(isinstance(spec,dict) and set(spec)<=set(VIEWS)|{"origin","games","account","slot","channel"},
                 "请核对浏览器验收配置")
         site=spec["origin"]
@@ -71,8 +75,15 @@ def check(folder,config,build,baseline):
             request["channel"]=channel
         for view in VIEWS:
             request[view]=sha(spec[view])
-        scope=hashlib.sha256(json.dumps([site,games,channel,slot]).encode()).hexdigest()
-        stage="environment"
+        return measure(request,[site,games,channel,slot],baseline)
+    except TRANSIENT+(AttributeError,):
+        return dict(stage=stage)
+
+
+def measure(request,identity,baseline):
+    stage="environment"
+    try:
+        scope=hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         result=launch(request)
         require(isinstance(result,dict),"浏览器结果无效")
         if result.get("stage") in STAGES:

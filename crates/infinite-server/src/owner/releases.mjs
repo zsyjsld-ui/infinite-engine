@@ -81,6 +81,12 @@ const playerAdvice={
 };
 
 const entryAdvice={
+  bundle:'请检查预发布客户端资源包和 WASM 文件。',
+  disk:'请检查私有目录权限和资源服剩余空间。',
+  isolation:'请检查用户命名空间、回环网络与运行库。',
+  endpoint:'无法创建临时入口，请检查回环端口是否被占用。',
+  startup:'候选版本未能在隔离环境中开服，请检查启动参数与分线状态。',
+  cleanup:'临时环境未正常结束，请检查进程退出和目录清理。',
   config:'请检查专用测试入口、资源摘要、测试账号和密钥权限。',
   environment:'请检查 Node.js、Playwright、浏览器及沙箱运行环境。',
   page:'无法打开 HTTPS 页面，请检查域名、证书和页面路径。',
@@ -101,15 +107,26 @@ export function browserSummary(b) {
   if(b.status==='disabled') return '浏览器验收未配置，本批仅验证隔离服务端。';
   if(b.status==='waiting') return '隔离检查通过后将验证浏览器接入。';
   if(b.status==='skipped') return '前置检查未通过，浏览器验收未运行。';
-  if(b.status==='running') return '正在通过测试入口检查 HTTPS 登录、WSS、双视角首屏和断线重连。';
+  const scope=b.mode==='local'?'本机临时环境 · 未测公网。':b.mode==='public'?'临时 HTTPS 入口。':'';
+  if(b.status==='running') return scope+(b.mode==='local'?
+    '正在隔离开服并验证双视角进图和重连。':'正在通过测试入口检查 HTTPS 登录、WSS、双视角首屏和断线重连。');
   const labels={classic:'经典 2.5D','3d':'自由视角 3D'};
   if(b.status!=='passed') {
     const key={firstMs:'首屏',p95:'帧间隔 P95',reconnectMs:'重连'}[b.metric];
     const value=b.metrics?.[b.view]?.[b.metric];
     const why=key && value?' '+key+' '+value+' 毫秒'+(b.previous?'，上次 '+b.previous+' 毫秒':'')+'。':'';
-    return (labels[b.view]||'浏览器')+'未通过。'+(entryAdvice[b.stage]||'请检查验收环境。')+why;
+    const localAdvice={
+      page:'无法打开本机测试页面，请检查临时入口和客户端资源包。',
+      socket:'无法连接本机分线，请检查临时服和回环网络。',
+    };
+    const previewAdvice={
+      config:'请核对临时测试服配置、入口地址和资源摘要。',
+      version:'候选程序与目标程序不符，请核对已登记文件和入口响应。',
+    };
+    const advice=(b.mode==='local' && localAdvice[b.stage]) || (b.mode && previewAdvice[b.stage]) || entryAdvice[b.stage];
+    return scope+(labels[b.view]||'浏览器')+'未通过。'+(advice||'请检查验收环境。')+why;
   }
-  return '浏览器验收通过。'+Object.entries(labels).map(([id,name])=>{
+  return scope+'浏览器验收通过。'+(b.mode?'临时环境已清理。':'')+Object.entries(labels).map(([id,name])=>{
     const m=b.metrics[id];
     return name+' 首屏 '+(m.firstMs/1000).toFixed(2)+' 秒，帧间隔 P95 '+m.p95+' 毫秒，重连 '+(m.reconnectMs/1000).toFixed(2)+' 秒。';
   }).join(' ');

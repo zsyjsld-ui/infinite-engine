@@ -261,6 +261,15 @@ test('a skipped browser check never implies the public entry passed',()=>{
   const sample={firstMs:1254,p95:34,reconnectMs:2211};
   const metrics={classic:sample,'3d':{...sample,firstMs:1680}};
   assert.match(browserSummary({status:'passed',metrics}),/2.5D.*1.25 秒.*34 毫秒.*3D.*1.68 秒/);
+  assert.match(browserSummary({status:'running',mode:'local'}),/本机临时环境.*未测公网.*开服/);
+  assert.match(browserSummary({status:'passed',mode:'public',metrics}),/临时 HTTPS 入口.*临时环境已清理/);
+  assert.match(browserSummary({status:'failed',mode:'local',stage:'endpoint'}),/回环端口/);
+  assert.match(browserSummary({status:'failed',mode:'public',stage:'cleanup'}),/未正常结束/);
+  for(const stage of ['page','socket']) {
+    const message=browserSummary({status:'failed',mode:'local',stage});
+    assert.match(message,/本机.*未测公网.*临时/);
+    assert.doesNotMatch(message,/HTTPS|WSS|证书/);
+  }
   const bad={status:'failed',stage:'performance',view:'3d',metric:'p95',metrics,previous:12};
   assert.match(browserSummary(bad),/3D.*未通过.*P95 34 毫秒.*上次 12/);
   assert.match(browserSummary({...bad,stage:'version'}),/目标程序不符/);

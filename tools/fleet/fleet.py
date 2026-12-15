@@ -305,6 +305,9 @@ class Controller:
         if enabled and stage is None:
             import browser
             record["browser"]={"status":"running"}
+            spec=self.config["browser"]
+            if isinstance(spec,dict) and spec.get("auto") is True:
+                record["browser"]["mode"]="public" if "origin" in spec else "local"
             self.report(record.copy())
             result=browser.check(self.path.parent,self.config,batch["new"],self.state.get("browserBaseline",{}))
             if "stage" in result or "metrics" not in result:

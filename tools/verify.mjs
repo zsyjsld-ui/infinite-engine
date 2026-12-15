@@ -23,6 +23,7 @@ function cargo(subcommand, ...args) {
 run(process.execPath, '--test', 'crates/infinite-server/src/owner/health.test.mjs',
   'crates/infinite-server/src/owner/planning.test.mjs');
 run(process.execPath, '--check', 'tools/fleet/browser.mjs');
+run(process.execPath, '--check', 'tools/fleet/preview-world.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/quick.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/panel.mjs');
 run(process.execPath, '--check', 'crates/infinite-server/src/owner/releases.mjs');

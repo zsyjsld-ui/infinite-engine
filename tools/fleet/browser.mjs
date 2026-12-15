@@ -1,4 +1,4 @@
-// Runs only against a provisioned, trusted HTTPS test deployment. No
+// Runs against a trusted HTTPS test site or an ephemeral loopback site. No
 // deployment key, browser profile, screenshot or session data is persisted.
 import {createRequire} from 'node:module';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -16,8 +16,18 @@ async function scene(cfg,mode) {
     viewport:{width:1280,height:720},deviceScaleFactor:1,serviceWorkers:'block',
   });
   try {
-    await context.addCookies([{name:'__Host-infinite',value:cfg.cookie,url:origin+'/',
-      httpOnly:true,secure:true,sameSite:'Strict'}]);
+    const local=cfg.local===true;
+    if(local) {
+      check(/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin));
+    } else check(origin.startsWith('https://'));
+    if(cfg.assets) await context.route('**/*',route=>{
+      const request=route.request(),url=new URL(request.url());
+      if(url.origin!==origin) return route.abort();
+      if(!url.pathname.startsWith('/assets/')) return route.continue();
+      return route.continue({headers:{...request.headers(),'X-Infinite-Preview':cfg.assets}});
+    });
+    await context.addCookies([{name:local?'infinite-preview':'__Host-infinite',value:cfg.cookie,
+      url:origin+'/',httpOnly:true,secure:!local,sameSite:'Strict'}]);
     // Keep the native WSS connection. Retain only a way to interrupt it.
     await context.addInitScript(()=>{
       const Native=WebSocket;
@@ -47,7 +57,7 @@ async function scene(cfg,mode) {
     page.on('websocket',ws=>{
       const target=new URL(ws.url());
       if(target.pathname!=='/line/'+cfg.slot+'/ws') return;
-      if(!cfg.games.includes(target.origin) || target.protocol!=='wss:') return fail('socket');
+      if(!cfg.games.includes(target.origin) || target.protocol!==(local?'ws:':'wss:')) return fail('socket');
       if(!grants || grants!==connected+1) return fail('login');
       let sent=false, welcome=false;
       last=ws;

@@ -41,7 +41,7 @@ fn memory_ceiling(cores:usize) -> u32 {
 }
 
 fn invalid()->io::Error {
-    io::Error::other("usage: launch [--setup | --portal] [--partitioned] [--join-file FILE] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N] [--game-mbps N] [--entry-key FILE] [--assets-origin HTTPS_ORIGIN] [--machine-dir DIR]")
+    io::Error::other("usage: launch [--setup | --portal] [--partitioned] [--join-file FILE] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N] [--game-mbps N] [--entry-key FILE] [--preview-map FILE] [--assets-origin HTTPS_ORIGIN] [--machine-dir DIR]")
 }
 
 // The interactive preset uses its own directory, separate from local demos.
@@ -101,6 +101,7 @@ async fn main()->io::Result<()> {
     let mut assets=None;
     let mut machine=None;
     let mut game_mbps=None;
+    let mut preview_map:Option<PathBuf>=None;
     let mut entry_file=std::env::var_os("INFINITE_ENTRY_KEY_FILE").map(PathBuf::from);
     let mut args=std::env::args().skip(1);
     while let Some(flag)=args.next() {
@@ -111,6 +112,7 @@ async fn main()->io::Result<()> {
         match flag.as_str() {
             "--join-file"=>join_file=Some(PathBuf::from(v)),
             "--entry-key"=>entry_file=Some(PathBuf::from(v)),
+            "--preview-map"=>preview_map=Some(PathBuf::from(v)),
             "--data"=>root=Some(PathBuf::from(v)),
             "--port"=>port=Some(v.parse::<u16>().map_err(|_|invalid())?),
             "--pair-port"=>pair_port=Some(v.parse::<u16>().map_err(|_|invalid())?),
@@ -126,6 +128,20 @@ async fn main()->io::Result<()> {
     }
     if (join_file.is_some() && node.is_none()) || (split && !setup && node.is_none()) {return Err(invalid())}
     if entry_file.is_some() && node.is_none() {return Err(invalid())}
+    // A disposable browser exercise uses a tiny IMAP shared with the WASM
+    // client. Never change the identity of a normal or restored sample map.
+    let preview=if let Some(path)=preview_map {
+        if !split || node!=Some(1) || setup || portal || join_file.is_some() ||
+            !bind.ip().is_loopback() || bind.port()!=0 || pair_port!=Some(0) ||
+            port!=Some(0) || entry_file.is_none() || machine.is_some() || assets.is_some() ||
+            duration.is_none() || root.as_ref().ok_or_else(invalid)?.try_exists()? {
+            return Err(invalid())
+        }
+        if fs::metadata(&path)?.len()!=64 {return Err(invalid())}
+        let data:[u8;64]=fs::read(path)?.try_into().map_err(|_|invalid())?;
+        let hash=infinite_protocol::asset::MapAsset::decode(&data).map_err(|_|invalid())?.hash;
+        Some((data,hash))
+    } else {None};
     if portal {
         if assets.is_some() || machine.is_some() || game_mbps.is_some() ||
             setup || node.is_some() || pair_port.is_some() || count!=0 ||
@@ -214,14 +230,21 @@ async fn main()->io::Result<()> {
         edge.capacity.total_cpu_millicores=cores as u32*1000;
         edge.capacity.total_memory_mib=memory_ceiling(cores);
         let maps=(1..=if split {4} else {2}).map(|slot|Map {
-            archive:ArchiveSpec {slot,map:MapId(u32::from(slot)),channel:ChannelId::PRIMARY,hash:[7;32]},
+            archive:ArchiveSpec {slot,map:MapId(u32::from(slot)),channel:ChannelId::PRIMARY,hash:preview.map_or([7;32],|(_,hash)|hash)},
             demand:WorkloadDemand::dedicated_open_world_map(13,0,13),initial:Arc::from([1]),
         }).collect();
         let config=Config::new(edge,root.join(format!("node-{id}")),maps);
         let label=if node.is_some() {format!("服务器 {id:02}")} else {format!("本机节点 {id:02}")};
         let auth=player.clone();
         let (handle,entry)=Launch::enroll_with_partitions(&label,config,bind,split,
-            |_|Ok((WorldShardSpec::new(owner_world::map()),Box::new(owner_world::Sample))),
+            move |_|{
+                let map=match preview {
+                    Some((data,_))=>infinite_protocol::asset::MapAsset::decode(&data)
+                        .expect("validated immutable preview map"),
+                    None=>owner_world::map(),
+                };
+                Ok((WorldShardSpec::new(map),Box::new(owner_world::Sample)))
+            },
             move |request|{
                 if let Some(key)=&admission {return key.authorize(request,id)}
                 if request.bearer_token()!=Some(auth.expose()) {return None}
