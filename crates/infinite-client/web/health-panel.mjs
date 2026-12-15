@@ -71,6 +71,13 @@ function present(report,restart) {
       element(row,'td',value>0 && value<0.1 ? value.toFixed(3) : value.toFixed(1));
     }
   }
+  const cut=report.transition;
+  if (cut?.frames>1) {
+    const checks=cut.fenceChecks ? ' · GPU 等待期间限制次要上传 '+cut.pacedFrames+' 帧' : '';
+    element(panel,'p','最近切图至首帧提交 '+cut.firstSubmitMs.toFixed(1)+' ms · 前 '+cut.frames+
+      ' 帧最长提交间隔 '+cut.peakSubmitGapMs.toFixed(1)+
+      ' ms · ≥50 ms '+cut.longGaps+' 次'+checks);
+  }
   const policy=Object.keys(report.strategies).map(k=>strategies[k]).join(' / ');
   element(panel,'p','采样策略　'+policy+' · 最低绘制比例 '+Math.round(report.minScale*100)+'%');
   const size=report.peakTextureBytes;

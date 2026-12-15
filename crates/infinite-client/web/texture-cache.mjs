@@ -62,6 +62,7 @@ export class BoundedTextureCache {
     this.normalReadyUploads = [];
     this.pinned = new Set();
     this.frame = 0;
+    this.gpuBusy = false;
     this.frameUploadedBytes = this.frameUploadMs = this.frameTransfers = 0;
     this.readyRevision = 0;
     this.loading = 0;
@@ -107,8 +108,12 @@ export class BoundedTextureCache {
   }
 
   beginFrame(frame, ownerClips) {
-    this.frame = frame;
-    this.frameUploadedBytes = this.frameUploadMs = this.frameTransfers = 0;
+    // A cutover can re-pin a different owner between two draws. Only the
+    // next rendered frame earns another upload allowance.
+    if (this.frame !== frame) {
+      this.frame = frame;
+      this.frameUploadedBytes = this.frameUploadMs = this.frameTransfers = 0;
+    }
     this.pinned.clear();
     if (ownerClips) for (const clip of Object.values(ownerClips)) this.pin(clip?.texture);
     this.flushUploads();
@@ -305,11 +310,14 @@ export class BoundedTextureCache {
       }
       // Budget the aggregate of all flushes, including async decode arrivals.
       // A row (or one indivisible legacy upload) always makes progress.
-      const limit = this.maxUploadBytesPerFrame;
+      // Keep owner and visible landing demand live. Restrict only
+      // secondary work while a previous post-cut submission is pending.
+      const paced=this.gpuBusy && !item.priority;
+      const limit = paced ? Math.min(1024*1024,this.maxUploadBytesPerFrame) : this.maxUploadBytesPerFrame;
       const split = this.uploadRows && (candidate.partial || estimatedBytes > Math.min(limit, 1024*1024));
       const stride = estimatedBytes / bitmap.height;
       const left = limit - this.frameUploadedBytes;
-      if (this.frameTransfers >= 24 || this.frameUploadMs >= 3 ||
+      if (this.frameTransfers >= (paced ? 4 : 24) || this.frameUploadMs >= (paced ? 1 : 3) ||
           (this.frameUploadedBytes && (split ? stride : estimatedBytes) > left)) {
         this.deferredUploads++;
         break;

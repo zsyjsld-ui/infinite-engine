@@ -81,6 +81,7 @@ function summarize(run) {
   }
   return {
     version:1, activeMs:s.elapsed, frames:s.frames, modes:[...run.modes],
+    transition:run.transition ? {...run.transition} : null,
     fps:1000*s.frames/s.elapsed, longFrames:s.long, longestRun:s.longest,
     timing, peakQueue:s.peakQueue, peakBufferedBytes:s.peakBuffered, peakTextureBytes:s.peakTextures,
     peakWaitingBytes:s.peakReady, uploadBytes:s.uploaded, evictions:s.evictions,
@@ -162,6 +163,7 @@ export class ClientHealth {
 
   snapshot() {
     return {strategy:this.strategy, issues:this.issues.slice(),networkBusy:this.networkBusy,
+      transition:this.transition ? {...this.transition} : null,
       elapsedMs:this.run?.stats.elapsed ?? null, report:this.report};
   }
 }

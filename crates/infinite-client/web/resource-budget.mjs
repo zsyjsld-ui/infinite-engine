@@ -15,10 +15,17 @@ export class ResourceBudget {
     this.deadline=Infinity;
   }
 
-  sample({gap,cpu,decode=0,gpu,continuous}) {
+  sample({gap,cpu,decode=0,gpu,gpuBusy,continuous,switchMs}) {
     if (!continuous || !(gap>0 && gap<=500)) {
       this.reset();
       if (!continuous) this.sliceMs=this.left=0;
+      else if (switchMs!=null && switchMs+cpu+decode>=this.frameMs*.83) {
+        // The first frame has no previous gap. Its measured work still
+        // consumes the landing budget, even with an empty upload queue.
+        this.pauses++;
+        this.cooldown=2;
+        this.sliceMs=this.left=0;
+      }
     } else {
       // Require repeated short intervals before assuming a faster display.
       // A missed refresh must never increase the available CPU time.
@@ -30,7 +37,7 @@ export class ResourceBudget {
       const frame=this.frameMs;
       const work=Number.isFinite(cpu+decode) ? Math.max(0,cpu+decode) : frame;
       const busy=Math.max(work,Number.isFinite(gpu) ? gpu : 0);
-      if (gap>frame*1.5 || busy>=frame*.83) {
+      if (gpuBusy || gap>frame*1.5 || busy>=frame*.83) {
         if (this.sliceMs>0) this.pauses++;
         this.cooldown=2;
         this.sliceMs=0;

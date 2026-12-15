@@ -1,3 +1,77 @@
+// Track just the first draws following a cut. A fence marks completion of
+// GL commands, not presentation by the browser or the physical display.
+// Poll at most once in a later frame and never wait or force a flush.
+export class TransitionMonitor {
+  #release() {
+    try { this.gl.deleteSync(this.fence); } catch { this.gl=null; }
+    this.fence=null;
+  }
+
+  reset() {
+    if (this.fence) this.#release();
+    this.gl=this.record=null;
+    this.last=null;
+    this.misses=0;
+  }
+
+  start(gl,start,end=start) {
+    this.reset();
+    this.startTime=start;
+    if (gl?.fenceSync && gl.clientWaitSync && gl.deleteSync) this.gl=gl;
+    return this.record={frames:0,switchMs:end-start,firstSubmitMs:null,peakSubmitGapMs:0,longGaps:0,peakCpuMs:0,
+      peakGpuMs:null,peakUploadMs:0,fenceChecks:0,pacedFrames:0};
+  }
+
+  pending(gl) {
+    if (!this.record) return false;
+    if (this.gl && gl!==this.gl) { this.reset(); return false; }
+    if (!this.fence) return false;
+    let state;
+    try { state=gl.clientWaitSync(this.fence,0,0); }
+    catch {
+      this.#release();
+      this.gl=null;
+      return false;
+    }
+    this.record.fenceChecks++;
+    if (state===gl.TIMEOUT_EXPIRED && ++this.misses<=3) {
+      // Single-frame latency is common even on an idle compositor. Require
+      // the same marker to remain pending across two separate callbacks.
+      if (this.misses===1) return false;
+      this.record.pacedFrames++;
+      return true;
+    }
+    this.#release();
+    this.misses=0;
+    // An unsupported or stuck fence cannot starve the queue.
+    if (state!==gl.ALREADY_SIGNALED && state!==gl.CONDITION_SATISFIED) this.gl=null;
+    return false;
+  }
+
+  submitted(gl,end,sample,streaming) {
+    const r=this.record;
+    if (!r) return;
+    if (this.last==null) r.firstSubmitMs=end-this.startTime;
+    else {
+      const gap=end-this.last;
+      r.peakSubmitGapMs=Math.max(r.peakSubmitGapMs,gap);
+      if (gap>=50) r.longGaps++;
+    }
+    this.last=end;
+    r.peakCpuMs=Math.max(r.peakCpuMs,sample.cpu);
+    r.peakUploadMs=Math.max(r.peakUploadMs,sample.uploadMs);
+    if (Number.isFinite(sample.gpu)) r.peakGpuMs=Math.max(r.peakGpuMs ?? 0,sample.gpu);
+    if (++r.frames>=12) { this.reset(); return; }
+    // Sample the landing once. Do not keep inserting fences when the
+    // optional work they could throttle has already drained.
+    if ((r.frames===1 || streaming) && gl && gl===this.gl && !this.fence) {
+      try { this.fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0); }
+      catch { this.gl=null; }
+      if (!this.fence) this.gl=null;
+    }
+  }
+}
+
 // WebGL2 timing is optional. Keep at most one outstanding query, and never
 // read a result until the driver reports it available on a later frame.
 export class GpuTime {

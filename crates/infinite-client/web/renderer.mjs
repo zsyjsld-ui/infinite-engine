@@ -30,15 +30,16 @@ import {
 import { SceneGrid, ViewStream, overlaps } from './scene-grid.mjs';
 import { ClientHealth } from './client-health.mjs';
 import { ResourceBudget } from './resource-budget.mjs';
-import { GpuTime } from './gpu-time.mjs';
+import { GpuTime, TransitionMonitor } from './gpu-time.mjs';
 import { ActorBudget, FrameBudget, SceneResidency } from './scene-residency.mjs';
 import { GroundView } from './ground-view.mjs';
 import { BoundedTextureCache } from './texture-cache.mjs';
 
-// Use eight image units without reordering translucent sprites. Unit 1
-// stays dedicated to the palette. Slot zero preserves the original vertex
-// encoding, including untextured solids and rings.
-const IMAGE_UNITS = [0,2,3,4,5,6,7,8];
+// WebGL2 guarantees 16 fragment texture units. Reserve unit 1 for the LUT.
+// Slot zero preserves the original vertex encoding for solids and rings.
+// Eight paperdoll sheets can now interleave with ground, decor and labels
+// without restarting a batch each time the painter crosses a character.
+const IMAGE_UNITS = [0,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
 const VERTEX_FLOATS = 9; // x, y, u, v, r, g, b, a, paletteMode
 const QUAD_FLOATS = VERTEX_FLOATS * 6; // 54 floats per quad
 const MODE_RGBA = -1.0;
@@ -242,7 +243,8 @@ function createCanvas2D(width, height) {
 }
 
 function spriteContext(canvas) {
-  const gl = canvas.getContext('webgl2', {alpha:false,antialias:false,preserveDrawingBuffer:false});
+  // Painter order resolves sprite depth. The 3D adapter owns another canvas.
+  const gl = canvas.getContext('webgl2', {alpha:false,depth:false,antialias:false,preserveDrawingBuffer:false});
   if (!gl) throw new Error('浏览器未提供 WebGL2');
   return gl;
 }
@@ -272,19 +274,14 @@ in vec2 vUv;
 in vec4 vColor;
 flat in highp float vPalette;
 flat in highp int vImage;
-uniform sampler2D uImage[8];
+uniform sampler2D uImage[${IMAGE_UNITS.length}];
 uniform sampler2D uPalette;
 out vec4 color;
 vec4 readImage() {
   // WebGL2 requires constant indices for sampler arrays.
-  if (vImage == 0) return texture(uImage[0], vUv);
-  if (vImage == 1) return texture(uImage[1], vUv);
-  if (vImage == 2) return texture(uImage[2], vUv);
-  if (vImage == 3) return texture(uImage[3], vUv);
-  if (vImage == 4) return texture(uImage[4], vUv);
-  if (vImage == 5) return texture(uImage[5], vUv);
-  if (vImage == 6) return texture(uImage[6], vUv);
-  return texture(uImage[7], vUv);
+  ${IMAGE_UNITS.map((_,i) => i===IMAGE_UNITS.length-1
+    ? `return texture(uImage[${i}], vUv);`
+    : `if (vImage == ${i}) return texture(uImage[${i}], vUv);`).join('\n  ')}
 }
 void main() {
   float flash = clamp(max(0.0, max(vColor.r, max(vColor.g, vColor.b)) - 1.0), 0.0, 1.0);
@@ -578,6 +575,7 @@ export class SpriteView {
     this.cacheOptions = cacheOptions;
     this.health = new ClientHealth();
     this.gpuTime = new GpuTime();
+    this.transition = new TransitionMonitor();
     this.uploadMs = this.uploaded = 0;
     this.frameBudget = new FrameBudget();
     this.resourceBudget = new ResourceBudget();
@@ -811,6 +809,7 @@ export class SpriteView {
 
   switchScene(scene, {geometry, keepWorldRenderer = false} = {}) {
     if (geometry && geometry.scene !== scene) throw Error('Different prepared scene');
+    const start=performance.now();
     const incoming=this.#retireArrival(geometry,keepWorldRenderer ? this.worldRenderer : null);
     if (keepWorldRenderer && this.worldRenderer) this.#resetRenderer(this.worldRenderer,incoming?.cache);
     else this.setWorldRenderer(null);
@@ -837,6 +836,7 @@ export class SpriteView {
     this.animation = new MotionAnimation();
     this.remoteAnimation.clear();
     this.drawPool.length = 0;
+    this.bound = this.whiteTexture;
     if (this.activeItems) this.activeItems.length = 0;
     if (this.drawRuns) this.drawRuns.length = 0;
     this.actorBudget.actors.clear();
@@ -855,6 +855,8 @@ export class SpriteView {
         if (clip?.texture) this.texture(clip.texture, true);
       }
     }
+    const gl=this.worldRenderer ? this.worldRenderer.timingContext : this.gl;
+    this.health.transition=this.transition.start(gl,start,performance.now());
   }
 
   triggerHitFlash(actorId, nowMs = performance.now(), baseOpacity = 1) {
@@ -928,7 +930,7 @@ export class SpriteView {
     if (!this.stream.warm) return;
     const pause = this.adaptiveQuality && (this.health.networkBusy ||
       this.tuning === 'memory' || this.tuning === 'assets');
-    const enabled = !pause && this.resourceBudget.sliceMs>0 && !this.chunkCache?.jobs.size && this.scene.prefetchAhead !== false && options.continuous !== false &&
+    const enabled = !pause && !this.cache.gpuBusy && this.resourceBudget.sliceMs>0 && !this.chunkCache?.jobs.size && this.scene.prefetchAhead !== false && options.continuous !== false &&
       this.qualityLevel < 2 && !this.cache.queuedCount && !this.cache.loading;
     const ahead = this.stream.predict(position,now,box,options.epoch,enabled);
     if (!ahead) return;
@@ -1467,6 +1469,7 @@ export class SpriteView {
         drop: null,
         shieldKind: -1,
         selectedRing: false,
+        isOwner: false,
       };
       this.drawPool.push(item);
     }
@@ -2020,6 +2023,8 @@ export class SpriteView {
 
   pauseMeasurements() {
     this.gpuTime.reset();
+    this.transition.reset();
+    this.cache.gpuBusy=false;
     this.health.reset();
     this.resourceBudget.reset();
     this.uploadMs = this.uploaded = 0;
@@ -2031,6 +2036,8 @@ export class SpriteView {
     const gap = this.lastDrawNow === null ? 0 : now-this.lastDrawNow;
     const continuous = options.continuous !== false && !globalThis.document?.hidden;
     const context = this.worldRenderer ? this.worldRenderer.timingContext : this.gl;
+    if (globalThis.document?.hidden) this.transition.reset();
+    const gpuBusy=this.cache.gpuBusy=this.transition.pending(context);
     const gpu = this.gpuTime.begin(context,now);
     try {
       this.#draw(position,now,options);
@@ -2038,9 +2045,10 @@ export class SpriteView {
       this.gpuTime.end();
     }
     const cache = this.cache;
+    const end = performance.now();
     const sample = {
       continuous: continuous && this.width > 0 && this.height > 0,
-      gap, gpu, cpu:Math.max(0,performance.now()-start) + (options.workMs ?? 0),
+      gap, gpu, gpuBusy, cpu:Math.max(0,end-start) + (options.workMs ?? 0),
       decode:options.decodeMs ?? 0, link:options.link,
       world:!!this.ground, scale:this.renderScale, level:this.qualityLevel, tuning:this.tuning,
       queued:cache.queuedCount, ready:cache.readyBytes, uploadLimit:cache.maxUploadBytesPerFrame,
@@ -2048,6 +2056,15 @@ export class SpriteView {
       evicted:cache.evictions-(this.lastEvictions ?? cache.evictions),
       uploaded:this.uploaded, uploadMs:this.uploadMs,
     };
+    if (this.transition.record) {
+      if (this.health.run) this.health.run.transition=this.transition.record;
+      if (this.width>0 && this.height>0) {
+        if (!this.transition.record.frames) sample.switchMs=this.transition.record.switchMs;
+        const streaming=cache.queuedCount>0 || cache.loading>0 || !!this.stream.warm ||
+          this.resourceBudget.waiters.size>0 || !!this.chunkCache?.jobs.size;
+        this.transition.submitted(context,end,sample,streaming);
+      } else this.transition.reset();
+    }
     this.health.sample(sample);
     this.resourceBudget.sample(sample);
     this.lastEvictions = cache.evictions;
@@ -2234,7 +2251,7 @@ export class SpriteView {
       item.x = x;
       item.y = y;
       item.alpha = covers ? 0.55 : 1;
-      item.foot = null;
+      item.foot = item.ringFoot = null;
       item.priority = false;
       item.paletteId = decor.paletteId ?? null;
       item.paletteRow = decor.paletteRow ?? 0;
