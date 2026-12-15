@@ -104,6 +104,8 @@ test('odd width R8 sheets obey byte limits and publish once, with a foreground e
   assert.equal(c.frameUploadedBytes,3591);
   assert.equal(c.readyRevision,0);
   assert.equal(c.textureBytes,0);
+  assert.equal(c.partialBytes,513*15);
+  assert.equal(view.textureBytes,513*15);
   assert.ok(view.texture('hero',true));
   assert.equal(c.readyRevision,1);
   c.beginFrame(1);
@@ -111,6 +113,8 @@ test('odd width R8 sheets obey byte limits and publish once, with a foreground e
   c.beginFrame(2);
   assert.equal(view.texture('large').indexed,true);
   assert.equal(c.textureBytes,513*15+4);
+  assert.equal(c.partialBytes,0);
+  assert.equal(view.textureBytes,c.textureBytes);
   assert.equal(c.readyRevision,2);
   assert.equal(c.readyBytes,0);
   assert.equal(stores.length,1);
@@ -119,12 +123,14 @@ test('odd width R8 sheets obey byte limits and publish once, with a foreground e
 });
 
 test('partial uploads are reclaimed on expiry, override, scene changes and failed row copies',()=>{
-  for (const action of ['stale','discard','override','scene','error']) {
+  for (const action of ['stale','discard','override','scene','error','hide']) {
     const {view,freed,gl}=progressive();
     view.scene.rawTextures.test=sheet('indexed-v1');
     const c=view.cache;
     view.texture('test',false,true);
     const texture=c.normalReadyUploads[0].partial;
+    assert.ok(c.partialBytes>0);
+    if (action==='hide') view.setHidden(true);
     if (action==='stale') {c.beginFrame(2);c.endFrame();}
     if (action==='discard') c.discard('test');
     if (action==='override') c.registerUploaded('test',{texture:{},width:1,height:1,bytes:4});
@@ -135,6 +141,7 @@ test('partial uploads are reclaimed on expiry, override, scene changes and faile
       assert.equal(c.failures.length,1);
       assert.equal(c.textures.get('test').texture,undefined);
     }
+    assert.equal(c.partialBytes,0,action);
     assert.equal(c.readyBytes,0,action);
     assert.equal(c.queuedCount,0,action);
     assert.deepEqual(freed,[texture],action);
@@ -265,4 +272,14 @@ test('cold labels share the initial RGBA upload and later names use individual t
   ctx.fillText=()=>{throw Error('canvas lost');};
   await assert.rejects(SpriteView.prepare(canvas,undefined,{labels}),/canvas lost/);
   assert.equal(deleted,1);
+});
+
+test('failed whole-sheet uploads release the handle and restore unpack alignment',()=>{
+  const {view,gl,freed,flags}=progressive();
+  assert.throws(()=>view.upload(new Uint8Array(0),2,2,'indexed8'));
+  gl.texImage2D=()=>{throw Error('bad source');};
+  assert.throws(()=>view.upload(new Uint8Array(4),2,2,'indexed8'),/bad source/);
+  assert.deepEqual(flags.at(-1),[gl.UNPACK_ALIGNMENT,4]);
+  assert.equal(freed.length,1);
+  assert.equal(view.textureBytes,0);
 });

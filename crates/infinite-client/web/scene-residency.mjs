@@ -13,9 +13,11 @@ export class SceneResidency {
     this.retries = Math.min(3, Math.max(0,retries|0));
     this.now = 0;
     this.closed = false;
+    this.paused = false;
   }
   update(keys, now = performance.now(), order) {
     if (this.closed) return;
+    this.paused = false;
     this.now = now;
     for (const [key, retry] of this.backoff) {
       if (now >= retry.due) this.failed.delete(key);
@@ -55,8 +57,21 @@ export class SceneResidency {
       }
     }
   }
+  // Keep the last visible set. Resume from a fresh demand list on the
+  // first draw, even if a cancelled read settles while suspended.
+  suspend() {
+    this.paused = true;
+    this.priority = null;
+    for (const job of this.jobs.values()) job.abort();
+    for (const [key,value] of this.cache) {
+      if (this.wanted.has(key)) continue;
+      this.cache.delete(key);
+      this.release(value);
+    }
+  }
+
   #pump() {
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
     for (const key of this.priority ?? this.wanted) {
       if (this.jobs.size >= this.concurrency) break;
       if (this.jobs.has(key) || this.cache.has(key) || this.failed.has(key)) continue;

@@ -89,7 +89,7 @@ function present(report,restart) {
   element(panel,'p','纹理峰值 '+peak+' · 驱逐 '+
     report.evictions+' 次 · 最大排队 '+report.peakQueue+' 项');
   if (report.peakBufferedBytes) element(panel,'p','发送排队峰值 '+(report.peakBufferedBytes/1024).toFixed(1)+' KiB');
-  element(panel,'small','P95 表示约 95% 的样本耗时不超过该值。回执包含服务器处理和本机调度时间。纹理峰值仅统计引擎缓存。报告只保存在本机。');
+  element(panel,'small','P95 表示约 95% 的样本耗时不超过该值。回执包含服务器处理和本机调度时间。纹理峰值仅估算 2.5D 图集、角色画布贴图和预加载纹理。报告只保存在本机。');
   const buttons=element(panel,'div',null,'actions');
   element(buttons,'button','重新体检').onclick=()=>{panel.close();restart();};
   element(buttons,'button','保存报告').onclick=()=>saveReport(report);

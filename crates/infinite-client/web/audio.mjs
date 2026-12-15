@@ -67,8 +67,8 @@ export class SoundScheduler {
       });
     this.fetchArrayBuffer =
       fetchArrayBuffer ??
-      (async url => {
-        const res = await fetch(url);
+      (async (url, options) => {
+        const res = await fetch(url, options);
         if (!res.ok) throw new Error(`音频 HTTP ${res.status}`);
         return res.arrayBuffer();
       });
@@ -108,6 +108,8 @@ export class SoundScheduler {
     this.buffers = new Map();
     this.urlBuffers = new Map();
     this.loadingUrls = new Map();
+    this.uncached = new Set();
+    this.generation = 0;
     this.loadQueue = [];
     this.activeLoads = 0;
     this.bufferBytes = 0;
@@ -187,6 +189,7 @@ export class SoundScheduler {
 
   setHidden(hidden) {
     this.hidden = Boolean(hidden);
+    if (!this.hidden) this.#pumpLoadQueue();
     if (!this.ctx) return;
     if (this.hidden) {
       void this.ctx.suspend?.();
@@ -200,6 +203,14 @@ export class SoundScheduler {
     this.soundManifest = manifest ?? {};
     this.buffers.clear();
     this.urlBuffers.clear();
+    this.uncached.clear();
+    this.generation++;
+    this.lastCueAt.clear();
+    for (const job of this.loadingUrls.values()) {
+      job.controller.abort();
+      job.resolveDone(null);
+    }
+    this.loadingUrls.clear();
     this.loadQueue.length = 0;
     this.bufferBytes = 0;
   }
@@ -222,6 +233,7 @@ export class SoundScheduler {
       }
       return Promise.resolve(cached);
     }
+    if (this.uncached.has(url) && url !== this.currentMusicUrl) return Promise.resolve(null);
     const existing = this.loadingUrls.get(url);
     if (existing) {
       for (const cue of cueAliases) existing.aliases.add(cue);
@@ -233,7 +245,7 @@ export class SoundScheduler {
     const promise = new Promise(resolve => {
       resolveDone = resolve;
     });
-    const job = { url, aliases, promise, resolveDone };
+    const job = { url, aliases, promise, resolveDone, controller: new AbortController() };
     this.loadingUrls.set(url, job);
     this.loadQueue.push(job);
     this.#pumpLoadQueue();
@@ -241,17 +253,31 @@ export class SoundScheduler {
   }
 
   #pumpLoadQueue() {
+    if (this.hidden) return;
     while (this.activeLoads < this.maxConcurrentLoads && this.loadQueue.length > 0) {
       const job = this.loadQueue.shift();
       this.activeLoads++;
       Promise.resolve()
         .then(async () => {
-          const raw = await this.fetchArrayBuffer(job.url);
-          if (this.bufferBytes + raw.byteLength > this.maxBufferBytes) return null;
-          const decoded = await this.ctx.decodeAudioData(raw.slice(0));
-          if (this.bufferBytes + raw.byteLength > this.maxBufferBytes) return null;
+          const { signal } = job.controller;
+          if (signal.aborted) return null;
+          const raw = await this.fetchArrayBuffer(job.url, { signal });
+          if (signal.aborted) return null;
+          const decoded = raw.byteLength <= this.maxBufferBytes
+            ? await this.ctx.decodeAudioData(raw.slice(0)) : null;
+          // A decode already in progress cannot be cancelled by Web Audio.
+          if (signal.aborted) return null;
+          const pcm = decoded?.length * decoded?.numberOfChannels * Float32Array.BYTES_PER_ELEMENT;
+          const bytes = Number.isSafeInteger(pcm) && pcm > 0 ? pcm : raw.byteLength;
+          if (!decoded || this.bufferBytes + bytes > this.maxBufferBytes) {
+            // Avoid decoding the same rejected effect on every hit. Music
+            // can play once directly from its source without a cache entry.
+            if (this.uncached.size >= 256) this.uncached.delete(this.uncached.values().next().value);
+            this.uncached.add(job.url);
+            return job.url === this.currentMusicUrl ? decoded : null;
+          }
           this.urlBuffers.set(job.url, decoded);
-          this.bufferBytes += raw.byteLength;
+          this.bufferBytes += bytes;
           for (const cue of job.aliases) {
             if (this.resolveUrl(cue) === job.url) {
               this.buffers.set(cue, decoded);
@@ -260,11 +286,11 @@ export class SoundScheduler {
           return decoded;
         })
         .catch(() => {
-          this.metrics.decodeFailures++;
+          if (!job.controller.signal.aborted) this.metrics.decodeFailures++;
           return null;
         })
         .then(result => {
-          this.loadingUrls.delete(job.url);
+          if (this.loadingUrls.get(job.url) === job) this.loadingUrls.delete(job.url);
           this.activeLoads--;
           job.resolveDone(result);
           this.#pumpLoadQueue();
@@ -275,7 +301,9 @@ export class SoundScheduler {
   async preload(cues = Object.keys(this.soundManifest)) {
     if (!this.ctx) return 0;
     let loaded = 0;
+    const generation = this.generation;
     for (const cue of cues) {
+      if (generation !== this.generation) break;
       const url = this.resolveUrl(cue);
       if (!url) continue;
       const hadBefore = this.buffers.has(cue);
@@ -433,6 +461,9 @@ export class SoundScheduler {
       activeVoices: this.activeVoices,
       loadedCues: this.buffers.size,
       loadedUrls: this.urlBuffers.size,
+      queuedLoads: this.loadQueue.length,
+      activeLoads: this.activeLoads,
+      cacheLimit: this.maxBufferBytes,
       bufferBytes: this.bufferBytes,
       ...this.metrics,
     };

@@ -75,6 +75,7 @@
   <footer><output id="stats"></output><output id="point"></output><output id="recovery"></output></footer>
   <small id="gaps"></small>
   <output id="details"></output><br>
+  <output id="memory"></output><br>
   <output id="skin-stats"></output><br>
   <small>大地图由本机生成，三维分区异步就绪。模拟档位只改变绘制预算。帧率受屏幕刷新率、浏览器限速和窗口可见性影响。示例不加载游戏素材。</small>
 </main>
@@ -97,12 +98,14 @@
   }, {prepared});
   const refreshHealth=attachHealth(get('health-check'),view);
   let start=0,frames=0,peak=0,stalls=0,last=null;
-  function resetTiming() {
-    view.pauseMeasurements();
+  view.setHidden(document.hidden);
+  function resetTiming(hidden=document.hidden) {
+    view.setHidden(hidden);
     last=null;
     start=frames=peak=stalls=0;
   }
-  document.addEventListener('visibilitychange',resetTiming);
+  document.addEventListener('visibilitychange',()=>resetTiming());
+  addEventListener('pagehide',()=>{previews.reset();resetTiming(true);});
   addEventListener('pageshow',e=>{if (e.persisted) resetTiming();});
   const camera={yaw:0,pitch:30};
   let message='',asset,reading;
@@ -273,7 +276,7 @@
     get('point').value='地面  '+p.x.toFixed(1)+' , '+p.y.toFixed(1);
   };
   function frame(now) {
-    if (document.hidden || (view.contextLost && !view.worldRenderer)) {
+    if (view.hidden || document.hidden || (view.contextLost && !view.worldRenderer)) {
       last=null;
       start=frames=0;
       refreshHealth();
@@ -315,6 +318,12 @@
       const workload=view.ground ? view.triangles+' 三角形'+(chunks?.wanted.size?' · 可见分区就绪 '+ready+'/'+chunks.wanted.size:'')
         : '场景候选 '+(view.decorCandidates+view.groundCandidates)+' / '+((scene.decor?.length ?? 0)+(scene.groundImages?.length ?? 0));
       get('details').value='角色 全 / 中 / 低  '+view.actorBudget.counts.join(' / ')+'　'+workload;
+      const memory=view.memorySnapshot();
+      const size=bytes=>bytes<1048576 ? Math.ceil(bytes/1024)+' KiB' :
+        Number((bytes/1048576).toFixed(1))+' MiB';
+      get('memory').value='2.5D 纹理 '+size(memory.resident)+' / '+size(memory.limit)+
+        (memory.waiting ? ' · 待上传 '+size(memory.waiting) : '')+
+        (view.worldRenderer ? ' · 3D 驻留分区 '+memory.chunks : '');
       const rig=view.worldRenderer?.skinStats;
       get('skin-stats').value=rig ? '骨骼模型 '+rig.rendered+' 人 · '+rig.drawCalls+' 批 · 每帧采样 '+
         rig.samples+' 次 · 每帧提交 '+(rig.uploadBytes/1024).toFixed(1)+' KiB · 矩阵纹理 '+

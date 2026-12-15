@@ -18,7 +18,7 @@ export class ResourceBudget {
   reset() {
     this.frameMs=1000/60;
     this.fastFrames=this.normalFrames=this.lightFrames=this.cooldown=0;
-    this.sliceMs=this.left=2;
+    this.sliceMs=this.left=this.suspended ? 0 : 2;
     this.deadline=Infinity;
     this.cpuFrames=this.splitFrames=this.gpuHold=0;
     this.measuredAt=-Infinity;

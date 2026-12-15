@@ -225,8 +225,11 @@ export class AssetRelease {
 
   // Warm at most one block at a time. Never assemble an optional model.
   // A new scene retires pending work after the current shared block.
-  async prefetch(paths = [], connection = globalThis.navigator?.connection, budget) {
+  cancelPrefetch() {
     this.preload?.abort();
+  }
+  async prefetch(paths = [], connection = globalThis.navigator?.connection, budget) {
+    this.cancelPrefetch();
     const {signal}=this.preload=new AbortController();
     const task=budget?.preview();
     if (!Array.isArray(paths) || connection?.saveData || /2g/.test(connection?.effectiveType)) return;

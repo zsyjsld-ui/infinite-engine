@@ -188,3 +188,49 @@ test('PointerGestureController disambiguates primary tap, hold-drag, and cancels
   assert.deepEqual(log, ['unlock', 'drag:115,100', 'unlock', 'cancel', 'zoom:2.00']);
   assert.equal(zoom, 2.0);
 });
+
+test('sound manifest changes settle cancelled preloads and ignore old decodes of the same URL', async ()=>{
+  const {ctx}=makeMockAudioContext();
+  let finish;
+  const signals=[];
+  const turn=()=>new Promise(resolve=>setImmediate(resolve));
+  ctx.decodeAudioData=()=>new Promise(resolve=>{finish=resolve;});
+  const sound=new SoundScheduler({createContext:()=>ctx,maxConcurrentLoads:1,
+    soundManifest:{a:'/a.ogg',b:'/b.ogg'},
+    fetchArrayBuffer:async(url,{signal})=>{signals.push(signal);return new ArrayBuffer(128);}});
+  sound.unlock();
+  const first=sound.preload(['a','b']),queued=sound.preload(['b']);
+  await turn();
+  sound.setManifest({a:'/a.ogg',b:'/other.ogg'});
+  assert.equal(signals[0].aborted,true);
+  assert.deepEqual(await Promise.all([first,queued]),[0,0]);
+  sound.setHidden(true);
+  const next=sound.preload(['a']);
+  finish({length:30,numberOfChannels:1});
+  await turn();
+  assert.equal(sound.bufferBytes,0);
+  assert.equal(signals.length,1);
+  assert.equal(sound.loadingUrls.size,1);
+  ctx.decodeAudioData=async()=>({length:1024,numberOfChannels:2});
+  sound.setHidden(false);
+  assert.equal(await next,1);
+  assert.equal(sound.bufferBytes,8192);
+  assert.equal(signals.length,2);
+  assert.equal(sound.loadingUrls.size,0);
+});
+
+test('decoded audio budget covers unique PCM, oversized music plays without cache churn',async()=>{
+  const {ctx,bufRuns}=makeMockAudioContext();
+  let reads=0;
+  ctx.decodeAudioData=async()=>({length:10000,numberOfChannels:2});
+  const sound=new SoundScheduler({createContext:()=>ctx,maxBufferBytes:65536,
+    soundManifest:{hit:'/hit.ogg',song:'/theme.ogg'},
+    fetchArrayBuffer:async()=>{reads++;return new ArrayBuffer(256);}});
+  sound.unlock();
+  assert.equal(await sound.preload(['hit','hit']),0);
+  assert.equal(reads,1);
+  assert.equal(await sound.playMusic('song'),true);
+  assert.equal(bufRuns.length,1);
+  assert.equal(sound.urlBuffers.size,0);
+  assert.equal(sound.bufferBytes,0);
+});

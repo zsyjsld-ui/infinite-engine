@@ -1131,9 +1131,14 @@ function visibility(next) {
   sound?.setHidden(hidden);
   performanceCapture?.visibilityChanged(hidden);
   packetWorkMs = 0;
-  view?.pauseMeasurements?.();
+  if (view?.setHidden) view.setHidden(hidden);
+  else view?.pauseMeasurements?.();
   continuousFrame = false;
-  if (hidden) { travel.reset(); suspendHeld(); }
+  if (hidden) {
+    loader?.release?.cancelPrefetch?.();
+    travel.reset();
+    suspendHeld();
+  }
   else if (socket?.readyState === 1) send(3);
   refreshHealth?.();
   lifecycle('visibility');
@@ -1225,6 +1230,7 @@ globalThis.infiniteDiagnostics = () => ({
   loader: loader?.snapshot() ?? null,
   sceneTravel: {...travel.stats},
   resourceBudget: view?.resourceBudget?.snapshot() ?? null,
+  textureMemory: view?.memorySnapshot?.() ?? null,
   audio: sound?.snapshot() ?? null,
   controls: {
     wasdEnabled: keyboard?.wasdEnabled ?? false,
@@ -1362,13 +1368,15 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
       if (generation !== connection) return;
     }
     view = initialView;
+    view.setHidden?.(hidden);
     travel.budget = view.resourceBudget;
     sound = new SoundScheduler({ soundManifest: nextScene.sounds ?? null, fetchArrayBuffer:readAsset });
+    if (hidden) sound.setHidden(true);
   }
 
   activeModules=modules;
   scene = nextScene;
-  if (loader.release) {
+  if (loader.release && !hidden) {
     // Reuse the same verified bytes for GPU textures, audio and custom views.
     const hints = Array.isArray(scene.preloadAssets) ? scene.preloadAssets : [];
     void loader.release.prefetch(hints,undefined,view.resourceBudget);

@@ -435,3 +435,19 @@ test('a broken optional block recovers only from the original JSON in the same p
   assert.ok(calls.includes('/assets/'+blockPath(id)));
   assert.ok(calls.every(p=>p.startsWith('/assets/')));
 });
+
+test('a hidden view cancels budget waiters without starting a block read',async t=>{
+  const {open,build,calls}=setup(t);
+  const release=await open(build());
+  const budget=new ResourceBudget();
+  budget.suspended=true;
+  budget.reset();
+  const before=calls.length;
+  const pending=release.prefetch(['map.bin'],{},budget);
+  assert.equal(budget.snapshot().waiting,1);
+  release.cancelPrefetch();
+  await pending;
+  assert.equal(budget.snapshot().waiting,0);
+  assert.equal(calls.length,before);
+  assert.equal(release.snapshot().preloadFailures,0);
+});

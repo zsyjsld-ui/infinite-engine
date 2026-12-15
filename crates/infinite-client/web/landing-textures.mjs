@@ -41,7 +41,7 @@ export class LandingTextures {
       if (!Number.isInteger(width) || !Number.isInteger(height) || width<1 || height<1 ||
           width>2048 || height>2048 || size>this.limit-this.bytes ||
           (!bitmap && (size!==spec.bytes.byteLength || !(spec.bytes.buffer instanceof ArrayBuffer)))) continue;
-      if (cache.textureBytes+cache.readyBytes+this.bytes+size>cache.targetBytes ||
+      if (cache.residentBytes+cache.readyBytes+this.bytes+size>cache.targetBytes ||
           cache.frameUploadedBytes+size>cache.maxUploadBytesPerFrame) break;
       const t=performance.now();
       const uploaded=cache.uploadTexture(bitmap ?? spec,width,height,!bitmap);
@@ -63,11 +63,11 @@ export class LandingTextures {
     let count=0;
     for (const [key,saved] of this.assets) {
       const spec=scene.rawTextures?.[key];
-      if (cache.textures.has(key) || cache.textureBytes+cache.readyBytes+saved.uploaded.bytes>cache.targetBytes) continue;
+      if (cache.textures.has(key) || cache.residentBytes+cache.readyBytes+saved.uploaded.bytes>cache.targetBytes) continue;
       if (saved.bitmap) {
         if (spec || incoming.image?.path!==key || incoming.image.bitmap!==saved.bitmap) continue;
       } else if (!spec?.immutable || spec!==saved.spec) continue;
-      cache.registerUploaded(key,saved.uploaded);
+      cache.registerUploaded(key,saved.uploaded,false,true);
       this.assets.delete(key);
       count++;
     }

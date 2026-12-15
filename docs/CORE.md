@@ -1098,11 +1098,29 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 | 1 | 85% | 4 MiB / 2 | 2 MiB / 1 |
 | 2 | 70% | 2 MiB / 1 | 1 MiB / 1 |
 
-浏览器报告 `deviceMemory` 大于零且不超过 4 时，纹理缓存默认从 192 MiB 降到 64 MiB。未知设备先使用普通配置。表中数值是本引擎的初始策略。场景可设置 `adaptiveQuality: false` 固定原始画质。场景的 `maxTextureBytes`、`targetTextureBytes`、`maxUploadBytesPerFrame` 可覆盖默认值，构造参数 `cacheOptions` 中的 `maxBytes`、`targetBytes`、`maxUploadBytesPerFrame`、`maxConcurrent` 优先，换图后继续生效。诊断导出中的 `renderer` 包含档位、渲染比例、待上传字节和预算。
+自动模式下，浏览器报告的 `deviceMemory` 大于零且不超过 4 时使用低内存档，纹理预算为 64 MiB。更高时默认 192 MiB。部分浏览器[不提供设备内存估值](https://developer.mozilla.org/en-US/docs/Web/API/Navigator/deviceMemory)。此时若设备支持触摸或主要指针精度较低，使用低内存档，其他设备使用普通档和 128 MiB 预算。这样平板接入鼠标或使用桌面布局时仍可受保护。这些值是引擎策略，无法据此推断设备实际可用显存。场景可设置 `adaptiveQuality: false` 固定原始画质。场景的 `maxTextureBytes`、`targetTextureBytes`、`maxUploadBytesPerFrame` 可覆盖默认值，构造参数 `cacheOptions` 中的 `maxBytes`、`targetBytes`、`maxUploadBytesPerFrame`、`maxConcurrent` 优先，换图后继续生效。诊断导出中的 `renderer` 包含档位、渲染比例、待上传字节和预算。
 
 经典视角使用一个 WebGL2 片元着色器。纯色和圆环无需采样。RGBA、单通道索引和语义索引共用一次纹理选择，再分别处理透明度、调色板和闪白。以常量下标的 `switch` 分派 15 个图像槽，调色板仍独占原来的纹理单元。调整时分别检查冷启动、持续绘制耗时和相同画面的像素结果。
 
 未标记 `pinned` 的场景原始图集首次使用时上传，被淘汰后按原格式从场景字节恢复。主角和选中对象优先。等待上传的图像达到两帧预算、缓存上限四分之一或 32 张时，暂停普通解码。正在解码的图片仍可能完成，前景资源保留插队机会。对于 WebGL2 大图集，按整行分段写入，每次最多 1 MiB，单行超过预算时允许推进一行。每帧累计最多 24 次传输，累计提交耗时达到 3 ms 后推迟剩余任务。完整上传后才允许采样。仅支持整图上传的自定义缓存仍允许超大图集独占一帧。预算不包括场景源字节、应用自己的模型、独立画布和浏览器驱动开销。切图取消旧队列，已经在途的共享资源块可完成，迟到的旧位图立即关闭。连续切图可以更换主角固定图集，同一帧内共用原有上传额度。
+
+#### 纹理回收和页面生命周期
+
+`view.memorySnapshot()` 和诊断导出中的 `textureMemory` 给出字节估算。可对照进入场景、切图稳定后、进入后台及恢复后的数值。百人示例同时显示 2.5D 纹理预算、待上传量和 3D 驻留分区数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `resident` | 已完成图集 `sheets`、分段上传已分配的整张纹理 `partial`、角色画布对应的 GPU 纹理 `actors` 和预备落点纹理 `staged` 之和 |
+| `limit`、`target` | 2.5D 纹理预算和回收目标。当前画面、固定图集和单次上传可能使合计短时超过预算 |
+| `waiting` | 等待上传的源图像估算。分段上传时源数据和纹理可能同时存在 |
+| `actorCount`、`spares`、`chunks` | 角色纹理条目数、可复用的空闲纹理数、3D 已载入分区数 |
+
+统计范围不含帧缓冲、固定字形图集、调色板、浏览器内部开销或独立的 3D 模型资源。不要用这些字段推算进程总内存。原有的 `view.cache.textureBytes` 继续只统计完整图集。
+
+- 角色贴图按画布的实际像素计费。占用超过预算三分之一时保留最近两帧离屏角色。换人时可在下一帧完整重写同尺寸空闲纹理，最多保留 4 张，合计不超过 1 MiB 和预算的 1/64。总量超预算时立即放弃离屏角色。低内存自动档切图后，先画出新场景，再每帧额外回收最多 16 张冷图集，目标为预算的一半。当前帧和宿主直接上传的图集不参与这项额外回收。
+- 内置客户端监听 [visibilitychange](https://developer.mozilla.org/en-US/docs/Web/API/Document/visibilitychange_event)、`pagehide` 和持久化的 `pageshow`。自定义宿主可在相同节点调用 `view.setHidden(hidden)` 和 `sound.setHidden(hidden)`，取消自己创建的场景预测及 `release.cancelPrefetch()` 所管理的预取。后台停止绘制，取消待处理的纹理、分区读取和预备落点，清理非可见分区，并尽量将可重建的冷图集回收到预算的四分之一。已开始的共享块读取可以完成。
+- 回到前台时由新帧决定可见区域，优先请求实际所需内容，分批补齐当前场景固定图集和角色动作。宿主自行请求且未完成的额外预取需要按需重发。频繁切换可能增加重新读取冷资源的次数。
+- 音效缓存按解码后的采样帧数、声道数和每样本 4 字节计费。同一 URL 只计算一次。默认上限 16 MiB，过大的音效沿用合成音回退。符合输入大小限制的音乐可由当前播放源单独持有。该上限不含正在解码和播放的声音。后台暂停启动新任务，更换清单时取消旧任务并丢弃迟到结果。
 
 #### 按实时负载安排切图
 

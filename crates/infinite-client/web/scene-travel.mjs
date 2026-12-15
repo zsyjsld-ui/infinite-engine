@@ -6,9 +6,10 @@ import { foregroundBusy } from './resource-budget.mjs';
 const valid = id => Number.isInteger(id) && id >= 0 && id <= 0xffffffff;
 
 function canRetain(view, connection = globalThis.navigator?.connection) {
-  return (!view?.contextLost || !!view.worldRenderer) && !globalThis.document?.hidden && !connection?.saveData && !/2g/.test(connection?.effectiveType) &&
+  return !view?.hidden && (!view?.contextLost || !!view.worldRenderer) && !globalThis.document?.hidden &&
+    !connection?.saveData && !/2g/.test(connection?.effectiveType) &&
     !view?.health?.networkBusy && !view?.resourcePressure && view?.tuning !== 'assets' && view?.tuning !== 'memory' &&
-    !(view?.cache?.textureBytes > view?.cache?.maxBytes);
+    !((view?.textureBytes ?? view?.cache?.textureBytes) > view?.cache?.maxBytes);
 }
 
 export function canPredict(view, connection) {

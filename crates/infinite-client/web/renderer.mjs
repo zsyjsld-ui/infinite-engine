@@ -531,6 +531,9 @@ export class SpriteView {
 
     const gl = this.gl = spriteContext(canvas);
     this.contextLost = false;
+    this.hidden = false;
+    this.trimAfterCut = false;
+    this.coldCheck = 0;
     this.uploadMs = this.uploaded = 0;
     this.#initSprites(gl,prepared);
 
@@ -565,6 +568,7 @@ export class SpriteView {
     this.groundCache = null;
     this.stream = new ViewStream(cacheOptions.warmAsset);
     this.actorSurfaceTextures = new Map();
+    this.spareSurfaces = [];
     const sheet=prepared?.sheet;
     this.labelSurface = sheet?.labelSurface ?? createCanvas2D(512, 512);
     this.labelEntries = sheet?.labelEntries ?? new Map();
@@ -598,6 +602,8 @@ export class SpriteView {
       this.cache.retirePending();
       for (const key of this.cache.textures.keys()) this.cache.discard(key);
       this.actorSurfaceTextures.clear();
+      this.spareSurfaces.length=0;
+      this.cache.surfaceBytes=0;
       this.palettes.clear();
       this.used=this.images.length=0;
       this.batchPalette=null;
@@ -723,9 +729,14 @@ export class SpriteView {
     const opts = this.cacheOptions, scene = this.scene;
     this.adaptiveQuality = opts.adaptiveQuality ?? scene.adaptiveQuality ?? true;
     const memory = opts.deviceMemory ?? globalThis.navigator?.deviceMemory;
-    const compact = this.adaptiveQuality && memory > 0 && memory <= 4;
+    // Device memory is optional. A tablet may have a desktop-sized viewport
+    // and a mouse attached. Do not infer its memory from the screen size.
+    const unknown = this.adaptiveQuality && !(Number.isFinite(memory) && memory > 0);
+    const compact = this.adaptiveQuality && (unknown
+      ? globalThis.navigator?.maxTouchPoints > 0 || !!globalThis.matchMedia?.('(pointer: coarse)').matches
+      : memory <= 4);
     const mib = 1024 * 1024;
-    this.setTextureBudget(opts.maxBytes ?? scene.maxTextureBytes ?? (compact ? 64 : 192) * mib,
+    this.setTextureBudget(opts.maxBytes ?? scene.maxTextureBytes ?? (compact ? 64 : unknown ? 128 : 192) * mib,
       opts.targetBytes ?? scene.targetTextureBytes);
     this.baseUpload = opts.maxUploadBytesPerFrame ?? scene.maxUploadBytesPerFrame ?? (compact ? 4 : 8) * mib;
     this.baseConcurrency = opts.maxConcurrent ?? (compact ? 2 : 4);
@@ -783,6 +794,7 @@ export class SpriteView {
     const renderer=keepWorldRenderer ? this.worldRenderer : null;
     const plan=arrivalPlan(geometry,{width:this.canvas.clientWidth,height:this.canvas.clientHeight,
       zoom:this.zoom,camera:renderer ? renderer.camera ?? {} : null,landing});
+    if (this.hidden) return plan;
     const incoming=this.incoming={geometry,renderer,plan,signal};
     if (!renderer && task?.remaining && task.charge && !task.promoted && geometry.scene.prefetchAhead!==false &&
         (this.pinnedReader || Array.from(plan.paths).some(path=>geometry.scene.rawTextures?.[path]?.immutable))) {
@@ -888,6 +900,7 @@ export class SpriteView {
     if (renderer) {
       this.cache.retirePending();
       this.#clearActorSurfaceTextures();
+      this.cache.trimCold(this.cache.maxBytes/4);
       renderer.canvas.addEventListener?.('webglcontextlost',this.worldLost);
       renderer.canvas.hidden = false;
       if (renderer.canvas.style) {
@@ -997,6 +1010,7 @@ export class SpriteView {
     this.groundCache = null;
     this.#clearActorSurfaceTextures();
     this.#configureBudget();
+    this.trimAfterCut=this.adaptiveQuality && this.cache.maxBytes<=64*1024*1024;
     this.cache.beginFrame(this.frame, scene.player);
     this.refreshSceneGeometry(geometry);
     if (!this.worldRenderer && mode!=='immediate') this.deferredCatalog=[];
@@ -1159,7 +1173,16 @@ export class SpriteView {
   }
 
   get textureBytes() {
-    return this.cache.textureBytes;
+    return this.cache.residentBytes + (this.incoming?.textures?.bytes ?? 0);
+  }
+
+  memorySnapshot() {
+    const c=this.cache;
+    return {limit:c.maxBytes, target:c.targetBytes, resident:this.textureBytes,
+      sheets:c.textureBytes, partial:c.partialBytes, actors:c.surfaceBytes,
+      actorCount:this.actorSurfaceTextures.size, spares:this.spareSurfaces.length,
+      staged:this.incoming?.textures?.bytes ?? 0,
+      waiting:c.readyBytes, hidden:this.hidden, chunks:this.chunkCache?.cache.size ?? 0};
   }
 
   get loading() {
@@ -1240,52 +1263,36 @@ export class SpriteView {
     const indexedR8 = format === 'indexed8';
     const indexedSemantic = format === 'indexed-v1' || format === 'indexed-rgba';
     const indexed = indexedR8 || indexedSemantic;
-    const texture = this.#newTexture(format);
-    let bytes;
-    if (indexedR8) {
-      if (!(image instanceof Uint8Array) || image.byteLength < width * height) {
-        throw Error('indexed8 texture requires width*height Uint8Array');
-      }
-      const unpackAlign = gl.UNPACK_ALIGNMENT ?? 0x0cf5;
-      const r8 = gl.R8 ?? 0x8229;
-      const red = gl.RED ?? 0x1903;
-      gl.pixelStorei(unpackAlign, 1);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        r8,
-        width,
-        height,
-        0,
-        red,
-        gl.UNSIGNED_BYTE,
-        image.subarray(0, width * height),
-      );
-      gl.pixelStorei(unpackAlign, 4);
-      bytes = width * height;
-    } else if (image instanceof Uint8Array) {
-      if (image.byteLength < width * height * 4) {
-        throw Error(`${format} texture requires width*height*4 Uint8Array`);
-      }
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        width,
-        height,
-        0,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        image.subarray(0, width * height * 4),
-      );
-      bytes = width * height * 4;
-    } else {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-      bytes = width * height * 4;
+    const bytes = width * height * (indexedR8 ? 1 : 4);
+    if (indexedR8 && (!(image instanceof Uint8Array) || image.byteLength < bytes)) {
+      throw Error('indexed8 texture requires width*height Uint8Array');
     }
-
-    this.#recordUpload(started, bytes);
-    return { texture, width, height, bytes, indexed, indexedSemantic };
+    if (image instanceof Uint8Array && image.byteLength < bytes) {
+      throw Error(`${format} texture requires width*height*4 Uint8Array`);
+    }
+    const texture = this.#newTexture(format);
+    try {
+      if (indexedR8) {
+        const unpackAlign = gl.UNPACK_ALIGNMENT ?? 0x0cf5;
+        gl.pixelStorei(unpackAlign, 1);
+        try {
+          gl.texImage2D(gl.TEXTURE_2D,0,gl.R8 ?? 0x8229,width,height,0,
+            gl.RED ?? 0x1903,gl.UNSIGNED_BYTE,image.subarray(0,bytes));
+        } finally {
+          gl.pixelStorei(unpackAlign, 4);
+        }
+      } else if (image instanceof Uint8Array) {
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,width,height,0,gl.RGBA,
+          gl.UNSIGNED_BYTE,image.subarray(0,bytes));
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+      }
+      this.#recordUpload(started, bytes);
+      return { texture, width, height, bytes, indexed, indexedSemantic };
+    } catch (error) {
+      gl.deleteTexture?.(texture);
+      throw error;
+    }
   }
 
   #recordUpload(started, bytes) {
@@ -1663,25 +1670,47 @@ export class SpriteView {
       }
     }
     this.actorSurfaceTextures.clear();
+    this.#releaseSpares();
+    this.cache.surfaceBytes=0;
+  }
+
+  #releaseSpares() {
+    for (const entry of this.spareSurfaces) {
+      this.gl.deleteTexture?.(entry.texture);
+      this.cache.surfaceBytes-=entry.bytes;
+    }
+    this.spareSurfaces.length=0;
   }
 
   #syncActorSurfaceTexture(entityId, surface, update) {
     const key = String(entityId ?? '__owner__');
     const gl = this.gl;
     const rev = surface.revision ?? 0;
-    const w = Math.max(1, surface.width ?? surface.canvas?.width ?? 1);
-    const h = Math.max(1, surface.height ?? surface.canvas?.height ?? 1);
+    // texImage2D takes the source backing dimensions, not its CSS size.
+    const w = Math.max(1, surface.canvas.width ?? surface.width ?? 1);
+    const h = Math.max(1, surface.canvas.height ?? surface.height ?? 1);
     let entry = this.actorSurfaceTextures.get(key);
+    // Reuse only retired storage of exactly the same size. A change of
+    // owner always replaces the entire image, even at the same revision.
+    let spareIndex=-1;
+    if (!entry && this.spareSurfaces.length && w===surface.canvas.width && h===surface.canvas.height) {
+      for (let i=this.spareSurfaces.length-1;i>=0;i--) {
+        const spare=this.spareSurfaces[i];
+        if (spare.width!==w || spare.height!==h) continue;
+        entry=spare;
+        spareIndex=i;
+        break;
+      }
+    }
     if (!entry) {
       const started = performance.now();
-      const texture = gl.createTexture();
-      gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+      const texture = this.#newTexture('rgba-linear');
+      try {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+      } catch (error) {
+        gl.deleteTexture?.(texture);
+        throw error;
+      }
       entry = {
         texture,
         width: w,
@@ -1695,10 +1724,11 @@ export class SpriteView {
       this.uploadMs += performance.now()-started;
       this.uploaded += entry.bytes;
       this.actorSurfaceTextures.set(key, entry);
+      this.cache.surfaceBytes+=entry.bytes;
       return entry;
     }
     entry.lastFrame = this.frame;
-    if ((update && entry.revision !== rev) || entry.width !== w || entry.height !== h) {
+    if (spareIndex>=0 || (update && entry.revision !== rev) || entry.width !== w || entry.height !== h) {
       const started = performance.now();
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, entry.texture);
@@ -1708,8 +1738,14 @@ export class SpriteView {
       } else {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
       }
+      if (spareIndex>=0) {
+        this.spareSurfaces[spareIndex]=this.spareSurfaces[this.spareSurfaces.length-1];
+        this.spareSurfaces.pop();
+        this.actorSurfaceTextures.set(key,entry);
+      }
       entry.width = w;
       entry.height = h;
+      this.cache.surfaceBytes+=w*h*4-entry.bytes;
       entry.bytes = w * h * 4;
       this.uploadMs += performance.now()-started;
       this.uploaded += entry.bytes;
@@ -1718,15 +1754,27 @@ export class SpriteView {
     return entry;
   }
 
-  #pruneActorSurfaceTextures() {
-    if (!this.actorSurfaceTextures?.size) return;
-    const gl = this.gl;
+  #pruneActorSurfaceTextures(background=false) {
+    // Give retired storage just one frame to find a new owner.
+    if (this.spareSurfaces.length) this.#releaseSpares();
+    if (!this.actorSurfaceTextures.size) return;
+    const gl = this.gl, cache=this.cache;
+    // Preserve the current draw even when the active set alone exceeds
+    // the budget. Retain two frames of overlap during high actor turnover.
+    const age=background || cache.residentBytes>cache.maxBytes ? 0 :
+      cache.surfaceBytes>cache.maxBytes/3 ? 2 : this.resourcePressure==='memory' ? 12 : 90;
+    let spareBytes=0;
+    const allowance=age===2 ? Math.min(cache.maxBytes/64,1024*1024) : 0;
     for (const [key, entry] of this.actorSurfaceTextures.entries()) {
-      if (this.frame - entry.lastFrame > (this.resourcePressure === 'memory' ? 12 : 90)) {
-        if (entry.texture && typeof gl.deleteTexture === 'function') {
-          gl.deleteTexture(entry.texture);
-        }
+      if (this.frame-entry.lastFrame>age) {
         this.actorSurfaceTextures.delete(key);
+        if (spareBytes+entry.bytes<=allowance && this.spareSurfaces.length<4) {
+          this.spareSurfaces.push(entry);
+          spareBytes+=entry.bytes;
+          continue;
+        }
+        gl.deleteTexture?.(entry.texture);
+        cache.surfaceBytes-=entry.bytes;
       }
     }
   }
@@ -2146,6 +2194,37 @@ export class SpriteView {
     this.lastDrawNow = null;
   }
 
+  setHidden(hidden) {
+    hidden=!!hidden;
+    if (hidden===this.hidden) return;
+    this.hidden=this.resourceBudget.suspended=this.cache.paused=hidden;
+    this.pauseMeasurements();
+    if (hidden) {
+      this.#retireArrival();
+      this.stream.reset();
+      this.chunkCache?.suspend();
+      this.#pruneActorSurfaceTextures(true);
+      // Trim before retirePending clears this frame's pins. Active sheets
+      // and direct host uploads must survive the return to the foreground.
+      this.cache.trimCold(this.cache.maxBytes/4);
+      this.cache.retirePending();
+    } else if (!this.worldRenderer && !this.contextLost) {
+      // Replace cancelled background work only from the current catalog.
+      // Normal draw calls promote visible requests ahead of these hints.
+      const raw=this.scene.rawTextures;
+      const keys=Object.keys(raw ?? {}).filter(k=>{
+        const s=raw[k];
+        return s?.pinned && s.bytes instanceof Uint8Array && s.width>0 && s.height>0 &&
+          !this.cache.textures.get(k)?.texture;
+      });
+      for (const clip of Object.values(this.scene.player ?? {})) {
+        if (clip?.texture && !this.cache.textures.get(clip.texture)?.texture) keys.push(clip.texture);
+      }
+      this.deferredCatalog=keys.length ? [...new Set(keys)] : null;
+      this.catalogIndex=0;
+    }
+  }
+
   #finishCatalog() {
     const list=this.deferredCatalog;
     if (!list || this.worldRenderer) return;
@@ -2167,7 +2246,7 @@ export class SpriteView {
     const task=incoming?.task;
     if (!task || task.promoted || incoming.signal?.aborted || this.worldRenderer) return;
     const cache=this.cache;
-    if (cache.textureBytes+cache.readyBytes+(incoming.textures?.bytes ?? 0)>cache.targetBytes) {
+    if (this.textureBytes+cache.readyBytes>cache.targetBytes) {
       incoming.textures?.dispose();
       incoming.task=null;
       return;
@@ -2199,7 +2278,7 @@ export class SpriteView {
   }
 
   draw(position, now, options = {}) {
-    if (this.contextLost && !this.worldRenderer) return;
+    if (this.hidden || (this.contextLost && !this.worldRenderer)) return;
     const start = performance.now();
     const gap = this.lastDrawNow === null ? 0 : now-this.lastDrawNow;
     const continuous = options.continuous !== false && !globalThis.document?.hidden;
@@ -2227,7 +2306,7 @@ export class SpriteView {
       world:!!this.ground, scale:this.renderScale, level:this.qualityLevel, tuning:this.tuning,
       resourcePressure:this.resourcePressure, foreground:foregroundBusy(this), networkBusy:this.health.networkBusy,
       queued:cache.queuedCount, ready:cache.readyBytes, uploadLimit:cache.maxUploadBytesPerFrame,
-      textureBytes:cache.textureBytes, textureLimit:cache.maxBytes,
+      textureBytes:this.textureBytes, textureLimit:cache.maxBytes,
       evicted:cache.evictions-(this.lastEvictions ?? cache.evictions),
       uploaded:this.uploaded, uploadMs:this.uploadMs,
     };
@@ -2771,6 +2850,14 @@ export class SpriteView {
     this.#pruneActorSurfaceTextures();
     this.cache.endFrame();
     this.cache.evictIfNeeded();
+    const cache=this.cache;
+    if (this.trimAfterCut || (this.frame>=this.coldCheck && cache.residentBytes>cache.maxBytes)) {
+      // Retire old maps only after the new view has identified its working set.
+      const target=this.trimAfterCut ? Math.min(cache.maxBytes/2,cache.targetBytes) : cache.targetBytes;
+      const trimmed=cache.trimCold(target,16);
+      this.trimAfterCut=this.trimAfterCut && trimmed===16 && cache.residentBytes>target;
+      this.coldCheck=this.frame+(trimmed ? 1 : 12);
+    }
     this.#streamAhead(position,now,options,{left:this.left,top:this.top,right,bottom});
   }
 }

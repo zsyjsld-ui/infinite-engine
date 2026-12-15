@@ -70,6 +70,8 @@ export class BoundedTextureCache {
     this.retired = 0;
     this.readyBytes = 0;
     this.textureBytes = 0;
+    this.partialBytes = this.surfaceBytes = 0;
+    this.paused = false;
     this.evictions = 0;
     this.evictedBytes = 0;
     this.deferredUploads = 0;
@@ -91,6 +93,12 @@ export class BoundedTextureCache {
       4096,
       Math.floor(Number(maxUploadBytesPerFrame) || DEFAULT_MAX_UPLOAD_BYTES_PER_FRAME),
     );
+  }
+
+  // texStorage2D reserves the whole image on the first stripe. The
+  // decoded source and its GPU allocation can be live at the same time.
+  get residentBytes() {
+    return this.textureBytes + this.partialBytes + this.surfaceBytes;
   }
 
   get queuedCount() {
@@ -174,7 +182,7 @@ export class BoundedTextureCache {
   }
 
   // Register a pre-uploaded raw texture (`actor-rgba` or 8-bit `indexed8`) directly into the bounded cache.
-  registerUploaded(url, uploaded, pinned = false) {
+  registerUploaded(url, uploaded, pinned = false, reloadable = false) {
     if (!url || !uploaded?.texture) return null;
     const prev = this.textures.get(url);
     prev?.controller?.abort();
@@ -189,6 +197,7 @@ export class BoundedTextureCache {
       queued: false,
       uploading: false,
       priority: Boolean(pinned),
+      manual: !reloadable,
       failed: false,
       failCount: 0,
       texture: uploaded.texture,
@@ -223,13 +232,14 @@ export class BoundedTextureCache {
 
   // Takes ownership of a decoded arrival image, even on a resident hit.
   request(url, highPriority = false, raw = null, viewOnly = false, prepared = null) {
-    if (prepared && (!url || raw || this.textures.has(url))) {
+    if (prepared && (this.paused || !url || raw || this.textures.has(url))) {
       prepared.close();
       prepared=null;
     }
     if (!url) return null;
-    if (highPriority) this.pinned.add(url);
     let item = this.textures.get(url);
+    if (this.paused) return item?.texture ? item : null;
+    if (highPriority) this.pinned.add(url);
     if (!item) {
       item = {
         url,
@@ -291,6 +301,7 @@ export class BoundedTextureCache {
 
   #release(entry) {
     this.readyBytes -= entry.estimatedBytes;
+    if (entry.reserved) this.partialBytes -= entry.estimatedBytes;
     if (entry.partial) this.deleteTexture(entry.partial);
     entry.bitmap.close?.();
   }
@@ -303,6 +314,7 @@ export class BoundedTextureCache {
   }
 
   flushUploads(evict = true) {
+    if (this.paused) return;
     while (this.highReadyUploads.length > 0 || this.normalReadyUploads.length > 0) {
       const nextQueue = this.highReadyUploads.length > 0 ? this.highReadyUploads : this.normalReadyUploads;
       const candidate = nextQueue[0];
@@ -335,7 +347,13 @@ export class BoundedTextureCache {
           uploaded = this.uploadRows(candidate, y, rows);
           candidate.y = y+rows;
           this.frameUploadedBytes += rows*stride;
-          if (candidate.y < bitmap.height) continue;
+          if (candidate.y < bitmap.height) {
+            if (candidate.partial && !candidate.reserved) {
+              candidate.reserved = true;
+              this.partialBytes += estimatedBytes;
+            }
+            continue;
+          }
           candidate.partial = null;
         } else {
           uploaded = this.uploadTexture(bitmap, bitmap.width, bitmap.height, candidate.raw);
@@ -380,6 +398,7 @@ export class BoundedTextureCache {
   }
 
   pump() {
+    if (this.paused) return;
     // Decode backpressure is separate from the GPU residency budget.
     // Already running jobs may finish. Keep one foreground escape slot
     // when only low-priority decoded images are waiting for upload.
@@ -424,6 +443,34 @@ export class BoundedTextureCache {
     }
   }
 
+  // Opportunistic reclamation must never cause a visible sheet to be
+  // re-uploaded on the next frame, or erase a host's only direct upload.
+  trimCold(target, limit = Infinity) {
+    if (this.residentBytes <= target) return 0;
+    const cold = [];
+    for (const item of this.textures.values()) {
+      if (item.texture && !item.manual && item.last < this.frame && !this.pinned.has(item.url))
+        cold.push(item);
+    }
+    cold.sort((a,b)=>a.last-b.last || b.bytes-a.bytes);
+    let removed = 0;
+    for (const item of cold) {
+      if (this.residentBytes <= target || removed >= limit) break;
+      this.#evict(item);
+      removed++;
+    }
+    return removed;
+  }
+
+  #evict(item) {
+    this.deleteTexture(item.texture);
+    this.textureBytes = Math.max(0, this.textureBytes - item.bytes);
+    this.evictions++;
+    this.evictedBytes += item.bytes;
+    this.textures.delete(item.url);
+    this.readyRevision++;
+  }
+
   evictIfNeeded() {
     if (this.textureBytes <= this.maxBytes) return 0;
     const stale = [];
@@ -439,22 +486,12 @@ export class BoundedTextureCache {
     let count = 0;
     for (const item of stale) {
       if (this.textureBytes <= this.targetBytes) break;
-      this.deleteTexture(item.texture);
-      this.textureBytes = Math.max(0, this.textureBytes - item.bytes);
-      this.evictions++;
-      this.evictedBytes += item.bytes;
-      this.textures.delete(item.url);
-      this.readyRevision++;
+      this.#evict(item);
       count++;
     }
     for (const item of currentUnpinned) {
       if (this.textureBytes <= this.maxBytes) break;
-      this.deleteTexture(item.texture);
-      this.textureBytes = Math.max(0, this.textureBytes - item.bytes);
-      this.evictions++;
-      this.evictedBytes += item.bytes;
-      this.textures.delete(item.url);
-      this.readyRevision++;
+      this.#evict(item);
       count++;
     }
     return count;

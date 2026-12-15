@@ -31,3 +31,29 @@ test('frame budget holds through pauses and recovers gradually',()=>{
   for(let i=0;i<250;i++)b.sample(16);
   assert.equal(b.level,1);
 });
+
+test('suspension frees cold chunks, retires late work and waits for new demand',async()=>{
+  const released=[], started=[];
+  const step=()=>new Promise(resolve=>setImmediate(resolve));
+  let finish;
+  const q=new SceneResidency({capacity:4,concurrency:1,release:x=>released.push(x),
+    load:key=>{
+      started.push(key);
+      return key==='late' ? new Promise(resolve=>{finish=resolve;}) : key;
+    }});
+  q.update(['old','hot']);
+  await step();
+  q.update(['hot','late','extra']);
+  await step();
+  q.suspend(); q.suspend();
+  assert.deepEqual(released,['old']);
+  finish('late');
+  await step();
+  assert.deepEqual(released,['old','late']);
+  assert.deepEqual(started,['old','hot','late']);
+  assert.equal(q.get('hot'),'hot');
+  q.update(['hot','new']);
+  await step();
+  assert.deepEqual(started,['old','hot','late','new']);
+  q.dispose();
+});

@@ -364,3 +364,144 @@ test('an active pinned landing read survives cutover, stale requests and custom 
     assert.equal(view.cache.loading,0);
   }
 });
+
+test('unknown-memory tablets use conservative defaults even with desktop viewport, explicit budgets win', t=>{
+  const original=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+  t.after(()=>{
+    if (original) Object.defineProperty(globalThis,'navigator',original);
+    else delete globalThis.navigator;
+  });
+  const mib=1024*1024;
+  function limits(touch,options={}) {
+    Object.defineProperty(globalThis,'navigator',{configurable:true,value:{maxTouchPoints:touch}});
+    const view=new SpriteView(makeWebGL2Mock().canvas,{},null,options);
+    return [view.memorySnapshot().limit/mib,view.baseUpload/mib,view.cache.maxConcurrent];
+  }
+  assert.deepEqual(limits(5),[64,4,2]);
+  assert.deepEqual(limits(0),[128,8,4]);
+  assert.deepEqual(limits(0,{deviceMemory:4}),[64,4,2]);
+  assert.deepEqual(limits(5,{deviceMemory:8}),[192,8,4]);
+  assert.deepEqual(limits(5,{adaptiveQuality:false}),[192,8,4]);
+  assert.deepEqual(limits(5,{maxBytes:32*mib,maxUploadBytesPerFrame:mib,maxConcurrent:1}),[32,1,1]);
+});
+
+test('sleep protects the latest draw and direct uploads, retires cold and pending bitmaps',async()=>{
+  const {canvas}=makeWebGL2Mock();
+  let finish,signal,closed=0;
+  const view=new SpriteView(canvas,{},null,{maxBytes:1024*1024,
+    fetchBitmap:(url,s)=>{signal=s;return new Promise(resolve=>{finish=resolve;});}});
+  const c=view.cache;
+  const put=(key,manual=false)=>c.registerUploaded(key,{texture:{},bytes:180000},false,!manual);
+  put('cold');put('direct',true);put('hero');put('pinned');
+  c.beginFrame(2);
+  c.pin('pinned');
+  c.request('hero');
+  c.request('pending');
+  await turn();
+  const f=view.frame;
+  view.setHidden(true);
+  view.setHidden(true);
+  assert.equal(canPredict(view),false);
+  assert.equal(view.resourceBudget.left,0);
+  assert.ok(signal.aborted);
+  assert.deepEqual([...c.textures.keys()],['direct','hero','pinned']);
+  view.draw(point(0),0);
+  assert.equal(view.frame,f);
+  const image={width:1,height:1,close:()=>closed++};
+  c.request('hint',false,null,false,image);
+  finish(image);
+  await turn();
+  assert.equal(closed,2);
+  assert.equal(c.loading,0);
+  assert.equal(c.textures.size,3);
+  view.setHidden(false);
+  assert.equal(view.memorySnapshot().hidden,false);
+  assert.ok(c.request('hero').texture);
+  assert.ok(c.request('direct').texture);
+});
+
+test('actor surface accounting uses backing size, follows resizes and protects the current frame',()=>{
+  const {canvas}=makeWebGL2Mock();
+  const {scene}=crowdScene(1,true);
+  const view=new SpriteView(canvas,scene,null,{maxBytes:256*1024});
+  const source={width:256,height:128};
+  function draw(owner) {
+    const p=scene.spawn;
+    const actorSurfaces=new Map([[owner,{x:p.x-10,y:p.y-10,w:20,h:20,
+      canvas:source,width:20,height:20,revision:0,hasShadow:true}]]);
+    view.draw(p,view.frame*17,{owner,actorSurfaces});
+  }
+  draw('a');
+  assert.equal(view.memorySnapshot().actors,256*128*4);
+  source.width=512;
+  draw('a');
+  assert.equal(view.memorySnapshot().actors,512*128*4);
+  draw('b');
+  assert.equal(view.memorySnapshot().actorCount,1);
+  assert.equal(view.memorySnapshot().actors,512*128*4);
+  view.setHidden(true);
+  assert.equal(view.memorySnapshot().actors,512*128*4);
+  view.setHidden(false);
+  view.switchScene({...scene});
+  assert.equal(view.memorySnapshot().actors,0);
+});
+
+test('small devices trim old sheets in batches only after drawing a new map',()=>{
+  const {scene,options}=crowdScene(1,true);
+  const view=new SpriteView(makeWebGL2Mock().canvas,scene,null,{maxBytes:1024*1024});
+  const c=view.cache;
+  for (let i=0;i<40;i++) c.registerUploaded('tile'+i,{texture:{},bytes:24000},false,true);
+  view.switchScene({...scene});
+  assert.equal(c.textures.size,40);
+  view.draw(scene.spawn,10,options);
+  assert.equal(c.evictions,16);
+  view.draw(scene.spawn,27,options);
+  assert.ok(c.residentBytes<=c.maxBytes/2);
+});
+
+test('short-lived surface reuse overwrites a different owner even at the same revision',()=>{
+  const {canvas,gl}=makeWebGL2Mock();
+  const {scene,options}=crowdScene(26,true);
+  const view=new SpriteView(canvas,scene,null,{maxBytes:16*1024*1024});
+  const copies=[];
+  gl.texSubImage2D=(...args)=>copies.push(args.at(-1));
+  const draw=id=>{
+    options.remotes[0].id=id;
+    const surfaces=new Map();
+    for (const actor of [{...scene.spawn,id:options.owner},...options.remotes]) {
+      surfaces.set(actor.id,{canvas:{width:256,height:256,id:actor.id},x:actor.x,y:actor.y,
+        w:20,h:20,revision:0,hasShadow:true});
+    }
+    view.draw(scene.spawn,view.frame*17,{...options,actorSurfaces:surfaces});
+  };
+  draw('one');
+  const texture=view.actorSurfaceTextures.get('one').texture;
+  draw('two'); draw('three'); draw('four');
+  assert.equal(view.memorySnapshot().spares,1);
+  draw('five');
+  assert.equal(view.actorSurfaceTextures.get('five').texture,texture);
+  assert.equal(copies.at(-1).id,'five');
+  assert.equal(view.memorySnapshot().actors,29*256*256*4);
+  view.setHidden(true);
+  assert.equal(view.memorySnapshot().spares,0);
+  assert.equal(view.memorySnapshot().actors,26*256*256*4);
+});
+
+test('a map change while hidden rebuilds only the new catalog after resume',async()=>{
+  const {scene}=crowdScene(1);
+  const reads=[];
+  const view=new SpriteView(makeWebGL2Mock().canvas,scene,null,{
+    fetchBitmap:async key=>{reads.push(key);return {width:1,height:1,close(){}};}
+  });
+  view.setHidden(true);
+  view.switchScene({...scene,player:{idle:{texture:'old'}}});
+  view.switchScene({...scene,player:{idle:{texture:'current'}},rawTextures:{
+    valid:{pinned:true,width:1,height:1,bytes:new Uint8Array(4)},bad:{pinned:true}
+  }});
+  await turn();
+  assert.deepEqual(reads,[]);
+  view.setHidden(false);
+  for (let i=0;i<8;i++) {view.draw(scene.spawn,i*17);await turn();}
+  assert.deepEqual(reads,['current']);
+  assert.ok(view.cache.textures.get('valid').texture);
+});
