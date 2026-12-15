@@ -1,5 +1,6 @@
 """Linux, no privileges or network required. Synthetic releases and node state."""
 import copy
+from email.message import Message
 import json
 import os
 from pathlib import Path
@@ -95,11 +96,13 @@ class ReleaseTest(unittest.TestCase):
         self.assertFalse((self.folder/"login.json").exists())
         fleet.initialize(cfg,self.folder)
         cfg["group"]=GROUP
+        cfg["proxySource"]=True
         fleet.prepare(cfg,self.folder)
         cfg["nodes"]["2"]="node2"
         cfg["routes"]["2"]=["10.0.0.2","wss://two.example.org"]
         fleet.prepare(cfg,self.folder)
         data=json.loads((self.folder/"login.json").read_text())
+        self.assertIs(data["proxySource"],True)
         self.assertEqual(first["key"],data["nodes"][0]["key"])
         with self.assertRaises(ValueError):
             login.Broker(dict(data,starter=None))
@@ -458,6 +461,124 @@ class LoginTest(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_proxy_identity_is_opt_in_strict_and_normalized(self):
+        with self.assertRaises(ValueError):
+            login.Broker(dict(self.cfg,proxySource="true"))
+        headers=Message()
+        headers["X-Forwarded-For"]="192.0.2.1"
+        def request():
+            return self.b.sources.request(headers,self.b.secret,"bad",self.b.handle,login.SESSION)[0]
+        self.assertEqual(request(),401)
+        self.assertFalse(self.b.sources.watching)
+        self.b.sources=login.SourceProtection(True)
+        self.assertEqual(request(),400)
+        def get(address):
+            del headers["X-Infinite-Source"]
+            headers["X-Infinite-Source"]=address
+            return self.b.sources.source(headers)
+        for value in ("","example.org","192.0.2.1, 192.0.2.2","fe80::1%1","[::1]"):
+            self.assertIsNone(get(value))
+        self.assertEqual(get("192.0.2.1"),get("::ffff:192.0.2.1"))
+        self.assertEqual(get("2001:db8::1"),get("2001:db8::2"))
+        self.assertNotEqual(get("2001:db8::1"),get("2001:db8:1::1"))
+        headers["X-Infinite-Source"]="192.0.2.1"
+        self.assertEqual(request(),400)
+
+    def test_proxy_pause_is_temporary_local_and_not_triggered_by_expiry_or_a_burst(self):
+        self.b.sources=login.SourceProtection(True)
+        self.b.sources.CAPACITY=1
+        headers=Message()
+        headers["X-Infinite-Source"]="192.0.2.1"
+        def ask(token,path=login.SESSION):
+            return self.b.sources.request(headers,self.b.secret,token,self.b.handle,path)
+        expired=login.sign(self.b.secret,"IEPLAY1.1.77.2")
+        with patch.object(login.time,"monotonic",return_value=10) as clock:
+            for i in range(12):
+                clock.return_value=10+i
+                for token in ("",expired,login.issue_choices(self.b.secret,[1,2])):
+                    self.assertEqual(ask(token)[0],401)
+            self.assertFalse(self.b.sources.watching)
+            for _ in range(10):
+                self.assertEqual(ask("invalid")[0],401)
+            clock.return_value=23
+            self.assertEqual(ask("invalid",login.CHOICES)[0],401)
+            self.assertEqual(ask(self.token),(429,{"Retry-After":"60","X-Reconnect-Ms":"60000"},{}))
+            headers.replace_header("X-Infinite-Source","192.0.2.2")
+            self.assertEqual(ask("invalid")[0],401)
+            headers.replace_header("X-Infinite-Source","::ffff:192.0.2.1")
+            clock.return_value=82.7
+            self.assertEqual(ask(self.token,login.PROBE)[1]["Retry-After"],"1")
+            self.assertEqual(self.b.summary()["sources"],dict(enabled=True,active=1,bans=1,denied=2,untracked=1))
+            clock.return_value=83
+            self.assertEqual(ask("invalid")[0],401)
+            self.assertEqual(self.b.summary()["sources"]["active"],0)
+
+    def test_public_http_routes_share_proxy_pause_but_local_monitor_stays_available(self):
+        self.b.sources=login.SourceProtection(True)
+        # Timing is covered above. Avoid sleeping or changing the clock used
+        # by the HTTP server and its worker threads.
+        self.b.sources.MIN_SPAN=0
+        with login.Server(self.b,0) as server:
+            thread=threading.Thread(target=server.serve_forever,args=(0.02,))
+            thread.start()
+            def request(path,ip=None,token="invalid"):
+                headers={"Authorization":"Bearer "+token}
+                if ip:
+                    headers["X-Infinite-Source"]=ip
+                body=None
+                if path==login.QUALITY:
+                    headers["Content-Type"]="application/json"
+                    body="{}"
+                conn=login.http.client.HTTPConnection(*server.server_address,timeout=3)
+                try:
+                    conn.request("POST" if body else "GET",path,body,headers)
+                    result=conn.getresponse()
+                    return result.status,result.headers,json.loads(result.read())
+                finally:
+                    conn.close()
+            try:
+                self.assertEqual(request(login.SESSION)[0],400)
+                ip="192.0.2.1"
+                for path in (login.QUALITY,login.SESSION,login.PROBE,login.CHOICES)*2:
+                    self.assertEqual(request(path,ip)[0],401)
+                for path in (login.QUALITY,login.SESSION):
+                    status,headers,body=request(path,ip,self.token)
+                    self.assertEqual((status,body,headers["Cache-Control"]),(429,{},"no-store"))
+                    self.assertEqual(int(headers["Retry-After"])*1000,int(headers["X-Reconnect-Ms"]))
+                self.assertEqual(request(login.SESSION,"192.0.2.2")[0],401)
+                status,_,body=request("/internal/quality")
+                self.assertEqual((status,body["sources"]["active"],body["sources"]["denied"]),(200,1,2))
+                self.assertNotIn(ip,json.dumps(body))
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_portal_filters_login_counters_and_clears_stale_data_without_probes(self):
+        data=self.b.summary()
+        data["sources"].update(address="private",bans=3)
+        data["limited"].update(secret="private")
+        data["limited"][login.SESSION]=5
+        filtered=dict(enabled=False,active=0,bans=3,denied=0,untracked=0,sessions=5,maintenance=0,choices=0)
+        self.assertEqual(web.login_counts(data),filtered)
+        self.assertIsNone(web.login_counts({"quality":{}}))
+        for v in (-1,True,2**53,"private"):
+            self.assertIsNone(web.login_counts(dict(data,sources=dict(data["sources"],active=v))))
+        board=web.Board.__new__(web.Board)
+        board.config={"group":GROUP}
+        board.lock=threading.RLock()
+        board.data={}
+        def poll(status,group):
+            with patch.object(web.http.client,"HTTPConnection") as conn, patch.object(web.time,"sleep",side_effect=StopIteration):
+                reply=conn.return_value.getresponse.return_value
+                reply.status=status
+                reply.read.return_value=json.dumps(dict(data,group=group))
+                with self.assertRaises(StopIteration):
+                    board.quality()
+                return board.data["loginLimits"]
+        self.assertEqual(poll(200,GROUP),filtered)
+        self.assertIsNone(poll(503,GROUP))
+        self.assertIsNone(poll(200,"other"))
+
     def test_adding_a_worker_preserves_admission_history(self):
         from types import SimpleNamespace
         cfg=dict(self.cfg,starter=1,group=GROUP)
@@ -476,6 +597,7 @@ class LoginTest(unittest.TestCase):
             self.addCleanup(server.broker.pool.shutdown)
             self.assertEqual(len(server.broker.nodes),4)
             self.assertIs(server.broker.budgets[login.SESSION],budget)
+            self.assertIs(server.broker.sources,broker.sources)
             server.broker.route=lambda slot:self.fail("quota reset during reload")
             self.assertEqual(server.broker.handle(self.token,login.SESSION)[0],429)
 

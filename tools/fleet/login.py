@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Loopback session broker. No SSH, deployment, voter or owner credentials."""
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
@@ -9,6 +9,7 @@ import http.client
 import http.server
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -208,9 +209,88 @@ class RequestBudget:
                 self.active.discard(account)
 
 
+class SourceProtection:
+    """The trusted local proxy must replace X-Infinite-Source on public requests.
+    Forwarding chains and arbitrary client identifiers are never trusted.
+    """
+    WINDOW, MIN_SPAN, STRIKES, PAUSE, CAPACITY = 30, 2, 8, 60, 4096
+
+    def __init__(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("proxySource must be boolean")
+        self.enabled = enabled
+        self.lock = threading.Lock()
+        self.watching = OrderedDict()
+        self.blocked = OrderedDict()
+        self.bans = self.denied = self.untracked = 0
+
+    @staticmethod
+    def source(headers):
+        values = headers.get_all("X-Infinite-Source", [])
+        if len(values) != 1 or len(values[0]) > 45 or "%" in values[0]:
+            return None
+        try:
+            ip = ipaddress.ip_address(values[0])
+        except ValueError:
+            return None
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.packed[:8]
+
+    def expire(self, now):
+        for table in (self.watching, self.blocked):
+            while table and next(iter(table.values()))[0] <= now:
+                table.popitem(last=False)
+
+    def snapshot(self):
+        with self.lock:
+            self.expire(time.monotonic())
+            return dict(enabled=self.enabled, active=len(self.blocked), bans=self.bans,
+                        denied=self.denied, untracked=self.untracked)
+
+    def request(self, headers, secret, token, operation, *args):
+        if not self.enabled:
+            return operation(token, *args)
+        peer = self.source(headers)
+        if peer is None:
+            return 400, {}, {}
+        with self.lock:
+            now = time.monotonic()
+            self.expire(now)
+            if peer in self.blocked:
+                self.denied += 1
+                seconds = max(1, math.ceil(self.blocked[peer][0] - now))
+                return 429, {"Retry-After":str(seconds), "X-Reconnect-Ms":str(seconds*1000)}, {}
+        result = operation(token, *args)
+        if result[0] != 401 or not token:
+            return result
+        # Missing, expired or wrong-purpose but authentically signed tokens
+        # are ordinary login failures, not evidence against a shared address.
+        if len(token) <= 128 and token.isascii() and hmac.compare_digest(
+                sign(secret, token.rpartition(".")[0]), token):
+            return result
+        with self.lock:
+            now = time.monotonic()
+            self.expire(now)
+            if peer in self.blocked:
+                return result
+            if peer not in self.watching and len(self.watching)+len(self.blocked) >= self.CAPACITY:
+                self.untracked += 1
+                return result
+            until, count = self.watching.get(peer, (now+self.WINDOW, 0))
+            if count+1 >= self.STRIKES and now-(until-self.WINDOW) >= self.MIN_SPAN:
+                del self.watching[peer]
+                self.blocked[peer] = (now+self.PAUSE,)
+                self.bans += 1
+            else:
+                self.watching[peer] = (until, count+1)
+        return result
+
+
 class Broker:
     def __init__(self, cfg):
         self.secret = key(cfg["secret"])
+        self.sources = SourceProtection(cfg.get("proxySource", False))
         self.nodes = [Node(row) for row in cfg["nodes"]]
         n = len(self.nodes)
         self.starter = cfg.get("starter")
@@ -297,7 +377,7 @@ class Broker:
                     ms=sorted(s["ms"] for s in good)[len(good)//2] if good else None,
                     jitter=sorted(s["jitter"] for s in good)[len(good)//2] if good else None,
                     miss=round(sum(s["miss"] for s in samples)*100/(3*len(samples))))
-        return {"group":self.group,"quality":out,
+        return {"group":self.group,"quality":out,"sources":self.sources.snapshot(),
                 "limited":{path:budget.rejected for path,budget in self.budgets.items()}}
 
     def compare(self, token):
@@ -409,7 +489,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/internal/quality":
             self.reply(200, {}, self.server.broker.summary())
             return
-        self.reply(*self.server.broker.handle(self.credential(), self.path.split("?", 1)[0]))
+        broker=self.server.broker
+        self.reply(*broker.sources.request(self.headers,broker.secret,self.credential(),
+                                           broker.handle,self.path.split("?", 1)[0]))
 
     def do_POST(self):
         size = self.headers.get_all("Content-Length", [])
@@ -423,7 +505,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except ValueError:
             self.reply(400, {}, {})
             return
-        self.reply(*self.server.broker.report(self.credential(), sample))
+        broker=self.server.broker
+        self.reply(*broker.sources.request(self.headers,broker.secret,self.credential(),
+                                           broker.report,sample))
 
     def reply(self, code, headers, data):
         body = json.dumps(data).encode()
@@ -474,6 +558,7 @@ def reload_starter(server,path):
             new=Broker(cfg)
             previous={p.id:vars(p) for p in old.nodes}
             if not (new.starter==old.starter and old.secret==new.secret and old.group==new.group and
+                    new.sources.enabled==old.sources.enabled and
                     all(p.id not in previous or vars(p)==previous[p.id] for p in new.nodes)
                     and set(previous)<={p.id for p in new.nodes}):
                 new.pool.shutdown()
@@ -481,6 +566,7 @@ def reload_starter(server,path):
             # Existing and newly started requests must share one admission
             # window even while a previous node request is still in flight.
             new.budgets=old.budgets
+            new.sources=old.sources
             server.broker=new
             # Existing handler references keep the old executor alive until completion.
         except ERRORS:

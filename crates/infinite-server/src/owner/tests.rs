@@ -60,6 +60,8 @@ async fn local_only_authenticated_and_bounded() {
     assert!(reply.contains(r#"["zone \"A\""]"#));
     let reply=get("/api/0/state",key.expose(),"localhost").await;
     assert!(reply.contains(r#""id":7"#) && !reply.contains("cluster_secret"));
+    assert!(reply.contains(r#""ingress":{"base":512,"limit":512,"reduced":false"#));
+    assert!(reply.contains(r#""active":0,"bans":0,"invalid":0,"rate":0,"untracked":0}"#));
     for field in ["warningKind", "motionQuality", "effort", "packingPressure", "delayed", "late", "thinned", "sizing", "paceSeconds", "batch"] {
         assert!(reply.contains(&format!("\"{field}\":")), "{field}");
     }

@@ -12,6 +12,20 @@ mod http;
 pub use settings::Prepared;
 pub use http::{Console,Key};
 
+// Only aggregate values cross the authenticated management channel. This
+// serializer is shared by the single-host and per-partition views.
+fn ingress_json(host: &Host) -> String {
+    let s = host.ingress_stats();
+    format!(concat!(
+        r#"{{"base":{},"limit":{},"reduced":{},"reductions":{},"opens":{},"recent":{},"#,
+        r#""source":{},"global":{},"capacity":{},"denied":{},"active":{},"bans":{},"#,
+        r#""invalid":{},"rate":{},"untracked":{}}}"#),
+        s.opens_per_second, s.current_limit(), s.reduced, s.reductions, s.accepted,
+        s.recent_rejections, s.rejected_source, s.rejected_global, s.rejected_capacity,
+        s.rejected_suspended, s.suspended, s.suspensions, s.invalid_signatures,
+        s.rate_disconnects, s.untracked)
+}
+
 struct Active {
     host: Arc<Host>,
     epoch: u64,
@@ -126,7 +140,7 @@ impl Local {
                 r#""warningKind":"{}","motionQuality":"{:?}","effort":"{:?}","packingPressure":{},"delayed":{},"late":{},"thinned":{},"#,
                 r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
                 r#""sizing":{},"maintenance":{},"paceSeconds":{},"batch":{},"#,
-                r#""accepted":{},"timeouts":{},"entry":{},"recovery":{}}}"#),
+                r#""accepted":{},"timeouts":{},"entry":{},"ingress":{},"recovery":{}}}"#),
                 host.local_addr(),a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
                 number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
                 number(assessment.map(|s|s.compute_bps)),json_quote(&pressure),
@@ -137,7 +151,7 @@ impl Local {
                 assessment.is_some_and(|v| v.motion_thinned),
                 storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
                 storage.checkpoint_overdue(),storage.memory.blocked,
-                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,host.entry_json(),recovery)
+                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,host.entry_json(),ingress_json(host),recovery)
         } else { "null".into() };
         let setup=self.station.as_ref().map(|s|s.status()).unwrap_or_else(||"null".into());
         let transfers=self.group.clone().or_else(||self.station.as_ref().and_then(|s|s.group()))

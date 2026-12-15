@@ -139,6 +139,8 @@ impl Node {
         }
         host.assessment.set_stalled_groups(stalled);
         *host.tick_health.lock().expect("tick health") = tick;
+        // Use measured pressure, never the gate's own refusal counters.
+        host.ingress.observe(tick.under_pressure || self.egress.snapshot().measured.saturated);
         self.egress.record_motion(players, delayed);
         let turn = Turn {
             now, tick, players, delayed, worker_us: p.work_ns.div_ceil(1000), shards: p.peaks,

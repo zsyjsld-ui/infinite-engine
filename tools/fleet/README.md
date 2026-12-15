@@ -183,7 +183,11 @@ python3 /opt/infinite-fleet/web.py --config /srv/owner/fleet.json --portal /srv/
 | `/session/maintenance` | 256 | 4 | 4 秒内 4 次，同时 1 次 |
 | `/session/choices` | 16 | 4 | 选线授权不包含账号，使用入口总额度 |
 
-超限返回 HTTP 429、`Retry-After` 和 `X-Reconnect-Ms`，不签票。进程内的可信新角色分配仍可工作。在线增加游戏机时保留计数，重启进程后重新开始。仅在本机查看 `/internal/quality` 的 `limited` 字段可读到各入口累计限流次数。不要对公网转发内部接口。
+超限返回 HTTP 429、`Retry-After` 和 `X-Reconnect-Ms`，不签票。进程内的可信新角色分配仍可工作。在线增加游戏机时保留计数，重启进程后重新开始。只允许本机访问 `/internal/quality`，其中 `limited` 为各入口累计限流次数，`sources` 为来源保护状态与计数。配套的资源服 `web.py` 每 10 秒按组号核对并提取计数，服主登录管理台后可在「运行总览 → 网络防护」查看。无需启用玩家线路探测。内网查询失败或组号不符时隐藏登录入口数据。
+
+**可选的登录入口临时封禁**。默认忽略所有来源请求头。仅在登录进程只允许本机可信代理转入、代理能取得真实来源且所有公开登录路径都覆盖写入下例的 `X-Infinite-Source` 后，才在 `fleet.json` 中设置 `"proxySource": true`。执行 `prepare`、私下更新 `login.json` 并重启登录进程。关闭时显式设为 `false` 并重复上述步骤。切勿对公网开放 8922、`/internal/` 或允许其他应用绕过代理写入这个头。启用后要求恰好一个有效 IP，缺失、重复或带转发链均返回 400。登录服务不解析 `X-Forwarded-For`。
+
+同一 IPv4 或 IPv6 /64 在首次异常起 30 秒内，因非空且签名无效的凭据收到至少 8 次 401、首尾至少相隔 2 秒时，暂停该来源的公开登录请求 60 秒。其间返回 429 和剩余等待时间，重试不续期。缺少凭据、签名正确但过期或用途不符均不计入。最多保留 4096 条观察或封禁记录，表满后保留原有记录并累计未记录次数。共享出口下其他玩家登录也可能受影响。启用前先核实代理没有把多名玩家都标成同一台中转机。
 
 游戏宿主按[连接入口保护](../../docs/PROTOCOL.md#连接入口保护)处理直连。使用私网反向代理时，在公网代理补上每个来源的[请求限速](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)和[并发限制](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html)。以下为 Nginx 示例，先按共享出口下正常玩家的登录峰值校准。只用真实连接来源计数。上游另有负载均衡器时，仅为可信的上游地址配置 [realip](https://nginx.org/en/docs/http/ngx_http_realip_module.html)，不要直接使用玩家提交的转发头。
 
@@ -206,6 +210,7 @@ location ~ ^/session(?:/(?:maintenance|choices|quality))?$ {
     client_max_body_size 1k;
     proxy_cache off;
     proxy_intercept_errors off;
+    proxy_set_header X-Infinite-Source $remote_addr;
     proxy_pass http://127.0.0.1:8922;
 }
 ```

@@ -45,6 +45,17 @@ export function aggregate(node) {
   live.maps=lanes.length;
   live.out=total('out');
   live.maintenance=lanes.every(s=>s.maintenance);
+  // Each partition owns a different listener. The top-level live host
+  // aliases one of them, so never add it again or count standby lanes.
+  if(lanes.every(l=>l.ingress)) {
+    const totals={};
+    for(const key of ['base','limit','reductions','opens','recent','source','global','capacity',
+                      'denied','active','bans','invalid','rate','untracked'])
+      totals[key]=lanes.reduce((s,l)=>s+l.ingress[key],0);
+    totals.lanes=lanes.filter(l=>l.ingress.reduced).map(l=>l.slot);
+    totals.reduced=totals.lanes.length>0;
+    live.ingress=totals;
+  } else if(lanes.length>1) live.ingress=null;
   // Per-line counters are disjoint. Host CPU and TX are shared gauges.
   const monitored=lanes.filter(l=>l.entry);
   if(monitored.length) {

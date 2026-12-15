@@ -102,6 +102,7 @@ def prepare(c, folder):
         rows.append(dict(id=i, ip=ip, wss=wss, alternates=alternates.get(name, []),
                          webtransport=transports.get(name, {}), key=previous["key"] if previous else secrets.token_hex(32)))
     cfg = {"group":c["group"], "secret":old["secret"], "nodes":rows, "probe":c.get("probe", False)}
+    cfg["proxySource"] = c.get("proxySource", old.get("proxySource", False))
     if c.get("starter") is not None:
         cfg["starter"]=c["starter"]
         require(len(rows)<=9, "单机存档组最多接入八台扩容宿主")

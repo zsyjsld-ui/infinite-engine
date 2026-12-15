@@ -2395,6 +2395,7 @@ async fn handle_edge_ws_connection(
         Ok(s) => s,
         Err(err) => {
             drop(gateway);
+            pending.denied(&err);
             let busy=shared.recovery.is_some() && matches!(err,EdgeAdmissionError::NodeNotAcceptingNewWorkloads);
             let _ = timeout(
                 WS_SEND_TIMEOUT,
@@ -2407,7 +2408,7 @@ async fn handle_edge_ws_connection(
             return Err("admission denied");
         }
     };
-    drop(pending);
+    let source_key = pending.admitted();
 
     let mut startup = crate::quorum::world::reconnect::StartBytes::default();
     let mut packing = packing::Session::default();
@@ -2624,6 +2625,7 @@ async fn handle_edge_ws_connection(
                 if let Some(Ok(message)) = &maybe_in {
                     shared.bytes_rcvd_delta.fetch_add(message.len() as u64, Ordering::Relaxed);
                     if rate_limiter.as_mut().is_some_and(|limiter| !limiter.allow_ws(message, Instant::now())) {
+                        shared.ingress.rate_disconnect(source_key);
                         let _ = timeout(
                             WS_SEND_TIMEOUT,
                             ws.send(Message::Close(Some(CloseFrame {
@@ -2848,13 +2850,14 @@ async fn handle_edge_wt_connection(
         Ok(s) => s,
         Err(err) => {
             drop(gateway);
+            pending.denied(&err);
             let busy=shared.recovery.is_some() && matches!(err,EdgeAdmissionError::NodeNotAcceptingNewWorkloads);
             let code=if busy { 1013u32 } else { 4003u32 };
             quinn_conn.close(code.into(), b"edge admission denied");
             return Err("wt admission denied");
         }
     };
-    drop(pending);
+    let source_key = pending.admitted();
 
     let mut startup = crate::quorum::world::reconnect::StartBytes::default();
     let mut packing = packing::Session::default();
@@ -3140,6 +3143,7 @@ async fn handle_edge_wt_connection(
                 shared.bytes_rcvd_delta.fetch_add(bin.len() as u64, Ordering::Relaxed);
                 if let Some(limiter) = rate_limiter.as_mut() {
                     if !limiter.allow(bin.len(), Instant::now()) {
+                        shared.ingress.rate_disconnect(source_key);
                         quinn_conn.close(4029u32.into(), b"inbound rate limit exceeded");
                         break End::Policy;
                     }

@@ -18,6 +18,19 @@ import fleet
 from agent import LIMIT, TRANSIENT, Refused, digest, origin, require
 
 
+def login_counts(data):
+    """Copy only counters understood by the portal, including during rolling upgrades."""
+    sources, limited = data.get("sources"), data.get("limited")
+    if not isinstance(sources,dict) or not isinstance(limited,dict) or type(sources.get("enabled")) is not bool:
+        return None
+    values = {k:sources.get(k) for k in ("active","bans","denied","untracked")}
+    values.update(sessions=limited.get("/session"), maintenance=limited.get("/session/maintenance"),
+                  choices=limited.get("/session/choices"))
+    if all(type(v) is int and 0<=v<2**53 for v in values.values()):
+        return dict(values, enabled=sources["enabled"])
+    return None
+
+
 class Observed(fleet.Controller):
     def __init__(self, board):
         super().__init__(board.config, board.journal, board.rpc)
@@ -103,12 +116,14 @@ class Board:
         while True:
             conn = http.client.HTTPConnection("127.0.0.1", 8922, timeout=1)
             clean = []
+            limits = None
             try:
                 conn.request("GET","/internal/quality")
                 res = conn.getresponse()
                 data = json.loads(res.read(8192))
                 if res.status==200 and data["group"]==self.config["group"]:
-                    for i in self.config["nodes"]:
+                    limits = login_counts(data)
+                    for i in self.config["nodes"] if self.config.get("probe") else ():
                         r = data["quality"].get(i)
                         if (r and type(r["count"]) is int and 1<=r["count"]<=4096
                                 and type(r["miss"]) is int and 0<=r["miss"]<=100
@@ -119,7 +134,7 @@ class Board:
                 clean = []
             finally:
                 conn.close()
-            self.update(quality=clean)
+            self.update(quality=clean, loginLimits=limits)
             time.sleep(10)
 
     def observed(self, rows):
@@ -286,8 +301,7 @@ def main():
             threading.Thread(target=board.run,daemon=True).start()
             if board.config.get("starter"):
                 threading.Thread(target=board.backups,args=(root,),daemon=True).start()
-            if board.config.get("probe"):
-                threading.Thread(target=board.quality,daemon=True).start()
+            threading.Thread(target=board.quality,daemon=True).start()
             try:
                 server.serve_forever()
             finally:

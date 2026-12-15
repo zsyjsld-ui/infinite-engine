@@ -1,5 +1,5 @@
 // The portal may only request reviewed files from the private staging area.
-export function releases({$,api,confirmChange}) {
+export function releases({$,api,confirmChange,onLoginLimits}) {
   let view, storage, starter=false, pending=false, revision=0;
   const span=(text,style='')=>{
     const el=document.createElement('span');
@@ -17,6 +17,7 @@ export function releases({$,api,confirmChange}) {
   };
   function render(s) {
     view=s;
+    onLoginLimits(s?.stale?null:s?.loginLimits);
     $('backupBox').hidden=!starter;
     const backup=s?.backup, age=Math.floor(Date.now()/1000)-backup?.at;
     const recent=backup?.at && age>=-60 && age<=300;

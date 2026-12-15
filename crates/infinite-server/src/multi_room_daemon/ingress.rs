@@ -1,6 +1,8 @@
 //! Bound work before spawning a public transport task. Each accepted open
-//! occupies one rolling-window slot. A source exists only while it owns a
-//! slot or an unfinished handshake. No periodic scan or unbounded IP table.
+//! occupies one rolling-window slot. Confirmed violations use a separate
+//! bounded table with fixed expiry, independent of pending handshakes.
+mod protection;
+use protection::Protection;
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
@@ -14,12 +16,28 @@ const WINDOW: Duration = Duration::from_secs(1);
 /// Aggregate counters only. Neither source addresses nor credentials are exported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IngressStats {
+    /// Baseline before the temporary pressure adjustment.
     pub opens_per_second: usize,
     pub pending_per_source: usize,
     pub accepted: u64,
     pub rejected_source: u64,
     pub rejected_global: u64,
     pub rejected_capacity: u64,
+    pub rejected_suspended: u64,
+    pub recent_rejections: u64,
+    pub suspended: usize,
+    pub suspensions: u64,
+    pub invalid_signatures: u64,
+    pub rate_disconnects: u64,
+    pub untracked: u64,
+    pub reduced: bool,
+    pub reductions: u64,
+}
+
+impl IngressStats {
+    pub fn current_limit(&self) -> usize {
+        if self.reduced { self.opens_per_second / 2 } else { self.opens_per_second }
+    }
 }
 
 #[derive(Default)]
@@ -31,6 +49,7 @@ struct Source {
 struct State {
     opens: VecDeque<(Instant, Option<IpAddr>)>,
     sources: HashMap<IpAddr, Source>,
+    protection: Protection,
     stats: IngressStats,
 }
 
@@ -49,14 +68,22 @@ impl State {
                 self.release(old, false);
             }
         }
-        if self.opens.len() >= self.stats.opens_per_second {
+        self.protection.expire(now, &mut self.stats);
+        if key.is_some_and(|ip| self.protection.blocked(ip)) {
+            self.stats.rejected_suspended += 1;
+            self.protection.refuse(now, &mut self.stats);
+            return false;
+        }
+        if self.opens.len() >= self.stats.current_limit() {
             self.stats.rejected_global += 1;
+            self.protection.refuse(now, &mut self.stats);
             return false;
         }
         if let Some(key) = key {
             let source = self.sources.entry(key).or_default();
             if source.pending >= self.stats.pending_per_source || source.recent >= SOURCE_OPENS {
                 self.stats.rejected_source += 1;
+                self.protection.refuse(now, &mut self.stats);
                 return false;
             }
             source.recent += 1;
@@ -95,6 +122,7 @@ impl Gate {
         Arc::new(Self(Mutex::new(State {
             opens: VecDeque::new(),
             sources: HashMap::new(),
+            protection: Protection::default(),
             stats: IngressStats {
                 opens_per_second: capacity.clamp(512, 4096),
                 pending_per_source: (capacity / 4).clamp(2, 16),
@@ -104,11 +132,32 @@ impl Gate {
     }
 
     pub(super) fn stats(&self) -> IngressStats {
-        self.0.lock().expect("ingress").stats
+        let mut state = self.0.lock().expect("ingress");
+        let State { protection, stats, .. } = &mut *state;
+        protection.expire(Instant::now(), stats);
+        *stats
+    }
+
+    pub(super) fn observe(&self, pressure: bool) {
+        // Never make the simulation wait on an ingress lock.
+        if let Ok(mut state) = self.0.try_lock() {
+            let State { protection, stats, .. } = &mut *state;
+            protection.observe(Instant::now(), pressure, stats);
+        }
     }
 
     pub(super) fn full(&self) {
-        self.0.lock().expect("ingress").stats.rejected_capacity += 1;
+        let mut state = self.0.lock().expect("ingress");
+        let State { protection, stats, .. } = &mut *state;
+        stats.rejected_capacity += 1;
+        protection.refuse(Instant::now(), stats);
+    }
+
+    pub(super) fn rate_disconnect(&self, key: Option<IpAddr>) {
+        let mut state = self.0.lock().expect("ingress");
+        let State { protection, stats, .. } = &mut *state;
+        stats.rate_disconnects += 1;
+        if let Some(ip) = key { protection.strike(Instant::now(), ip, stats); }
     }
 
     pub(super) fn open(self: &Arc<Self>, peer: IpAddr, listener: IpAddr) -> Option<Pending> {
@@ -123,6 +172,21 @@ impl Gate {
 pub(super) struct Pending {
     gate: Arc<Gate>,
     key: Option<IpAddr>,
+}
+
+impl Pending {
+    pub(super) fn denied(&self, error: &super::EdgeAdmissionError) {
+        use infinite_cluster::TicketVerifyError;
+        if matches!(error, super::EdgeAdmissionError::Ticket(TicketVerifyError::InvalidSignature)) {
+            let mut state = self.gate.0.lock().expect("ingress");
+            let State { protection, stats, .. } = &mut *state;
+            stats.invalid_signatures += 1;
+            if let Some(ip) = self.key { protection.strike(Instant::now(), ip, stats); }
+        }
+    }
+
+    /// Consume the pending permit, retaining only the normalized peer key.
+    pub(super) fn admitted(self) -> Option<IpAddr> { self.key }
 }
 
 impl Drop for Pending {
