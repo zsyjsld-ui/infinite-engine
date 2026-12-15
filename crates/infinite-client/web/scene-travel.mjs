@@ -21,7 +21,8 @@ export function estimateTravel(id,boot,release) {
   }
   if (!release) return undefined;
   const base='/maps/'+id;
-  try { return release.sizeOf(base+'/scene.json')+release.sizeOf(base+'/map.bin'); }
+  const json=base+'/scene.json';
+  try { return release.sizeOf(release.scenePath?.(json) ?? json)+release.sizeOf(base+'/map.bin'); }
   catch { return undefined; } // Optional entries can be absent from the pin.
 }
 

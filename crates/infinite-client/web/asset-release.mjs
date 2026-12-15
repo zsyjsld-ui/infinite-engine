@@ -51,7 +51,7 @@ export class AssetRelease {
     const release = new AssetRelease(url, match[1], options);
     const raw = await release.#read(release.version, 0, url.href);
     release.files = validateManifest(JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(raw)));
-    const boot = BOOT.map(key => release.files[key]);
+    const boot = BOOT.map(key => release.files[release.scenePath(key)]);
     release.cache.protect?.([release.version, ...boot.flatMap(f => f.blocks)],
       boot.reduce((n, f) => n + f.size, raw.byteLength));
     return release;
@@ -156,6 +156,13 @@ export class AssetRelease {
     return file;
   }
 
+  scenePath(path) {
+    const key=assetKey(path);
+    if (!key.endsWith('/scene.json') || !this.files[key]) return key;
+    const compiled=key.slice(0,-4)+'isc1';
+    return this.files[compiled]?.size ? compiled : key;
+  }
+
   sizeOf(path) { return this.#file(path).size; }
 
   async read(path, {signal, background=false, task} = {}) {
@@ -226,7 +233,8 @@ export class AssetRelease {
     let remaining = 8 * 1024 * 1024;
     for (const path of new Set(paths.slice(0,32))) {
       try {
-        const file = this.#file(path);
+        // Match scene hints to the representation a map request will use.
+        const file = this.#file(this.scenePath(path));
         if (file.size > remaining) continue;
         remaining -= file.size;
         for (let i = 0; i < file.blocks.length; i++) {

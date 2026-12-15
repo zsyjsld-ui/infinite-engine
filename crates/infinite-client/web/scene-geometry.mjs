@@ -120,8 +120,13 @@ export function prepareScene(scene, options) {
 
 // Each cell stores x, y and an exclusive end offset. Coordinates may
 // exceed i32. Only source indices are restricted to array index range.
-function* unpack(grid,{cells,ids,shared}) {
+function* unpack(grid,packed) {
+  const {cells,ids,shared}=packed;
   grid.shared=ids.subarray(0,shared);
+  if (packed.direct) {
+    grid.packed=packed;
+    return;
+  }
   let start=shared;
   for (let i=0;i<cells.length;i+=3) {
     const x=cells[i], y=cells[i+1], end=cells[i+2];

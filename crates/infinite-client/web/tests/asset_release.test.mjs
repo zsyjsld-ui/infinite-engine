@@ -8,6 +8,7 @@ import { BoundedTextureCache } from '../texture-cache.mjs';
 import { SoundScheduler } from '../audio.mjs';
 import { AssetCache } from '../asset-cache.mjs';
 import { ResourceBudget } from '../resource-budget.mjs';
+import { estimateTravel } from '../scene-travel.mjs';
 import { AssetRelease } from '../asset-release.mjs';
 import { BLOCK, blockPath, validateManifest } from '../asset-format.mjs';
 import { StagedResourceLoader } from '../resource-loader.mjs';
@@ -379,4 +380,58 @@ test('background reads reserve the final slot and stop requesting new blocks aft
   assert.equal(reader.assembling,0);
   assert.equal((await reader.read('map2.bin')).byteLength,2*BLOCK);
   assert.equal(calls.length,first+2);
+});
+
+function indexedScene(mapId) {
+  return JSON.stringify({mapId,decorAssets:{plant:[{w:64,h:54}]},
+    decor:Array.from({length:16384},(_,i)=>({x:i%256*64,y:Math.floor(i/256)*64,asset:'plant',frameIndex:0}))});
+}
+
+test('publisher preserves JSON, deduplicates compiled scenes and serves only selected blocks on boot and preview',async t=>{
+  const {put,build,calls,loader,open}=setup(t);
+  put('scene.json',indexedScene(1));
+  put('maps/2/scene.json',indexedScene(2));
+  put('unrelated/scene.json',indexedScene(3));
+  const pin=build();
+  assert.equal(pin.compiled,2);
+  assert.equal(build().written,0);
+  const staged=loader(pin);
+  const onScene=(_,g)=>g;
+  const boot=await staged.loadBootBundle({onScene});
+  const release=staged.release;
+  assert.equal(boot.geometry.compiled,true);
+  assert.equal(release.scenePath('./scene.json'),'/scene.isc1');
+  assert.equal(release.scenePath('/unrelated/scene.json'),'/unrelated/scene.json');
+  assert.equal(estimateTravel(2,boot.scene,release),release.sizeOf('/maps/2/scene.isc1')+6);
+  assert.ok(release.sizeOf('/maps/2/scene.json')>BLOCK);
+  await release.prefetch(['/maps/2/scene.json'],{});
+  for (const id of release.files['/maps/2/scene.isc1'].blocks) assert.ok(calls.includes('/assets/'+blockPath(id)));
+  const preview=await staged.previewMapBundle(2,{onScene,compact:true});
+  assert.equal(preview.geometry.compiled,true);
+  assert.equal(preview.scene.mapId,2);
+  assert.equal(Buffer.from(preview.mapBuffer).toString(),'second');
+  for (const name of ['/scene.json','/maps/2/scene.json']) {
+    for (const id of release.files[name].blocks) assert.ok(!calls.includes('/assets/'+blockPath(id)));
+  }
+  const old=await open(pin);
+  assert.equal(Buffer.from(await old.read('/maps/2/scene.json')).toString(),indexedScene(2));
+  assert.equal((await staged.loadMapBundle(2,false,onScene)).geometry.compiled,true);
+});
+
+test('a broken optional block recovers only from the original JSON in the same pinned release',async t=>{
+  const {put,build,loader,open,dest,calls}=setup(t);
+  put('maps/2/scene.json',indexedScene(2));
+  const pin=build();
+  const release=await open(pin);
+  const id=release.files['/maps/2/scene.isc1'].blocks[0];
+  fs.writeFileSync(path.join(dest,blockPath(id)),'bad block');
+  put('maps/2/scene.json','{"mapId":3}');
+  build();
+  const staged=loader(pin);
+  const target=await staged.loadMapBundle(2,false,(_,g)=>g);
+  assert.equal(target.geometry,undefined);
+  assert.equal(target.scene.mapId,2);
+  assert.equal(target.scene.decor.length,16384);
+  assert.ok(calls.includes('/assets/'+blockPath(id)));
+  assert.ok(calls.every(p=>p.startsWith('/assets/')));
 });

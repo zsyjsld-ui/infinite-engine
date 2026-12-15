@@ -828,6 +828,14 @@ node crates/infinite-client/examples/publish-assets.mjs client-input public-asse
 
 使用自己的模板时在页面头部保留一个 `<!-- infinite-assets -->` 占位符，或省略 `--page`，由发布流程把标准输出的 `meta` 标签写入可信页面。省略域名时使用同源 `/assets/`，适合已配置公开重定向的宿主。使用完整资源域名可避免每个块都经过游戏机跳转。未添加版本标签的旧页面继续使用原始资源加载路径。
 
+### 地图预编译
+
+运行上面的发布命令即可。工具保留原始 `scene.json` 和 `map.bin`，为符合条件的根场景和 `maps/<数字>/scene.json` 自动生成同目录的逻辑文件 `scene.isc1`。控制台的 `compiled scenes` 给出生成数量。输入目录无需也不接受手工添加的 ISC1 文件。新旧客户端可使用同一份清单，资源端继续提供普通的校验块。
+
+- 工具处理 64 KiB 至 32 MiB 的 JSON，要求启用空间索引，有 1,024 至 262,144 个装饰物，装饰引用完整且坐标为有限数值。装饰物只含标量字段，去掉坐标和可单独存储的深度后最多 4,096 种模板。元数据上限为 2 MiB。没有可用网格、不能无损转换、产物没有变小或清单预算不足时保留 JSON 路径。发布时需要为两份表示留出存储空间。
+- 正式加载优先使用同一版本的 ISC1。缺块、摘要不符或布局不兼容时只尝试同一清单的原始 JSON。取消切换时停止后续工作。旧客户端仍可按原路径读取 JSON。场景的 `preloadAssets` 中填写原 JSON 路径即可预取对应的编译版。主机的显式 `release.read('/scene.json')` 始终返回原文。碰撞数据和服务端规则不参与预编译。
+- 独立 HTTP 宿主可以运行 `node crates/infinite-client/examples/compile-scene.mjs scene.json scene.isc1` 生成新文件。请将两份表示一起更新或撤回。安全上下文中的客户端仍请求同一 JSON 地址。当 `Accept` 明确包含 `application/vnd.infinite.scene-v1` 时，宿主可返回二进制文件并使用该媒体类型。其他情况返回 JSON。两种响应都应加 `Vary: Accept`。如果二进制解码失败，客户端会使用仅接受 JSON 的请求重试。旧资源服务可以直接忽略协商头。单独使用文件尾摘要只能发现内容损坏，需要锁定发布版本时请使用清单。
+
 ### 客户端行为
 
 - Web 客户端从页面读取版本，先验证清单，再逐块验证本地缓存和网络返回的数据。一个页面内启动、重连、切图、纹理和音频都使用同一清单。清单损坏或缺少必需资源时中止加载，避免取用其他版本的碰撞数据或 WASM。资源请求不携带凭据、查询参数或来源页。会话、动态应用脚本和 HTML 不进入块缓存。使用 HTTPS，回环联调可用 HTTP。
@@ -1095,11 +1103,12 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 ### 首次进入与场景切换
 
-内置网页客户端在获取启动资源和编译 WASM 时并行准备二维着色器。加载目标地图时，先分批整理物件边界、镜头范围和空间索引，在连接代次仍有效时才重置地图。部署时同步更新整个 `web` 目录，包含 `scene-decode.mjs`、`scene-worker.mjs`、`scene-geometry.mjs`、`scene-grid.mjs` 和 `staging.mjs`。模块 Worker 需能从页面同源加载。
+内置网页客户端在获取启动资源和编译 WASM 时并行准备二维着色器。加载目标地图时，先读取预编译索引或分批整理物件边界、镜头范围和空间索引，在连接代次仍有效时才重置地图。部署时同步更新整个 `web` 目录，包含 `scene-binary.mjs`、`scene-decode.mjs`、`scene-worker.mjs`、`scene-geometry.mjs`、`scene-grid.mjs` 和 `staging.mjs`。模块 Worker 需能从页面同源加载。
 
+- 预编译路径参考 [Flatbush 的单缓冲区静态索引](https://github.com/mourner/flatbush)，沿用引擎的规则网格。发布时按行列排好地面、三维分区和装饰的单元格，保存相机边界和跨动画帧的包围盒。读取时校验摘要、布局、顺序和下标，直接在原缓冲区上二分查找。可见装饰每 32 个一页按需还原，保留动态物件和同深度的原始绘制顺序。可用 `indexed?.compiled === true` 确认命中。改变网格尺寸或边界计算规则时需同步检查格式兼容性。
 - `StagedResourceLoader` 对至少 256 KiB 的场景 JSON 优先在 [Web Worker](https://web.dev/articles/off-main-thread) 内解析并计算相机边界、物件与分区索引。启动失败、超时或模块不可用时，正式请求用保留的原始字节本地恢复。取消请求会终止对应的线程。锁定版本仍严格检查 UTF-8 和资源校验值。
 - 为节省前台切图时启动线程的开销，内置客户端在跳转前连续 12 帧均有充足余量时，对不超过 5 MiB 的正式请求沿用本地解析和分批索引。判断条件为相邻帧间隔在 14 至 20 ms 之间（不含 20），CPU 工作连同解码不超过 2 ms，测得的负载低于帧预算的 75%，没有 GPU 积压信号。初次启动没有历史样本。单次本地 JSON 解析仍可能超过一帧。
-- 索引和适用的大图装饰页通过 [可转移的缓冲区](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Transferable_objects) 交还主线程。空间索引启用、图集引用完整且至少有 1024 个装饰物时，每 256 个装饰物为一页，按视口展开。动态物件和跨格动画仍按原顺序参与查询。三维视角无需提前展开二维装饰。完整读取 `scene.decor` 或 `geometry.preparedDecor` 会同步展开剩余页，避免在逐帧回调里做这件事。
+- JSON 后台线程的索引和适用的大图装饰页通过 [可转移的缓冲区](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Transferable_objects) 交还主线程。空间索引启用、图集引用完整且至少有 1024 个装饰物时，每 256 个装饰物为一页，按视口展开。动态物件和跨格动画仍按原顺序参与查询。三维视角无需提前展开二维装饰。完整读取 `scene.decor` 或 `geometry.preparedDecor` 会同步展开剩余页，避免在逐帧回调里做这件事。
 - 启动、预测和正式请求的 `onScene(scene, indexed)` 回调可直接使用第二个参数中的几何数据。没有预建索引时使用 `await prepareScene(scene, options)`。回调若改了静态布局，需要重新构建。传给 `loadMapBundle` 的第四个参数可提供 `{signal, lightLoad}`。
 
 自定义客户端可以在获取地图的同时调用 `SpriteView.prepare`。着色器准备参考 [Three.js 的异步预编译](https://threejs.org/docs/pages/WebGLRenderer.html#compileAsync) 和 [MDN 的 WebGL 实践](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices)。支持并行编译的浏览器会轮询完成状态，其他浏览器在链接时同步检查。准备结果限同一画布的一次初始化使用。同步构造及直接换图接口仍可用。
@@ -1148,7 +1157,7 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 - `targetMapId` 是要准备的地图。触发位置优先使用 `portal.trigger`。不填 `landing` 时使用目标的 `spawn`。边界矩形只提供加载提示，实际跨图仍由服务器确认。没有目标编号时不猜测地图关联。应用扩展还可以在玩家选择目的地时调用 `hintScene(mapId, landing)`。
 - 每 100 ms 最多检查前 128 个传送点和前 128 个边界。优先采用选中的传送点，其次选择正在接近的最近目标。预判范围随速度变化，最多 640 像素。一次只保留一个候选，最多 10 秒，自动预测至少间隔 1.5 秒。切换目标、反向离开、关闭传送点、切换后台和资源拥塞都会放弃过时工作。关闭 `scene.prefetchAhead` 可停用预测。浏览器提供 [省流量偏好](https://developer.mozilla.org/en-US/docs/Web/API/NetworkInformation/saveData) 时尊重该选项。
 - 内置网页客户端只跨图复用当前页面锁定版本的校验资源及本次已加载的初始地图。没有版本清单时，其他地图沿用正式请求。预测不执行目标应用代码，不修改 WASM 地图，也不发起登录。目标不符或准备失败时正常按需加载。匹配时，联网任务最多等 32 ms 后改走正式加载，已经在途的同一资源块可以合并。若跳转时已校验的较大场景正在后台建索引，内置客户端给这一步最多 250 ms 接续时间，随后恢复 32 ms 的等待上限。独立宿主可用 `SceneTravel.take` 的 `indexMs` 和 `waitMs` 分别配置。
-- 普通设备每个候选最多准备合计 4 MiB 的场景和地图数据，其中超过 512 KiB 的 JSON 仅在后台线程可用时解析。纹理缓存预算不超过 64 MiB 时分别收紧到 1 MiB 和 128 KiB。超限只预取预算内的完整校验块，不在预测阶段解析大 JSON。每次只取一块并保留前景并发。可见贴图等另取至多 3 个首块，紧凑配置下最多 1 个，每块上限 512 KiB。正式加载仍校验内容。
+- 普通设备每个候选最多准备合计 4 MiB 的场景和地图数据，其中超过 512 KiB 的 JSON 仅在后台线程可用时解析。纹理缓存预算不超过 64 MiB 时分别收紧到 1 MiB 和 128 KiB。预编译地图按 ISC1 文件大小计算总量，只对元数据应用 512 KiB 或 128 KiB 的解析限制。超限时只预取预算内的完整校验块，不在预测阶段解析大 JSON。每次只取一块并保留前景并发。可见贴图等另取至多 3 个首块，紧凑配置下最多 1 个，每块上限 512 KiB。正式加载仍校验内容。
 - 经典视角先请求主角待机图、落点附近地表和可见装饰，再处理其他固定图集。三维视角按镜头投影确定可见范围，优先加载中心分区，保留原绘制顺序。适配器只有能跨图复用资源时才设置 `reuseAcrossMaps: true`。实现 `previewChunk(targetScene, key, signal)` 可在隔离的分区缓存中预先加载，键须含内容版本，`releaseChunk` 负责清理。默认最多 4 个，`previewCapacity` 可调整到 1 至 8 个，紧凑配置最多 1 个。仅相同适配器和相同准备结果可以接手。
 - 自定义客户端可用 `SceneTravel` 管理单个候选，调用 `view.primeScene(geometry, {signal, landing, keepWorldRenderer:true})` 准备落点，确认后传入同一份 `geometry` 调用 `switchScene`。部署需同时提供 `scene-travel.mjs` 和 `resource-budget.mjs`。内置网页客户端的 `infiniteDiagnostics().sceneTravel` 记录启动、命中、接续、取消、跳过和失败次数。
 

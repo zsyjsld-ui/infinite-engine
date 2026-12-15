@@ -379,7 +379,7 @@ export class SpriteView {
   static async prepareLanding(canvas,geometry,{landing,zoom=1.25,signal,task}={}) {
     signal?.throwIfAborted();
     const grid=geometry.decorGrid;
-    if (!grid?.resolve || !grid.rows.size) return;
+    if (!grid?.resolve || !grid.indexed) return;
     const box=arrivalBounds(geometry,landing ?? geometry.scene.spawn,canvas.clientWidth,canvas.clientHeight,zoom);
     if (box) await grid.query(box.left,box.top,box.right,box.bottom,false,{signal,task,budgetMs:3});
     signal?.throwIfAborted();

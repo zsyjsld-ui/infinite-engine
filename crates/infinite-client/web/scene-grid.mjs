@@ -2,7 +2,7 @@ import { finish, stage } from './staging.mjs';
 
 // Spatial index for stable scene placements. Preserve source order so equal
 // depths and overlapping translucent ground sheets compose exactly as before.
-const CELL = 512;
+export const CELL = 512;
 const cell = n => Math.floor(n / CELL);
 const paged=new WeakMap();
 
@@ -99,6 +99,7 @@ export class SceneGrid {
 
   page(i) {
     const chunks=this.pages.chunks;
+    if (chunks[i] === undefined && this.pages.read) chunks[i]=this.pages.read(i);
     if (chunks[i] instanceof Uint8Array) {
       const decoder=this.pages.decoder ??= new TextDecoder();
       chunks[i]=JSON.parse(decoder.decode(chunks[i]));
@@ -119,9 +120,25 @@ export class SceneGrid {
     return this.expanded ??= this.items.map(this.resolve);
   }
 
+  get indexed() { return this.rows.size>0 || !!this.packed?.cells.length; }
+
+  // Published cells are sorted by (y,x) and point into one shared id buffer.
+  // No per-cell maps or views need to be built on arrival.
+  packedBucket(x,y) {
+    const {cells,ids,shared}=this.packed;
+    let lo=0, hi=cells.length/3;
+    while (lo<hi) {
+      const mid=(lo+hi)>>>1, i=mid*3;
+      const cy=cells[i+1], cx=cells[i];
+      if (cy===y && cx===x) return ids.subarray(i ? cells[i-1] : shared,cells[i+2]);
+      if (cy<y || (cy===y && cx<x)) lo=mid+1;
+      else hi=mid;
+    }
+  }
+
   // Broad phase only. Callers still test the exact bounds of the current frame.
   query(left, top, right, bottom, ahead = false, staging) {
-    if (!this.rows.size) return this.all();
+    if (!this.indexed) return this.all();
     const x0 = cell(left), x1 = cell(right), y0 = cell(top), y1 = cell(bottom);
     const channel = ahead ? 1 : 0;
     const last = this.last[channel];
@@ -140,9 +157,9 @@ export class SceneGrid {
     let visits=0;
     for (let y = y0; y <= y1; y++) {
       const row = this.rows.get(y);
-      if (!row) continue;
+      if (!row && !this.packed) continue;
       for (let x = x0; x <= x1; x++) {
-        const bucket = row.get(x);
+        const bucket = row ? row.get(x) : this.packedBucket(x,y);
         if (bucket) for (const id of bucket) {
           ids.add(id);
           if (++visits%256===0) yield;
