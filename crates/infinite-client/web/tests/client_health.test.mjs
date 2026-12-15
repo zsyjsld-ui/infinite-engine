@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {pressureSignal} from '../health-panel.mjs';
 import {ClientHealth} from '../client-health.mjs';
 import {GpuTime} from '../gpu-time.mjs';
 import {SpriteView} from '../renderer.mjs';
@@ -322,5 +323,83 @@ test('early CPU relief leaves pixels intact, accounts for separate gaps and rese
     view.switchScene(scene);
     assert.equal(view.cpuLimited,false);
     assert.equal(view.resourceBudget.delayed(450),false);
+  }
+});
+
+function indicator(platform='Win32',options={}) {
+  const view={adaptiveQuality:true,resourceBudget:{overruns:2,lastCost:30},health:{issues:[]}};
+  const doc={hidden:false,createElement:()=>({
+    style:{},setAttribute(){},append(){},
+    remove(){this.parentNode=null;button.dot=null;},
+    animate(_,timing){
+      if (options.fail) throw Error('animations disabled');
+      assert.ok(Number.isFinite(timing.iterations));
+      button.animations++;
+      return {cancel(){button.cancels++;}};
+    },
+  })};
+  const button={title:'check',ownerDocument:doc,animations:0,cancels:0,append(dot){
+    this.dot=dot;
+    dot.parentNode=this;
+  }};
+  const navigator={platform,connection:{}};
+  const reduced={matches:false};
+  const update=pressureSignal(button,view,{navigator,reduced,...options});
+  return {button,view,navigator,reduced,update,doc};
+}
+
+test('classic pressure indicator requires sustained work and retires on recovery or GPU pressure',()=>{
+  const {view,button,update,doc}=indicator();
+  view.resourceBudget.overruns=1;
+  update(5);
+  assert.equal(button.animations,0);
+  view.resourceBudget.overruns=2;
+  update(30);
+  update(65);
+  assert.equal(button.animations,1);
+  view.resourceBudget.lastCost=12;
+  update(175);
+  assert.ok(button.dot);
+  update(600);
+  assert.equal(button.cancels,1);
+  assert.equal(button.title,'check');
+  view.resourceBudget.lastCost=30;
+  update(650);
+  view.health.issues=['gpu'];
+  update(680);
+  assert.equal(button.cancels,2);
+  view.health.issues=[];
+  view.worldRenderer={};
+  update(720);
+  assert.ok(!button.dot);
+  view.worldRenderer=null;
+  update(750);
+  doc.hidden=true;
+  update(780);
+  assert.equal(button.cancels,3);
+  assert.equal(button.dot,null);
+});
+
+test('busy feedback works without animation and respects user preferences',()=>{
+  for (const platform of ['MacIntel','iPhone','Linux armv8l']) {
+    const {button,update}=indicator(platform);
+    update(30);
+    assert.ok(button.dot);
+    assert.equal(button.animations,0);
+  }
+  const {update,reduced,navigator,button}=indicator();
+  update(30);
+  reduced.matches=true;
+  update(300);
+  assert.equal(button.cancels,1);
+  reduced.matches=false;
+  navigator.connection.saveData=true;
+  update(600);
+  assert.equal(button.animations,1);
+  for (const opts of [{animatePressure:false},{fail:true}]) {
+    const fallback=indicator('Win32',opts);
+    fallback.update(10);
+    assert.ok(fallback.button.dot);
+    assert.equal(fallback.button.animations,0);
   }
 });

@@ -16,7 +16,23 @@
   button,select {color:inherit;background:#243744;border:1px solid transparent;border-radius:8px;font:inherit;padding:7px 16px}
   button[aria-pressed=true] {color:#092029;background:#72e4cf}
   output {font-variant-numeric:tabular-nums;color:#72e4cf}
-  #point {margin-left:auto;color:#fac87d}
+  #point,#recovery {margin-left:auto;color:#fac87d}
+  :root {color-scheme:dark}
+  select {
+    appearance:none;-webkit-appearance:none;padding-right:34px;max-width:100%;
+    background-size:6px 6px;background-repeat:no-repeat;
+    background-image:linear-gradient(45deg,transparent 50%,#c0ddd8 50%),
+      linear-gradient(135deg,#c0ddd8 50%,transparent 50%);
+    background-position:right 17px center,right 11px center
+  }
+  @media(max-width:680px) {
+    main {display:flex;flex-direction:column;margin:16px auto;padding:0 12px;overflow-wrap:anywhere}
+    main>small:first-child,h1,section,footer,#gaps {order:-1}
+    main>br {display:none}
+    nav,footer {gap:9px;margin:8px 0}
+    button,select {min-height:44px}
+    section {width:100%}
+  }
 </style>
 <main>
   <small>INFINITE ENGINE &nbsp; / &nbsp; WebGL 2</small>
@@ -56,7 +72,8 @@
     <small id="asset" role="status">本地文件不上传。支持含动画的单网格 GLB，使用统一材质。</small>
   </nav>
   <section><canvas id="base"></canvas><canvas id="world" hidden></canvas></section>
-  <footer><output id="stats"></output><output id="point"></output></footer>
+  <footer><output id="stats"></output><output id="point"></output><output id="recovery"></output></footer>
+  <small id="gaps"></small>
   <output id="details"></output><br>
   <output id="skin-stats"></output><br>
   <small>大地图由本机生成，三维分区异步就绪。模拟档位只改变绘制预算。帧率受屏幕刷新率、浏览器限速和窗口可见性影响。示例不加载游戏素材。</small>
@@ -73,9 +90,20 @@
   let large, {scene,options}=small;
   const labels=battleFrame(options,scene.spawn,0).worldOverlay.labels;
   const prepared=await SpriteView.prepare(get('base'),undefined,{primeSurface:true,labels});
-  const view=new SpriteView(get('base'),scene,null,{}, {prepared});
+  const view=new SpriteView(get('base'),scene,null,{
+    onContextLost(){get('recovery').value='正在等待浏览器恢复图形资源…';},
+    onContextRestored(){get('recovery').value='画面已恢复';},
+    onContextError(){get('recovery').value='画面恢复失败，请重新打开页面。';},
+  }, {prepared});
   const refreshHealth=attachHealth(get('health-check'),view);
-  document.addEventListener('visibilitychange',()=>view.pauseMeasurements());
+  let start=0,frames=0,peak=0,stalls=0,last=null;
+  function resetTiming() {
+    view.pauseMeasurements();
+    last=null;
+    start=frames=peak=stalls=0;
+  }
+  document.addEventListener('visibilitychange',resetTiming);
+  addEventListener('pageshow',e=>{if (e.persisted) resetTiming();});
   const camera={yaw:0,pitch:30};
   let message='',asset,reading;
   const selector=get('skin');
@@ -244,8 +272,20 @@
       (e.clientY-rect.top)*view.height/rect.height);
     get('point').value='地面  '+p.x.toFixed(1)+' , '+p.y.toFixed(1);
   };
-  let start=0,frames=0;
   function frame(now) {
+    if (document.hidden || (view.contextLost && !view.worldRenderer)) {
+      last=null;
+      start=frames=0;
+      refreshHealth();
+      requestAnimationFrame(frame);
+      return;
+    }
+    if (last!=null) {
+      const gap=now-last;
+      peak=Math.max(peak,gap);
+      if (gap>=100) stalls++;
+    }
+    last=now;
     const tier=get('tier').value;
     options.continuous=!document.hidden;
     if (tier!=='') view.frameBudget.level=Number(tier);
@@ -262,6 +302,7 @@
       const fps=start ? Math.round(frames*1000/(now-start))+' FPS' : '采样中';
       get('stats').value=[fps,view.drawCalls+' 批',Math.round(view.renderScale*100)+'% 分辨率',
         view.ground ? '旋转 '+camera.yaw+'° · 俯角 '+camera.pitch+'°' : view.drawnSprites+' 层'].join('   /   ');
+      get('gaps').textContent='本次前台帧回调间隔最长 '+peak.toFixed(1)+' ms · ≥100 ms 共 '+stalls+' 次';
       const {sliceMs,pauses}=view.resourceBudget.snapshot();
       get('stream').value=(sliceMs>0 ? '预加载预算 '+sliceMs.toFixed(1)+' ms/帧' : '预加载暂停')+
         ' · 避让 '+pauses+' 次';

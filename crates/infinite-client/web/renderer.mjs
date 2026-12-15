@@ -301,7 +301,7 @@ function rasterLabel(sheet,text,view) {
   if (view) {
     const img = ctx.getImageData(x, y, measuredW, lineH);
     const gl = view.gl;
-    if (typeof gl.texSubImage2D === 'function') {
+    if (!view.contextLost && typeof gl.texSubImage2D === 'function') {
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, view.labelTexture.texture);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, measuredW, lineH, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
@@ -530,6 +530,93 @@ export class SpriteView {
     this.animation = new MotionAnimation();
 
     const gl = this.gl = spriteContext(canvas);
+    this.contextLost = false;
+    this.uploadMs = this.uploaded = 0;
+    this.#initSprites(gl,prepared);
+
+    this.cacheOptions = cacheOptions;
+    this.pinnedReader=!!(cacheOptions.assetVersion && cacheOptions.readAsset && !cacheOptions.fetchBitmap);
+    this.health = new ClientHealth();
+    this.gpuTime = new GpuTime();
+    this.transition = new TransitionMonitor();
+    this.frameBudget = new FrameBudget();
+    this.resourceBudget = new ResourceBudget();
+    this.actorBudget = new ActorBudget();
+    this.worldRenderer = null;
+    this.ground = null;
+    this.cache = new BoundedTextureCache({
+      uploadTexture: (bitmap, w, h, raw) => raw
+        ? this.upload(bitmap.bytes, w, h, bitmap.format ?? 'actor-rgba')
+        : this.upload(bitmap, w, h, 'rgba'),
+      uploadRows: gl.texStorage2D && gl.texSubImage2D
+        ? (entry, y, rows) => this.#uploadRows(entry, y, rows) : null,
+      deleteTexture: tex => gl.deleteTexture(tex),
+      fetchBitmap: cacheOptions.fetchBitmap ?? null,
+      readAsset: cacheOptions.readAsset,
+      onUpload,
+    });
+    this.#configureBudget();
+
+    this.vertices = new Float32Array(QUAD_FLOATS * 16384);
+    this.used = 0;
+    this.bound = this.whiteTexture;
+
+    this.drawPool = [];
+    this.groundCache = null;
+    this.stream = new ViewStream(cacheOptions.warmAsset);
+    this.actorSurfaceTextures = new Map();
+    const sheet=prepared?.sheet;
+    this.labelSurface = sheet?.labelSurface ?? createCanvas2D(512, 512);
+    this.labelEntries = sheet?.labelEntries ?? new Map();
+    this.labelShelfX = sheet?.labelShelfX ?? 2;
+    this.labelShelfY = sheet?.labelShelfY ?? 2;
+    this.labelShelfH = sheet?.labelShelfH ?? 0;
+    this.#uploadLabels();
+
+    if (prepared) {
+      // A clipped quad primes the actual blend, layout and sampler bindings.
+      gl.uniform4f(this.viewUniform, 0,0,1,1);
+      this.quadSolid(-8,-8,1,1,0,0,0,0);
+      this.flush();
+      this.drawCalls = 0;
+    }
+    this.refreshSceneGeometry(geometry);
+    this.#ingestSceneCatalogs(scene, null, geometry);
+
+    if (scene.mode === 'battle' && scene.player) {
+      for (const url of new Set(Object.values(scene.player).map(c => c?.texture).filter(Boolean))) {
+        this.texture(url, true);
+      }
+    }
+    canvas.addEventListener?.('webglcontextlost',event=>{
+      event.preventDefault();
+      if (this.contextLost) return;
+      this.contextLost=true;
+      this.pauseMeasurements();
+      if (!this.incoming?.renderer) this.#retireArrival();
+      this.deferredCatalog=this.groundCache=null;
+      this.cache.retirePending();
+      for (const key of this.cache.textures.keys()) this.cache.discard(key);
+      this.actorSurfaceTextures.clear();
+      this.palettes.clear();
+      this.used=this.images.length=0;
+      this.batchPalette=null;
+      this.drawPool.length=0;
+      if (this.activeItems) this.activeItems.length=0;
+      if (this.drawRuns) this.drawRuns.length=0;
+      this.cacheOptions.onContextLost?.(this);
+    });
+    canvas.addEventListener?.('webglcontextrestored',()=>this.#restoreSprites());
+    this.worldLost=event=>{
+      event.preventDefault();
+      const world=this.worldRenderer;
+      if (world?.canvas!==event.target) return;
+      this.setWorldRenderer(null);
+      world.onError?.(Error('3D context lost'));
+    };
+  }
+
+  #initSprites(gl,prepared) {
     if (prepared && prepared.gl !== gl) throw Error('Different WebGL context');
     const program = this.program = prepared?.program ?? linked(gl,spriteProgram(gl));
     gl.useProgram(program);
@@ -602,64 +689,34 @@ export class SpriteView {
         a: rgba[3] / 255,
       });
     }
+  }
 
-    this.cacheOptions = cacheOptions;
-    this.pinnedReader=!!(cacheOptions.assetVersion && cacheOptions.readAsset && !cacheOptions.fetchBitmap);
-    this.health = new ClientHealth();
-    this.gpuTime = new GpuTime();
-    this.transition = new TransitionMonitor();
-    this.uploadMs = this.uploaded = 0;
-    this.frameBudget = new FrameBudget();
-    this.resourceBudget = new ResourceBudget();
-    this.actorBudget = new ActorBudget();
-    this.worldRenderer = null;
-    this.ground = null;
-    this.cache = new BoundedTextureCache({
-      uploadTexture: (bitmap, w, h, raw) => raw
-        ? this.upload(bitmap.bytes, w, h, bitmap.format ?? 'actor-rgba')
-        : this.upload(bitmap, w, h, 'rgba'),
-      uploadRows: gl.texStorage2D && gl.texSubImage2D
-        ? (entry, y, rows) => this.#uploadRows(entry, y, rows) : null,
-      deleteTexture: tex => gl.deleteTexture(tex),
-      fetchBitmap: cacheOptions.fetchBitmap ?? null,
-      readAsset: cacheOptions.readAsset,
-      onUpload,
-    });
-    this.#configureBudget();
-
-    this.vertices = new Float32Array(QUAD_FLOATS * 16384);
-    this.used = 0;
-    this.bound = this.whiteTexture;
-
-    this.drawPool = [];
-    this.groundCache = null;
-    this.stream = new ViewStream(cacheOptions.warmAsset);
-    this.actorSurfaceTextures = new Map();
-    const sheet=prepared?.sheet;
-    this.labelSurface = sheet?.labelSurface ?? createCanvas2D(512, 512);
-    this.labelEntries = sheet?.labelEntries ?? new Map();
-    this.labelShelfX = sheet?.labelShelfX ?? 2;
-    this.labelShelfY = sheet?.labelShelfY ?? 2;
-    this.labelShelfH = sheet?.labelShelfH ?? 0;
+  #uploadLabels() {
     this.labelTexture = this.labelSurface ? this.upload(this.labelEntries.size
       ? new Uint8Array(this.labelSurface.ctx.getImageData(0,0,512,512).data.buffer)
       : new Uint8Array(512 * 512 * 4), 512, 512, 'rgba') : null;
+  }
 
-    if (prepared) {
-      // A clipped quad primes the actual blend, layout and sampler bindings.
-      gl.uniform4f(this.viewUniform, 0,0,1,1);
-      this.quadSolid(-8,-8,1,1,0,0,0,0);
-      this.flush();
-      this.drawCalls = 0;
+  #restoreSprites() {
+    if (!this.contextLost) return;
+    this.contextLost=false;
+    try {
+      this.#initSprites(this.gl);
+      this.bound=this.whiteTexture;
+      this.#uploadLabels();
+      // The map may have changed while suspended. Keep the current camera,
+      // animation clocks and spatial index. Refill textures under budget.
+      this.cache.beginFrame(this.frame,this.scene.player);
+      this.#ingestSceneCatalogs(this.scene,null);
+      this.pauseMeasurements();
+    } catch (error) {
+      this.contextLost=true;
+      if (this.cacheOptions.onContextError) this.cacheOptions.onContextError(error);
+      else console.error(error);
+      return;
     }
-    this.refreshSceneGeometry(geometry);
-    this.#ingestSceneCatalogs(scene, null, geometry);
-
-    if (scene.mode === 'battle' && scene.player) {
-      for (const url of new Set(Object.values(scene.player).map(c => c?.texture).filter(Boolean))) {
-        this.texture(url, true);
-      }
-    }
+    // Direct uploads are owned by the host. Do not retain a second copy.
+    this.cacheOptions.onContextRestored?.(this);
   }
 
   #configureBudget() {
@@ -822,6 +879,7 @@ export class SpriteView {
     this.#applyLevel(this.qualityLevel);
     this.lastDrawNow = null;
     if (previous && previous !== renderer) {
+      previous.canvas.removeEventListener?.('webglcontextlost',this.worldLost);
       previous.canvas.hidden = true;
       if (previous.canvas.style) previous.canvas.style.visibility = 'hidden';
       try { previous.dispose?.(); }
@@ -830,6 +888,7 @@ export class SpriteView {
     if (renderer) {
       this.cache.retirePending();
       this.#clearActorSurfaceTextures();
+      renderer.canvas.addEventListener?.('webglcontextlost',this.worldLost);
       renderer.canvas.hidden = false;
       if (renderer.canvas.style) {
         renderer.canvas.style.pointerEvents = 'none';
@@ -970,6 +1029,7 @@ export class SpriteView {
   }
 
   #ingestSceneCatalogs(scene, previousRaw, geometry, incoming, plan) {
+    if (this.contextLost) return;
     if (scene?.palettes && typeof scene.palettes === 'object') {
       for (const [id, spec] of Object.entries(scene.palettes)) {
         const bytes = spec instanceof Uint8Array ? spec : spec?.bytes;
@@ -1241,12 +1301,14 @@ export class SpriteView {
 
   // Register raw `actor-rgba` or `indexed8` sprite sheet directly without ImageBitmap decode overhead.
   registerRawTexture(url, pixels, width, height, format = 'actor-rgba', pinned = true) {
+    if (this.contextLost) return null;
     const uploaded = this.upload(pixels, width, height, format);
     return this.cache.registerUploaded(url, uploaded, pinned);
   }
 
   // Register a `256 × rows` RGBA Palette LUT (`1024 * rows` bytes) for 8-bit indexed sprites & 4-part dyeing.
   registerPaletteLut(id, rgbaBytes, rows = 1) {
+    if (this.contextLost) return null;
     const h = Math.max(1, rows | 0);
     if (!(rgbaBytes instanceof Uint8Array) || rgbaBytes.byteLength < 256 * h * 4) {
       throw Error('Palette LUT requires 256*rows*4 RGBA Uint8Array');
@@ -1262,6 +1324,7 @@ export class SpriteView {
   }
 
   texture(url, highPriority = false, viewOnly = false) {
+    if (this.contextLost) return null;
     const raw = this.scene.rawTextures?.[url];
     return this.cache.request(url, highPriority,
       raw?.bytes instanceof Uint8Array && raw.width > 0 && raw.height > 0 ? raw : null, viewOnly);
@@ -1774,7 +1837,7 @@ export class SpriteView {
   // Hosts can provide likely player and party names while loading. Keep the
   // hints bounded and leave the baked ASCII and numeric fast path alone.
   async prepareLabels(labels, options) {
-    if (!this.labelTexture || !this.gl.texSubImage2D) return;
+    if (this.contextLost || !this.labelTexture || !this.gl.texSubImage2D) return;
     await stage(primeLabels(this,labels,this),options);
   }
 
@@ -2112,7 +2175,7 @@ export class SpriteView {
     const staged=incoming.textures;
     if (staged && staged.cursor>=staged.keys.length &&
         (!this.pinnedReader || !incoming.image || staged.assets.has(incoming.image.path))) return;
-    if (sample?.continuous===false || globalThis.document?.hidden || this.preparedFrame===this.frame ||
+    if (this.contextLost || sample?.continuous===false || globalThis.document?.hidden || this.preparedFrame===this.frame ||
         this.qualityLevel>=2 || this.resourceBudget.landingMode!=='staged' ||
         cache.gpuBusy || cache.queuedCount || cache.loading || task.remaining()<.5 ||
         this.resourcePressure || this.health.networkBusy) return;
@@ -2136,6 +2199,7 @@ export class SpriteView {
   }
 
   draw(position, now, options = {}) {
+    if (this.contextLost && !this.worldRenderer) return;
     const start = performance.now();
     const gap = this.lastDrawNow === null ? 0 : now-this.lastDrawNow;
     const continuous = options.continuous !== false && !globalThis.document?.hidden;
@@ -2245,6 +2309,7 @@ export class SpriteView {
 
     this.hitFlashes.prune(now);
     if (this.worldRenderer && this.#drawWorld(position, now, options)) return;
+    if (this.contextLost) return;
     this.#resize(this.canvas);
     const ownerApp = options.appearances?.get?.(options.owner) ?? null;
     const ownerActors = options.actors ?? null;

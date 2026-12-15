@@ -1125,6 +1125,16 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 - 在“一键体检”期间切图，或查看 `infiniteDiagnostics().clientHealth.transition`。最近一次切图的 `switchMs` 记录同步切换耗时，`firstSubmitMs` 从开始切换计到首帧提交结束（包含等待绘制的时间），`peakSubmitGapMs` 和 `longGaps` 记录前 12 帧之间最长的提交间隔与 ≥50 ms 的次数。另有主线程耗时、纹理上传、GPU 绘制采样峰值和主动避让帧数。缺失 GPU 计时显示为空。正常绘制时不持续插入标记。
 - 提交间隔和 GPU 命令完成时间都无法直接表示屏幕呈现时间。验证时在前台固定相机、分辨率和战斗输入，交替往返大小地图。浏览器性能跟踪中另查 `Display::FrameDisplayed` 的间隔和图形合成任务。单独做像素回读校验，计时期间避免同步读回。
 
+#### 浏览器呈现与从后台恢复
+
+- 在经典视角开启自动适配后，连续两帧提交及解码超出工作预算（估计刷新周期的 85%），且最近一次提交本身至少 24 ms，体检按钮显示琥珀色圆点。满足条件时续期 450 ms，跨过短暂的切图采样重置。切到三维、缩减渲染分辨率、出现 GPU 压力或离开前台时可提前停止。自动降档仍需要独立的持续压力判断。
+- Windows 上用浏览器的透明度动画显示繁忙状态。在部分连续慢帧场景中，合成器可以独立更新这个小区域，减少重复出现的长停顿。此做法可能增加合成工作，不能保证每台设备都受益。一次动画最多 4.2 秒，只有绘制继续且压力仍在才会再启动。系统要求减少动态效果、启用省流量、动画不可用或默认在 iPhone 和 Mac 上时，圆点静止。没有新增游戏定时器。不要将合成器更新频率换算成游戏帧率。
+- 内置网页和百人示例已接入。自定义宿主可用 `attachHealth(button,view,beforeOpen,{animatePressure:false})` 关闭动画并保留提醒。在每次 `view.draw` 后调用返回的刷新函数。未接入体检按钮时，不会自动插入任何控件。将提交前的主线程工作计入 `options.workMs`，另用 `decodeMs` 报告未计入的解码时间。
+- 页面进入后台或历史缓存时，内置网页停止连续采样并释放长按。结合 [pageshow](https://developer.mozilla.org/en-US/docs/Web/API/Window/pageshow_event) 和可见性事件恢复，沿用现有帧循环。支持动态视口单位时，主画布跟随手机浏览器工具栏变化。
+- [WebGL 上下文恢复](https://developer.mozilla.org/en-US/docs/Web/API/HTMLCanvasElement/webglcontextrestored_event)后，旧的纹理、程序和缓冲对象均已失效。经典视角在丢失时取消未完成的贴图请求，等待浏览器恢复。引擎重新创建绘制资源和文字图集，并按当前地图的预算加载贴图，保留相机及空间索引。宿主可在构造选项中传入 `onContextLost(view)`、`onContextRestored(view)` 和 `onContextError(error)`。对于直接调用 `registerRawTexture` 或 `registerPaletteLut` 上传且不在场景清单中的资源，宿主在恢复回调里重新注册。引擎不为此常驻一份原始字节副本。
+- 三维画布丢失时回退到经典视角并通知适配器的 `onError`。三维上下文恢复后可以重新创建适配器。浏览器未能恢复上下文或系统已结束页面进程时，可能仍需重新打开页面。
+- 用[百人示例](../crates/infinite-client/examples/crowd-view.html)分别检查竖屏、横屏、切后台、返回和两种视角的切换。记录前台最长帧回调间隔及 ≥100 ms 次数。开发测试可用 `WEBGL_lose_context` 逐一触发两块画布的丢失和恢复，随后核对图像和交互。Windows WebKit 的桌面及触屏模拟只能做兼容性检查，[不能替代 Safari 真机](https://playwright.dev/docs/browsers#webkit)。
+
 ### 首次进入与场景切换
 
 内置网页客户端在获取启动资源和编译 WASM 时并行准备二维着色器。加载目标地图时，先读取预编译索引或分批整理物件边界、镜头范围和空间索引，在连接代次仍有效时才重置地图。部署时同步更新整个 `web` 目录，包含 `scene-binary.mjs`、`scene-decode.mjs`、`scene-worker.mjs`、`scene-geometry.mjs`、`scene-grid.mjs` 和 `staging.mjs`。模块 Worker 需能从页面同源加载。

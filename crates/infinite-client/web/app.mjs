@@ -1123,8 +1123,11 @@ addEventListener('blur', () => {
   suspendHeld();
   lifecycle('blur');
 });
-document.addEventListener('visibilitychange', () => {
-  hidden = document.hidden;
+// A frozen mobile page can return through the history cache. Deduplicate
+// overlapping events and keep a single animation loop and network session.
+function visibility(next) {
+  if (hidden===next) return;
+  hidden = next;
   sound?.setHidden(hidden);
   performanceCapture?.visibilityChanged(hidden);
   packetWorkMs = 0;
@@ -1132,7 +1135,16 @@ document.addEventListener('visibilitychange', () => {
   continuousFrame = false;
   if (hidden) { travel.reset(); suspendHeld(); }
   else if (socket?.readyState === 1) send(3);
+  refreshHealth?.();
   lifecycle('visibility');
+}
+document.addEventListener('visibilitychange', () => visibility(document.hidden));
+addEventListener('pagehide', () => visibility(true));
+addEventListener('pageshow', event => {
+  if (event.persisted) {
+    visibility(document.hidden);
+    syncViewportLayout();
+  }
 });
 
 $('stop').onclick = () => {
@@ -1324,11 +1336,25 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
     view.switchScene(nextScene, {geometry,keepWorldRenderer:view.worldRenderer?.reuseAcrossMaps===true});
     sound.setManifest(nextScene.sounds);
   } else {
+    const restoring='正在恢复画面，请稍候…';
     const initialView = new SpriteView(
       $('world'),
       nextScene,
       nextScene.performanceCapture ? event => performanceCapture?.upload(event) : null,
-      {readAsset, assetVersion:loader.release?.version, warmAsset:loader.release?.warm?.bind(loader.release)},
+      {readAsset, assetVersion:loader.release?.version, warmAsset:loader.release?.warm?.bind(loader.release),
+        onContextLost(v) {
+          if (!v.worldRenderer) {
+            suspendHeld();
+            if (!$('error').textContent) $('error').textContent=restoring;
+          }
+          continuousFrame=false;
+        },
+        onContextRestored() {
+          if ($('error').textContent===restoring) $('error').textContent='';
+          continuousFrame=false;
+        },
+        onContextError:()=>error('画面恢复失败，请重新打开页面。'),
+      },
       {prepared, geometry},
     );
     if (Array.isArray(nextScene.preloadLabels)) {

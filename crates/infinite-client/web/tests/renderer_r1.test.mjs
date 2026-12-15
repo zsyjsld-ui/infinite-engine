@@ -426,3 +426,95 @@ test('scene cutover closes decoded and late bitmaps even with a reused URL', asy
   assert.equal(cache.failures.length,0);
   assert.equal(cache.textures.size,2);
 });
+
+function recoveryView(options={}) {
+  const {canvas,drawLog}=makeMockCanvas();
+  const target=Object.assign(new EventTarget(),canvas);
+  const scene={
+    spawn:{x:240,y:150},width:800,height:600,
+    navigation:{columnWidth:48,rowHeight:12,blocked:[]},
+    rawTextures:{ground:{width:1,height:1,bytes:new Uint8Array(4),pinned:true}},
+    palettes:{team:new Uint8Array(1024)},
+    groundImages:[{texture:'ground',x:0,y:0,w:800,h:600}],
+  };
+  const view=new SpriteView(target,scene,null,options);
+  const lose=(surface=target)=>surface.dispatchEvent(new Event('webglcontextlost',{cancelable:true}));
+  const restore=()=>target.dispatchEvent(new Event('webglcontextrestored'));
+  return {view,drawLog,scene,lose,restore};
+}
+
+test('sprite recovery rebuilds the active map after a suspended cut and ignores stale decodes', async()=>{
+  let events=[],finish,aborted,closed=0;
+  const {view,scene,drawLog,lose,restore}=recoveryView({
+    onContextLost:v=>events.push(v.contextLost),
+    onContextRestored:v=>{
+      events.push(v.contextLost);
+      v.registerRawTexture('custom',new Uint8Array(4),1,1);
+    },
+    fetchBitmap:(_,signal)=>new Promise(resolve=>{finish=resolve;aborted=signal;}),
+  });
+  view.draw(scene.spawn,20);
+  const old=[view.program,view.buffer,view.whiteTexture,view.defaultPalette,view.cache.textures.get('ground')];
+  assert.ok(old.every(Boolean));
+  view.texture('/slow');
+  await new Promise(resolve=>setImmediate(resolve));
+  const count=drawLog.length;
+  assert.equal(lose(),false);
+  assert.equal(aborted.aborted,true);
+  assert.equal(view.textureBytes,0);
+  const next={...scene,spawn:{x:400,y:200},palettes:{newTeam:new Uint8Array(1024)}};
+  view.switchScene(next);
+  const grid=view.decorGrid;
+  view.draw(next.spawn,5020);
+  assert.equal(drawLog.length,count);
+  assert.equal(view.registerRawTexture('unavailable',new Uint8Array(4),1,1),null);
+  assert.equal(view.texture('ground'),null);
+  restore();
+  restore();
+  finish({width:10,height:10,close(){closed++;}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(closed,1);
+  assert.equal(view.cache.loading,0);
+  assert.equal(view.decorGrid,grid);
+  assert.equal(view.lastDrawNow,null);
+  view.draw(next.spawn,6030);
+  assert.ok(drawLog.length>count);
+  assert.deepEqual(events,[true,false]);
+  assert.ok(view.palettes.has('newTeam') && !view.palettes.has('team'));
+  assert.ok(view.cache.textures.get('custom').texture);
+  const fresh=[view.program,view.buffer,view.whiteTexture,view.defaultPalette,view.cache.textures.get('ground')];
+  assert.ok(fresh.every((value,i)=>value && value!==old[i]));
+  assert.equal(view.cache.textures.has('/slow'),false);
+  lose();
+  restore();
+  assert.deepEqual(events,[true,false,true,false]);
+});
+
+test('a lost world returns to classic mode and cannot evict a successor',()=>{
+  const {view,lose}=recoveryView();
+  let errors=0,disposals=0;
+  const renderer={canvas:new EventTarget(),render(){},onError(){errors++;},dispose(){disposals++;}};
+  view.setWorldRenderer(renderer);
+  assert.equal(lose(renderer.canvas),false);
+  assert.equal(view.worldRenderer,null);
+  assert.equal(view.contextLost,false);
+  const next={...renderer,canvas:new EventTarget()};
+  view.setWorldRenderer(next);
+  assert.equal(lose(renderer.canvas),true);
+  assert.equal(view.worldRenderer,next);
+  assert.equal(disposals,1);
+  assert.equal(errors,1);
+});
+
+test('a failed restore leaves drawing suspended and reports the error',()=>{
+  const errors=[];
+  const {view,lose,restore,scene}=recoveryView({onContextError:e=>errors.push(e)});
+  lose();
+  view.gl.getProgramParameter=()=>false;
+  view.gl.deleteProgram=()=>{};
+  restore();
+  assert.equal(view.contextLost,true);
+  assert.match(errors[0].message,/Shader link failed/);
+  view.draw(scene.spawn,1000);
+  assert.equal(view.frame,0);
+});

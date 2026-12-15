@@ -179,6 +179,17 @@ test('session retries recover without a page reload or another render loop', asy
   assert.deepEqual(extEvents, ['tap:stall-overlay', 'ctx:stall-overlay']);
   unregisterExt();
 
+  winListeners.get('pagehide')();
+  frames.shift()(300);
+  assert.equal(draws,1);
+  winListeners.get('pageshow')({persisted:true});
+  frames.shift()(60300);
+  assert.equal(draws,2);
+  assert.equal(lastDrawOptions.continuous,false);
+  frames.shift()(60316);
+  assert.equal(lastDrawOptions.continuous,true);
+  assert.equal(sockets.length,2);
+
   assert.equal(el("error").textContent,undefined);
   assert.equal(frames.length,1);
 });

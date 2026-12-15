@@ -97,8 +97,60 @@ function present(report,restart) {
   panel.showModal();
 }
 
+// A small, visible busy signal can keep the desktop compositor updating
+// independently when 2D submissions take several refresh periods. No extra
+// game frames or timers. Bound each animation in case the host stops drawing.
+export function pressureSignal(button,view,{animatePressure, navigator=globalThis.navigator,
+    reduced=globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')}={}) {
+  const platform=navigator?.userAgentData?.platform ?? navigator?.platform;
+  const animate=animatePressure ?? (platform==='Windows' || platform==='Win32');
+  const title=button.title;
+  let anchor, dot, animation, failed=false, until=0, checkAt=0;
+  function stop() {
+    animation?.cancel();
+    animation=null;
+    anchor?.remove();
+    anchor=dot=null;
+    button.title=title;
+    until=checkAt=0;
+  }
+  return function update(now) {
+    // Two repeated overruns give the compositor an earlier start than
+    // quality relief. Bridge a brief sampler reset during a live map cut.
+    const budget=view.resourceBudget;
+    const eligible=view.adaptiveQuality && now!=null && !view.worldRenderer && !view.pixelLevel &&
+      !view.cache?.gpuBusy && !view.health.issues?.includes('gpu') && !button.ownerDocument.hidden;
+    if (eligible && budget.overruns>=2 && budget.lastCost>=24) until=now+450;
+    if (!eligible || !(now<until)) {
+      if (dot) stop();
+      return;
+    }
+    if (!dot) {
+      anchor=button.ownerDocument.createElement('span');
+      anchor.setAttribute('aria-hidden','true');
+      anchor.style.cssText='position:relative;display:inline-block;width:0;vertical-align:top;pointer-events:none';
+      dot=button.ownerDocument.createElement('i');
+      dot.style.cssText='position:absolute;left:1px;top:-3px;width:6px;height:6px;border-radius:50%;background:#ffc669';
+      anchor.append(dot);
+      button.title='主线程繁忙。'+title;
+    }
+    if (anchor.parentNode!==button) button.append(anchor);
+    // Avoid querying live media and animation state on every game frame.
+    if (!animate || failed || !dot.animate || now<checkAt) return;
+    checkAt=now+250;
+    if (reduced?.matches || navigator?.connection?.saveData || navigator?.userAgentData?.mobile) {
+      animation?.cancel();
+      animation=null;
+    } else if (!animation || animation.playState==='finished') {
+      try {
+        animation=dot.animate([{opacity:1},{opacity:.35}],{duration:700,iterations:6,direction:'alternate'});
+      } catch { failed=true; }
+    }
+  };
+}
+
 // Refresh from the existing render loop. No polling timer or extra RAF loop.
-export function attachHealth(button, view, beforeOpen) {
+export function attachHealth(button, view, beforeOpen, options) {
   if (!button || !view?.health) return null;
   const health=view.health;
   let label;
@@ -107,12 +159,14 @@ export function attachHealth(button, view, beforeOpen) {
     const next=run ? '体检 '+Math.ceil((run.duration-run.stats.elapsed)/1000)+' 秒 · 取消' :
       health.report ? '查看体检结果' : '一键体检';
     if (next!==label) button.textContent=label=next;
+    signal(view.lastDrawNow);
   }
   function start() {
     health.start();
     refresh();
   }
   button.title='在前台采集 10 秒，建议正常移动或战斗';
+  const signal=pressureSignal(button,view,options);
   button.onclick=()=>{
     if (health.run) {
       health.cancel();

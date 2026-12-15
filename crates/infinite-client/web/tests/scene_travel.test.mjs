@@ -140,6 +140,8 @@ test('an oversized prefix yields immediately to foreground demand',async()=>{
 test('failed hints are optional and pressure stops speculation',async()=>{
   for (const v of [{health:{networkBusy:true}},{cache:{loading:1}},{tuning:'memory'},
     {tuning:'assets'},{qualityLevel:2},{chunkCache:{jobs:new Set([1])}}]) assert.equal(canPredict(v),false);
+  assert.equal(canPredict({contextLost:true}),false);
+  assert.equal(canPredict({contextLost:true,worldRenderer:{}}),true);
   assert.equal(canPredict({}, {saveData:true}),false);
   assert.equal(canPredict({}, {effectiveType:'slow-2g'}),false);
   assert.equal(canPredict({},{effectiveType:'4g'}),true);
