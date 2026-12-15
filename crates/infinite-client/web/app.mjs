@@ -35,15 +35,18 @@ let lastStatusText = '';
 let packetWorkMs = 0, refreshHealth = null;
 let decodeRingIdx = 0, frameMsRingIdx = 0, sampleRingIdx = 0;
 
-async function stageDestination(target,signal,landing,task) {
-  const geometry = await prepareScene(target,{signal,task});
-  primeArrival(view,geometry,{signal,landing,release:loader.release,task});
+async function stageDestination(target,indexed,{signal,landing,task}={}) {
+  const geometry = indexed ?? await prepareScene(target,{signal,task});
+  if (!view?.worldRenderer?.reuseAcrossMaps) {
+    await SpriteView.prepareLanding?.($('world'),geometry,{signal,landing,task,zoom:view?.zoom});
+  }
+  if (view) primeArrival(view,geometry,{signal,landing,release:loader.release,task});
   return geometry;
 }
 
 const travel = new SceneTravel(async (mapId,{signal,landing,cacheOnly,task})=>{
   const compact = view.cache.maxBytes <= 64*1024*1024;
-  const onScene = target => stageDestination(target,signal,landing,task);
+  const onScene = (target,indexed) => stageDestination(target,indexed,{signal,landing,task});
   return mapId === boot.scene.mapId
     ? {scene:boot.scene,mapBuffer:boot.mapBuffer,geometry:await onScene(boot.scene)}
     : loader.previewMapBundle(mapId,{signal,compact,onScene,cacheOnly,task});
@@ -366,6 +369,7 @@ async function connect(handover = null) {
   $('status').textContent = lastStatusText = '正在连接…';
   continuousFrame = false;
   packetWorkMs = 0;
+  const lightLoad=view?.resourceBudget?.lightLoad;
   view?.pauseMeasurements?.();
   lifecycle('connect');
 
@@ -401,11 +405,11 @@ async function connect(handover = null) {
     try {
       const request = scenePreparation = new AbortController();
       const signal = request.signal;
-      const preview = await travel.take(targetMap,{signal,waitMs:32});
+      const preview = await travel.take(targetMap,{signal,waitMs:32,indexMs:250});
       signal.throwIfAborted();
       const bundle = preview ?? (targetMap === boot.scene.mapId ? boot :
         await loader.loadMapBundle(targetMap, scene === boot.scene && boot.scene.mapId == null,
-          target => stageDestination(target,signal)));
+          (target,indexed) => stageDestination(target,indexed,{signal}),{signal,lightLoad}));
       if (generation !== connection) return;
       if (bundle) await activateScene(bundle, generation, undefined, request);
     } catch (e) {
@@ -1395,7 +1399,7 @@ try {
     },
   });
   const [module, prepared] = await Promise.all([
-    loader.loadBootBundle({onScene:scene=>prepareScene(scene)}).then(bundle => {
+    loader.loadBootBundle({onScene:stageDestination}).then(bundle => {
       boot = bundle;
       return WebAssembly.compile(bundle.wasmBuffer);
     }),

@@ -157,6 +157,7 @@
   async function buildMap(signal,task) {
     const next=await prepareLandscape(true,true,{signal,task});
     next.geometry=await prepareScene(next.scene,{signal,task});
+    if (!view.worldRenderer) await SpriteView.prepareLanding(view.canvas,next.geometry,{signal,task,zoom:view.zoom});
     signal.throwIfAborted();
     return next;
   }

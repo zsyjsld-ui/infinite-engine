@@ -16,7 +16,7 @@ export function canPredict(view, connection = globalThis.navigator?.connection) 
 export function estimateTravel(id,boot,release) {
   if (id===boot.mapId) {
     if (!boot.player?.idle?.texture && !boot.groundImages?.length && !boot.visualChunks?.length && !boot.tileIds?.length &&
-        !boot.decor?.length) return 0;
+        !Object.getOwnPropertyDescriptor(boot,'decor')?.get && !boot.decor?.length) return 0;
     return undefined;
   }
   if (!release) return undefined;
@@ -217,7 +217,7 @@ export class SceneTravel {
 
   // Join a matching load for a bounded period. A slow speculative transfer
   // must not delay a foreground retry, or survive a superseding connection.
-  async take(mapId, {signal, waitMs=120} = {}) {
+  async take(mapId, {signal, waitMs=120, indexMs=waitMs} = {}) {
     const job=this.job;
     this.previous=null;
     if (!job || job.mapId!==mapId || job.source?.policyClosed) { this.cancel(); return null; }
@@ -238,7 +238,17 @@ export class SceneTravel {
       const value=await Promise.race([job.result,new Promise(resolve=>{
         abort=()=>resolve(null);
         signal?.addEventListener('abort',abort,{once:true});
-        timer=setTimeout(abort,waitMs);
+        const indexing=job.task?.indexing;
+        if (indexing && indexMs>waitMs) {
+          // Avoid throwing away a verified scene midway through local
+          // indexing. Restore the short deadline before waiting on map.bin.
+          timer=setTimeout(abort,indexMs);
+          indexing.then(()=>{
+            if (timer===null) return;
+            clearTimeout(timer);
+            timer=setTimeout(abort,waitMs);
+          },abort);
+        } else timer=setTimeout(abort,waitMs);
       })]);
       signal?.throwIfAborted();
       if (value) {
@@ -248,6 +258,7 @@ export class SceneTravel {
       return null;
     } finally {
       clearTimeout(timer);
+      timer=null;
       if (abort) signal?.removeEventListener('abort',abort);
       if (!job.ready || signal?.aborted) job.controller.abort();
     }

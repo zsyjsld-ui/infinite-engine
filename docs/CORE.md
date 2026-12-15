@@ -1095,7 +1095,12 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 
 ### 首次进入与场景切换
 
-内置网页客户端在获取启动资源和编译 WASM 时并行准备二维着色器。加载目标地图时，先分批整理物件边界、镜头范围和空间索引，在连接代次仍有效时才重置地图。部署时请同步更新 `web` 下的模块，包括 `staging.mjs`。
+内置网页客户端在获取启动资源和编译 WASM 时并行准备二维着色器。加载目标地图时，先分批整理物件边界、镜头范围和空间索引，在连接代次仍有效时才重置地图。部署时同步更新整个 `web` 目录，包含 `scene-decode.mjs`、`scene-worker.mjs`、`scene-geometry.mjs`、`scene-grid.mjs` 和 `staging.mjs`。模块 Worker 需能从页面同源加载。
+
+- `StagedResourceLoader` 对至少 256 KiB 的场景 JSON 优先在 [Web Worker](https://web.dev/articles/off-main-thread) 内解析并计算相机边界、物件与分区索引。启动失败、超时或模块不可用时，正式请求用保留的原始字节本地恢复。取消请求会终止对应的线程。锁定版本仍严格检查 UTF-8 和资源校验值。
+- 为节省前台切图时启动线程的开销，内置客户端在跳转前连续 12 帧均有充足余量时，对不超过 5 MiB 的正式请求沿用本地解析和分批索引。判断条件为相邻帧间隔在 14 至 20 ms 之间（不含 20），CPU 工作连同解码不超过 2 ms，测得的负载低于帧预算的 75%，没有 GPU 积压信号。初次启动没有历史样本。单次本地 JSON 解析仍可能超过一帧。
+- 索引和适用的大图装饰页通过 [可转移的缓冲区](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Transferable_objects) 交还主线程。空间索引启用、图集引用完整且至少有 1024 个装饰物时，每 256 个装饰物为一页，按视口展开。动态物件和跨格动画仍按原顺序参与查询。三维视角无需提前展开二维装饰。完整读取 `scene.decor` 或 `geometry.preparedDecor` 会同步展开剩余页，避免在逐帧回调里做这件事。
+- 启动、预测和正式请求的 `onScene(scene, indexed)` 回调可直接使用第二个参数中的几何数据。没有预建索引时使用 `await prepareScene(scene, options)`。回调若改了静态布局，需要重新构建。传给 `loadMapBundle` 的第四个参数可提供 `{signal, lightLoad}`。
 
 自定义客户端可以在获取地图的同时调用 `SpriteView.prepare`。着色器准备参考 [Three.js 的异步预编译](https://threejs.org/docs/pages/WebGLRenderer.html#compileAsync) 和 [MDN 的 WebGL 实践](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices)。支持并行编译的浏览器会轮询完成状态，其他浏览器在链接时同步检查。准备结果限同一画布的一次初始化使用。同步构造及直接换图接口仍可用。
 
@@ -1107,11 +1112,13 @@ const [prepared, scene] = await Promise.all([
   fetchScene(signal), // 由宿主提供
 ]);
 const geometry = await prepareScene(scene, {signal});
+await SpriteView.prepareLanding(canvas, geometry, {signal});
 signal.throwIfAborted();
 const view = new SpriteView(canvas, scene, null, {}, {prepared, geometry});
 
 // 换图时保持当前视图绘制，取消旧请求后使用新的 AbortSignal
 const nextGeometry = await prepareScene(nextScene, {signal:nextSignal});
+await SpriteView.prepareLanding(canvas, nextGeometry, {signal:nextSignal, zoom:view.zoom});
 nextSignal.throwIfAborted();
 view.switchScene(nextScene, {geometry:nextGeometry});
 ```
@@ -1140,8 +1147,8 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 
 - `targetMapId` 是要准备的地图。触发位置优先使用 `portal.trigger`。不填 `landing` 时使用目标的 `spawn`。边界矩形只提供加载提示，实际跨图仍由服务器确认。没有目标编号时不猜测地图关联。应用扩展还可以在玩家选择目的地时调用 `hintScene(mapId, landing)`。
 - 每 100 ms 最多检查前 128 个传送点和前 128 个边界。优先采用选中的传送点，其次选择正在接近的最近目标。预判范围随速度变化，最多 640 像素。一次只保留一个候选，最多 10 秒，自动预测至少间隔 1.5 秒。切换目标、反向离开、关闭传送点、切换后台和资源拥塞都会放弃过时工作。关闭 `scene.prefetchAhead` 可停用预测。浏览器提供 [省流量偏好](https://developer.mozilla.org/en-US/docs/Web/API/NetworkInformation/saveData) 时尊重该选项。
-- 内置网页客户端只跨图复用当前页面锁定版本的校验资源及本次已加载的初始地图。没有版本清单时，其他地图沿用正式请求。预测不执行目标应用代码，不修改 WASM 地图，也不发起登录。目标不符或准备失败时正常按需加载。匹配且仍在准备的任务最多等 32 ms 后改走正式加载，已经在途的同一资源块可以合并。
-- 普通设备每个候选最多准备 4 MiB 的场景和地图数据，其中 JSON 上限为 512 KiB。纹理缓存预算不超过 64 MiB 时分别收紧到 1 MiB 和 128 KiB。超限只预取预算内的完整校验块，不在预测阶段解析大 JSON。每次只取一块并保留前景并发。可见贴图等另取至多 3 个首块，紧凑配置下最多 1 个，每块上限 512 KiB。正式加载仍校验内容。
+- 内置网页客户端只跨图复用当前页面锁定版本的校验资源及本次已加载的初始地图。没有版本清单时，其他地图沿用正式请求。预测不执行目标应用代码，不修改 WASM 地图，也不发起登录。目标不符或准备失败时正常按需加载。匹配时，联网任务最多等 32 ms 后改走正式加载，已经在途的同一资源块可以合并。若跳转时已校验的较大场景正在后台建索引，内置客户端给这一步最多 250 ms 接续时间，随后恢复 32 ms 的等待上限。独立宿主可用 `SceneTravel.take` 的 `indexMs` 和 `waitMs` 分别配置。
+- 普通设备每个候选最多准备合计 4 MiB 的场景和地图数据，其中超过 512 KiB 的 JSON 仅在后台线程可用时解析。纹理缓存预算不超过 64 MiB 时分别收紧到 1 MiB 和 128 KiB。超限只预取预算内的完整校验块，不在预测阶段解析大 JSON。每次只取一块并保留前景并发。可见贴图等另取至多 3 个首块，紧凑配置下最多 1 个，每块上限 512 KiB。正式加载仍校验内容。
 - 经典视角先请求主角待机图、落点附近地表和可见装饰，再处理其他固定图集。三维视角按镜头投影确定可见范围，优先加载中心分区，保留原绘制顺序。适配器只有能跨图复用资源时才设置 `reuseAcrossMaps: true`。实现 `previewChunk(targetScene, key, signal)` 可在隔离的分区缓存中预先加载，键须含内容版本，`releaseChunk` 负责清理。默认最多 4 个，`previewCapacity` 可调整到 1 至 8 个，紧凑配置最多 1 个。仅相同适配器和相同准备结果可以接手。
 - 自定义客户端可用 `SceneTravel` 管理单个候选，调用 `view.primeScene(geometry, {signal, landing, keepWorldRenderer:true})` 准备落点，确认后传入同一份 `geometry` 调用 `switchScene`。部署需同时提供 `scene-travel.mjs` 和 `resource-budget.mjs`。内置网页客户端的 `infiniteDiagnostics().sceneTravel` 记录启动、命中、接续、取消、跳过和失败次数。
 
@@ -1161,8 +1168,11 @@ view.switchScene(nextScene, {geometry:nextGeometry});
 const travel = new SceneTravel((id, {signal, landing, cacheOnly, task}) =>
   loader.previewMapBundle(id, {
     signal, cacheOnly, task, compact: view.cache.maxBytes <= 64 * 1024 * 1024,
-    async onScene(scene) {
-      const geometry = await prepareScene(scene, {signal, task});
+    async onScene(scene, indexed) {
+      const geometry = indexed ?? await prepareScene(scene, {signal, task});
+      if (!view.worldRenderer?.reuseAcrossMaps) {
+        await SpriteView.prepareLanding(view.canvas, geometry, {signal, task, landing, zoom:view.zoom});
+      }
       primeArrival(view, geometry, {signal, landing, task, release: loader.release});
       return geometry;
     }

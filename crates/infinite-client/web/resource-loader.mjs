@@ -1,6 +1,8 @@
 // Bounded staged resource loader with retry/backoff for required boot artifacts
 // and non-blocking graceful degradation for optional presentation assets.
 
+import { canIndexScene, decodeScene } from './scene-decode.mjs';
+
 export class StagedResourceLoader {
   constructor({
     fetcher = globalThis.fetch?.bind(globalThis),
@@ -55,30 +57,39 @@ export class StagedResourceLoader {
     catch (error) { this.opening = null; throw error; }
   }
 
-  async fetchWithRetry(url, responseKind = 'arrayBuffer', required = true, allowMissing = false) {
+  async fetchWithRetry(url, responseKind = 'arrayBuffer', required = true, allowMissing = false, {signal,lightLoad} = {}) {
     let attempt = 0;
     while (true) {
       try {
+        signal?.throwIfAborted();
         if (this.assetPin !== null) {
           // Retry the failed block only. A missing versioned map cannot
           // silently fall back to the legacy boot scene or origin.
           if (!this.release) await this.#openRelease();
-          const buffer = await this.release.read(url);
+          const buffer = await this.release.read(url,{signal});
           this.loadedBytes += buffer.byteLength;
+          if (responseKind === 'scene') return await decodeScene(buffer,{signal,lightLoad});
           return responseKind === 'json'
             ? JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(buffer)) : buffer;
         }
-        const res = await this.fetcher(url, { cache: 'no-store' });
+        const res = await this.fetcher(url, { cache: 'no-store',signal });
         if (!res.ok) throw Object.assign(Error(`${url} HTTP ${res.status}`), {status:res.status});
-        if (responseKind === 'json') {
+        if (responseKind === 'scene' && res.arrayBuffer) {
+          const bytes=await res.arrayBuffer();
+          this.loadedBytes+=bytes.byteLength;
+          return await decodeScene(bytes,{signal,strict:false,lightLoad});
+        }
+        if (responseKind === 'json' || responseKind === 'scene') {
           const text = await res.text();
           this.loadedBytes += text.length;
-          return JSON.parse(text);
+          const scene=JSON.parse(text);
+          return responseKind==='scene' ? {scene} : scene;
         }
         const buf = await res.arrayBuffer();
         this.loadedBytes += buf.byteLength;
         return buf;
       } catch (err) {
+        signal?.throwIfAborted();
         if (this.assetPin === null && allowMissing && err.status === 404) return null;
         if (this.assetPin === null && attempt < this.maxRetries) {
           attempt++;
@@ -115,10 +126,10 @@ export class StagedResourceLoader {
     // Start independent required reads together. As soon as the scene
     // arrives, build its index while the other artifacts are in flight.
     const [{scene,geometry}, mapBuffer, wasmBuffer] = await Promise.all([
-      this.fetchWithRetry(sceneUrl, 'json', true).then(async scene => {
+      this.fetchWithRetry(sceneUrl, 'scene', true).then(async ({scene,geometry}) => {
         this.completedItems++;
         this.#report({ step: 'scene' });
-        return {scene,geometry:await onScene?.(scene)};
+        return {scene,geometry:await onScene?.(scene,geometry)};
       }),
       this.fetchWithRetry(mapUrl, 'arrayBuffer', true).then(v => {
         this.completedItems++;
@@ -146,7 +157,8 @@ export class StagedResourceLoader {
     const json=base+'/scene.json', map=base+'/map.bin';
     const sceneBytes=release.sizeOf(json), mapBytes=release.sizeOf(map);
     const budget=(compact?1:4)*1024*1024;
-    if (sceneBytes>(compact?128:512)*1024 || sceneBytes+mapBytes>budget) {
+    const workerOnly=sceneBytes>512*1024;
+    if ((compact && sceneBytes>128*1024) || (workerOnly && !canIndexScene()) || sceneBytes+mapBytes>budget) {
       // Avoid speculative multi-megabyte JSON parsing on the render thread.
       cacheOnly?.();
       const used=await release.warmPrefix(json,budget,{signal,task});
@@ -157,23 +169,34 @@ export class StagedResourceLoader {
     const data=await release.read(json,options);
     if (task) await task.wait(signal);
     signal?.throwIfAborted();
-    const start=performance.now();
-    const scene=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));
-    if (task && !task.promoted) task.charge(performance.now()-start);
+    // Only verified, already local bytes qualify for extra CPU time on
+    // a redirect. Do not extend the deadline of any network request.
+    const decoding=decodeScene(data,{signal,task,workerOnly});
+    if (workerOnly && task) task.indexing=decoding;
+    let decoded;
+    try { decoded=await decoding; }
+    finally { if (task?.indexing===decoding) task.indexing=null; }
+    if (!decoded) {
+      cacheOnly?.();
+      await release.warmPrefix(map,budget-sceneBytes,{signal,task});
+      return null;
+    }
+    const {scene}=decoded;
     if (!scene || scene.mapId!=null && scene.mapId!==mapId) return null;
-    const [mapBuffer,geometry]=await Promise.all([release.read(map,options),onScene?.(scene)]);
+    const [mapBuffer,geometry]=await Promise.all([release.read(map,options),onScene?.(scene,decoded.geometry)]);
     signal?.throwIfAborted();
     return {scene,mapBuffer,geometry};
   }
 
-  async loadMapBundle(mapId, allowLegacyScene = false, onScene) {
+  async loadMapBundle(mapId, allowLegacyScene = false, onScene, {signal,lightLoad} = {}) {
     if (!Number.isInteger(mapId) || mapId < 0 || mapId > 0xffffffff) throw Error('无效的地图编号');
     const base = '/maps/' + mapId;
-    const scene = await this.fetchWithRetry(base + '/scene.json', 'json', true, allowLegacyScene);
-    if (scene === null && allowLegacyScene) return null;
+    const decoded = await this.fetchWithRetry(base + '/scene.json', 'scene', true, allowLegacyScene,{signal,lightLoad});
+    if (decoded === null && allowLegacyScene) return null;
+    const {scene}=decoded;
     if (scene.mapId != null && scene.mapId !== mapId) throw Error('目标场景地图编号不符');
     const [mapBuffer,geometry] = await Promise.all([
-      this.fetchWithRetry(base + '/map.bin'), onScene?.(scene),
+      this.fetchWithRetry(base + '/map.bin','arrayBuffer',true,false,{signal}), onScene?.(scene,decoded.geometry),
     ]);
     return onScene ? {scene,mapBuffer,geometry} : {scene,mapBuffer};
   }

@@ -1,9 +1,21 @@
-import { finish } from './staging.mjs';
+import { finish, stage } from './staging.mjs';
 
 // Spatial index for stable scene placements. Preserve source order so equal
 // depths and overlapping translucent ground sheets compose exactly as before.
 const CELL = 512;
 const cell = n => Math.floor(n / CELL);
+const paged=new WeakMap();
+
+// A return to an editable boot map rebuilds its geometry. Drain any
+// remaining pages under the caller's budget before that full traversal.
+export function* expandDecor(scene) {
+  const grid=paged.get(scene);
+  if (!grid) return;
+  for (let i=0;grid.pages && i<grid.pages.chunks.length;i++) {
+    grid.page(i);
+    yield;
+  }
+}
 
 export class SceneGrid {
   constructor(items, bounds, enabled = true) {
@@ -37,6 +49,10 @@ export class SceneGrid {
       this.shared.push(i);
       return;
     }
+    if (x0===x1 && y0===y1 && this.lastX===x0 && this.lastY===y0) {
+      this.lastBucket.push(i);
+      return;
+    }
     for (let y = y0; y <= y1; y++) {
       let row = this.rows.get(y);
       if (!row) this.rows.set(y, row = new Map());
@@ -44,12 +60,58 @@ export class SceneGrid {
         let bucket = row.get(x);
         if (!bucket) row.set(x, bucket = []);
         bucket.push(i);
+        this.lastX=x;
+        this.lastY=y;
+        this.lastBucket=bucket;
       }
     }
   }
 
+  // Indexed lookups unpack only pages touched by the view. An explicit
+  // full-list read by the host still returns a normal writable array with
+  // the exact same object identities as previously resolved entries.
+  attachPages(scene,pages) {
+    this.pages=pages;
+    paged.set(scene,this);
+    let expanded;
+    const all=()=>{
+      if (!expanded) {
+        expanded=[];
+        for (let i=0;i<pages.chunks.length;i++) expanded.push(...this.page(i));
+        paged.delete(scene);
+        pages.chunks.length=0;
+        this.pages=null;
+      }
+      return expanded;
+    };
+    for (const [target,key] of [[scene,'decor'],[this,'items']]) {
+      const set=value=>{
+        if (target===scene) paged.delete(scene);
+        Object.defineProperty(target,key,{value,writable:true,enumerable:true,configurable:true});
+      };
+      Object.defineProperty(target,key,{enumerable:true,configurable:true,set,get(){
+        const list=all();
+        if (Object.getOwnPropertyDescriptor(target,key)?.configurable) set(list);
+        return list;
+      }});
+    }
+  }
+
+  page(i) {
+    const chunks=this.pages.chunks;
+    if (chunks[i] instanceof Uint8Array) {
+      const decoder=this.pages.decoder ??= new TextDecoder();
+      chunks[i]=JSON.parse(decoder.decode(chunks[i]));
+    }
+    return chunks[i];
+  }
+
+  get count() { return this.pages?.length ?? this.items.length; }
+
   at(i) {
-    return this.resolve ? this.resolve(this.items[i]) : this.items[i];
+    const size=this.pages?.size;
+    const item=size ? this.page(Math.floor(i/size))[i%size] : this.items[i];
+    return this.resolve ? this.resolve(item) : item;
   }
 
   all() {
@@ -58,7 +120,7 @@ export class SceneGrid {
   }
 
   // Broad phase only. Callers still test the exact bounds of the current frame.
-  query(left, top, right, bottom, ahead = false) {
+  query(left, top, right, bottom, ahead = false, staging) {
     if (!this.rows.size) return this.all();
     const x0 = cell(left), x1 = cell(right), y0 = cell(top), y1 = cell(bottom);
     const channel = ahead ? 1 : 0;
@@ -68,16 +130,30 @@ export class SceneGrid {
     }
     if (![x0,x1,y0,y1].every(Number.isSafeInteger) || x1 < x0 || y1 < y0 ||
         (x1-x0+1)*(y1-y0+1) > 4096) return this.all();
+    const steps=this.collect(x0,y0,x1,y1,channel);
+    return staging ? stage(steps,staging) : finish(steps);
+  }
+
+  // Publish the cached view only once the complete ordered set is ready.
+  *collect(x0,y0,x1,y1,channel) {
     const ids = new Set(this.shared);
+    let visits=0;
     for (let y = y0; y <= y1; y++) {
       const row = this.rows.get(y);
       if (!row) continue;
       for (let x = x0; x <= x1; x++) {
         const bucket = row.get(x);
-        if (bucket) for (const id of bucket) ids.add(id);
+        if (bucket) for (const id of bucket) {
+          ids.add(id);
+          if (++visits%256===0) yield;
+        }
       }
     }
-    const items = [...ids].sort((a,b) => a-b).map(i => this.at(i));
+    const items = [...ids].sort((a,b) => a-b);
+    for (let i=0;i<items.length;i++) {
+      items[i]=this.at(items[i]);
+      if ((i&63)===63) yield;
+    }
     this.last[channel] = {x0,x1,y0,y1,items};
     return items;
   }

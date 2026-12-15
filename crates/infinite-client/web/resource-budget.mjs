@@ -10,7 +10,7 @@ export class ResourceBudget {
 
   reset() {
     this.frameMs=1000/60;
-    this.fastFrames=this.normalFrames=this.cooldown=0;
+    this.fastFrames=this.normalFrames=this.lightFrames=this.cooldown=0;
     this.sliceMs=this.left=2;
     this.deadline=Infinity;
   }
@@ -37,6 +37,8 @@ export class ResourceBudget {
       const frame=this.frameMs;
       const work=Number.isFinite(cpu+decode) ? Math.max(0,cpu+decode) : frame;
       const busy=Math.max(work,Number.isFinite(gpu) ? gpu : 0);
+      this.lightFrames=work<=2 && gap>=14 && gap<20 && busy<frame*.75 && !gpuBusy
+        ? this.lightFrames+1 : 0;
       if (gpuBusy || gap>frame*1.5 || busy>=frame*.83) {
         if (this.sliceMs>0) this.pauses++;
         this.cooldown=2;
@@ -60,6 +62,10 @@ export class ResourceBudget {
       },0);
     }
   }
+
+  // Only a sustained light load warrants avoiding cold worker startup.
+  // Sample before a redirect resets the current view's measurements.
+  get lightLoad() { return this.lightFrames>=12; }
 
   // The caller supplies the pinned transfer size, or leaves it unknown for
   // generated scenes. Narrow time slices need a longer approach to finish.
