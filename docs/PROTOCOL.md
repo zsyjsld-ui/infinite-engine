@@ -65,6 +65,23 @@
 - **安全退服** 接入心跳的节点退服时，宿主将 `DrainDirectiveWire` 送达节点并继续发送心跳。调度器须等本地租约清空，且节点上报 `ReadyToTerminate`、房间数和网关连接数均为零，才会标记为可关闭。房间结束后仍需确认待处理的结算。单独一条活跃心跳不能重新启用已退服或过期的节点，重新接入需显式注册。
 - **观测** `host.tick_health()` 提供当前保护状态、累计错过的截止时间数、补回步数、保护次数、最近迟到毫秒数和工作微秒数。心跳中的 CPU 估算来自各分片耗时之和，可能包含等待时间。排查时可以对照主机 CPU 限流、调度等待及出口带宽指标。
 
+## 连接入口保护
+
+`UnifiedEdgeHost` 在创建传输任务前限制新连接。每个宿主独立计数，HTTP、WebSocket 和可选的 WebTransport 共用最近一秒的记录。内网中继不在此列。
+
+| 范围 | 默认规则 |
+|---|---|
+| 宿主 | 一秒内最多接受 `max_connections.clamp(512, 4096)` 次新连接。并发连接总数仍由原有信号量控制 |
+| 单个直连来源 | 一秒内最多接受 64 次新连接，最多同时占用 `(max_connections / 4).clamp(2, 16)` 个未完成的连接名额 |
+| 来源归并 | IPv4 按地址，IPv4 映射地址归回 IPv4，IPv6 按 /64 前缀 |
+| 私网代理 | 监听和对端均为回环或私网地址（RFC 1918、IPv6 ULA）时只执行宿主总额。通配监听仍按对端限流。代理部署应绑定专用私网地址，限制回源权限，并在[公网代理](../tools/fleet/README.md#公网入口限流)按玩家来源限流 |
+
+WebSocket 和 WebTransport 通过票据准入后立即释放该来源的并发名额。握手失败、取消或超时也会释放。普通 HTTP 在连接关闭时释放，重复利用同一连接不重复计算新连接。超限时不创建新传输任务。已接入玩家不经过这道检查。WebSocket 会话启用入站限流时，二进制、文本、Ping 和 Pong 共用每连接的包数和字节额度，关闭消息始终可用。
+
+`host.ingress_stats()` 提供累计放行次数 `accepted`、来源拒绝 `rejected_source`、宿主速率拒绝 `rejected_global` 和并发容量不足 `rejected_capacity`。放行计数发生在认证前，后续仍可能在升级或签票时失败。用 `host.admission_stats()` 核对实际准入。按间隔比较增量，运营监控无需记录 IP、账号和票据。
+
+入口保护限制应用进程的工作量。公网仍需 HTTPS、WSS 和上游流量清洗。浏览器来源允许列表与游戏消息保护按现有宿主配置启用。
+
 ## 可选的 WebTransport 网关
 
 启用 Cargo 功能 `infinite-server/webtransport` 后，设置 `MultiRoomEdgeConfig.webtransport_bind_addr = Some(udp_addr)`，再启动 `MultiRoomEdgeServer`。默认配置不绑定 UDP。可通过 `webtransport_addr()`、`webtransport_endpoint()`、`webtransport_cert_hash_sha256()` 取得地址、端点和指纹。通配监听地址需由宿主转换成客户端可达的 URL。

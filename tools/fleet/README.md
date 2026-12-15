@@ -171,10 +171,51 @@ python3 /opt/infinite-fleet/web.py --config /srv/owner/fleet.json --portal /srv/
 
 同源客户端可通过账号服务设置 `__Host-infinite` Cookie，使用 `Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=300`，不设置 Domain。到期前由账号服务续签。原生客户端可用 Bearer。按 [Cookie 前缀约定](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie) 配置 HTTPS，资源代理去掉 Cookie 和 Authorization，登录请求不可缓存，日志不要记录票据或凭据。
 
-登录进程只为已验证身份查询分线。并发重连复用两秒内的路由结果。只有一个主用响应时才向它申请真正的游戏票据，核对代次，保留限流与维护提示。客户端随后直连游戏机。每台游戏机配置独立 TLS，以下为 [Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) 的第一条分线示例，其他三条依次映射至 19101、19102、19103，使用该机自己的组网地址。公网不转发节点的登录、管理和存档接口。
+登录进程只为已验证身份查询分线。并发重连复用两秒内的路由结果。只有一个主用响应时才向它申请真正的游戏票据，核对代次，保留限流与维护提示。客户端随后直连游戏机。每台游戏机配置独立 TLS，公网不转发节点的登录、管理和存档接口。
+
+### 公网入口限流
+
+登录进程在验证授权后、查询分线前执行下表。每个进程单独计数，三个入口各用独立额度。账号按已验证的 ID 归并，换票和切换角色槽沿用原有记录。
+
+| 入口 | 每秒请求数 | 最大并发 | 同一账号 |
+|---|---:|---:|---|
+| `/session` | 256 | 24 | 4 秒内 4 次，同时 1 次 |
+| `/session/maintenance` | 256 | 4 | 4 秒内 4 次，同时 1 次 |
+| `/session/choices` | 16 | 4 | 选线授权不包含账号，使用入口总额度 |
+
+超限返回 HTTP 429、`Retry-After` 和 `X-Reconnect-Ms`，不签票。进程内的可信新角色分配仍可工作。在线增加游戏机时保留计数，重启进程后重新开始。仅在本机查看 `/internal/quality` 的 `limited` 字段可读到各入口累计限流次数。不要对公网转发内部接口。
+
+游戏宿主按[连接入口保护](../../docs/PROTOCOL.md#连接入口保护)处理直连。使用私网反向代理时，在公网代理补上每个来源的[请求限速](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)和[并发限制](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html)。以下为 Nginx 示例，先按共享出口下正常玩家的登录峰值校准。只用真实连接来源计数。上游另有负载均衡器时，仅为可信的上游地址配置 [realip](https://nginx.org/en/docs/http/ngx_http_realip_module.html)，不要直接使用玩家提交的转发头。
+
+先确认 Nginx 带有 `http_limit_req` 和 `http_limit_conn` 模块。部分精简版缺少这些模块。将所用共享区放入各自的 `http` 块，配置完成后用 `nginx -t` 验证。
+
+```nginx
+limit_req_zone  $binary_remote_addr zone=player_login:10m rate=16r/s;
+limit_conn_zone $binary_remote_addr zone=login_inflight:10m;
+limit_req_zone  $binary_remote_addr zone=player_ws:10m rate=16r/s;
+```
+
+资源服 HTTPS 入口可在 `server` 块中使用下例。仅开放列出的接口，并根据实际需要删去可选路径。保留登录进程返回的重试提示。
+
+```nginx
+location ~ ^/session(?:/(?:maintenance|choices|quality))?$ {
+    limit_req zone=player_login burst=32 nodelay;
+    limit_req_status 429;
+    limit_conn login_inflight 12;
+    limit_conn_status 429;
+    client_max_body_size 1k;
+    proxy_cache off;
+    proxy_intercept_errors off;
+    proxy_pass http://127.0.0.1:8922;
+}
+```
+
+游戏机使用 [Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html)。下面是第一条分线，其他三条依次映射至 19101、19102、19103，使用该机自己的组网地址。各分线共用 `player_ws`。
 
 ```nginx
 location = /line/1/ws {
+    limit_req zone=player_ws burst=32 nodelay;
+    limit_req_status 429;
     proxy_pass http://[fd7a:115c:a1e0:1::1]:19100/ws;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;

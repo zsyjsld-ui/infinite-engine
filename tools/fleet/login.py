@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Loopback session broker. No SSH, deployment, voter or owner credentials."""
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
@@ -153,6 +154,60 @@ class Node:
             conn.close()
 
 
+class RequestBudget:
+    """Charge only verified identities, before discovery or a node request.
+
+    The one-second limit bounds the four-second history as well. No token
+    strings, IP headers or unverified account numbers are retained.
+    """
+    def __init__(self, per_second, concurrent):
+        self.per_second = per_second
+        self.concurrent = concurrent
+        self.lock = threading.Lock()
+        self.starts = deque()
+        self.recent = deque()
+        self.counts = Counter()
+        self.active = set()
+        self.busy = 0
+        self.rejected = 0
+
+    def reserve(self, account):
+        now = time.monotonic()
+        while self.starts and self.starts[0] <= now - 1:
+            self.starts.popleft()
+        while self.recent and self.recent[0][0] <= now - 4:
+            _, old = self.recent.popleft()
+            self.counts[old] -= 1
+            if not self.counts[old]:
+                del self.counts[old]
+        if self.busy >= self.concurrent or len(self.starts) >= self.per_second:
+            return 1
+        if account is not None:
+            if account in self.active:
+                return 1
+            if self.counts[account] >= 4:
+                return 4
+            self.active.add(account)
+            self.counts[account] += 1
+            self.recent.append((now, account))
+        self.starts.append(now)
+        self.busy += 1
+        return 0
+
+    def run(self, account, operation, *args):
+        with self.lock:
+            retry = self.reserve(account)
+            if retry:
+                self.rejected += 1
+                return 429, {"Retry-After":str(retry), "X-Reconnect-Ms":str(retry*1000)}, {}
+        try:
+            return operation(*args)
+        finally:
+            with self.lock:
+                self.busy -= 1
+                self.active.discard(account)
+
+
 class Broker:
     def __init__(self, cfg):
         self.secret = key(cfg["secret"])
@@ -177,6 +232,10 @@ class Broker:
         self.pool = ThreadPoolExecutor(max_workers=16)
         self.locks = {i:threading.Lock() for i in range(1,9)}
         self.cache = {}
+        # Keep maintenance polls and optional route comparisons independent
+        # of signed game tickets. Leave capacity in the 32-worker HTTP server.
+        self.budgets = {SESSION:RequestBudget(256, 24), PROBE:RequestBudget(256, 4),
+                        CHOICES:RequestBudget(16, 4)}
         self.pick_lock = threading.Lock()
         self.next_node = 0
         self.next_slot = {node.id:0 for node in self.nodes}
@@ -238,12 +297,16 @@ class Broker:
                     ms=sorted(s["ms"] for s in good)[len(good)//2] if good else None,
                     jitter=sorted(s["jitter"] for s in good)[len(good)//2] if good else None,
                     miss=round(sum(s["miss"] for s in samples)*100/(3*len(samples))))
-        return {"group":self.group,"quality":out}
+        return {"group":self.group,"quality":out,
+                "limited":{path:budget.rejected for path,budget in self.budgets.items()}}
 
     def compare(self, token):
         slots = choices(self.secret,token)
         if not slots:
             return 401, {}, {}
+        return self.budgets[CHOICES].run(None, self._compare, slots)
+
+    def _compare(self, slots):
         # The discovery pool is separate so its callers cannot deadlock the probe tasks.
         with ThreadPoolExecutor(max_workers=len(slots)) as workers:
             rows = []
@@ -277,7 +340,11 @@ class Broker:
         """Trusted account service only, before binding a new role.
         This is a hint, never a reservation or a login capability.
         """
-        _, _, result = self.compare(issue_choices(self.secret, slots))
+        # Trusted in-process placement must not compete for the public quota.
+        allowed = choices(self.secret, issue_choices(self.secret, slots))
+        if not allowed:
+            return None
+        _, _, result = self._compare(allowed)
         rows = result.get("choices", [])
         return rows[0]["slot"] if rows else None
 
@@ -290,6 +357,9 @@ class Broker:
         if not player:
             return 401, {}, {}
         account, slot = player
+        return self.budgets[path].run(account, self._handle, account, slot, path)
+
+    def _handle(self, account, slot, path):
         route = self.route(slot)
         if not route:
             return FAIL
@@ -408,6 +478,9 @@ def reload_starter(server,path):
                     and set(previous)<={p.id for p in new.nodes}):
                 new.pool.shutdown()
                 continue
+            # Existing and newly started requests must share one admission
+            # window even while a previous node request is still in flight.
+            new.budgets=old.budgets
             server.broker=new
             # Existing handler references keep the old executor alive until completion.
         except ERRORS:

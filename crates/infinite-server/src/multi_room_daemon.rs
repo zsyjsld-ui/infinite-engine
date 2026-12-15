@@ -75,6 +75,8 @@ use crate::{
 
 pub mod recovery;
 pub(crate) mod admission;
+mod ingress;
+pub use ingress::IngressStats;
 mod archive;
 mod trunk_opens;
 use crate::world_worker_pool::{ArchiveImage, ArchiveLookup};
@@ -174,6 +176,10 @@ impl TokenBucketLimiter {
             byte_milli: u64::from(cfg.burst_bytes.max(64)) * 1_000,
             last_refill: now,
         }
+    }
+
+    fn allow_ws(&mut self, message: &Message, now: Instant) -> bool {
+        message.is_close() || self.allow(message.len(), now)
     }
 
     fn allow(&mut self, packet_bytes: usize, now: Instant) -> bool {
@@ -431,6 +437,7 @@ struct EdgeDaemonShared {
     world_fence: Option<Arc<crate::quorum::Fence>>,
     recovery: Option<Arc<crate::quorum::world::reconnect::Gate>>,
     connections: Arc<Semaphore>,
+    ingress: Arc<ingress::Gate>,
     reconnect_grace: Duration,
     view_half_width: i32,
     view_half_height: i32,
@@ -844,6 +851,7 @@ impl MultiRoomEdgeServer {
             world_fence:world.as_ref().map(|(f,_)|f.clone()),
             recovery:world.map(|(_,r)|r),
             connections:Arc::new(Semaphore::new(config.max_connections.max(8))),
+            ingress: ingress::Gate::new(config.max_connections),
             reconnect_grace,
             view_half_width: config.view_half_width,
             view_half_height: config.view_half_height,
@@ -921,31 +929,40 @@ impl MultiRoomEdgeServer {
                     continue;
                 };
                 let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    accept_shared.ingress.full();
                     drop(stream);
+                    continue;
+                };
+                let Some(pending) = accept_shared.ingress.open(peer_addr.ip(), local_addr.ip()) else {
                     continue;
                 };
                 let c_shared = Arc::clone(&accept_shared);
                 accept_shared.spawn_transport(async move {
-                    let _ = handle_edge_tcp_connection(stream, peer_addr, c_shared, permit).await;
+                    let _ = handle_edge_tcp_connection(stream, peer_addr, c_shared, permit, pending).await;
                 });
             }
         });
 
         #[cfg(feature = "webtransport")]
-        let (wt_quinn_endpoint, wt_accept_task) = if let Some((wt_ep, _, _)) = opt_wt {
+        let (wt_quinn_endpoint, wt_accept_task) = if let Some((wt_ep, bound, _)) = opt_wt {
             let accept_ep = wt_ep.clone();
             let wt_shared = Arc::clone(&shared);
             let task = tokio::spawn(async move {
                 let mut stop = wt_shared.stopping.subscribe();
                 while let Ok(Some(incoming)) = until_shutdown(&mut stop, accept_ep.accept()).await {
                     let Ok(permit) = Arc::clone(&wt_conn_sem).try_acquire_owned() else {
+                        wt_shared.ingress.full();
+                        incoming.refuse();
+                        continue;
+                    };
+                    let Some(pending) = wt_shared.ingress.open(incoming.remote_address().ip(), bound.ip()) else {
                         incoming.refuse();
                         continue;
                     };
                     let c_shared = Arc::clone(&wt_shared);
                     wt_shared.spawn_transport(async move {
                         let _permit = permit;
-                        let _ = handle_edge_wt_connection(incoming, c_shared).await;
+                        let _ = handle_edge_wt_connection(incoming, c_shared, pending).await;
                     });
                 }
             });
@@ -2118,6 +2135,11 @@ impl MultiRoomEdgeServer {
         self.shared.admission.stats(&self.shared)
     }
 
+    /// New connections before authentication, shared by HTTP, WS and WT.
+    pub fn ingress_stats(&self) -> IngressStats {
+        self.shared.ingress.stats()
+    }
+
     pub(crate) fn idle_after_pause(&self)->bool {
         self.in_maintenance() && self.shared.admitting.load(Ordering::Acquire)==0 && self.online_sessions()==0
     }
@@ -2270,6 +2292,7 @@ async fn handle_edge_tcp_connection(
     peer_addr: SocketAddr,
     shared: Arc<EdgeDaemonShared>,
     permit: tokio::sync::OwnedSemaphorePermit,
+    pending: ingress::Pending,
 ) -> Result<(), &'static str> {
     let opt_http = shared
         .http_handler
@@ -2294,16 +2317,20 @@ async fn handle_edge_tcp_connection(
         }
     }
     let _connection = if shared.recovery.is_some() {
-        let session = shared.connections.clone().try_acquire_owned().map_err(|_|"edge full")?;
+        let session = shared.connections.clone().try_acquire_owned().map_err(|_| {
+            shared.ingress.full();
+            "edge full"
+        })?;
         drop(permit);
         session
     } else { permit };
-    handle_edge_ws_connection(stream, shared).await
+    handle_edge_ws_connection(stream, shared, pending).await
 }
 
 async fn handle_edge_ws_connection(
     stream: TcpStream,
     shared: Arc<EdgeDaemonShared>,
+    pending: ingress::Pending,
 ) -> Result<(), &'static str> {
     let _ = stream.set_nodelay(true);
     let allowed_origins = shared.allowed_origins.clone();
@@ -2380,6 +2407,7 @@ async fn handle_edge_ws_connection(
             return Err("admission denied");
         }
     };
+    drop(pending);
 
     let mut startup = crate::quorum::world::reconnect::StartBytes::default();
     let mut packing = packing::Session::default();
@@ -2593,22 +2621,21 @@ async fn handle_edge_ws_connection(
                 if sent.saturating_sub(now) >= 50 { packing.slow_path(sent); }
             }
             maybe_in = ws.next() => {
+                if let Some(Ok(message)) = &maybe_in {
+                    shared.bytes_rcvd_delta.fetch_add(message.len() as u64, Ordering::Relaxed);
+                    if rate_limiter.as_mut().is_some_and(|limiter| !limiter.allow_ws(message, Instant::now())) {
+                        let _ = timeout(
+                            WS_SEND_TIMEOUT,
+                            ws.send(Message::Close(Some(CloseFrame {
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                reason: "inbound rate limit exceeded".into(),
+                            }))),
+                        ).await;
+                        break End::Policy;
+                    }
+                }
                 match maybe_in {
                     Some(Ok(Message::Binary(bin))) => {
-                        shared.bytes_rcvd_delta.fetch_add(bin.len() as u64, Ordering::Relaxed);
-                        if let Some(limiter) = rate_limiter.as_mut() {
-                            if !limiter.allow(bin.len(), Instant::now()) {
-                                let _ = timeout(
-                                    WS_SEND_TIMEOUT,
-                                    ws.send(Message::Close(Some(CloseFrame {
-                                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
-                                        reason: "inbound rate limit exceeded".into(),
-                                    }))),
-                                )
-                                .await;
-                                break End::Policy;
-                            }
-                        }
                         match session_guard.open_inbound(&bin, shared.now_ms()) {
                             Ok(InboundFrameOutcome::Forward(plain)) => {
                                 if packing.consume(&plain, &shared.packing) { continue; }
@@ -2704,6 +2731,7 @@ async fn handle_edge_ws_connection(
 async fn handle_edge_wt_connection(
     incoming: quinn::Incoming,
     shared: Arc<EdgeDaemonShared>,
+    pending: ingress::Pending,
 ) -> Result<(), &'static str> {
     use crate::webtransport_gateway::{
         SAFE_WT_DATAGRAM_PAYLOAD_BYTES, decode_h3_datagram, encode_h3_datagram,
@@ -2826,6 +2854,7 @@ async fn handle_edge_wt_connection(
             return Err("wt admission denied");
         }
     };
+    drop(pending);
 
     let mut startup = crate::quorum::world::reconnect::StartBytes::default();
     let mut packing = packing::Session::default();
