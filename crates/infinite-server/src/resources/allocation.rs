@@ -11,6 +11,8 @@ pub(super) struct Policy {
     pub revision: String,
     pub floor: u32,
     key: [u8; 32],
+    // A manual rate never expires. An automatic rate needs a live controller.
+    until: Option<u64>,
 }
 
 fn hex<const N: usize>(s: &str) -> Option<[u8; N]> {
@@ -26,12 +28,29 @@ impl Policy {
     pub fn parse(text: &str) -> Option<Self> {
         // Atomic JSON string written by the private fleet controller.
         let fields = text.trim().strip_prefix('"')?.strip_suffix('"')?.split(' ').collect::<Vec<_>>();
-        let ["IEAS1", group, revision, floor, secret] = fields[..] else { return None };
+        let (group,revision,floor,secret,until) = match fields[..] {
+            ["IEAS1",g,r,f,k] => (g,r,f,k,None),
+            ["IEAS2",g,r,f,k,t] if t.bytes().all(|b|b.is_ascii_digit()) =>
+                (g,r,f,k,Some(t.parse::<u64>().ok()?)),
+            _ => return None,
+        };
         hex::<6>(group)?;
         hex::<8>(revision)?;
         let floor: u32 = floor.parse().ok()?;
         if floor!=0 && !(256..=100_000).contains(&floor) { return None; }
-        Some(Self { group: group.into(), revision: revision.into(), floor, key: hex(secret)? })
+        if until.is_some_and(|t| (t==0)!=(floor==0)) { return None; }
+        Some(Self { group: group.into(), revision: revision.into(), floor, key: hex(secret)?, until })
+    }
+
+    pub(super) fn effective_at(&self, now:u64) -> u32 {
+        match self.until {
+            Some(t) if t<=now || t-now>60 => 0,
+            _ => self.floor,
+        }
+    }
+
+    fn effective(&self) -> u32 {
+        self.effective_at(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
     }
 
     fn verify(&self, text: &str, now: u64) -> Option<[u8;16]> {
@@ -86,9 +105,9 @@ impl Delivery {
         let a=&w.allocation;
         let Some(p)=&a.policy else {return Response::not_found()};
         Response::json(200,format!(
-            r#"{{"group":"{}","revision":"{}","floor":{},"target":{},"active":{},"anonymous":{},"bytes":{}}}"#,
-            p.group,p.revision,p.floor,w.stats.target_kbps,a.players.len(),
-            a.players.keys().filter(|k|matches!(k,Player::Anonymous(_))).count(),a.sent))
+            r#"{{"group":"{}","revision":"{}","floor":{},"target":{},"active":{},"anonymous":{},"bytes":{},"totalBytes":{},"ceiling":{},"reductions":{}}}"#,
+            p.group,p.revision,p.effective(),w.stats.target_kbps,a.players.len(),
+            a.players.keys().filter(|k|matches!(k,Player::Anonymous(_))).count(),a.sent,w.stats.sent_bytes,self.ceiling,w.stats.reductions))
     }
 }
 
@@ -96,7 +115,7 @@ impl Transfer<'_> {
     pub(super) fn rate(&self) -> u32 {
         let w=self.origin.window.lock().unwrap();
         let fair=(w.stats.target_kbps / w.allocation.players.len().max(1) as u32).max(1);
-        match w.allocation.policy.as_ref().map_or(0,|p|p.floor) {
+        match w.allocation.policy.as_ref().map_or(0,Policy::effective) {
             0=>fair,
             target=>fair.min(target),
         }

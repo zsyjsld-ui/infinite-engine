@@ -88,10 +88,12 @@
         <div class="head"><h2>玩家资源下载</h2><span id="deliveryBadge"></span></div>
         <div class="body">
           <strong id="deliveryUsage"></strong>
+          <p id="deliveryReason" class="muted" hidden></p>
           <p id="deliveryLoad" class="muted"></p>
           <p id="deliveryAlert" class="amber" hidden></p>
           <div class="row">
             <select id="deliveryMode" aria-label="分发策略">
+              <option value="auto">自动（推荐）</option>
               <option value="all">全员供给</option>
               <option value="floor">按需托底</option>
             </select>

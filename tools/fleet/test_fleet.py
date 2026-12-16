@@ -35,6 +35,123 @@ def snapshot():
             for i in range(1,5)}
 
 
+class AutoDeliveryTest(unittest.TestCase):
+    def setUp(self):
+        folder=tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder=Path(folder.name)
+        self.config=dict(group=GROUP)
+        clock=patch.object(delivery,"time")
+        self.clock=clock.start()
+        self.addCleanup(clock.stop)
+        self.now=1000
+        self.clock.time.return_value=self.clock.monotonic.return_value=self.now
+        self.control=delivery.Control(self.folder,self.config)
+        self.total=0
+        self.blocks=0
+        self.recent=dict(peerBytes=2**21,sourceBytes=2**20,uploaders=2,receivers=2,samples=5,players=3,p95=900)
+
+    def tick(self,count=1,*,active=2,target=4400,used=4000,other=0,missing=False,gap=3,**recent):
+        c=self.control
+        for _ in range(count):
+            self.now+=gap
+            self.clock.time.return_value=self.clock.monotonic.return_value=self.now
+            rev,rate,_=delivery.settings(c.path,GROUP)
+            self.blocks+=used*125*gap
+            self.total+=(used+other)*125*gap
+            row=dict(group=GROUP,revision=rev,floor=rate,active=active,anonymous=0,target=target,
+                     bytes=self.blocks,totalBytes=self.total,ceiling=4400,reductions=0)
+            metrics=dict(self.recent,**recent)
+            x=dict(metrics,group=GROUP,revision=rev,recent=metrics)
+            with patch.object(delivery,"sample",side_effect=[row,None if missing else x]):
+                c.refresh()
+        return c.view()
+
+    def test_auto_sustained_pressure_recovery_and_cooldown(self):
+        self.assertTrue(self.tick()["auto"])
+        self.assertEqual(self.tick(2)["floor"],0)
+        self.assertEqual(self.tick(1,used=900)["floor"],0)
+        self.assertFalse(self.tick(3)["applied"])
+        self.assertEqual(self.tick()["floor"],1536)
+        self.assertEqual(self.tick(4,used=1200)["floor"],1536)
+        self.assertEqual(self.tick(1,used=1200)["floor"],0)
+        self.assertEqual(self.tick(9)["floor"],0)
+        self.assertEqual(self.tick(3)["floor"],1536)
+
+    def test_auto_uses_shared_traffic_backoff_and_wait_times(self):
+        self.tick()
+        d=self.tick(3,used=2000,other=2000)
+        self.assertEqual((d["floor"],d["used"],d["total"]),(768,2000,4000))
+        self.assertEqual(self.tick(3,target=3000,used=2100)["floor"],1024)
+        self.assertEqual(self.tick(3,p95=2900)["floor"],2048)
+        self.assertEqual(self.tick(p95=4100,players=1)["floor"],2048)
+        d=self.tick(p95=4100)
+        self.assertEqual(d["floor"],0)
+        self.assertIn("切图",d["reason"])
+
+    def test_no_auto_cap_from_weak_peer_reports_or_spare_bandwidth(self):
+        for changes in (dict(uploaders=1),dict(receivers=1),dict(peerBytes=300),dict(sourceBytes=2**26),
+                        dict(used=1500),dict(active=1),dict(missing=True)):
+            self.assertEqual(self.tick(5,**changes)["floor"],0)
+        self.assertEqual(self.tick(3)["floor"],1536)
+        self.assertEqual(self.tick(missing=True)["floor"],0)
+
+    def test_fluctuating_reader_counts_use_median_and_manual_same_rate_wins(self):
+        self.tick()
+        self.assertEqual(self.tick(active=2)["floor"],0)
+        self.assertEqual(self.tick(active=4)["floor"],0)
+        self.assertEqual(self.tick(active=3)["floor"],1024)
+        self.control.apply("1024")
+        d=self.tick(15,active=0,used=0,missing=True)
+        self.assertFalse(d["auto"])
+        self.assertEqual(d["liveFloor"],1024)
+
+    def test_self_throttling_does_not_alternate_between_auto_modes(self):
+        self.assertEqual(self.tick(4,active=4,target=2800,used=2550)["floor"],512)
+        self.assertEqual(self.tick(20,active=4,target=2800,used=2030)["floor"],512)
+        self.assertEqual(self.tick(3,active=4,used=2030)["floor"],768)
+        self.assertEqual(self.tick(20,active=4,used=3050)["floor"],768)
+        self.assertEqual(self.tick(5,active=1,used=760)["floor"],0)
+
+    def test_auto_cap_renewal_expiry_and_counter_restart(self):
+        d=self.tick(4)
+        c=self.control
+        first=c.until
+        renewed=self.tick(10)
+        self.assertGreater(c.until,first)
+        self.assertEqual(d["revision"],renewed["revision"])
+        self.assertTrue(renewed["applied"])
+        self.clock.time.return_value=c.until
+        self.assertEqual(delivery.settings(c.path,GROUP)[1],0)
+        self.assertEqual(self.tick(gap=65)["floor"],0)
+        self.assertEqual(self.tick(13)["floor"],1536)
+        self.total=self.blocks=0
+        self.assertEqual(self.tick()["floor"],0)
+
+    def test_manual_intent_survives_restart_and_overrides_inflight_auto_read(self):
+        d=self.tick(3)
+        c=self.control
+        def switch(port,path):
+            if path.endswith("/delivery"):
+                c.apply("1536")
+                return dict(group=GROUP,revision=d["revision"],floor=0,active=2,anonymous=0,target=4400,
+                            bytes=5000000,totalBytes=5000000,ceiling=4400,reductions=0)
+            return None
+        with patch.object(delivery,"sample",side_effect=switch):
+            c.refresh()
+        self.control=delivery.Control(self.folder,self.config)
+        self.assertFalse(self.tick(25,p95=5000)["auto"])
+        self.assertEqual(self.control.view()["floor"],1536)
+        self.control.apply("auto")
+        self.assertTrue(self.tick()["auto"])
+        self.control.apply("all")
+        self.assertEqual(self.tick(8)["floor"],0)
+        self.assertFalse(self.control.view()["auto"])
+        self.tick(missing=True)
+        with self.assertRaises(agent.Refused):
+            self.control.apply("auto")
+
+
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -145,6 +262,14 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn(first["session"],json.dumps(second))
         self.assertNotIn(first["ticket"],json.dumps(second))
         self.assertEqual(ex.summary()["p95"],123)
+        self.assertEqual(ex.summary()["recent"]["receivers"],1)
+        poll(3,report=[1024,0,720])
+        self.assertEqual(ex.summary()["recent"]["players"],1)
+        with patch.object(exchange.time,"monotonic",return_value=exchange.time.monotonic()+31):
+            other=exchange.Exchange(dict(secret=private,group=GROUP),ctrl.path)
+            other.samples=ex.samples.copy()
+            self.assertEqual(other.summary()["recent"]["samples"],0)
+            self.assertEqual(other.summary()["samples"],2)
         self.assertEqual(ex.handle(login.issue(login.key(private),4,1),
                          dict(version=OLD,session=first["session"]))[0],403)
         with patch.object(exchange.time,"monotonic",return_value=exchange.time.monotonic()+1):

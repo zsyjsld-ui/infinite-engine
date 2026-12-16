@@ -159,3 +159,20 @@ fn live_pacing_groups_connections_and_preserves_global_backoff() {
     drop(b);
     assert!(d.window.lock().unwrap().allocation.players.is_empty());
 }
+
+#[test]
+fn automatic_origin_cap_expires_even_when_reload_stops() {
+    let parse=|version:&str,rate:&str,suffix:&str|allocation::Policy::parse(&format!(
+        "\"{version} abcdef012345 123456789abcdef0 {rate} {}{suffix}\"","11".repeat(32)));
+    let auto=parse("IEAS2","1024"," 170").unwrap();
+    assert_eq!(auto.effective_at(109),0);
+    assert_eq!(auto.effective_at(110),1024);
+    assert_eq!(auto.effective_at(169),1024);
+    assert_eq!(auto.effective_at(170),0);
+    assert_eq!(parse("IEAS1","1024","").unwrap().effective_at(9999),1024);
+    assert_eq!(parse("IEAS2","0"," 0").unwrap().effective_at(11),0);
+    for (v,r,t) in [("IEAS1","512"," 170"),("IEAS2","1024",""),("IEAS2","1024"," 0"),
+                    ("IEAS2","0"," 50"),("IEAS2","256"," 12x"),("IEAS2","255"," 12")] {
+        assert!(parse(v,r,t).is_none());
+    }
+}

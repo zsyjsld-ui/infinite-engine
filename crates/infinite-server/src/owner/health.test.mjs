@@ -320,3 +320,16 @@ test('live origin status separates pending settings, shortfall, anonymous source
   assert.match(normal.usage,/全员供给/);
   assert.match(normal.peers,/1.0 MiB.*1.40 秒/);
 });
+
+test('automatic delivery identifies actual supply, explains pressure and suppresses obsolete reasons',()=>{
+  const d={online:true,auto:true,applied:true,target:4400,active:5,liveFloor:1024,
+    used:2990,total:4280,reason:'出口持续繁忙，优先互传并按人补给'};
+  const limited=deliverySummary(d);
+  assert.match(limited.usage,/自动.*按需托底.*1024/);
+  assert.match(limited.reason,/持续繁忙/);
+  assert.match(limited.load,/总发送 4.3 Mbps/);
+  assert.match(limited.alert,/880 kbps.*均分/);
+  assert.match(deliverySummary({...d,liveFloor:0}).usage,/自动.*全员供给/);
+  assert.equal(deliverySummary({...d,auto:false}).reason,'');
+  assert.equal(deliverySummary({...d,applied:false}).reason,'');
+});

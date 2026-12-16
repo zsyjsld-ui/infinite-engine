@@ -51,7 +51,17 @@ class Exchange:
         with self.lock:
             self.expire(time.monotonic())
             times=sorted(x[3] for x in self.samples if x[3])
-            return dict(group=self.group,revision=self.revision,
+            # A long UI history is useful, but should not steer current traffic.
+            # Count accounts, never tabs, and do not export session identities.
+            now=time.monotonic()
+            rows=[x for x in self.samples if now-x[0]<=30]
+            waits=sorted(x[3] for x in rows if x[3])
+            recent=dict(peerBytes=sum(x[1] for x in rows),sourceBytes=sum(x[2] for x in rows),
+                        receivers=len({x[4] for x in rows if x[1]}),
+                        uploaders=len({x["alias"] for x in self.users.values() if x["share"] and now-x["at"]<=10}),
+                        samples=len(waits),players=len({x[4] for x in rows if x[3]}),
+                        p95=waits[math.ceil(len(waits)*.95)-1] if waits else 0)
+            return dict(group=self.group,revision=self.revision,recent=recent,
                         peerBytes=sum(x[1] for x in self.samples),sourceBytes=sum(x[2] for x in self.samples),
                         uploaders=sum(x["share"] for x in self.users.values()),samples=len(times),
                         p95=times[math.ceil(len(times)*.95)-1] if times else 0)
@@ -92,7 +102,7 @@ class Exchange:
             if report is not None:
                 require(type(report) is list and len(report)==3 and
                         all(type(x) is int and 0<=x<=limit for x,limit in zip(report,[1<<30,1<<30,600000])),"Invalid sample")
-                self.samples.append((now,*report))
+                self.samples.append((now,*report,user["alias"]))
             join=payload.get("join") is True
             user["share"]=join and payload.get("share") is True
             for other,(pair,dial) in list(user["links"].items()):

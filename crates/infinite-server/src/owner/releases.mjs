@@ -180,15 +180,17 @@ export function deliverySummary(d) {
   const fair=Math.floor(d.target/Math.max(1,d.active)), floor=d.liveFloor;
   const warning=!!floor && d.active>0 && fair<floor;
   const mode=floor?'按需托底 · '+floor+' kbps':'全员供给';
-  const usage=mode+' · '+d.active+' 组下载中';
+  const usage=(d.auto?'自动 · ':'')+mode+' · '+d.active+' 组下载中';
+  const reason=d.auto && d.applied?d.reason:'';
   const load='资源块发送 '+(d.used==null?'采样中':(d.used/1000).toFixed(1)+' Mbps')+' · 出口预算 '+(d.target/1000).toFixed(1)+' Mbps'+
+    (d.total==null?'':' · 总发送 '+(d.total/1000).toFixed(1)+' Mbps')+
     (d.anonymous?' · 含 '+d.anonymous+' 组匿名来源':'');
-  const alert=warning?'每组约可分 '+fair+' kbps，建议降低托底目标或增加出口。':'';
+  const alert=warning?'每组约可分 '+fair+' kbps，'+(d.auto?'已按可用带宽均分，持续不足时建议增加出口。':'建议降低托底目标或增加出口。'):'';
   const x=d.exchange;
   const peers=x?'近两分钟客户端上报 · 互传接收 '+(x.peerBytes/1048576).toFixed(1)+' MiB · 回源 '+(x.sourceBytes/1048576).toFixed(1)+
     ' MiB · 可供资源 '+x.uploaders+' 人'+(x.samples?' · 切图 P95 '+(x.p95/1000).toFixed(2)+' 秒（'+x.samples+' 次）':' · 暂无切图样本'):
     '互传服务未连接或策略同步中。玩家仍可回源。';
-  return {tone:!d.applied || warning?'amber':'green',badge:!d.applied?'等待生效':warning?'带宽不足':'已生效',usage,load,alert,peers};
+  return {tone:!d.applied || warning?'amber':'green',badge:!d.applied?'等待生效':warning?'带宽不足':'已生效',usage,reason,load,alert,peers};
 }
 
 // The portal may only request reviewed files from the private staging area.
@@ -210,22 +212,26 @@ export function releases({$,api,confirmChange,onLoginLimits}) {
   };
   let editing=null;
   const mode=$('deliveryMode'),rate=$('deliveryRate'),apply=$('applyDelivery');
+  const version=d=>d?.auto?'auto':d?.revision;
   function controls() {
-    const d=view?.delivery, floor=mode.value==='floor';
+    const d=view?.delivery, floor=mode.value==='floor', auto=mode.value==='auto';
     $('deliveryLabel').hidden=!floor;
-    $('deliveryTip').textContent=floor?
+    $('deliveryTip').textContent=auto?
+      d?.supportsAuto || d?.auto?'按出口压力、互传效果和切图等待自动调整。手动选择其他模式可停止自动调整。':
+      '请先更新并连接资源服和互传服务。':floor?
       rate.checkValidity()?'优先互传，缺块或过慢时资源服每人补给至约 '+(rate.valueAsNumber/8).toFixed(0)+' KB/s，拥塞时平分。':
       '请填写 256 至 100000 之间的整数。':
       '资源服向每名有下载需求的玩家公平供给，允许互传的玩家还可并行加速。';
-    rate.disabled=mode.disabled=pending || !d?.online || view.busy || view.stale || !d.applied;
+    rate.disabled=mode.disabled=pending || !d?.online || view.busy || view.stale || (!d.applied && !d.auto);
     const value=floor?rate.valueAsNumber:0;
-    apply.disabled=mode.disabled || value===d?.floor || (floor && !rate.checkValidity()) || !Number.isInteger(value);
+    const unchanged=auto?d?.auto || !d?.supportsAuto:!d?.auto && value===d?.floor;
+    apply.disabled=mode.disabled || unchanged || (floor && !rate.checkValidity()) || !Number.isInteger(value);
   }
-  mode.onchange=rate.oninput=()=>{editing=view?.delivery?.revision;controls()};
+  mode.onchange=rate.oninput=()=>{editing=version(view?.delivery);controls()};
   apply.onclick=async()=>{
     const s=view;
     if(apply.disabled || !s?.delivery || pending) return;
-    const name=mode.value==='floor'?String(rate.valueAsNumber):'all';
+    const name=mode.value==='floor'?String(rate.valueAsNumber):mode.value;
     pending=true;
     render(s);
     try {
@@ -245,12 +251,14 @@ export function releases({$,api,confirmChange,onLoginLimits}) {
       const d=s.delivery,summary=deliverySummary(d);
       $('deliveryBadge').replaceChildren(span(summary.badge,'pill '+summary.tone));
       $('deliveryUsage').textContent=summary.usage;
+      $('deliveryReason').hidden=!summary.reason;
+      $('deliveryReason').textContent=summary.reason||'';
       $('deliveryLoad').textContent=summary.load||'';
       $('deliveryAlert').hidden=!summary.alert;
       $('deliveryAlert').textContent=summary.alert||'';
       $('deliveryPeers').textContent=summary.peers;
-      if(editing!==d.revision) {
-        mode.value=d.floor?'floor':'all';
+      if(editing!==version(d)) {
+        mode.value=d.auto?'auto':d.floor?'floor':'all';
         rate.value=String(d.floor||2048);
         editing=null;
       }
