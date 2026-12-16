@@ -320,3 +320,84 @@ async fn range_repair_authenticates_the_whole_block_and_rejects_wrong_offsets() 
         assert_eq!(result.ok(), expected.map(|used| (target.to_vec(), used)));
     }
 }
+
+#[test]
+fn origin_samples_expire_and_failing_sources_stop_steering() {
+    let at = Instant::now();
+    let mut r = policy::OriginRate::default();
+    assert_eq!(r.reference(0, at), 0);
+    assert_eq!(r.reference(8192, at), 1024);
+    r.sample(8192, Duration::from_millis(1), at);
+    assert_eq!(r.measured(at), 0);
+    r.sample(65536, Duration::from_millis(512), at);
+    r.sample(65536, Duration::from_millis(256), at);
+    assert_eq!(r.reference(0, at), 1536);
+    assert_eq!(r.reference(768, at), 768);
+    assert_eq!(r.reference(0, at + Duration::from_secs(30)), 0);
+    r.failed(at);
+    assert_eq!(r.reference(768, at), 0);
+    assert_eq!(r.reference(768, at + Duration::from_secs(10)), 768);
+    assert!(!policy::slower(BLOCK, 700, 768));
+    assert!(policy::slower(BLOCK, 320, 768));
+    assert!(!policy::slower(8192, 1, 768));
+}
+
+#[test]
+fn slow_transit_needs_two_distinct_windows_or_extended_silence() {
+    let at = Instant::now();
+    let ms = |v| at + Duration::from_millis(v);
+    let mut p = policy::Progress::new(at);
+    let mut paced = policy::Progress::new(at);
+    for (time, count) in [(50, 1usize), (300, 9), (550, 17), (800, 25)] {
+        assert!(!paced.check(ms(time), ms(time), count * 2048, BLOCK, 1024));
+    }
+    assert!(!paced.check(ms(1050), ms(1050), 33 * 2048, BLOCK, 1024));
+    assert!(paced.check(ms(1300), ms(1300), 41 * 2048, BLOCK, 1024));
+    let mut advance = |t, n| p.check(ms(t), ms(t), n * 2048usize, BLOCK, 768);
+    assert!(!advance(100, 1usize));
+    assert!(!advance(300, 4));
+    assert!(!advance(350, 5));
+    assert!(!advance(500, 20));
+    assert!(!advance(700, 23));
+    assert!(advance(900, 26));
+    let mut p = policy::Progress::new(at);
+    assert!(!p.check(ms(400), at, 0, BLOCK, 0));
+    assert!(!p.check(ms(400), at, BLOCK - 2048, BLOCK, 768));
+    assert!(p.check(ms(400), at, 0, BLOCK, 768));
+}
+
+#[test]
+fn only_pressure_during_upload_learns_a_lower_cap_and_recovery_is_gradual() {
+    let at = Instant::now();
+    let mut g = enabled(at);
+    let busy = Sample {
+        queued_bytes: 2048,
+        ..normal()
+    };
+    g.update(busy, at);
+    assert_eq!(g.cap(), 2048);
+    g.sent(at);
+    g.update(busy, at);
+    g.update(busy, at);
+    assert_eq!(g.cap(), 1024);
+    let later = at + Duration::from_secs(1);
+    g.sent(later);
+    g.update(busy, later);
+    assert_eq!(g.rate(later), 512);
+    for step in 2..=17 {
+        g.update(normal(), at + Duration::from_secs(step));
+    }
+    assert_eq!(g.cap(), 768);
+    g.update(normal(), at + Duration::from_secs(40));
+    assert_eq!(g.cap(), 768);
+    let mut clean = enabled(at);
+    clean.sent(at);
+    clean.update(
+        Sample {
+            combat: true,
+            ..busy
+        },
+        at,
+    );
+    assert_eq!((clean.cap(), clean.rate(at)), (2048, 0));
+}

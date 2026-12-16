@@ -582,6 +582,45 @@ test('an interrupted block is repaired once and credited only after full verific
     assert.deepEqual(calls,mode==='suffix'||mode==='ignored'?['bytes=2048-']:['bytes=2048-',undefined]);
     assert.equal(release.snapshot().peerBytes,mode==='suffix'?2048:0);
     assert.equal(delivery.sourceBytes,mode==='suffix'?6144:8192);
+    assert.equal(delivery.status().resumedBytes,mode==='suffix'?2048:0);
+    assert.equal(delivery.status().originKbps,0);
     delivery.close();
   }
+});
+
+test('verified suffixes inform subsequent reads without duplicate transfer or probing',async t=>{
+  const {put,build,open,fetcher}=setup(t);
+  const a=Buffer.alloc(BLOCK,41),b=Buffer.alloc(BLOCK,42);
+  put('first.bin',a);
+  put('next.bin',b);
+  const delivery=new AssetDelivery({managed:false});
+  const requested=[],ranges=[];
+  const release=await open(build(),{delivery,cache:new AssetCache(),fetcher:async(url,opts)=>{
+    if (!url.includes('/blocks/')) return fetcher(url,opts);
+    if (!opts.headers?.Range) return fetcher(url,opts);
+    ranges.push(opts.headers.Range);
+    return new Response(a.subarray(16384),{status:206,headers:{
+      'Content-Range':'bytes 16384-'+(BLOCK-1)+'/'+BLOCK}});
+  }});
+  delivery.participate(true);
+  delivery.floor=1024;
+  delivery.links.set('test',{peer:{kbps:2048},dc:{readyState:'open'},close(){},
+    async get(id,size,prefix) {
+      requested.push(id);
+      prefix(a.subarray(0,16384));
+      this.speed=320;
+      this.speedUntil=Infinity;
+      return null;
+    }});
+  assert.deepEqual(Buffer.from(await release.read('first.bin')),a);
+  const first=delivery.status();
+  assert.ok(first.originKbps>0);
+  assert.equal(first.resumedBytes,16384);
+  assert.deepEqual(Buffer.from(await release.read('next.bin')),b);
+  assert.equal(delivery.status().bypassed,1);
+  assert.deepEqual(ranges,['bytes=16384-']);
+  assert.equal(requested.length,1);
+  assert.equal(release.snapshot().peerBytes,16384);
+  assert.equal(delivery.sourceBytes,2*BLOCK-16384);
+  delivery.close();
 });

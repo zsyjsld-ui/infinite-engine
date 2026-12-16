@@ -4,6 +4,7 @@ use reqwest::{Response, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
@@ -260,7 +261,14 @@ impl Client {
                 }
                 if let Some(Transfer::UnverifiedPrefix(bytes)) = other {
                     if let Some(repair) = request.try_clone() {
+                        let at = Instant::now();
                         if let Ok((data, used)) = repair_block(repair, bytes, expected, id).await {
+                            s.origin.lock().unwrap().sample(
+                                expected - used,
+                                at.elapsed(),
+                                Instant::now(),
+                            );
+                            s.stats.resumed.add(used);
                             s.stats.peer.add(used);
                             s.stats.origin.add(expected - used);
                             s.catalog.store(id, &data);
@@ -271,10 +279,24 @@ impl Client {
                 if s.stopped.load(Relaxed) {
                     return Err("closed".into());
                 }
-                let data = bounded(request.send().await?, expected).await?;
-                if data.len() != expected || Sha256::digest(&data)[..] != id {
-                    return Err("origin hash mismatch".into());
+                let at = Instant::now();
+                let result: Result<Vec<u8>> = async {
+                    let data = bounded(request.send().await?, expected).await?;
+                    if data.len() != expected || Sha256::digest(&data)[..] != id {
+                        return Err("origin hash mismatch".into());
+                    }
+                    Ok(data)
                 }
+                .await;
+                if public {
+                    let mut rate = s.origin.lock().unwrap();
+                    if result.is_ok() {
+                        rate.sample(expected, at.elapsed(), Instant::now());
+                    } else {
+                        rate.failed(Instant::now());
+                    }
+                }
+                let data = result?;
                 s.stats.origin.add(data.len());
                 data
             }

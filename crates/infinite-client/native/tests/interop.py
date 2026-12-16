@@ -142,7 +142,7 @@ def main(library):
         server.route = "/" + secrets.token_hex(12)
         server.requests = []
         server.modules = {"/" + name + ".mjs": WEB / (name + ".mjs") for name in (
-            "asset-format", "asset-cache", "asset-pack", "asset-release", "delivery", "upload-guard")}
+            "asset-format", "asset-cache", "asset-pack", "asset-release", "delivery", "upload-guard", "transfer-policy")}
         server.modules["/test.mjs"] = HERE / "interop.mjs"
         local = Path(tmp) / "native.iepack"
         local.write_bytes(pack(LEFT, SECOND))

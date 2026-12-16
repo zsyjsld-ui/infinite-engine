@@ -45,14 +45,14 @@ class PeerSelectionTest(unittest.TestCase):
         self.sessions={}
         self.now=exchange.time.monotonic()
 
-    def poll(self,account,capacity=0,results=None,**options):
+    def poll(self,account,capacity=0,results=None,prefer=False,**options):
         token=login.issue(login.key(self.secret),account,1)
         data=dict(version=OLD,session=self.sessions.get(account,""),join=True,share=capacity>0,
                   quality=dict(budget=capacity,results=results or []))
         data.update(options)
         self.now+=.4
         with patch.object(exchange.time,"monotonic",return_value=self.now):
-            code,_,reply=self.ex.handle(token,data)
+            code,_,reply=self.ex.handle(token,data,prefer_offer=prefer)
         self.assertEqual(code,200)
         self.assertEqual(reply["selection"],1)
         self.sessions[account]=reply["session"]
@@ -74,6 +74,30 @@ class PeerSelectionTest(unittest.TestCase):
         self.assertNotIn(self.sessions[3],json.dumps(next_peers))
         self.assertNotIn("history",json.dumps(next_peers))
         self.assertEqual(self.poll(5,results=[[bad,"ok",8192]]),next_peers)
+
+    def test_offer_direction_does_not_change_consent_or_drop_a_receiver(self):
+        self.poll(1,2048,prefer=True)
+        remote=self.poll(2)[0]
+        self.assertFalse(remote["dial"])
+        self.assertTrue(remote["serves"])
+        local=self.poll(1,2048,prefer=True)[0]
+        self.assertTrue(local["dial"])
+        self.assertFalse(local["serves"])
+        self.assertEqual(local["pair"],remote["pair"])
+        # Neither a changed hint nor a receiver staying read-only changes roles.
+        self.assertEqual(self.poll(2,prefer=True),[remote])
+        self.assertEqual(self.poll(1,2048),[local])
+        self.assertEqual(self.poll(1),[])
+        self.assertEqual(self.poll(2),[])
+
+    def test_reverse_dial_respects_voluntary_exit_then_allows_recovery(self):
+        self.poll(1,2048)
+        pair=self.poll(2,2048)[0]["pair"]
+        self.assertEqual(self.poll(2,2048,results=[[pair,"drop",0]]),[])
+        self.assertEqual(self.poll(1,2048),[])
+        self.now+=9
+        self.assertEqual(self.poll(2,2048),[])
+        self.assertNotEqual(self.poll(1,2048)[0]["pair"],pair)
 
     def test_recent_measured_rate_and_slot_load_influence_reselection(self):
         self.seeds()

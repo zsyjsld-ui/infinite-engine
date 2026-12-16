@@ -179,19 +179,25 @@ export class AssetRelease {
       progress();
       const deadline=delivery && setTimeout(()=>controller.abort(),120000);
       try {
+        const started=performance.now();
         const {data,used} = await download(this.fetcher, url, size || MAX_MANIFEST, controller.signal,
           delivery?.ticket,delivery ? progress : undefined,attempt<0?prefix:undefined);
+        const elapsed=performance.now()-started;
         this.counters.networkBytes += data.byteLength-used;
         if (!await valid(data)) {
           this.counters.corrupt++;
           throw Error('资源内容与发布版本不符');
         }
         this.counters.peerBytes+=used;
-        if (delivery) delivery.sourceBytes=(delivery.sourceBytes??0)+data.length-used;
+        if (delivery) {
+          delivery.sourceBytes=(delivery.sourceBytes??0)+data.length-used;
+          delivery.originResult?.(data.length-used,elapsed,used);
+        }
         await this.cache.put(id, data);
         if (hit) this.counters.repaired++;
         return data;
       } catch (error) {
+        if (attempt>=0) delivery?.originResult?.(0,0,0);
         if (job?.background || attempt >= this.retries) throw error;
       } finally { clearTimeout(timer); if (deadline) clearTimeout(deadline); }
       this.counters.retries++;

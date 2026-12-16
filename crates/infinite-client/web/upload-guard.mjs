@@ -1,7 +1,9 @@
 // Local-only game signals. Rate is the total across all outbound channels.
 export class UploadGuard {
   constructor(limit,now=()=>performance.now()) {
-    this.limit=limit;
+    this.limit=this.cap=limit;
+    this.lastSent=this.lastCut=-Infinity;
+    this.healthySince=null;
     this.now=now;
     this.holdUntil=this.slowUntil=this.battleUntil=0;
     this.tracked=false;
@@ -9,6 +11,8 @@ export class UploadGuard {
 
   connecting() {
     this.tracked=true;
+    this.lastSent=-Infinity;
+    this.healthySince=null;
     this.lastFrame=this.lastEcho=-Infinity;
     this.baseline=Infinity;
     this.echo=this.fallbacks=null;
@@ -16,13 +20,36 @@ export class UploadGuard {
     this.window=this.now();
   }
 
+  sent() { this.lastSent=this.now() }
+
+  // Only back off on pressure that coincides with a recent upload. Combat
+  // and time away from the game never count as evidence of a weak uplink.
+  adapt(now,pressure) {
+    if (pressure || now<this.battleUntil || now<this.holdUntil || now-this.lastEcho>1800) {
+      this.healthySince=null;
+      if (pressure && now>=this.battleUntil && now-this.lastSent<=1000 &&
+          this.lastSent>this.lastCut && now-this.lastCut>=1000) {
+        this.cap=Math.min(this.limit,Math.max(512,Math.floor(this.cap/2)));
+        this.lastCut=now;
+      }
+    } else if (this.cap<this.limit) {
+      this.healthySince??=now;
+      if (now-this.healthySince>=15000) {
+        this.cap=Math.min(this.limit,this.cap+256);
+        this.healthySince=now;
+      }
+    }
+  }
+
   combat() {
+    this.healthySince=null;
     this.battleUntil=this.now()+8000;
     this.slowUntil=Math.max(this.slowUntil,this.battleUntil+4000);
   }
 
   observe(link,gap,cpu,waiting) {
     const now=this.now();
+    if (now-this.lastFrame>500 || now-this.lastEcho>1800) this.healthySince=null;
     this.lastFrame=now;
     const buffered=link?.buffered ?? 0;
     let stop=waiting || buffered>=4096 || gap>=120 || cpu>=50;
@@ -48,6 +75,7 @@ export class UploadGuard {
       if (link.clockMs>=110 || rise>=12 || link.jitterMs>=15) slow=true;
       this.fallbacks=link.inputFallbacks;
     }
+    this.adapt(now,slow || (stop && !waiting));
     if (stop) this.holdUntil=now+5000;
     if (stop || slow) this.slowUntil=Math.max(this.slowUntil,now+(stop?9000:4000));
   }
@@ -59,6 +87,6 @@ export class UploadGuard {
         network==='slow-2g' || network==='2g' || network==='3g') return 0;
     if (now<this.battleUntil || now<this.holdUntil ||
         (this.tracked && (now-this.lastFrame>500 || now-this.lastEcho>1800))) return 0;
-    return now<this.slowUntil ? Math.min(1024,Math.floor(this.limit/2)) : this.limit;
+    return now<this.slowUntil ? Math.min(this.cap,1024,Math.floor(this.limit/2)) : this.cap;
   }
 }

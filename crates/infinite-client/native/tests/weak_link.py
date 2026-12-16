@@ -47,7 +47,9 @@ class Link:
 
 
 class Relay:
-    def __init__(self, up, loss):
+    def __init__(self, up, loss, slow):
+        self.slow = slow
+        self.down = [0., 0.]
         self.paths = [Link(up, loss), Link(up, loss)]
         self.ends = []
         self.stopped = Event()
@@ -85,6 +87,10 @@ class Relay:
                 targets[side] = src
                 due = self.paths[side].due(len(data), True)
                 if due:
+                    # Isolate a slow transit hop from the player's game uplink.
+                    if self.slow:
+                        due = max(self.down[side], due) + (len(data)+28)*.008/320
+                        self.down[side] = due
                     heapq.heappush(pending, (due, next(serial), 1-side, data))
         for sock in self.ends:
             sock.close()
@@ -112,7 +118,7 @@ class Relay:
         finally:
             queue.put_nowait(None)
 
-    def telemetry(self, control):
+    def telemetry(self, control, pressure):
         # Native game samples use the second FIFO's simulated service times.
         seq, pending, clock, jitter, last = 0, [], 64, 0, 64
         while not self.stopped.is_set():
@@ -123,7 +129,9 @@ class Relay:
                 clock = round(.75*clock + .25*rtt)
                 jitter = round(.75*jitter + .25*abs(last-rtt))
                 last = rtt
-                control("tick", clock, jitter)
+                # A deterministic host signal after upload has actually started.
+                stressed = pressure and self.paths[1].bytes >= 16384
+                control("tick", clock, max(18, jitter) if stressed else jitter)
             if not pending or t - pending[-1][1] >= .05:
                 pending.append((self.paths[1].probe(seq), t))
                 seq += 1
@@ -131,8 +139,8 @@ class Relay:
 
 
 class Broker(exchange.Exchange):
-    def handle(self, credential, body):
-        status, headers, reply = super().handle(credential, body)
+    def handle(self, credential, body, **options):
+        status, headers, reply = super().handle(credential, body, **options)
         for signal in reply.get("signals", []):
             who = login.identity(self.login_key, credential)
             if not who:
@@ -223,8 +231,12 @@ def main():
     parser.add_argument("--on", action="store_true", help="enable peer delivery")
     parser.add_argument("--send", action="store_true", help="browser uploads before combat")
     parser.add_argument("--fast", action="store_true", help="use the higher capacity profile")
+    parser.add_argument("--slow-peer", action="store_true", help="320 kbps peer-only transit hop")
+    parser.add_argument("--pressure", action="store_true", help="inject 18 ms native game jitter during upload")
     args = parser.parse_args()
-    relay = Relay(4096, 0) if args.fast else Relay(1280, 125)
+    if args.pressure and (not args.on or args.slow_peer or args.send or args.fast):
+        parser.error("use --pressure with --on in the default receive profile")
+    relay = Relay(4096, 0, args.slow_peer) if args.fast else Relay(1280, 125, args.slow_peer)
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Page) as s:
         s.finished = Event()
         s.rate, s.sent = (1024 if args.fast else 768), 0
@@ -241,14 +253,14 @@ def main():
         local = Path(tmp) / "native.iepack"
         local.write_bytes(pack(LEFT))
         with serve(relay.echo, "127.0.0.1", 0, origins=[s.url], compression=None, max_size=256) as ws:
-            s.config = dict(token=login.issue(bytes.fromhex(key), 22, 1), pin=PIN, on=args.on,
+            s.config = dict(token=login.issue(bytes.fromhex(key), 22, 1), pin=PIN, on=args.on, slow=args.slow_peer, fast=args.fast, pressure=args.pressure,
                             mode="tx" if args.send else "rx", port=ws.socket.getsockname()[1])
             for run in (relay.forward, ws.serve_forever, s.serve_forever):
                 Thread(target=run, daemon=True).start()
             config = dict(manifest_url=s.url+PIN, exchange_url=s.url+"/session/assets",
                           token=login.issue(bytes.fromhex(key), 11, 1), pack_path=str(local))
             s.control = native(args.library.resolve(), config, args.on, args.on and not args.send, RIGHT)
-            game = Thread(target=relay.telemetry, args=(s.control,), daemon=True)
+            game = Thread(target=relay.telemetry, args=(s.control, args.pressure), daemon=True)
             game.start()
             try:
                 print(s.url, flush=True)

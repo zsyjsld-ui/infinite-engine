@@ -60,9 +60,48 @@ pub(crate) struct Guard {
     slow: Option<Instant>,
     strikes: u8,
     start: Option<Instant>,
+    cap: Option<u32>,
+    last_sent: Option<Instant>,
+    last_cut: Option<Instant>,
+    healthy_since: Option<Instant>,
 }
 
 impl Guard {
+    pub fn sent(&mut self, now: Instant) {
+        self.last_sent = Some(now);
+    }
+
+    pub fn cap(&self) -> u32 {
+        self.cap.unwrap_or(2048)
+    }
+
+    fn adapt(&mut self, now: Instant, pressure: bool) {
+        let second = Duration::from_secs(1);
+        if pressure || self.hold > Some(now) || self.sample.combat {
+            self.healthy_since = None;
+            if pressure
+                && !self.sample.combat
+                && self.hold <= Some(now)
+                && self.last_sent > self.last_cut
+                && self
+                    .last_sent
+                    .is_some_and(|s| now.saturating_duration_since(s) <= second)
+                && self
+                    .last_cut
+                    .is_none_or(|s| now.saturating_duration_since(s) >= second)
+            {
+                self.cap = Some((self.cap() / 2).max(512));
+                self.last_cut = Some(now);
+            }
+        } else if self.cap() < 2048 {
+            let since = *self.healthy_since.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_secs(15) {
+                self.cap = Some((self.cap() + 256).min(2048));
+                self.healthy_since = Some(now);
+            }
+        }
+    }
+
     pub fn update(&mut self, s: Sample, now: Instant) {
         let healthy_link = s.connected && s.foreground && !s.metered && s.rtt_ms > 0;
         if self
@@ -71,6 +110,8 @@ impl Guard {
             || !healthy_link
         {
             self.samples = 0;
+            self.last_sent = None;
+            self.healthy_since = None;
         }
         self.last = Some(now);
         self.sample = s;
@@ -97,21 +138,22 @@ impl Guard {
             self.strikes = self.strikes.saturating_add(1);
         }
         let rise = s.rtt_ms - self.base;
-        if s.stalled
+        let stop = s.stalled
             || s.queued_bytes >= 4096
             || s.rtt_ms >= 180
             || rise >= 45
             || s.jitter_ms >= 35
             || s.frame_ms >= 120
-            || self.strikes >= 3
-        {
-            self.pause(now, 5);
-        } else if s.queued_bytes >= 1024
+            || self.strikes >= 3;
+        let slow = s.queued_bytes >= 1024
             || s.rtt_ms >= 110
             || rise >= 12
             || s.jitter_ms >= 15
-            || s.frame_ms >= 50
-        {
+            || s.frame_ms >= 50;
+        self.adapt(now, slow || (stop && !s.stalled));
+        if stop {
+            self.pause(now, 5);
+        } else if slow {
             self.slow = self.slow.max(Some(now + Duration::from_secs(4)));
         }
     }
@@ -133,9 +175,9 @@ impl Guard {
         if !self.active(now) || !self.share || self.samples < 3 || self.hold > Some(now) {
             0
         } else if self.slow > Some(now) {
-            1024
+            self.cap().min(1024)
         } else {
-            2048
+            self.cap()
         }
     }
 }

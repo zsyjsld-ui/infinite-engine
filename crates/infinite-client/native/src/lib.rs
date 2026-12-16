@@ -6,6 +6,7 @@ mod catalog;
 mod exchange;
 mod ffi;
 mod guard;
+mod policy;
 mod rtc;
 
 use guard::Guard;
@@ -49,6 +50,9 @@ struct Stats {
     origin: Counter,
     peer: Counter,
     sent: Counter,
+    bypassed: Counter,
+    early_exits: Counter,
+    resumed: Counter,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -61,6 +65,11 @@ pub struct Status {
     pub peer_bytes: u64,
     pub origin_bytes: u64,
     pub paired: bool,
+    pub early_exits: u64,
+    pub bypassed: u64,
+    pub resumed_bytes: u64,
+    pub origin_kbps: u32,
+    pub upload_cap_kbps: u32,
 }
 
 struct State {
@@ -70,6 +79,7 @@ struct State {
     catalog: Arc<catalog::Catalog>,
     guard: Mutex<Guard>,
     stats: Stats,
+    origin: Mutex<policy::OriginRate>,
     ticket: Mutex<Option<String>>,
     peers: Mutex<Vec<Arc<rtc::Peer>>>,
     floor: AtomicU32,
@@ -93,6 +103,7 @@ impl State {
             catalog,
             guard: Mutex::default(),
             stats: Stats::default(),
+            origin: Mutex::default(),
             ticket: Mutex::new(None),
             peers: Mutex::default(),
             floor: 0.into(),
@@ -216,6 +227,11 @@ impl Client {
             peer_bytes: s.stats.peer.get(),
             origin_bytes: s.stats.origin.get(),
             paired: s.ticket.lock().unwrap().is_some(),
+            early_exits: s.stats.early_exits.get(),
+            bypassed: s.stats.bypassed.get(),
+            resumed_bytes: s.stats.resumed.get(),
+            origin_kbps: s.origin.lock().unwrap().measured(Instant::now()),
+            upload_cap_kbps: s.guard.lock().unwrap().cap(),
         }
     }
     pub fn size(&self, path: &str) -> Option<usize> {

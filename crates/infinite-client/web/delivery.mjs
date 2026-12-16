@@ -1,6 +1,7 @@
 // Opt-in asset distribution. No media permissions, game tickets, host
 // filesystem paths, or application messages on the peer data channel.
 import { UploadGuard } from './upload-guard.mjs';
+import { OriginRate, Progress, slower } from './transfer-policy.mjs';
 
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const CHUNK=16*1024, SLICE=2*1024;
@@ -76,6 +77,7 @@ class Link {
           if (this.closed || !owner.canSend()) return this.close('drop');
           const part=bytes.subarray(offset,offset+frame);
           dc.send(part);
+          owner.guard.sent();
           owner.sentBytes+=part.length;
           offset+=part.length;
         }
@@ -83,7 +85,7 @@ class Link {
     } finally {this.sending=false}
   }
 
-  get(key,size,partial) {
+  get(key,size,partial,reference) {
     return new Promise(resolve=>{
       const out=new Uint8Array(size);
       // Keep the negotiated frame size fixed until this block finishes.
@@ -92,7 +94,12 @@ class Link {
       // and floor rates should not force the last frame to lose a race.
       const ramp=frame===SLICE && this.owner.floor>1024 ? Math.min(600,size/256) : 0;
       const deadline=performance.now()+Math.min(6000,Math.max(1000,500+9*size/(this.owner.floor||1024))+ramp);
+      const progress=new Progress(performance.now());
       let used=0,timer;
+      const exit=()=>{
+        this.owner.earlyExits++;
+        this.close('drop');
+      };
       const finish=data=>{
         clearTimeout(timer);
         this.receive=this.cancel=null;
@@ -100,7 +107,15 @@ class Link {
       };
       const renew=()=>{
         clearTimeout(timer);
-        timer=setTimeout(()=>this.close(),Math.max(0,Math.min(600,deadline-performance.now())));
+        const now=performance.now();
+        if (progress.check(now,used,size,reference)) return exit();
+        const idle=reference && size-used>=CHUNK?400:600;
+        timer=setTimeout(()=>{
+          const now=performance.now();
+          if (progress.check(now,used,size,reference)) exit();
+          else if (now<deadline && now-progress.last<idle) renew();
+          else this.close();
+        },Math.max(0,Math.min(idle,deadline-now)));
       };
       this.cancel=()=>{
         if (used>=SLICE && used<size) partial?.(out.subarray(0,used));
@@ -129,7 +144,9 @@ class Link {
     this.misses=0;
     if (size>=CHUNK) {
       const kbps=Math.max(1,Math.min(8192,Math.round(8*size/Math.max(1,ms))));
-      this.speed=this.speed?Math.round((this.speed+kbps)/2):kbps;
+      const now=performance.now();
+      this.speed=this.speed && now<this.speedUntil?Math.floor((this.speed+kbps)/2):kbps;
+      this.speedUntil=now+30000;
       this.result=['ok',this.speed];
     }
   }
@@ -152,6 +169,8 @@ export class AssetDelivery {
     this.uploadKbps=Math.max(128,Math.min(8192,uploadKbps|0));
     this.guard=new UploadGuard(this.uploadKbps);
     this.sentBytes=this.next=0;
+    this.origin=new OriginRate();
+    this.bypassed=this.earlyExits=this.resumedBytes=0;
     this.received=new WeakMap();
     this.waiters=[];
     this.signals=[];
@@ -170,7 +189,12 @@ export class AssetDelivery {
       else this.wake();
     };
     globalThis.document?.addEventListener('visibilitychange',this.visibility);
-    this.network=()=>{this.interrupt();this.wake()};
+    this.network=()=>{
+      this.origin.reset();
+      for (const link of this.links.values()) link.speedUntil=0;
+      this.interrupt();
+      this.wake();
+    };
     globalThis.navigator?.connection?.addEventListener?.('change',this.network);
     // Never hold boot or login waiting for another player.
     void this.poll();
@@ -192,6 +216,8 @@ export class AssetDelivery {
   status() {
     return {sharing:this.share,uploadKbps:this.rate(),sentBytes:this.sentBytes,
       combat:this.guard.now()<this.guard.battleUntil,
+      earlyExits:this.earlyExits,bypassed:this.bypassed,resumedBytes:this.resumedBytes,
+      originKbps:this.origin.measured(performance.now()),uploadCapKbps:this.guard.cap,
       connected:[...this.links.values()].filter(l=>!l.closed && l.dc?.readyState==='open').length};
   }
 
@@ -230,6 +256,13 @@ export class AssetDelivery {
     this.next=Math.max(this.next,now)+bytes*8/rate;
     await delay(this.next-now);
     return this.canSend();
+  }
+
+  originResult(bytes,ms,used) {
+    if (bytes) {
+      this.origin.sample(bytes,ms,performance.now());
+      this.resumedBytes+=used;
+    } else this.origin.failed(performance.now());
   }
 
   checked(bytes,valid) {
@@ -291,8 +324,12 @@ export class AssetDelivery {
     }
     let interval=join?2000:5000;
     try {
+      // Prefer browser offers across native/browser pairs. Older brokers
+      // ignore the header and continue to use the same strict JSON schema.
+      const headers={'Content-Type':'application/json'};
+      if (join) headers['X-Infinite-Offer']='1';
       const response=await this.fetcher('/session/assets',{method:'POST',credentials:'same-origin',
-        redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',headers:{'Content-Type':'application/json'},
+        redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',headers,
         body:JSON.stringify(payload),signal:controller.signal});
       if (!response.ok) throw Error('No rendezvous');
       const row=await response.json();
@@ -349,14 +386,20 @@ export class AssetDelivery {
   dispatch() {
     for (let i=0;i<this.waiters.length;) {
       const job=this.waiters[i];
-      let best=null,top=0,busy=false;
+      let best=null,top=0,busy=false,bypassed=false;
+      const reference=this.origin.reference(this.floor,performance.now());
       if (!this.closed && this.join && !hidden() && !constrained()) {
         for (const l of this.links.values()) {
           if (l.closed || l.peer?.serves===false || l.dc?.readyState!=='open' || job.tried.has(l)) continue;
           const kbps=l.peer?.kbps || 2048;
-          if (l.peer?.kbps && job.size*8/kbps>job.timeout) continue;
+          const speed=l.speedUntil<=performance.now()?0:l.speed;
+          const rate=Math.min(speed||8192,kbps);
+          if ((l.peer?.kbps && job.size*8/kbps>job.timeout) || slower(job.size,rate,reference)) {
+            bypassed=true;
+            continue;
+          }
           if (l.reserved || l.receive) {busy=true;continue}
-          const score=Math.min(l.speed||8192,kbps)/(1+(l.misses||0));
+          const score=rate/(1+(l.misses||0));
           if (score>top) {best=l;top=score}
         }
       }
@@ -369,6 +412,7 @@ export class AssetDelivery {
       clearTimeout(job.timer);
       this.waiters.splice(i,1);
       if (best) best.reserved=true;
+      else if (bypassed) this.bypassed++;
       job.resolve(best);
     }
   }
@@ -378,7 +422,8 @@ export class AssetDelivery {
     if (!this.floor && this.turn++%3===0) return null;
     const tried=new Set(),epoch=this.generation;
     const timeout=Math.min(6000,Math.max(1000,500+9*size/(this.floor||1024)));
-    const until=performance.now()+Math.min(3000,timeout);
+    const now=performance.now();
+    const until=now+Math.min(this.origin.measured(now)?180:3000,timeout);
     while (this.join && epoch===this.generation && tried.size<2) {
       const link=await new Promise(resolve=>{
         this.waiters.push({size,tried,timeout,until,resolve});
@@ -390,7 +435,8 @@ export class AssetDelivery {
         tried.add(link);
         const at=performance.now();
         let prefix;
-        const value=await link.get(key,size,bytes=>{prefix=bytes});
+        const reference=this.origin.reference(this.floor,at);
+        const value=await link.get(key,size,bytes=>{prefix=bytes},reference);
         if (prefix && partial) {
           partial(prefix);
           return null;

@@ -95,13 +95,15 @@ async function measure() {
       await tick();
       await tick();
     });
-    await wait(450);
+    const completed=load.then(()=>({elapsed:now()-start}),failure=>({failure}));
+    // In the slow sender case give the native receiver time to exit first.
+    await wait(upload && config.slow ? 1400 : 450);
     const battle=now();
     delivery.combat();
     socket.send(String(battle));
     const stopped=delivery.status();
-    await load;
-    const waitMs=now()-start;
+    const {elapsed:waitMs,failure}=await completed;
+    if (failure) throw failure;
     await wait(Math.max(550,3500-waitMs));
     const report=await api('/done');
     const after=delivery.status();
@@ -113,8 +115,23 @@ async function measure() {
     const verified=release.snapshot().peerBytes+report.native.peer_bytes;
     if (config.on && (report.paths[upload?0:1].bytes<2048 || !verified))
       throw Error('no verified peer contribution');
+    const earlyExits=upload?report.native.early_exits:after.earlyExits;
+    const resumed=upload?report.native.resumed_bytes:after.resumedBytes;
+    const senderCap=upload?after.uploadCapKbps:report.native.upload_cap_kbps;
+    const repaired=earlyExits===1 && resumed>0 && resumed===verified && resumed+report.origin===262144;
+    if (config.on && config.slow && !repaired) throw Error('early exit or verified suffix repair failed');
+    // A real game queue can also activate the guard in the default profile.
+    // Only a confirmed cap below the origin, plus exact repair, qualifies.
+    const protectedExit=!config.fast && !upload && senderCap===512 && repaired;
+    if (config.pressure && !protectedExit) throw Error('upload pressure was not relieved');
+    if (config.on && !config.slow && !upload && !protectedExit && (earlyExits || report.origin))
+      throw Error('unexpected origin fallback '+JSON.stringify({
+        earlyExits,waitMs,verified,origin:report.origin,paths:report.paths,
+        uploadKbps:report.native.upload_kbps,cap:report.native.upload_cap_kbps
+      }));
     return {gpu, ...summarize(frames,samples,battle),
       [upload?'nativeReadMs':'mapChangeMs']:waitMs, verifiedPeerBytes:verified,
+      earlyExits,resumed,senderCap,protectedExit,originKbps:upload?report.native.origin_kbps:after.originKbps,
       originBytes:report.origin, paths:report.paths};
   } finally {
     cancelAnimationFrame(animation);

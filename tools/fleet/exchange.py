@@ -13,10 +13,17 @@ import secrets
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 import delivery
 import login
 from agent import Refused, require
+
+
+class Pair(NamedTuple):
+    id: str
+    receives: bool  # The matching role, independent of who starts WebRTC.
+    dial: bool
 
 
 class Exchange:
@@ -89,7 +96,7 @@ class Exchange:
     def feedback(self,user,rows,now):
         history=user["history"]
         for pair,outcome,kbps in rows:
-            other=next((tag for tag,(p,_) in user["links"].items() if p==pair),None)
+            other=next((tag for tag,link in user["links"].items() if link.id==pair),None)
             if not other:
                 continue
             remote=self.users[other]
@@ -124,6 +131,11 @@ class Exchange:
             if (account in busy or not remote["share"] or remote["version"]!=user["version"] or
                     len(remote["links"])>=limit or now-remote["at"]>10):
                 continue
+            # A sharing peer can become the dialler on the next poll.
+            # Respect the other end's cooldown without copying its history.
+            reverse=remote["history"].get(user["alias"])
+            if reverse and now<reverse["until"]:
+                continue
             rate=remote["budget"]
             reliability=2/3
             prior=user["history"].get(remote["alias"])
@@ -140,10 +152,14 @@ class Exchange:
                 candidates[account]=candidate
         for _,other in heapq.nlargest(limit-len(user["links"]),candidates.values()):
             pair=secrets.token_hex(12)
-            user["links"][other]=(pair,True)
-            self.users[other]["links"][user["tag"]]=(pair,False)
+            # Keep the role fixed for the life of this pair. The preference
+            # affects SDP direction only, never upload consent or slot limits.
+            remote=self.users[other]
+            dial=user["prefer_offer"] or not remote["prefer_offer"]
+            user["links"][other]=Pair(pair,True,dial)
+            remote["links"][user["tag"]]=Pair(pair,False,not dial)
 
-    def handle(self,token,payload):
+    def handle(self,token,payload,*,prefer_offer=False):
         require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave","quality","slices"},"Bad message")
         require(type(payload.get("slices",False)) is bool,"Invalid frame support")
         budget,results=self.quality(payload)
@@ -187,9 +203,10 @@ class Exchange:
             user["share"]=join and payload.get("share") is True and budget>0
             user["budget"]=budget if user["share"] else 0
             user["slices"]=payload.get("slices",False)
+            user["prefer_offer"]=prefer_offer
             self.feedback(user,results,now)
-            for other,(pair,dial) in list(user["links"].items()):
-                if not join or not (self.users[other]["share"] if dial else user["share"]):
+            for other,link in list(user["links"].items()):
+                if not join or not (self.users[other]["share"] if link.receives else user["share"]):
                     self.users[other]["links"].pop(session,None)
                     del user["links"][other]
             if join:
@@ -199,19 +216,19 @@ class Exchange:
             for msg in signals:
                 require(type(msg) is dict and set(msg)=={"pair","type","sdp"} and
                         type(msg["sdp"]) is str and 0<len(msg["sdp"])<=8192,"Invalid description")
-                for other,(pair,dial) in user["links"].items():
-                    if pair==msg["pair"] and msg["type"]==("offer" if dial else "answer"):
+                for other,link in user["links"].items():
+                    if link.id==msg["pair"] and msg["type"]==("offer" if link.dial else "answer"):
                         inbox=self.users[other]["queue"]
                         if len(inbox)<2:
                             inbox.append(msg)
-            active={p for p,_ in user["links"].values()}
+            active={link.id for link in user["links"].values()}
             inbox=[msg for msg in user["queue"] if msg["pair"] in active]
             user["queue"]=[]
             key=login.sign(self.key,user["alias"]+"."+str(int(time.time())+120))
             return 200,{},dict(session=session,ticket=key,floor=self.floor,revision=self.revision,selection=1,slices=True,
-                               peers=[dict(pair=p,dial=d,serves=self.users[k]["share"],kbps=self.users[k]["budget"],
+                               peers=[dict(pair=link.id,dial=link.dial,serves=self.users[k]["share"],kbps=self.users[k]["budget"],
                                            slices=self.users[k].get("slices",False))
-                                      for k,(p,d) in user["links"].items()],signals=inbox)
+                                      for k,link in user["links"].items()],signals=inbox)
 
 
 class Handler(login.Handler):
@@ -228,7 +245,8 @@ class Handler(login.Handler):
             return self.reply(400,{},{})
         try:
             payload=json.loads(self.rfile.read(int(lengths[0])))
-            self.reply(*self.server.exchange.handle(self.credential(),payload))
+            prefer=self.headers.get("X-Infinite-Offer")=="1"
+            self.reply(*self.server.exchange.handle(self.credential(),payload,prefer_offer=prefer))
         except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,Refused):
             self.reply(400,{},{})
 

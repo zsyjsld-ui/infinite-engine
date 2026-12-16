@@ -1,4 +1,8 @@
-use crate::{Result, State, catalog::hash};
+use crate::{
+    Result, State,
+    catalog::hash,
+    policy::{Progress, slower},
+};
 use infinite_client::asset_pack::{BlockId, FRAME, LABEL, Receiver, SLICE};
 use std::{
     sync::{
@@ -33,7 +37,7 @@ pub(crate) struct Peer {
     pub failed: AtomicBool,
     pub offered: AtomicU32,
     pub slices: AtomicBool,
-    speed: AtomicU32,
+    speed: Mutex<Option<(Instant, u32)>>,
     misses: AtomicU32,
     pub report: Mutex<Option<(&'static str, u32)>>,
     incoming: Mutex<Option<Pending>>,
@@ -46,7 +50,7 @@ pub(crate) enum Transfer {
 struct Pending {
     rx: Receiver,
     progress: Instant,
-    started: bool,
+    used: usize,
     done: oneshot::Sender<Option<Transfer>>,
 }
 impl Peer {
@@ -81,7 +85,7 @@ impl Peer {
             failed: false.into(),
             offered: 0.into(),
             slices: false.into(),
-            speed: 0.into(),
+            speed: Mutex::default(),
             misses: 0.into(),
             report: Mutex::default(),
             incoming: Mutex::default(),
@@ -215,12 +219,12 @@ impl Peer {
             return false;
         };
         let result = if text {
-            if data != b"miss" || req.started {
+            if data != b"miss" || req.used != 0 {
                 return false;
             }
             None
         } else {
-            req.started = true;
+            req.used += data.len();
             req.progress = Instant::now();
             match req.rx.push(data) {
                 Ok(Some(v)) => Some(Transfer::Verified(v)),
@@ -291,6 +295,7 @@ impl Peer {
                     return Err("upload suspended".into());
                 }
                 dc.send(&part.to_vec().into()).await?;
+                s.guard.lock().unwrap().sent(Instant::now());
                 s.stats.sent.add(part.len());
                 offset += part.len();
             }
@@ -316,8 +321,15 @@ impl Peer {
         Ok(sdp)
     }
 
+    fn measured(&self) -> u32 {
+        self.speed
+            .lock()
+            .unwrap()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(30))
+            .map_or(0, |(_, kbps)| kbps)
+    }
     fn estimate(&self) -> u32 {
-        let speed = self.speed.load(Relaxed);
+        let speed = self.measured();
         self.offered
             .load(Relaxed)
             .min(if speed == 0 { 8192 } else { speed })
@@ -330,6 +342,7 @@ impl Peer {
         id: BlockId,
         size: usize,
         ms: u64,
+        reference: u32,
     ) -> Result<Option<Transfer>> {
         let dc = self.dc.get().ok_or("closed")?;
         let small = self.slices.load(Relaxed);
@@ -352,16 +365,23 @@ impl Peer {
             rx,
             progress: at,
             done,
-            started: false,
+            used: 0,
         });
         timeout(Duration::from_millis(500), dc.send_text(request)).await??;
+        let mut progress = Progress::new(at);
         let value = loop {
             tokio::select! {
                 v=&mut response=>break v?,
                 _=sleep(Duration::from_millis(50))=>{
-                    if !s.active() || at.elapsed()>=Duration::from_millis(ms) ||
-                     self.incoming.lock().unwrap().as_ref().is_some_and(|r|r.progress.elapsed()>Duration::from_millis(600)){
-                        self.fail("fail");
+                    let active=s.active();
+                    let (stalled,exit)=self.incoming.lock().unwrap().as_ref().map_or((false,false),|r|{
+                        let now=Instant::now();
+                        (now.duration_since(r.progress)>=Duration::from_millis(600),
+                         r.used<size && progress.check(now,r.progress,r.used,size,reference))
+                    });
+                    if !active || exit || stalled || at.elapsed()>=Duration::from_millis(ms) {
+                        if exit && active { s.stats.early_exits.add(1); }
+                        self.fail(if exit || !active {"drop"} else {"fail"});
                         // The link can have closed just before we installed
                         // the pending request. Never wait on a stale sender.
                         break response.try_recv().unwrap_or(None)
@@ -377,7 +397,9 @@ impl Peer {
             if size >= FRAME {
                 let speed =
                     (size as u128 * 8 / at.elapsed().as_millis().max(1)).clamp(1, 8192) as u32;
-                self.speed.store(speed, Relaxed);
+                let old = self.measured();
+                let speed = if old == 0 { speed } else { (old + speed) / 2 };
+                *self.speed.lock().unwrap() = Some((Instant::now(), speed));
                 *self.report.lock().unwrap() = Some(("ok", speed));
             }
         } else if self.misses.fetch_add(1, Relaxed) >= 2 {
@@ -396,19 +418,28 @@ impl State {
         let ms = (500 + 9 * size as u64 / u64::from(if floor == 0 { 1024 } else { floor }))
             .clamp(1000, 6000);
         let started = Instant::now();
+        let reference = self.origin.lock().unwrap().reference(floor, started);
+        let mut bypassed = false;
         let mut peers = self.peers.lock().unwrap().clone();
         peers.sort_by_key(|p| std::cmp::Reverse(p.estimate()));
         for p in peers {
             let remaining = ms.saturating_sub(started.elapsed().as_millis() as u64);
-            if !self.active()
-                || remaining == 0
-                || !p.ready()
-                || u64::from(p.offered.load(Relaxed)) * remaining < 8 * size as u64
-                || p.fetching.swap(true, Relaxed)
-            {
+            if !self.active() || remaining == 0 || !p.ready() || p.offered.load(Relaxed) == 0 {
                 continue;
             }
-            let result = p.fetch(self, id, size, remaining).await;
+            let offered = p.offered.load(Relaxed);
+            let rate = match p.measured() {
+                0 => offered,
+                k => k.min(offered),
+            };
+            if u64::from(offered) * remaining < 8 * size as u64 || slower(size, rate, reference) {
+                bypassed = true;
+                continue;
+            }
+            if p.fetching.swap(true, Relaxed) {
+                continue;
+            }
+            let result = p.fetch(self, id, size, remaining, reference).await;
             if result.is_err() {
                 p.fail("fail")
             }
@@ -416,6 +447,9 @@ impl State {
             if let Ok(Some(bytes)) = result {
                 return Some(bytes);
             }
+        }
+        if bypassed {
+            self.stats.bypassed.add(1);
         }
         None
     }
