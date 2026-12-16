@@ -202,3 +202,89 @@ impl Guard {
         }
     }
 }
+
+// An ordered receiver reports each four slices, except the end of a block.
+// Progress only limits sending. It does not establish integrity or contribution.
+pub(crate) const RECEIPT_BYTES: usize = 8192;
+
+pub(crate) struct UploadWindow {
+    sent: usize,
+    pub received: usize,
+    pub limit: u32,
+    minimum: Option<Duration>,
+    rising: bool,
+    timer_late_until: Option<Instant>,
+    last: Option<Instant>,
+    marks: std::collections::VecDeque<Instant>,
+}
+
+impl UploadWindow {
+    pub fn new() -> Self {
+        Self {
+            sent: 0,
+            received: 0,
+            limit: 512,
+            minimum: None,
+            rising: false,
+            timer_late_until: None,
+            last: None,
+            marks: std::collections::VecDeque::with_capacity(5),
+        }
+    }
+    pub fn woke(&mut self, due: Instant, now: Instant) {
+        let slip = now.saturating_duration_since(due);
+        if (Duration::from_millis(4)..Duration::from_millis(40)).contains(&slip) {
+            self.timer_late_until = Some(now + Duration::from_millis(200));
+        }
+    }
+
+    pub fn permits(&self, bytes: usize) -> bool {
+        let flight = self.minimum.map_or(RECEIPT_BYTES, |age| {
+            let bits = u128::from(self.limit) * age.as_micros();
+            (bits.div_ceil(16_384_000).clamp(1, 16) as usize) * 2048
+        });
+        self.sent - self.received + bytes <= RECEIPT_BYTES + flight
+    }
+    pub fn record(&mut self, bytes: usize, now: Instant) {
+        self.sent += bytes;
+        if self.sent.is_multiple_of(RECEIPT_BYTES) {
+            self.marks.push_back(now);
+        }
+    }
+    pub fn acknowledge(&mut self, total: usize, now: Instant) -> bool {
+        if total != self.received + RECEIPT_BYTES || total > self.sent {
+            return false;
+        }
+        let Some(sent) = self.marks.pop_front() else {
+            return false;
+        };
+        self.received = total;
+        let age = now.saturating_duration_since(sent);
+        let base = self.minimum.map_or(age, |min| min.min(age));
+        self.minimum = Some(base);
+        let last = self.last.replace(now);
+        let extra = age - base;
+        let pressure = extra >= Duration::from_millis(40)
+            || (self.rising && extra >= Duration::from_millis(24));
+        self.rising = extra >= Duration::from_millis(24);
+        let gap = last.map_or(0, |at| now.saturating_duration_since(at).as_micros());
+        if pressure {
+            let measured = (RECEIPT_BYTES as u128 * 8000)
+                .checked_div(gap)
+                .unwrap_or(self.limit.into());
+            self.limit = (measured.min(self.limit.into()) as u32 * 7 / 8).max(256);
+        } else if total >= 3 * RECEIPT_BYTES && extra < Duration::from_millis(20) {
+            // A clean transit time permits a probe even on coarse local timers.
+            let probe = if self.timer_late_until > Some(now) {
+                2048
+            } else {
+                (RECEIPT_BYTES as u128 * 10_000)
+                    .checked_div(gap)
+                    .unwrap_or(2048)
+                    .min(2048) as u32
+            };
+            self.limit = self.limit.max((self.limit * 5 / 4).min(probe));
+        }
+        true
+    }
+}

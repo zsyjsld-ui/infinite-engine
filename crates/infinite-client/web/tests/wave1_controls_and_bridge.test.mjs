@@ -1030,3 +1030,29 @@ test('PerformanceWindow 25us linear bins report exact <= 16.7ms P95 at 60Hz, Bou
   const vertsExpired = drawCalls.reduce((s, c) => s + c, 0);
   assert.equal(vertsProtected - vertsExpired, 6);
 });
+
+test('application backpressure reserves room for combat and resumes the FIFO in order',async()=>{
+  const {instance}=await WebAssembly.instantiate(fs.readFileSync(wasmPath),{});
+  const map=buildMapBin(8,8);
+  const client=new NativeBattleClient(instance,map);
+  client.receive(buildWelcome(map,1n),1000);
+  client.receive(buildOwnerState(1n,1n),50_000);
+  const packets=[];
+  const socket={readyState:1,bufferedAmount:3800,send:packet=>packets.push(packet)};
+  assert.equal(client.sendApplication(socket,7,101,110_000),1);
+  assert.equal(client.flushApplicationQueue(socket,111_000),0);
+  assert.equal(packets.length,0);
+  assert.equal(client.cancelAttack(socket,112_000),true);
+  assert.equal(packets.length,1);
+  socket.bufferedAmount=0;
+  assert.equal(client.sendApplication(socket,7,102,115_000),1);
+  assert.deepEqual(client.applicationQueue.map(q=>q.argument),[101,102]);
+  assert.ok(client.flushApplicationQueue(socket,120_000)>1);
+  assert.equal(new DataView(packets[1].buffer).getUint32(28,true),101);
+  socket.bufferedAmount=3550;
+  assert.equal(client.retryApplication(socket,1_130_000),0);
+  assert.equal(packets.length,2);
+  socket.bufferedAmount=0;
+  assert.ok(client.retryApplication(socket,1_150_000)>0);
+  assert.deepEqual(packets[1],packets[2]);
+});

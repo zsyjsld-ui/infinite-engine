@@ -18,6 +18,8 @@ struct Partner {
     stripe: Option<u32>,
     #[serde(default)]
     slices: bool,
+    #[serde(default)]
+    receipts: bool,
 }
 #[derive(Deserialize)]
 struct Signal {
@@ -34,6 +36,8 @@ struct Reply {
     selection: Option<u8>,
     #[serde(default)]
     slices: bool,
+    #[serde(default)]
+    receipts: bool,
     peers: Vec<Partner>,
     signals: Vec<Signal>,
 }
@@ -43,6 +47,7 @@ struct Exchange {
     session: Option<String>,
     selection: bool,
     slices: bool,
+    receipts: bool,
     repair: bool,
     out: Vec<Value>,
     peer: u64,
@@ -101,6 +106,9 @@ impl Exchange {
         }
         if self.slices && join {
             body["slices"] = json!(true);
+            if self.receipts {
+                body["receipts"] = json!(true);
+            }
         }
         if self.selection && join {
             body["quality"] = json!({"budget":budget,"results":results});
@@ -157,6 +165,7 @@ impl Exchange {
         *s.ticket.lock().unwrap() = Some(reply.ticket);
         self.selection = reply.selection == Some(1);
         self.slices = reply.slices;
+        self.receipts = reply.receipts;
         self.peer = peer;
         self.origin = origin;
         self.out.clear();
@@ -177,6 +186,7 @@ impl Exchange {
                     p
                 };
                 p.slices.store(remote.slices, Relaxed);
+                p.receipts.store(remote.receipts, Relaxed);
                 p.stripe.store(remote.stripe.unwrap_or(u32::MAX), Relaxed);
                 p.offered.store(
                     if remote.serves {
@@ -224,6 +234,7 @@ pub(crate) async fn run(s: Arc<State>, url: Url, token: String, stun: Option<Str
             x.repair = x.session.is_some();
             x.selection = false;
             x.slices = false;
+            x.receipts = false;
             x.out.clear();
             5000
         } else if !x.out.is_empty() || s.peers.lock().unwrap().iter().any(|p| !p.ready()) {

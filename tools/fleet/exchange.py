@@ -199,8 +199,10 @@ class Exchange:
             remote["links"][user["tag"]]=Pair(pair,False,not dial,extra)
 
     def handle(self,token,payload,*,prefer_offer=False,stripes=False,supply="",origin_kbps=0):
-        require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave","quality","slices"},"Bad message")
+        require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave","quality","slices","receipts"},"Bad message")
         require(type(payload.get("slices",False)) is bool,"Invalid frame support")
+        require(type(payload.get("receipts",False)) is bool and
+                (not payload.get("receipts") or payload.get("slices")),"Invalid receipt support")
         budget,results=self.quality(payload)
         version=payload.get("version")
         require(type(version) is str and re.fullmatch("[0-9a-f]{64}",version),"Bad version")
@@ -226,7 +228,7 @@ class Exchange:
                     self.remove(min(old,key=lambda tag:self.users[tag]["at"]))
                 user=dict(tag=session,account=who[0],alias=alias,at=now-1,version=version,share=False,
                           budget=0,history={},links={},queue=[],created=now,until=now+3600,
-                          mixed=False,packed=False,stripes=False,slices=False,prefer_offer=False)
+                          mixed=False,packed=False,stripes=False,slices=False,receipts=False,prefer_offer=False)
                 self.users[session]=user
             if payload.get("leave") is True or now>=user["until"]:
                 self.remove(session)
@@ -243,6 +245,7 @@ class Exchange:
             user["share"]=join and payload.get("share") is True and budget>0
             user["budget"]=budget if user["share"] else 0
             user["slices"]=payload.get("slices",False)
+            user["receipts"]=payload.get("receipts",False)
             user["prefer_offer"]=prefer_offer
             user["stripes"]=stripes
             user["mixed"]=supply in ("auto","pack")
@@ -277,7 +280,7 @@ class Exchange:
             for k,link in user["links"].items():
                 other=self.users[k]
                 peer=dict(pair=link.id,dial=link.dial,serves=other["share"],kbps=other["budget"],
-                          slices=other["slices"])
+                          slices=other["slices"],receipts=user["receipts"] and other["receipts"])
                 if (stripes and other["stripes"] and user["share"] and other["share"]
                         and not (link.supplemental or user["packed"] or other["packed"])
                         and min(user["budget"],other["budget"])>=768):
@@ -285,7 +288,7 @@ class Exchange:
                     peer["stripe"]=2*int(link.id[:6],16)+int(link.dial)
                 peers.append(peer)
             return 200,{},dict(session=session,ticket=key,floor=self.floor,revision=self.revision,
-                               selection=1,slices=True,peers=peers,signals=inbox)
+                               selection=1,slices=True,receipts=True,peers=peers,signals=inbox)
 
 
 class Handler(login.Handler):

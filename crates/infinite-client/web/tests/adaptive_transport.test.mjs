@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AdaptiveTransport } from '../battle-client.mjs';
+import { NativeClient } from '../client.mjs';
 
 const session = {
   ws: 'wss://example.test/game',
@@ -389,4 +390,28 @@ test('plain WS still informs upload protection without supplying an ingress refe
   assert.equal(policy.diagnostics(local).latestMs,45);
   advance(1101);
   assert.equal(policy.diagnostics(local).latestMs,null);
+});
+
+test('a cast behind unconfirmed movement uses one ordered WT write with two sealed frames',async t=>{
+  const {policy}=setup(t);
+  const wt=policy.open(session);
+  await new Promise(resolve=>{wt.onopen=resolve});
+  const writes=[];
+  t.mock.method(wt._biWriter,'write',async bytes=>{writes.push(bytes)});
+  const client=Object.create(NativeClient.prototype);
+  let nonce=0;
+  Object.assign(client,{
+    setDatagramMode(){},lastAckedServerSeq:0n,lastOrderedSeq:0n,
+    unackedMove:{firstSeq:1n,seq:1n,started:0,packet:Uint8Array.of(9)},
+    sealWire:packet=>Uint8Array.of(++nonce,...packet),
+  });
+  client._dispatchInput(wt,2n,5,Uint8Array.of(7,8));
+  assert.equal(wt.bufferedAmount,13);
+  await wt._reliableChain;
+  assert.equal(writes.length,1);
+  assert.deepEqual([...writes[0]],[2,0,0,0,1,9,3,0,0,0,2,7,8]);
+  assert.equal(client.lastOrderedSeq,2n);
+  assert.equal(client.unackedMove,null);
+  assert.equal(wt.bufferedAmount,0);
+  wt.close();
 });

@@ -181,6 +181,16 @@ class PeerSelectionTest(unittest.TestCase):
         with self.assertRaises(agent.Refused):
             self.poll(4,2048,slices=1)
 
+    def test_progress_requires_two_sliced_peers_and_expires_on_downgrade(self):
+        self.poll(1,2048,slices=True,receipts=True)
+        self.poll(2,2048,slices=True)
+        peers=self.poll(3,slices=True,receipts=True)
+        self.assertEqual(sorted(p["receipts"] for p in peers),[False,True])
+        self.assertFalse(any(p["receipts"] for p in self.poll(3,slices=True)))
+        for options in (dict(receipts=True),dict(slices=True,receipts=1)):
+            with self.assertRaises(agent.Refused):
+                self.poll(4,2048,**options)
+
     def test_legacy_peers_and_quality_validation_are_bounded(self):
         self.poll(1,1,quality=None)
         self.assertEqual(self.poll(2)[0]["kbps"],2048)

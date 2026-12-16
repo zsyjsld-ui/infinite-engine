@@ -85,6 +85,11 @@ const CHARGE_PHASE_CODES = {
   fire: 14,
 };
 
+// Preserve headroom for ordered movement and combat on the same socket.
+// Queue application requests before sealing so reliable sequence numbers
+// still follow actual wire order. Never defer player input behind this FIFO.
+const APPLICATION_WATERMARK = 3072;
+
 export class NativeBattleClient extends NativeClient {
   constructor(instance, map) {
     super(instance, map, 'battle');
@@ -526,7 +531,7 @@ export class NativeBattleClient extends NativeClient {
     }
     if (!this.ready || socket?.readyState !== 1 || socket.bufferedAmount > 4096) return 0;
     const entry = { variable: false, kind, argument, extra };
-    if (this.applicationPending) {
+    if (this.applicationPending || this.applicationQueue.length || socket.bufferedAmount > APPLICATION_WATERMARK) {
       if (kind === 7 && this.applicationQueue.some(q => !q.variable && q.kind === 7 && q.argument === argument)) {
         return 1;
       }
@@ -575,7 +580,7 @@ export class NativeBattleClient extends NativeClient {
       target: parsedTarget,
       payload: payload.slice(),
     };
-    if (this.applicationPending) {
+    if (this.applicationPending || this.applicationQueue.length || socket.bufferedAmount > APPLICATION_WATERMARK) {
       if (this.applicationQueue.length >= 32) return 0;
       this.applicationQueue.push(entry);
       return 1;
@@ -589,7 +594,7 @@ export class NativeBattleClient extends NativeClient {
       this.applicationPending ||
       !this.applicationQueue.length ||
       socket?.readyState !== 1 ||
-      socket.bufferedAmount > 4096
+      socket.bufferedAmount > APPLICATION_WATERMARK
     ) {
       return 0;
     }
@@ -606,7 +611,7 @@ export class NativeBattleClient extends NativeClient {
       !this.applicationPending ||
       nowUs - this.applicationSentAt < 1000000 ||
       socket?.readyState !== 1 ||
-      socket.bufferedAmount > 4096
+      socket.bufferedAmount > APPLICATION_WATERMARK
     ) {
       return 0;
     }

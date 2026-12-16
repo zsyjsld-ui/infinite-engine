@@ -110,3 +110,57 @@ export class UploadGuard {
     return now<this.slowUntil ? Math.min(this.cap,1024,Math.floor(this.limit/2)) : this.cap;
   }
 }
+
+// Progress is a pacing hint only. A peer can never raise the local upload
+// limit or validate content. Ordered channels acknowledge every four slices.
+export const RECEIPT_BYTES=8192;
+export class UploadWindow {
+  sent=0;
+  received=0;
+  limit=512;
+  minimum=Infinity;
+  marks=[];
+  timerLateUntil=0;
+
+  woke(due,now) {
+    if (now-due>=4 && now-due<40) this.timerLateUntil=now+200;
+  }
+
+  permits(bytes) {
+    // One receipt interval plus a bounded estimate of bytes in flight.
+    const flight=Number.isFinite(this.minimum) ?
+      Math.ceil(this.limit*this.minimum/16384)*2048 : RECEIPT_BYTES;
+    return this.sent-this.received+bytes<=RECEIPT_BYTES+Math.max(2048,Math.min(32768,flight));
+  }
+
+  record(bytes,now) {
+    this.sent+=bytes;
+    if (this.sent%RECEIPT_BYTES===0) this.marks.push(now);
+  }
+
+  acknowledge(total,now) {
+    if (total!==this.received+RECEIPT_BYTES || total>this.sent || !this.marks.length) return false;
+    const age=Math.max(0,now-this.marks.shift());
+    this.received=total;
+    this.minimum=Math.min(this.minimum,age);
+    const gap=now-this.last;
+    this.last=now;
+    const extra=age-this.minimum;
+    // Ignore one late timer wake. Repeated inflation or a large jump
+    // indicates that advancing the window is filling the path.
+    const pressure=extra>=40 || (extra>=24 && this.rising);
+    this.rising=extra>=24;
+    if (pressure) {
+      // When the path queues, follow delivered bytes, not local writes.
+      const measured=gap>0 ? Math.floor(RECEIPT_BYTES*8/gap) : this.limit;
+      this.limit=Math.max(256,Math.floor(Math.min(measured,this.limit)*.875));
+    } else if (this.received>=3*RECEIPT_BYTES && extra<20) {
+      // Coarse timer wakes spread out both sends and receipts. A short
+      // exception for a clean path prevents a permanent low-rate plateau.
+      const measured=now>=this.timerLateUntil && gap>0 ? RECEIPT_BYTES*8/gap : this.limit;
+      const probe=Math.floor(Math.min(this.limit,measured)*1.25);
+      this.limit=Math.min(2048,Math.max(this.limit,probe));
+    }
+    return true;
+  }
+}

@@ -250,6 +250,13 @@ async fn reliable_ordered_peers_exchange_a_verified_block_and_stop_for_combat() 
         a.receive(id, data.len(), false).await.unwrap(),
         rtc::Transfer::Verified(data.clone())
     );
+    dial.receipts.store(true, Relaxed);
+    *a.guard.lock().unwrap() = enabled(Instant::now());
+    *b.guard.lock().unwrap() = enabled(Instant::now());
+    assert_eq!(
+        a.receive(id, data.len(), false).await.unwrap(),
+        rtc::Transfer::Verified(data.clone())
+    );
     b.guard.lock().unwrap().update(
         Sample {
             combat: true,
@@ -258,7 +265,7 @@ async fn reliable_ordered_peers_exchange_a_verified_block_and_stop_for_combat() 
         Instant::now(),
     );
     assert!(a.receive(id, data.len(), false).await.is_none());
-    assert_eq!(b.stats.sent.get(), data.len() as u64);
+    assert_eq!(b.stats.sent.get(), 2 * data.len() as u64);
     dial.pc.close().await.unwrap();
     serve.pc.close().await.unwrap();
 }
@@ -453,4 +460,59 @@ fn late_game_sample_only_shortens_an_active_upload() {
     assert_eq!(g.cap(), 2048);
     g.update(normal(), late);
     assert_eq!(g.rate(late), 2048);
+}
+
+#[test]
+fn ordered_progress_bounds_unconfirmed_bytes_and_ignores_an_isolated_timer_slip() {
+    let start = Instant::now();
+    let mut w = guard::UploadWindow::new();
+    let step = guard::RECEIPT_BYTES;
+    assert!(!w.acknowledge(step, start));
+    for i in 0..10 {
+        let t = start + Duration::from_millis(i * 40);
+        assert!(w.permits(step));
+        w.record(step, t);
+        if i == 0 {
+            assert!(!w.permits(step + 1));
+        }
+        let at = t + Duration::from_millis(40);
+        let total = (i as usize + 1) * step;
+        assert!(!w.acknowledge(total + step, at));
+        assert!(w.acknowledge(total, at));
+        assert!(!w.acknowledge(total, at));
+    }
+    assert_eq!(w.limit, 2048);
+    for i in 0..2 {
+        let t = start + Duration::from_millis(1600 + i * 70);
+        w.record(step, t);
+        assert!(w.acknowledge((11 + i as usize) * step, t + Duration::from_millis(66)));
+        if i == 0 {
+            assert_eq!(w.limit, 2048)
+        }
+    }
+    assert!(w.limit < 1024);
+    assert!(!w.permits(41 * 1024));
+}
+
+#[test]
+fn receipt_rate_and_local_wake_delays_bound_growth_independently() {
+    let start = Instant::now();
+    for late in [false, true] {
+        let mut w = guard::UploadWindow::new();
+        for i in 0..6 {
+            let due = start + Duration::from_millis(128 * i);
+            let t = due + Duration::from_millis(if late { 10 } else { 0 });
+            w.woke(due, t);
+            w.record(guard::RECEIPT_BYTES, t);
+            assert!(w.acknowledge(
+                (i as usize + 1) * guard::RECEIPT_BYTES,
+                t + Duration::from_millis(40)
+            ));
+        }
+        assert_eq!(w.limit, if late { 1250 } else { 640 });
+        let t = start + Duration::from_millis(768);
+        w.record(guard::RECEIPT_BYTES, t);
+        assert!(w.acknowledge(7 * guard::RECEIPT_BYTES, t + Duration::from_millis(82)));
+        assert!(w.limit < 512);
+    }
 }

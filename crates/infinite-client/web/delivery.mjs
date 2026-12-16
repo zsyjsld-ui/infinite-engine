@@ -1,6 +1,6 @@
 // Opt-in asset distribution. No media permissions, game tickets, host
 // filesystem paths, or application messages on the peer data channel.
-import { UploadGuard } from './upload-guard.mjs';
+import { UploadGuard, UploadWindow, RECEIPT_BYTES } from './upload-guard.mjs';
 import { OriginRate, Progress, slower } from './transfer-policy.mjs';
 
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -53,9 +53,13 @@ class Link {
     };
     dc.onclose=dc.onerror=()=>this.close();
     dc.onmessage=({data})=>{
-      if (typeof data==='string' && /^get2? [0-9a-f]{64}$/.test(data)) {
+      if (typeof data==='string' && data.startsWith('rcv ')) {
+        if (!/^rcv [1-9][0-9]{0,8}$/.test(data) ||
+            !this.progress?.acknowledge(Number(data.slice(4)),performance.now())) this.close();
+      } else if (typeof data==='string' && /^get[23]? [0-9a-f]{64}$/.test(data)) {
         if (this.sending) return this.close();
-        this.send(data.slice(-64), data.startsWith('get2 ')?SLICE:CHUNK).catch(()=>this.close());
+        this.progress=data.startsWith('get3 ')?new UploadWindow():null;
+        this.send(data.slice(-64), data.startsWith('get ')?CHUNK:SLICE).catch(()=>this.close());
       } else if (this.receive) this.receive(data);
       else this.close();
     };
@@ -77,7 +81,7 @@ class Link {
 
   async send(key,frame) {
     this.sending=true;
-    const {owner,dc}=this;
+    const {owner,dc,progress}=this;
     try {
       const bytes=owner.canSend() && await owner.release.share(key,()=>!this.closed && owner.canSend());
       if (this.closed) return;
@@ -87,7 +91,14 @@ class Link {
         // after the initial probe and recheck permission before each send.
         const burst=frame===SLICE && offset>=64*1024 && owner.rate()>1024 ? 2*frame : frame;
         const end=Math.min(offset+burst,bytes.length);
-        if (!await owner.pace(end-offset,frame===SLICE)) return this.close('drop');
+        if (progress && !progress.permits(end-offset)) {
+          const deadline=performance.now()+500;
+          while (!this.closed && !progress.permits(end-offset)) {
+            if (!owner.canSend() || performance.now()>=deadline) return this.close('drop');
+            await delay(4);
+          }
+        }
+        if (this.closed || !await owner.pace(end-offset,frame===SLICE,progress)) return this.close('drop');
         const until=performance.now()+500;
         while (!this.closed && dc.bufferedAmount>0) {
           if (!owner.canSend() || performance.now()>=until) return this.close('drop');
@@ -97,6 +108,7 @@ class Link {
           if (this.closed || !owner.canSend()) return this.close('drop');
           const part=bytes.subarray(offset,offset+frame);
           dc.send(part);
+          progress?.record(part.length,performance.now());
           owner.guard.sent();
           owner.sentBytes+=part.length;
           offset+=part.length;
@@ -110,6 +122,7 @@ class Link {
       const out=new Uint8Array(size);
       // Keep the negotiated frame size fixed until this block finishes.
       const frame=this.peer.slices===true?SLICE:CHUNK;
+      const receipts=frame===SLICE && this.peer.receipts===true;
       // Include a scheduling and round-trip margin. Equal nominal upload
       // and floor rates should not force the last frame to lose a race.
       const ramp=frame===SLICE && this.owner.floor>1024 ? Math.min(600,size/256) : 0;
@@ -150,11 +163,14 @@ class Link {
         if (!(data instanceof ArrayBuffer) || data.byteLength!==Math.min(frame,size-used)) return this.close();
         out.set(new Uint8Array(data),used);
         used+=data.byteLength;
+        if (receipts && used<size && used%RECEIPT_BYTES===0) {
+          try {this.dc.send('rcv '+used)} catch {return this.close()}
+        }
         if (used===size) finish(out);
         else renew();
       };
       renew();
-      try {this.dc.send((frame===SLICE?'get2 ':'get ')+key)} catch {this.close()}
+      try {this.dc.send((receipts?'get3 ':frame===SLICE?'get2 ':'get ')+key)} catch {this.close()}
     });
   }
 
@@ -264,7 +280,7 @@ export class AssetDelivery {
     if (this.advertised && !this.canSend()) this.interrupt();
   }
 
-  async pace(bytes,sliced=true) {
+  async pace(bytes,sliced=true,progress=null) {
     const limit=this.rate();
     if (!limit) return false;
     const now=performance.now();
@@ -274,9 +290,16 @@ export class AssetDelivery {
     const probe=elapsed<500 ? 512 : elapsed<800 ? 768 :
       Math.min(2048,1024+256*Math.floor((elapsed-800)/250));
     // A legacy receiver cannot extend its original whole-block deadline.
-    const rate=sliced?Math.min(limit,probe):limit;
-    this.next=Math.max(this.next,now)+bytes*8/rate;
-    await delay(this.next-now);
+    const rate=sliced?Math.min(limit,progress?.limit??probe):limit;
+    // Carry small timer slips only for measured transfers. After a stall,
+    // discard the credit instead of compensating with back-to-back sends.
+    const interval=bytes*8/rate;
+    const slip=now-this.next;
+    const credit=progress && this.next && slip>0 && slip<interval ? Math.min(slip,.35*interval) : 0;
+    this.next=Math.max(this.next,now)+interval-credit;
+    const due=this.next;
+    await delay(due-now);
+    if (progress) progress.woke(due,performance.now());
     return this.canSend();
   }
 
@@ -335,7 +358,10 @@ export class AssetDelivery {
     const payload={version:this.release.version,join,share:budget>0,session:this.session,
       signals:this.signals.splice(0,2),report:report.some(Boolean)?report:undefined};
     // Older rendezvous servers have a strict request schema. Negotiate first.
-    if (join && this.slices) payload.slices=true;
+    if (join && this.slices) {
+      payload.slices=true;
+      if (this.receipts) payload.receipts=true;
+    }
     if (join && this.selection) {
       const results=[];
       for (const [pair,link] of this.links) {
@@ -365,6 +391,7 @@ export class AssetDelivery {
       if (row.left) {this.session=this.ticket=undefined;this.reset();return}
       this.selection=row.selection===1;
       this.slices=row.slices===true;
+      this.receipts=row.receipts===true;
       this.session=row.session;
       this.ticket=row.ticket;
       this.floor=row.floor;
@@ -399,7 +426,7 @@ export class AssetDelivery {
     } catch {
       interval=5000;
       this.ticket=undefined;
-      this.slices=false;
+      this.slices=this.receipts=false;
       this.repair=true;
       this.reset();
     } finally {

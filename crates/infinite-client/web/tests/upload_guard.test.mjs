@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { UploadGuard } from '../upload-guard.mjs';
+import { UploadGuard, UploadWindow, RECEIPT_BYTES } from '../upload-guard.mjs';
 import { AssetDelivery } from '../delivery.mjs';
 import { FramePacer, personalCombat } from '../frame-pacing.mjs';
 
@@ -344,4 +344,106 @@ test('combat preempts an in-flight slice before a 512 kbps uplink builds a backl
   assert.ok(sent>0 && now>=attack);
   assert.ok(tail-attack<=32);
   assert.equal(delivery.rate(),0);
+});
+
+test('ordered byte receipts bound the initial flight and ignore a single delayed callback',()=>{
+  const w=new UploadWindow();
+  const block=RECEIPT_BYTES;
+  assert.equal(w.acknowledge(block,0),false);
+  for(let i=0;i<10;i++) {
+    const at=i*40;
+    assert.ok(w.permits(block));
+    for(let j=0;j<4;j++) w.record(block/4,at);
+    if(!i) assert.equal(w.permits(block+1),false);
+    assert.equal(w.acknowledge((i+2)*block,at+40),false);
+    assert.ok(w.acknowledge((i+1)*block,at+40));
+    assert.equal(w.acknowledge((i+1)*block,at+40),false);
+  }
+  assert.equal(w.limit,2048);
+  w.record(block,1600);
+  assert.ok(w.acknowledge(block*11,1666));
+  assert.equal(w.limit,2048);
+  w.record(block,1670);
+  assert.ok(w.acknowledge(block*12,1736));
+  assert.ok(w.limit<1024);
+  assert.equal(w.permits(41*1024),false);
+});
+
+test('concurrent measured peers share a single local budget and yield even with fresh receipts',async t=>{
+  let now=2000;
+  const waits=[];
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(globalThis,'setTimeout',(cb,delay)=>{waits.push([cb,delay]);return 1});
+  const d=new AssetDelivery({managed:false});
+  d.participate(true,true);
+  d.connecting();
+  d.gameFrame({samples:8,clockMs:40,echo:1960},16,4,false);
+  const fast=new UploadWindow();
+  fast.limit=2048;
+  d.guard.cap=512;
+  const one=d.pace(2048,true,fast),two=d.pace(2048,true,new UploadWindow());
+  assert.deepEqual(waits.map(x=>x[1]),[32,64]);
+  now+=32;
+  waits[0][0]();
+  assert.equal(await one,true);
+  d.combat();
+  now+=32;
+  waits[1][0]();
+  assert.equal(await two,false);
+});
+
+test('progress is negotiated on both ends and cannot be used as a completion signal',async t=>{
+  const saved=globalThis.RTCPeerConnection;
+  t.after(()=>{
+    if(saved===undefined)delete globalThis.RTCPeerConnection;
+    else globalThis.RTCPeerConnection=saved;
+  });
+  globalThis.RTCPeerConnection=class {close(){}};
+  const requests=[];
+  const d=new AssetDelivery({managed:false,fetcher:async(url,options)=>{
+    const body=JSON.parse(options.body);
+    requests.push(body);
+    return Response.json({selection:1,floor:512,slices:true,receipts:true,signals:[],
+      peers:[{pair:'p',dial:false,slices:true,receipts:body.receipts===true}]});
+  }});
+  t.after(()=>d.close());
+  await d.attach({counters:{peerBytes:0}});
+  d.participate(true);
+  await d.poll();
+  const link=d.links.get('p'),out=[];
+  const channel={label:'ie-blocks-1',ordered:true,readyState:'open',send:msg=>out.push(msg)};
+  link.pc.ondatachannel({channel});
+  const key='a'.repeat(64);
+  const slice=()=>channel.onmessage({data:new ArrayBuffer(2048)});
+  const compatible=link.get(key,8192);
+  assert.equal(out.shift(),'get2 '+key);
+  for(let i=0;i<4;i++)slice();
+  assert.equal((await compatible).length,8192);
+  assert.equal(out.length,0);
+  await d.poll();
+  assert.equal('receipts' in requests[0],false);
+  assert.equal(requests[1].receipts,true);
+  const measured=link.get(key,16384);
+  assert.equal(out.shift(),'get3 '+key);
+  for(let i=0;i<8;i++)slice();
+  assert.deepEqual(out,['rcv 8192']);
+  assert.equal((await measured).length,16384);
+  channel.onmessage({data:'rcv 8192'});
+  assert.equal(link.closed,true);
+});
+
+test('flat delivery prevents compounded growth unless a local timer missed its wake',()=>{
+  for(const delayed of [false,true]){
+    const w=new UploadWindow();
+    for(let i=0;i<6;i++){
+      const at=i*128;
+      if(delayed)w.woke(at-10,at);
+      w.record(RECEIPT_BYTES,at);
+      w.acknowledge((i+1)*RECEIPT_BYTES,at+40);
+    }
+    assert.equal(w.limit,delayed?1250:640);
+    w.record(RECEIPT_BYTES,768);
+    assert.ok(w.acknowledge(7*RECEIPT_BYTES,850));
+    assert.ok(w.limit<512);
+  }
 });

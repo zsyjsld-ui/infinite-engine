@@ -70,7 +70,7 @@ impl<R: Read + Seek> Pack<R> {
     /// Reply with the verified bytes split into FRAME-sized binary messages
     /// or send the text "miss". Only one request per direction may be active.
     pub fn serve(&mut self, request: &str) -> io::Result<Option<Vec<u8>>> {
-        let value = request.strip_prefix("get ").or_else(|| request.strip_prefix("get2 ")).ok_or_else(invalid)?;
+        let value = request.strip_prefix("get ").or_else(|| request.strip_prefix("get2 ")).or_else(|| request.strip_prefix("get3 ")).ok_or_else(invalid)?;
         if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid());
         }
@@ -103,6 +103,11 @@ impl Receiver {
         Ok(receiver)
     }
 
+    /// Only after mutual receipt negotiation. The host sends ordered
+    /// progress for each complete 8 KiB interval before the final slice.
+    pub fn request_with_receipts(&self) -> String {
+        self.request().replacen("get2 ", "get3 ", 1)
+    }
     pub fn request(&self) -> String {
         use std::fmt::Write;
         let mut line = String::from(if self.frame == SLICE { "get2 " } else { "get " });
@@ -140,6 +145,7 @@ mod tests {
         let make = || Receiver::sliced(id, bytes.len()).unwrap();
         let mut rx = make();
         assert!(rx.request().starts_with("get2 "));
+        assert!(rx.request_with_receipts().starts_with("get3 "));
         assert!(rx.push(&bytes[0..1]).is_err());
         assert!(rx.push(&bytes[..SLICE]).unwrap().is_none());
         assert_eq!(rx.into_unverified_prefix().unwrap(), bytes[..SLICE]);
@@ -165,6 +171,9 @@ mod tests {
         let mut pack = Pack::open(Cursor::new(&file),&allow).unwrap();
         let mut rx = Receiver::new(id,size).unwrap();
         let bytes = pack.serve(&rx.request()).unwrap().unwrap();
+        assert_eq!(rx.request_with_receipts(),rx.request());
+        let measured = Receiver::sliced(id,size).unwrap().request_with_receipts();
+        assert_eq!(pack.serve(&measured).unwrap().unwrap(),bytes);
         assert!(pack.serve("get /local/file").is_err());
         assert!(pack.read(&[0;32]).unwrap().is_none());
         let mut frames = bytes.chunks(FRAME);

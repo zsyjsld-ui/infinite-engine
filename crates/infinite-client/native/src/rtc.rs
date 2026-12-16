@@ -1,6 +1,7 @@
 use crate::{
     Result, State,
     catalog::hash,
+    guard::{RECEIPT_BYTES, UploadWindow},
     policy::{Progress, slower},
 };
 use infinite_client::asset_pack::{BlockId, FRAME, LABEL, Receiver, SLICE};
@@ -37,6 +38,8 @@ pub(crate) struct Peer {
     pub failed: AtomicBool,
     pub offered: AtomicU32,
     pub slices: AtomicBool,
+    pub receipts: AtomicBool,
+    window: Mutex<Option<UploadWindow>>,
     pub stripe: AtomicU32,
     speed: Mutex<Option<(Instant, u32)>>,
     misses: AtomicU32,
@@ -50,6 +53,7 @@ pub(crate) enum Transfer {
 }
 struct Pending {
     rx: Receiver,
+    receipts: bool,
     progress: Instant,
     used: usize,
     done: oneshot::Sender<Option<Transfer>>,
@@ -86,6 +90,8 @@ impl Peer {
             failed: false.into(),
             offered: 0.into(),
             slices: false.into(),
+            receipts: false.into(),
+            window: Mutex::default(),
             stripe: u32::MAX.into(),
             speed: Mutex::default(),
             misses: 0.into(),
@@ -188,7 +194,32 @@ impl Peer {
                 if !p.ready() {
                     return;
                 }
-                let small = msg.data.starts_with(b"get2 ");
+                if msg.is_string && msg.data.starts_with(b"rcv ") {
+                    let n = &msg.data[4..];
+                    let total = if n.len() <= 9
+                        && n.first() != Some(&b'0')
+                        && n.iter().all(u8::is_ascii_digit)
+                    {
+                        std::str::from_utf8(n)
+                            .ok()
+                            .and_then(|value| value.parse().ok())
+                    } else {
+                        None
+                    };
+                    let valid = total.is_some_and(|bytes| {
+                        p.window
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .is_some_and(|window| window.acknowledge(bytes, Instant::now()))
+                    });
+                    if !valid {
+                        p.fail("fail");
+                    }
+                    return;
+                }
+                let receipts = msg.data.starts_with(b"get3 ");
+                let small = receipts || msg.data.starts_with(b"get2 ");
                 if msg.is_string && (small || msg.data.starts_with(b"get ")) {
                     let key = std::str::from_utf8(&msg.data[if small { 5 } else { 4 }..])
                         .ok()
@@ -199,6 +230,7 @@ impl Peer {
                     if p.sending.swap(true, Relaxed) {
                         return p.fail("fail");
                     }
+                    *p.window.lock().unwrap() = receipts.then(UploadWindow::new);
                     tokio::spawn(async move {
                         if !matches!(
                             timeout(Duration::from_secs(6), p.send(&s, key, small)).await,
@@ -208,21 +240,37 @@ impl Peer {
                         }
                         p.sending.store(false, Relaxed);
                     });
-                } else if !p.accept(msg.is_string, &msg.data) {
-                    p.fail("fail")
+                } else {
+                    match p.accept(msg.is_string, &msg.data) {
+                        Err(()) => p.fail("fail"),
+                        Ok(None) => (),
+                        Ok(Some(bytes)) => {
+                            let Some(dc) = p.dc.get() else {
+                                return p.fail("fail");
+                            };
+                            if !matches!(
+                                timeout(
+                                    Duration::from_millis(500),
+                                    dc.send_text(format!("rcv {bytes}"))
+                                )
+                                .await,
+                                Ok(Ok(_))
+                            ) {
+                                p.fail("drop");
+                            }
+                        }
+                    }
                 }
             })
         }));
         true
     }
-    fn accept(&self, text: bool, data: &[u8]) -> bool {
+    fn accept(&self, text: bool, data: &[u8]) -> std::result::Result<Option<usize>, ()> {
         let mut incoming = self.incoming.lock().unwrap();
-        let Some(req) = incoming.as_mut() else {
-            return false;
-        };
+        let req = incoming.as_mut().ok_or(())?;
         let result = if text {
             if data != b"miss" || req.used != 0 {
-                return false;
+                return Err(());
             }
             None
         } else {
@@ -230,13 +278,16 @@ impl Peer {
             req.progress = Instant::now();
             match req.rx.push(data) {
                 Ok(Some(v)) => Some(Transfer::Verified(v)),
-                Ok(None) => return true,
-                Err(_) => return false,
+                Ok(None) => {
+                    return Ok((req.receipts && req.used.is_multiple_of(RECEIPT_BYTES))
+                        .then_some(req.used));
+                }
+                Err(_) => return Err(()),
             }
         };
         let req = incoming.take().unwrap();
         let _ = req.done.send(result);
-        true
+        Ok(None)
     }
 
     async fn send(&self, s: &State, id: BlockId, small: bool) -> Result<()> {
@@ -276,11 +327,30 @@ impl Peer {
             if rate == 0 || !self.ready() {
                 return Err("upload suspended".into());
             }
-            let due = s
-                .pacer
-                .lock()
-                .unwrap()
-                .reserve(Instant::now(), chunk.len(), rate, small);
+            let until = Instant::now() + Duration::from_millis(500);
+            let rate_hint = loop {
+                let hint = self
+                    .window
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|w| (w.permits(chunk.len()), w.limit));
+                match hint {
+                    None => break None,
+                    Some((true, limit)) => break Some(limit),
+                    _ if !self.ready() || s.rate() == 0 || Instant::now() >= until => {
+                        return Err("missing peer progress".into());
+                    }
+                    _ => sleep(Duration::from_millis(4)).await,
+                }
+            };
+            let due = s.pacer.lock().unwrap().reserve(
+                Instant::now(),
+                chunk.len(),
+                rate.min(rate_hint.unwrap_or(rate)),
+                small && rate_hint.is_none(),
+            );
+            let mut waited_on_channel = false;
             loop {
                 if !self.ready() || s.rate() == 0 {
                     return Err("upload suspended".into());
@@ -288,8 +358,17 @@ impl Peer {
                 // Native SCTP counts unacknowledged bytes. Waiting for zero here
                 // serializes every message behind a full peer round trip.
                 let window = if burst > frame { 2 * FRAME } else { FRAME };
-                if Instant::now() >= due && dc.buffered_amount().await + chunk.len() <= window {
-                    break;
+                let wake = Instant::now();
+                if wake >= due {
+                    if dc.buffered_amount().await + chunk.len() <= window {
+                        if !waited_on_channel {
+                            if let Some(w) = self.window.lock().unwrap().as_mut() {
+                                w.woke(due, wake);
+                            }
+                        }
+                        break;
+                    }
+                    waited_on_channel = true;
                 }
                 if Instant::now() > due + Duration::from_millis(500) {
                     return Err("congested channel".into());
@@ -305,6 +384,9 @@ impl Peer {
             for part in chunk.chunks(frame) {
                 if s.rate() == 0 || !self.ready() {
                     return Err("upload suspended".into());
+                }
+                if let Some(w) = self.window.lock().unwrap().as_mut() {
+                    w.record(part.len(), Instant::now());
                 }
                 dc.send(&part.to_vec().into()).await?;
                 s.guard.lock().unwrap().sent(Instant::now());
@@ -370,11 +452,17 @@ impl Peer {
         } else {
             Receiver::new(id, size)?
         };
-        let request = rx.request();
+        let receipts = small && self.receipts.load(Relaxed);
+        let request = if receipts {
+            rx.request_with_receipts()
+        } else {
+            rx.request()
+        };
         let (done, mut response) = oneshot::channel();
         let at = Instant::now();
         *self.incoming.lock().unwrap() = Some(Pending {
             rx,
+            receipts,
             progress: at,
             done,
             used: 0,

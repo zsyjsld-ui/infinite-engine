@@ -240,6 +240,23 @@ export class HybridWebTransportSocket {
     const framed = new Uint8Array(4 + payload.byteLength);
     new DataView(framed.buffer).setUint32(0, payload.byteLength, true);
     framed.set(payload, 4);
+    this._writeStream(framed);
+  }
+
+  // Preserve both lengths, signatures and sequence numbers. One stream
+  // write avoids waiting for a separate movement write to resolve first.
+  sendOrderedPair(move, action) {
+    if (this._closed || this.readyState !== 1 || !this._biWriter) return;
+    const framed = new Uint8Array(8 + move.byteLength + action.byteLength);
+    const view = new DataView(framed.buffer);
+    view.setUint32(0, move.byteLength, true);
+    framed.set(move, 4);
+    view.setUint32(4 + move.byteLength, action.byteLength, true);
+    framed.set(action, 8 + move.byteLength);
+    this._writeStream(framed);
+  }
+
+  _writeStream(framed) {
     this.bufferedAmount += framed.byteLength;
     const writer = this._biWriter;
     this._reliableChain = this._reliableChain
@@ -718,6 +735,11 @@ export class NativeClient {
     // KeepAlive (3) only extends a lease. It cannot replace a lost direction.
     // Casts also depend on the last move, so replay it first on the same stream.
     if (hasPending && (!movement || kind === 3)) {
+      if (!movement && hybrid && typeof socket.sendOrderedPair === 'function') {
+        this.lastOrderedSeq = seq;
+        socket.sendOrderedPair(this.sealWire(pending.packet), this.sealWire(packet));
+        return;
+      }
       socket.send(this.sealWire(pending.packet));
     } else if (canRace) {
       if (movement && socket.sendUnreliable(this.sealDatagram(packet))) {
