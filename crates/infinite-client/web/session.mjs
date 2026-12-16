@@ -60,6 +60,8 @@ export class SessionPool {
     this.readings = new Map();
     this.avoid = new Map();
     this.preferred = new Map();
+    this.playing = new WeakMap();
+    this.gameCosts = new Map();
   }
 
   static fromPage() {
@@ -180,22 +182,54 @@ export class SessionPool {
     this.avoid.set(url,performance.now()+30000);
   }
 
+  // An HTTPS edge can answer locally while its game upstream takes a
+  // detour. Learn only from consecutive reliable WSS echoes. No player
+  // data leaves this page and no live session is interrupted.
+  observePath(grant, ms) {
+    const path = this.playing.get(grant);
+    if (!path || !Number.isFinite(ms) || ms < 0 || ms > 4000) return;
+    const now = performance.now();
+    if (now-path.at > 1250) path.window.length = 0;
+    path.at = now;
+    path.window.push(ms);
+    if (path.window.length > 6) path.window.shift();
+    if (path.window.length < 6) return;
+    const floor = Math.min(...path.window);
+    const slow = Math.max(150, path.edge+80);
+    if (floor >= slow) {
+      this.gameCosts.delete(path.key);
+      if (this.gameCosts.size >= 24) this.gameCosts.delete(this.gameCosts.keys().next().value);
+      this.gameCosts.set(path.key, {ms:Math.min(1000, floor), until:now+30000});
+    } else if (Math.max(...path.window) < slow) {
+      this.gameCosts.delete(path.key);
+    }
+  }
+
   async select(grant, ws, entry, signal) {
     const paths = origins(grant.entryPaths);
     if (!entry.same || paths[0]!==ws.origin || !/^\/line\/[1-8]\/ws$/.test(ws.pathname) ||
         ws.search || ws.hash || ws.protocol!=='wss:') return;
     const samples = await this.survey(paths,signal);
-    const prev = this.preferred.get(ws.origin) ?? ws.origin;
-    const cost = s=>s.score+(s.origin===prev ? 0 : 20);
+    const lane = JSON.stringify([ws.origin, ws.pathname, grant.nodeId]);
+    const prev = this.preferred.get(lane) ?? ws.origin;
+    const now = performance.now();
+    const key = s=>lane + s.origin;
+    const cost = s=>{
+      const game = this.gameCosts.get(key(s));
+      return Math.max(s.score, game?.until>now ? game.ms : 0)+(s.origin===prev ? 0 : 20);
+    };
     const best = samples.reduce((a,b)=>cost(b)<cost(a)?b:a);
     const chosen = samples.every(s=>s.miss===3) && !this.avoid.has(ws.origin) ? samples[0] : best;
+    if (samples.length>1 && chosen.miss===0) {
+      this.playing.set(grant, {key:key(chosen), edge:chosen.ms, at:now, window:[]});
+    }
     if (chosen.origin!==ws.origin) {
       grant.ws = chosen.origin + ws.pathname;
       delete grant.wt;
       delete grant.wtCertHashSha256;
     }
     if (this.preferred.size>=24) this.preferred.delete(this.preferred.keys().next().value);
-    this.preferred.set(ws.origin,chosen.origin);
+    this.preferred.set(lane,chosen.origin);
     const cached = this.readings.get(chosen.origin);
     if (cached && !cached.reported) {
       cached.reported = true;

@@ -261,3 +261,63 @@ test('recent timely movement blocks a latency-driven reconnect and stale TCP evi
   assert.equal(next.readyState, 1);
   next.close();
 });
+
+test('a stable WT path tolerates short loss but detects complete silence sooner', async t => {
+  const { policy, advance } = setup(t);
+  const socket = policy.open(session);
+  await new Promise(resolve => { socket.onopen = resolve; });
+  for (let i = 0; i < 5; i++) {
+    advance(500);
+    policy.observe(socket, { result: 5, echoMs: performance.now()-40 }, true);
+  }
+  advance(1750);
+  assert.equal(socket.readyState, 1);
+  policy.observe(socket, { result: 2 }, true, true);
+  advance(1750);
+  assert.equal(socket.readyState, 1); // State still arrived during the stall.
+  advance(250);
+  assert.ok(socket.retryViaWebSocket);
+  assert.equal(policy.open(session).url, session.ws);
+});
+
+test('a fast WT timeout needs four timely echoes and resets on late replies and sleep', async t => {
+  const { policy, advance, resumeAfterSleep } = setup(t);
+  for (const condition of ['new', 'slow', 'late', 'resume', 'healthy']) {
+    const socket = policy.open({ ...session, wt:'https://' + condition + '.test/wt' });
+    await new Promise(resolve => { socket.onopen = resolve; });
+    const echo = ms => {
+      advance(500);
+      policy.observe(socket, { result:5, echoMs:performance.now()-ms }, true);
+    };
+    for (let i=0; i<(condition==='new'?3:6); i++) echo(condition==='slow'?650:40);
+    if (condition==='late') {
+      advance(750);
+      echo(800);
+    }
+    if (condition==='resume') resumeAfterSleep();
+    if (condition==='healthy') {
+      advance(2000);
+      assert.equal(socket.retryViaWebSocket,true);
+    } else {
+      advance(3750);
+      assert.equal(socket.readyState,1,condition);
+      socket.close();
+    }
+  }
+});
+
+test('ingress feedback uses only fresh reliable WSS clock receipts', async t => {
+  const { policy, advance } = setup(t);
+  const tcp = policy.open({ws:session.ws});
+  advance(500);
+  const echo = {updates:[{result:5,echoMs:225}]};
+  assert.equal(policy.observe(tcp,echo,true,true),undefined);
+  assert.equal(policy.observe(tcp,echo,false),undefined);
+  assert.equal(policy.observe(tcp,echo,true),275);
+  assert.equal(policy.observe(tcp,echo,true),undefined);
+  assert.equal(policy.observe(tcp,{result:5,echoMs:501},true),undefined);
+  const wt = policy.open(session);
+  await new Promise(resolve => {wt.onopen=resolve});
+  assert.equal(policy.observe(wt,echo,true),undefined);
+  wt.close();
+});

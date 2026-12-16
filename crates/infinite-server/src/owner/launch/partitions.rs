@@ -18,6 +18,15 @@ fn offset(mut addr:SocketAddr,i:usize)->Result<SocketAddr,u16> {
     Ok(addr)
 }
 
+#[cfg(feature="webtransport")]
+async fn reserve_udp(base:SocketAddr,count:usize)->Result<Vec<tokio::net::UdpSocket>,u16> {
+    let mut sockets=Vec::with_capacity(count);
+    for i in 0..count {
+        sockets.push(tokio::net::UdpSocket::bind(offset(base,i)?).await.map_err(|_|423u16)?);
+    }
+    Ok(sockets)
+}
+
 impl Station {
     pub(super) fn partition_groups(&self,root:&Group)->Result<Vec<Group>,u16>{
         let count=if self.split {self.config.maps.len()} else {1};
@@ -30,8 +39,13 @@ impl Station {
 
     pub(super) async fn check_ports(&self,addr:SocketAddr)->Result<(),u16>{
         let mut open=Vec::new();
-        for i in 0..if self.split {self.config.maps.len()} else {1} {
+        let count=if self.split {self.config.maps.len()} else {1};
+        for i in 0..count {
             open.push(TcpListener::bind(offset(addr,i)?).await.map_err(|_|423u16)?);
+        }
+        #[cfg(feature="webtransport")]
+        if let Some(wt)=self.config.edge.webtransport_bind_addr {
+            reserve_udp(wt,count).await?;
         }
         Ok(())
     }
@@ -107,6 +121,10 @@ impl Services {
                 c.cache_parent.push(format!("channel-{}",c.maps[0].archive.slot));
                 fs::create_dir_all(&c.cache_parent).map_err(|_|500u16)?;
                 c.edge.bind_addr=offset(c.edge.bind_addr,i)?;
+                #[cfg(feature="webtransport")]
+                if let Some(wt)=c.edge.webtransport_bind_addr {
+                    c.edge.webtransport_bind_addr=Some(offset(wt,i)?);
+                }
                 c.check().map_err(|_|422u16)?;
                 // Stagger the first election. A late or missing preferred
                 // candidate cannot stop the other two from taking over.
@@ -234,6 +252,27 @@ async fn bind_range(bind:SocketAddr,count:usize)->io::Result<(TcpListener,Vec<Tc
         if rest.len()+1==count {return Ok((first,rest))}
     }
     Err(io::Error::other("consecutive voter ports unavailable"))
+}
+
+#[cfg(feature="webtransport")]
+#[tokio::test]
+async fn udp_preflight_checks_each_game_lane_and_releases_partial_reservations() {
+    let any="127.0.0.1:0".parse().unwrap();
+    let pair=reserve_udp(any,2).await.unwrap();
+    assert_ne!(pair[0].local_addr().unwrap(),pair[1].local_addr().unwrap());
+    assert_eq!(offset("127.0.0.1:65535".parse().unwrap(),1),Err(422));
+    for _ in 0..16 {
+        let second=tokio::net::UdpSocket::bind(any).await.unwrap();
+        let mut base=second.local_addr().unwrap();
+        base.set_port(base.port()-1);
+        if reserve_udp(base,1).await.is_err() {continue}
+        assert_eq!(reserve_udp(base,2).await.unwrap_err(),423);
+        let first=reserve_udp(base,1).await.unwrap();
+        assert_eq!(first[0].local_addr().unwrap(),base);
+        assert_eq!(second.local_addr().unwrap(),offset(base,1).unwrap());
+        return
+    }
+    panic!("no free adjacent UDP port");
 }
 
 #[tokio::test]

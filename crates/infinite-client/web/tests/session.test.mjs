@@ -297,3 +297,65 @@ test('new role avoids paced lines, keeps a single eligible line and never select
   choices[0].closed=true;
   assert.equal(await pool.recommend(permission),null);
 });
+
+test('sustained game delay behind a fast edge changes only the next matching grant', async t=>{
+  const pool = new SessionPool([],page);
+  let now=0, node=6, lane=2;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async url=>{
+    if (url==='/session') return {ok:true,json:()=>({...grant(),nodeId:node,ws:routes[0]+'/line/'+lane+'/ws'})};
+    return {status:204};
+  });
+  const first=await pool.fresh();
+  const feed=(ms,count,step=500)=>{
+    for (let i=0;i<count;i++) {
+      now+=step;
+      pool.observePath(first,ms);
+    }
+  };
+  feed(290,5);
+  feed(45,1);
+  feed(290,5);
+  assert.equal((await pool.fresh()).ws,first.ws);
+  feed(290,1,2000);
+  feed(290,4);
+  assert.equal((await pool.fresh()).ws,first.ws);
+  feed(290,1);
+  assert.equal(first.ws,grant().ws);
+  lane=3;
+  assert.equal((await pool.fresh()).ws,routes[0]+'/line/3/ws');
+  lane=2; node=7;
+  assert.equal((await pool.fresh()).ws,first.ws);
+  node=6;
+  const next=await pool.fresh();
+  assert.equal(next.ws,routes[1]+'/line/2/ws');
+  assert.equal(next.wt,undefined);
+  lane=3;
+  assert.equal((await pool.fresh()).ws,routes[0]+'/line/3/ws');
+  lane=2;
+  feed(55,6);
+  pool.preferred.clear();
+  assert.equal((await pool.fresh()).ws,first.ws);
+  feed(290,6);
+  assert.equal((await pool.fresh()).ws,next.ws);
+  now+=31000;
+  pool.preferred.clear();
+  assert.equal((await pool.fresh()).ws,first.ws);
+});
+
+test('a slow game upstream cannot authorize a route or promote an unreachable edge', async t=>{
+  const pool = new SessionPool([],page);
+  let now=0;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async url=>{
+    if (url==='/session') return {ok:true,json:grant};
+    return {status:url.includes('alt.test') ? 503 : 204};
+  });
+  const first=await pool.fresh();
+  for (let i=0; i<6; i++) {
+    now+=500;
+    pool.observePath(first,1800);
+    pool.observePath({...first},20);
+  }
+  assert.equal((await pool.fresh()).ws,first.ws);
+});

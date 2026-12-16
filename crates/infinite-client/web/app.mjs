@@ -497,7 +497,8 @@ async function connect(handover = null) {
 
       const packet = client.receive(bytes, us(), { isDatagram: !!event.isDatagram });
       if (!packet) return;
-      transport.observe(ws, packet, client.ready, event.isDatagram);
+      const gameMs = transport.observe(ws, packet, client.ready, event.isDatagram);
+      if (!handover && gameMs !== undefined) sessions.observePath(session, gameMs);
       socketWatch?.observe(packet, client.ready, event.isDatagram);
       const updates = packet.updates ?? [packet];
 

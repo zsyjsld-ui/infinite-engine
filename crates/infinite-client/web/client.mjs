@@ -349,7 +349,8 @@ export class AdaptiveTransport {
       return socket;
     }
     const socket = connectWebTransportSocket(wt, pin);
-    const state = { ready: false, progress: now, lastCheck: now, tcpOrigin, slow: 0, since: now };
+    const state = { ready: false, progress: now, lastCheck: now, tcpOrigin, slow: 0, since: now,
+      timely: 0, silence: 4000, lastPacket: now };
     this.#progress.set(socket, state);
     socket.addEventListener('open', () => { state.progress = performance.now(); });
     const watch = setInterval(() => {
@@ -357,7 +358,8 @@ export class AdaptiveTransport {
       // Background timer throttling and laptop suspension do not describe the network.
       if (globalThis.document?.hidden || time - state.lastCheck > 1500) {
         state.progress = time;
-        state.slow = 0;
+        state.slow = state.timely = 0;
+        state.silence = 4000;
         const path = routes.get(socket);
         if (path) {
           path.clockAt = -Infinity;
@@ -365,8 +367,11 @@ export class AdaptiveTransport {
         }
       }
       state.lastCheck = time;
+      // Accelerate only total outages. A busy server can still deliver
+      // game packets while its reliable clock stream is delayed.
       const timeout = socket.readyState === 0 ? 3000 : state.ready ? 4000 : 5000;
-      if (time - state.progress >= timeout) {
+      const silent = state.ready && time - Math.max(state.progress, state.lastPacket) >= state.silence;
+      if (silent || time - state.progress >= timeout) {
         socket._finalizeClose(1006, state.ready ? 'wt-pong-timeout' : 'wt-start-timeout');
       }
     }, 250);
@@ -390,6 +395,7 @@ export class AdaptiveTransport {
     if (!state || !ready || !packet) return;
     const now = performance.now();
     const clock = !isDatagram && (packet.result === 5 ? packet : packet.updates?.find(u => u.result === 5));
+    state.lastPacket = now;
     if (!state.ready || clock) state.progress = now;
     state.ready = true;
     if (!clock || globalThis.document?.hidden) return;
@@ -402,8 +408,19 @@ export class AdaptiveTransport {
         this.#tcp.set(state.tcpOrigin, { at: now, cost: path.mean + 2 * path.jitter });
         if (this.#tcp.size > 32) this.#tcp.delete(this.#tcp.keys().next().value);
       }
-      return;
+      // Only validated, foreground, strictly newer WSS clock replies
+      // can inform ingress choice on a subsequent grant.
+      return now - clock.echoMs;
     }
+
+    // Four consecutive 500 ms clock samples qualify a healthy path.
+    // Leave at least three missed probes plus a round-trip margin.
+    // A late reply, timer stall or suspension restores the full grace.
+    const rtt = now - clock.echoMs;
+    state.timely = rtt > 500 || path.jitter > 100 ? 0 : gap > 850 ? 1 : state.timely + 1;
+    state.silence = state.timely >= 4
+      ? Math.min(4000, Math.max(2000, 1500 + 2 * (path.mean + 4 * path.jitter)))
+      : 4000;
 
     // Streams and datagrams share QUIC congestion control. Do not tear down
     // a session for high RTT alone. Require a recent, materially faster TCP

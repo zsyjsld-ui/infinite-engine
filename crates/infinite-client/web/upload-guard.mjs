@@ -7,6 +7,7 @@ export class UploadGuard {
     this.now=now;
     this.holdUntil=this.slowUntil=this.battleUntil=0;
     this.tracked=false;
+    this.echoLimit=1800;
   }
 
   connecting() {
@@ -14,6 +15,7 @@ export class UploadGuard {
     this.lastSent=-Infinity;
     this.healthySince=null;
     this.lastFrame=this.lastEcho=-Infinity;
+    this.echoLimit=1800;
     this.baseline=Infinity;
     this.echo=this.fallbacks=null;
     this.slowFrames=0;
@@ -25,7 +27,7 @@ export class UploadGuard {
   // Only back off on pressure that coincides with a recent upload. Combat
   // and time away from the game never count as evidence of a weak uplink.
   adapt(now,pressure) {
-    if (pressure || now<this.battleUntil || now<this.holdUntil || now-this.lastEcho>1800) {
+    if (pressure || now<this.battleUntil || now<this.holdUntil || now-this.lastEcho>this.echoLimit) {
       this.healthySince=null;
       if (pressure && now>=this.battleUntil && now-this.lastSent<=1000 &&
           this.lastSent>this.lastCut && now-this.lastCut>=1000) {
@@ -49,7 +51,7 @@ export class UploadGuard {
 
   observe(link,gap,cpu,waiting) {
     const now=this.now();
-    if (now-this.lastFrame>500 || now-this.lastEcho>1800) this.healthySince=null;
+    if (now-this.lastFrame>500 || now-this.lastEcho>this.echoLimit) this.healthySince=null;
     this.lastFrame=now;
     const buffered=link?.buffered ?? 0;
     let stop=waiting || buffered>=4096 || gap>=120 || cpu>=50;
@@ -66,6 +68,9 @@ export class UploadGuard {
       if (this.echo!==link.echo) {
         this.lastEcho=now;
         this.echo=link.echo;
+        // Once the 500 ms game clock is established, yield after two
+        // missing replies. A gap alone is not proof of uplink saturation.
+        this.echoLimit=link.samples>=4 ? 1100 : 1800;
         // Allow very gradual route drift. A queue spike must not reset the baseline.
         this.baseline=Math.min(this.baseline+0.25,link.clockMs);
       }
@@ -86,7 +91,7 @@ export class UploadGuard {
     if (connection?.saveData || connection?.type==='cellular' ||
         network==='slow-2g' || network==='2g' || network==='3g') return 0;
     if (now<this.battleUntil || now<this.holdUntil ||
-        (this.tracked && (now-this.lastFrame>500 || now-this.lastEcho>1800))) return 0;
+        (this.tracked && (now-this.lastFrame>500 || now-this.lastEcho>this.echoLimit))) return 0;
     return now<this.slowUntil ? Math.min(this.cap,1024,Math.floor(this.limit/2)) : this.cap;
   }
 }

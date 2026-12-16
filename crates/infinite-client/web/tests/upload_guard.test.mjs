@@ -40,8 +40,9 @@ test('no upload while reconnecting or when the frame and clock stop advancing',(
   assert.equal(guard.rate(),0);
   assert.equal(tick(100,{samples:2}),0);
   assert.equal(tick(500),2048);
-  for(let i=0;i<3;i++) assert.equal(tick(500,{echo:600}),2048);
-  assert.equal(tick(301,{echo:600}),0);
+  for(let i=0;i<2;i++) assert.equal(tick(500,{echo:600}),2048);
+  assert.equal(tick(100,{echo:600}),2048);
+  assert.equal(tick(1,{echo:600}),0);
   assert.equal(tick(200),2048);
   guard.connecting();
   assert.equal(guard.rate(),0);
@@ -242,4 +243,18 @@ test('channel startup samples only the selected pair without blocking on browser
     d.close();
   }
   assert.equal(calls,3);
+});
+
+test('a missing clock pauses actual sharing without blaming the uplink',()=>{
+  const {guard,tick}=rig();
+  assert.equal(tick(500,{samples:3}),2048);
+  assert.equal(tick(1200,{samples:3,echo:500}),2048);
+  assert.equal(tick(601,{samples:3,echo:500}),0);
+  assert.equal(tick(50),2048);
+  guard.sent();
+  assert.equal(tick(550,{echo:2351}),2048);
+  guard.sent();
+  assert.equal(tick(551,{echo:2351}),0);
+  assert.equal(guard.cap,2048);
+  assert.equal(tick(500),2048);
 });

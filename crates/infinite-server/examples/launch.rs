@@ -41,7 +41,7 @@ fn memory_ceiling(cores:usize) -> u32 {
 }
 
 fn invalid()->io::Error {
-    io::Error::other("usage: launch [--setup | --portal] [--partitioned] [--join-file FILE] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N] [--game-mbps N] [--entry-key FILE] [--preview-map FILE] [--assets-origin HTTPS_ORIGIN] [--machine-dir DIR]")
+    io::Error::other("usage: launch [--setup | --portal] [--partitioned] [--webtransport] [--join-file FILE] [--data DIR] [--port PORT] [--node ID --voter PRIVATE_IP:PORT [--pair-port PORT]] [--bots 0..24] [--seconds N] [--game-mbps N] [--entry-key FILE] [--preview-map FILE] [--assets-origin HTTPS_ORIGIN] [--machine-dir DIR]")
 }
 
 // The interactive preset uses its own directory, separate from local demos.
@@ -91,6 +91,8 @@ async fn main()->io::Result<()> {
     let mut port=None;
     let mut setup=false;
     let mut split=false;
+    #[cfg(feature="webtransport")]
+    let mut webtransport=false;
     let mut join_file:Option<PathBuf>=None;
     let mut portal=false;
     let mut node=None;
@@ -107,6 +109,8 @@ async fn main()->io::Result<()> {
     while let Some(flag)=args.next() {
         if flag=="--portal" {portal=true;continue}
         if flag=="--partitioned" {split=true;continue}
+        #[cfg(feature="webtransport")]
+        if flag=="--webtransport" {webtransport=true;continue}
         if flag=="--setup" {setup=true;continue}
         let v=args.next().ok_or_else(invalid)?;
         match flag.as_str() {
@@ -128,6 +132,8 @@ async fn main()->io::Result<()> {
     }
     if (join_file.is_some() && node.is_none()) || (split && !setup && node.is_none()) {return Err(invalid())}
     if entry_file.is_some() && node.is_none() {return Err(invalid())}
+    #[cfg(feature="webtransport")]
+    if webtransport && entry_file.is_none() {return Err(invalid())}
     // A disposable browser exercise uses a tiny IMAP shared with the WASM
     // client. Never change the identity of a normal or restored sample map.
     let preview=if let Some(path)=preview_map {
@@ -224,6 +230,12 @@ async fn main()->io::Result<()> {
             // Enrollment requires a private or loopback address. Only the
             // per-game TLS proxy should expose the WebSocket to the public.
             edge.bind_addr=SocketAddr::new(bind.ip(),19100);
+            #[cfg(feature="webtransport")]
+            if webtransport {
+                // Keep the listener on the private interface. The login broker
+                // only publishes explicitly mapped public QUIC endpoints.
+                edge.webtransport_bind_addr=Some(edge.bind_addr);
+            }
         }
         edge.http_handler=assets.clone();
         edge.worker_threads=NonZeroUsize::new(cores.min(2)).unwrap();
