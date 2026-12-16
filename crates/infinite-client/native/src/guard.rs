@@ -15,6 +15,39 @@ pub struct Sample {
     pub queued_bytes: u32,
 }
 
+/// One budget per client, including simultaneous requests from different peers.
+/// Start below the peak and allow time for game receipts to show queue growth.
+#[derive(Default)]
+pub(crate) struct Pacer {
+    next: Option<Instant>,
+    start: Option<Instant>,
+}
+
+impl Pacer {
+    pub fn reserve(&mut self, now: Instant, bytes: usize, limit: u32, sliced: bool) -> Instant {
+        if self
+            .next
+            .is_none_or(|due| now.saturating_duration_since(due) > Duration::from_millis(500))
+        {
+            self.start = Some(now);
+        }
+        let elapsed = now.saturating_duration_since(self.start.unwrap_or(now));
+        let steps = (elapsed.as_millis().saturating_sub(300) / 300).min(4);
+        // Legacy peers enforce their original whole-block deadline.
+        let rate = if sliced {
+            limit.min(1024 + 256 * steps as u32)
+        } else {
+            limit
+        };
+        let interval = Duration::from_micros(bytes as u64 * 8000 / u64::from(rate));
+        // Carry a small timer overrun, never catch up by sending a burst.
+        let earliest = now + interval.mul_f32(0.65);
+        let due = (self.next.unwrap_or(now) + interval).max(earliest);
+        self.next = Some(due);
+        due
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Guard {
     pub join: bool,
@@ -75,7 +108,7 @@ impl Guard {
             self.pause(now, 5);
         } else if s.queued_bytes >= 1024
             || s.rtt_ms >= 110
-            || rise >= 18
+            || rise >= 12
             || s.jitter_ms >= 15
             || s.frame_ms >= 50
         {

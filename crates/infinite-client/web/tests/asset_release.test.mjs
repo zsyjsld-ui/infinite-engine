@@ -552,3 +552,36 @@ test('credit only verified peer bytes and skip local share work after revocation
   assert.equal(await release.share(id,()=>false),null);
   d.close();
 });
+
+test('an interrupted block is repaired once and credited only after full verification',async t=>{
+  const {put,build,open,fetcher}=setup(t);
+  const bytes=Buffer.alloc(8192,42);
+  put('repair.bin',bytes);
+  const pin=build();
+  for (const mode of ['suffix','ignored','bad-offset','bad-prefix','short','unavailable']) {
+    const delivery=new AssetDelivery({managed:false});
+    const calls=[];
+    delivery.request=async(id,size,save)=>{
+      assert.equal(size,bytes.length);
+      save(Buffer.alloc(2048,mode==='bad-prefix'?7:42));
+      return null;
+    };
+    const release=await open(pin,{cache:new AssetCache(),delivery,fetcher:async(url,opts)=>{
+      if (!url.includes('/blocks/')) return fetcher(url,opts);
+      const range=opts.headers?.Range;
+      calls.push(range);
+      if (!range || mode==='ignored') return new Response(bytes);
+      assert.equal(range,'bytes=2048-');
+      if (mode==='unavailable') return new Response(null,{status:416});
+      const start=mode==='bad-offset'?2047:2048;
+      const body=bytes.subarray(mode==='short'?4000:2048);
+      return new Response(body,{status:206,headers:{'Content-Range':'bytes '+start+'-8191/8192'}});
+    }});
+    assert.deepEqual(Buffer.from(await release.read('/repair.bin')),bytes);
+    assert.deepEqual(Buffer.from(await release.read('/repair.bin')),bytes);
+    assert.deepEqual(calls,mode==='suffix'||mode==='ignored'?['bytes=2048-']:['bytes=2048-',undefined]);
+    assert.equal(release.snapshot().peerBytes,mode==='suffix'?2048:0);
+    assert.equal(delivery.sourceBytes,mode==='suffix'?6144:8192);
+    delivery.close();
+  }
+});

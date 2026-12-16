@@ -10,18 +10,24 @@ async function digest(bytes) {
 }
 
 // Also limit decoded bytes for chunked responses and content encodings.
-async function download(fetcher, url, limit, signal, ticket, progress) {
+async function download(fetcher, url, limit, signal, ticket, progress, prefix) {
+  const offset=prefix?.byteLength??0;
+  const headers={};
+  if (ticket) headers['X-Infinite-Delivery']=ticket;
+  if (offset) headers.Range='bytes='+offset+'-';
   const response = await fetcher(url, {
     signal, cache:'no-store', credentials:'omit', referrerPolicy:'no-referrer',
-    ...(ticket?{headers:{'X-Infinite-Delivery':ticket},redirect:'error'}:{}),
+    ...(ticket || offset ? {headers,redirect:'error'} : {}),
   });
-  if (response.status !== 200 || !response.body) {
+  const resume=offset && response.status===206 &&
+    response.headers.get('Content-Range')==='bytes '+offset+'-'+(limit-1)+'/'+limit;
+  if ((!resume && response.status !== 200) || !response.body) {
     await response.body?.cancel();
     throw Error('资源请求失败 HTTP ' + response.status);
   }
   const reader = response.body.getReader();
-  const parts = [];
-  let total = 0;
+  const parts = resume ? [prefix] : [];
+  let total = resume ? offset : 0;
   for (;;) {
     const {done, value} = await reader.read();
     if (done) break;
@@ -36,7 +42,7 @@ async function download(fetcher, url, limit, signal, ticket, progress) {
   const data = new Uint8Array(total);
   let at = 0;
   for (const part of parts) { data.set(part, at); at += part.byteLength; }
-  return data;
+  return {data, used:resume?offset:0};
 }
 
 // The deployment page pins the manifest before any scene or WASM is read.
@@ -141,9 +147,12 @@ export class AssetRelease {
       }
     }
     if (job?.background && this.delivery?.onDemand) throw Error('资源尚未导入');
+    let prefix;
     if (delivery?.request) {
       let data;
-      try { data=await delivery.request(id,size); } catch { this.counters.peerFailures++; }
+      try { data=await delivery.request(id,size,bytes=>{
+        if (bytes instanceof Uint8Array && bytes.length>0 && bytes.length<size) prefix=bytes;
+      }); } catch { this.counters.peerFailures++; }
       if (data) {
         const verified=await valid(data);
         delivery.checked?.(data,verified);
@@ -156,7 +165,9 @@ export class AssetRelease {
         this.counters.corrupt++;
       }
     }
-    for (let attempt = 0;;attempt++) {
+    // One optional range repair before the normal full-block retry budget.
+    // Never publish an incomplete block, even to another local reader.
+    for (let attempt = prefix ? -1 : 0;;attempt++) {
       const controller = new AbortController();
       // A paced transfer can take longer than one ordinary request. Bound
       // silence independently of total duration while bytes keep arriving.
@@ -168,14 +179,15 @@ export class AssetRelease {
       progress();
       const deadline=delivery && setTimeout(()=>controller.abort(),120000);
       try {
-        const data = await download(this.fetcher, url, size || MAX_MANIFEST, controller.signal,
-          delivery?.ticket,delivery ? progress : undefined);
-        this.counters.networkBytes += data.byteLength;
+        const {data,used} = await download(this.fetcher, url, size || MAX_MANIFEST, controller.signal,
+          delivery?.ticket,delivery ? progress : undefined,attempt<0?prefix:undefined);
+        this.counters.networkBytes += data.byteLength-used;
         if (!await valid(data)) {
           this.counters.corrupt++;
           throw Error('资源内容与发布版本不符');
         }
-        if (delivery) delivery.sourceBytes=(delivery.sourceBytes??0)+data.length;
+        this.counters.peerBytes+=used;
+        if (delivery) delivery.sourceBytes=(delivery.sourceBytes??0)+data.length-used;
         await this.cache.put(id, data);
         if (hit) this.counters.repaired++;
         return data;
@@ -183,7 +195,7 @@ export class AssetRelease {
         if (job?.background || attempt >= this.retries) throw error;
       } finally { clearTimeout(timer); if (deadline) clearTimeout(deadline); }
       this.counters.retries++;
-      await this.sleep(this.delay * 2 ** attempt);
+      if (attempt>=0) await this.sleep(this.delay * 2 ** attempt);
     }
   }
 

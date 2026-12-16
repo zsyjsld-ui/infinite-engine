@@ -1,5 +1,5 @@
 use crate::{Result, State, catalog::hash};
-use infinite_client::asset_pack::{BlockId, FRAME, LABEL, Receiver};
+use infinite_client::asset_pack::{BlockId, FRAME, LABEL, Receiver, SLICE};
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
@@ -32,16 +32,22 @@ pub(crate) struct Peer {
     fetching: AtomicBool,
     pub failed: AtomicBool,
     pub offered: AtomicU32,
+    pub slices: AtomicBool,
     speed: AtomicU32,
     misses: AtomicU32,
     pub report: Mutex<Option<(&'static str, u32)>>,
     incoming: Mutex<Option<Pending>>,
 }
+#[derive(Debug, PartialEq)]
+pub(crate) enum Transfer {
+    Verified(Vec<u8>),
+    UnverifiedPrefix(Vec<u8>),
+}
 struct Pending {
     rx: Receiver,
     progress: Instant,
     started: bool,
-    done: oneshot::Sender<Option<Vec<u8>>>,
+    done: oneshot::Sender<Option<Transfer>>,
 }
 impl Peer {
     pub async fn new(
@@ -74,6 +80,7 @@ impl Peer {
             fetching: false.into(),
             failed: false.into(),
             offered: 0.into(),
+            slices: false.into(),
             speed: 0.into(),
             misses: 0.into(),
             report: Mutex::default(),
@@ -126,7 +133,13 @@ impl Peer {
         if self.failed.swap(true, Relaxed) {
             return;
         }
-        self.incoming.lock().unwrap().take();
+        if let Some(req) = self.incoming.lock().unwrap().take() {
+            let prefix = req
+                .rx
+                .into_unverified_prefix()
+                .map(Transfer::UnverifiedPrefix);
+            let _ = req.done.send(prefix);
+        }
         *self.report.lock().unwrap() = Some((reason, 0));
         let pc = self.pc.clone();
         tokio::spawn(async move {
@@ -169,8 +182,9 @@ impl Peer {
                 if !p.ready() {
                     return;
                 }
-                if msg.is_string && msg.data.starts_with(b"get ") {
-                    let key = std::str::from_utf8(&msg.data[4..])
+                let small = msg.data.starts_with(b"get2 ");
+                if msg.is_string && (small || msg.data.starts_with(b"get ")) {
+                    let key = std::str::from_utf8(&msg.data[if small { 5 } else { 4 }..])
                         .ok()
                         .and_then(|id| hash(id).ok());
                     let Some(key) = key else {
@@ -181,7 +195,7 @@ impl Peer {
                     }
                     tokio::spawn(async move {
                         if !matches!(
-                            timeout(Duration::from_secs(6), p.send(&s, key)).await,
+                            timeout(Duration::from_secs(6), p.send(&s, key, small)).await,
                             Ok(Ok(()))
                         ) {
                             p.fail("drop")
@@ -209,7 +223,7 @@ impl Peer {
             req.started = true;
             req.progress = Instant::now();
             match req.rx.push(data) {
-                Ok(Some(v)) => Some(v),
+                Ok(Some(v)) => Some(Transfer::Verified(v)),
                 Ok(None) => return true,
                 Err(_) => return false,
             }
@@ -219,7 +233,7 @@ impl Peer {
         true
     }
 
-    async fn send(&self, s: &State, id: BlockId) -> Result<()> {
+    async fn send(&self, s: &State, id: BlockId, small: bool) -> Result<()> {
         let dc = self.dc.get().ok_or("not connected")?;
         let catalog = s.catalog.clone();
         let data = if s.rate() > 0 && catalog.allowed.contains_key(&id) {
@@ -231,34 +245,55 @@ impl Peer {
             dc.send_text("miss").await?;
             return Ok(());
         };
-        for chunk in data.chunks(FRAME) {
+        let frame = if small { SLICE } else { FRAME };
+        let mut offset = 0;
+        while offset < data.len() {
             let rate = s.rate();
+            // Some desktop timers wake only every 16 ms. Allow up to two
+            // slices per wake on a healthy link after the initial probe.
+            let burst = if small && rate > 1024 && offset >= 48 * 1024 {
+                2 * frame
+            } else {
+                frame
+            };
+            let chunk = &data[offset..(offset + burst).min(data.len())];
             if rate == 0 || !self.ready() {
                 return Err("upload suspended".into());
             }
-            let due = {
-                let mut next = s.next.lock().unwrap();
-                *next = (*next).max(Instant::now())
-                    + Duration::from_micros(chunk.len() as u64 * 8000 / u64::from(rate));
-                *next
-            };
+            let due = s
+                .pacer
+                .lock()
+                .unwrap()
+                .reserve(Instant::now(), chunk.len(), rate, small);
             loop {
                 if !self.ready() || s.rate() == 0 {
                     return Err("upload suspended".into());
                 }
-                if Instant::now() >= due && dc.buffered_amount().await == 0 {
+                // Native SCTP counts unacknowledged bytes. Waiting for zero here
+                // serializes every message behind a full peer round trip.
+                let window = if burst > frame { 2 * FRAME } else { FRAME };
+                if Instant::now() >= due && dc.buffered_amount().await + chunk.len() <= window {
                     break;
                 }
                 if Instant::now() > due + Duration::from_millis(500) {
                     return Err("congested channel".into());
                 }
-                sleep(Duration::from_millis(5)).await;
+                let left = due.saturating_duration_since(Instant::now());
+                sleep(if left.is_zero() {
+                    Duration::from_millis(2)
+                } else {
+                    left.min(Duration::from_millis(16))
+                })
+                .await;
             }
-            if s.rate() == 0 {
-                return Err("upload suspended".into());
+            for part in chunk.chunks(frame) {
+                if s.rate() == 0 || !self.ready() {
+                    return Err("upload suspended".into());
+                }
+                dc.send(&part.to_vec().into()).await?;
+                s.stats.sent.add(part.len());
+                offset += part.len();
             }
-            dc.send(&chunk.to_vec().into()).await?;
-            s.stats.sent.add(chunk.len());
         }
         Ok(())
     }
@@ -289,9 +324,27 @@ impl Peer {
             / (1 + self.misses.load(Relaxed))
     }
 
-    async fn fetch(&self, s: &State, id: BlockId, size: usize, ms: u64) -> Result<Option<Vec<u8>>> {
+    async fn fetch(
+        &self,
+        s: &State,
+        id: BlockId,
+        size: usize,
+        ms: u64,
+    ) -> Result<Option<Transfer>> {
         let dc = self.dc.get().ok_or("closed")?;
-        let rx = Receiver::new(id, size)?;
+        let small = self.slices.load(Relaxed);
+        // Keep selection and the no-progress watchdog strict. Allow only
+        // negotiated senders a bounded startup margin on high floors.
+        let ms = if small && s.floor.load(Relaxed) > 1024 {
+            (ms + (size as u64 / 256).min(600)).min(6000)
+        } else {
+            ms
+        };
+        let rx = if small {
+            Receiver::sliced(id, size)?
+        } else {
+            Receiver::new(id, size)?
+        };
         let request = rx.request();
         let (done, mut response) = oneshot::channel();
         let at = Instant::now();
@@ -308,11 +361,17 @@ impl Peer {
                 _=sleep(Duration::from_millis(50))=>{
                     if !s.active() || at.elapsed()>=Duration::from_millis(ms) ||
                      self.incoming.lock().unwrap().as_ref().is_some_and(|r|r.progress.elapsed()>Duration::from_millis(600)){
-                        return Err("peer timeout".into())
+                        self.fail("fail");
+                        // The link can have closed just before we installed
+                        // the pending request. Never wait on a stale sender.
+                        break response.try_recv().unwrap_or(None)
                     }
                 }
             }
         };
+        if matches!(value, Some(Transfer::UnverifiedPrefix(_))) {
+            return Ok(value);
+        }
         if value.is_some() {
             self.misses.store(0, Relaxed);
             if size >= FRAME {
@@ -329,7 +388,7 @@ impl Peer {
 }
 
 impl State {
-    pub async fn receive(&self, id: BlockId, size: usize) -> Option<Vec<u8>> {
+    pub async fn receive(&self, id: BlockId, size: usize) -> Option<Transfer> {
         let floor = self.floor.load(Relaxed);
         if !self.active() || floor == 0 && self.turn.fetch_add(1, Relaxed) % 3 == 0 {
             return None;

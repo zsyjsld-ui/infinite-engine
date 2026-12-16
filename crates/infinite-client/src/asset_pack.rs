@@ -8,6 +8,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 pub type BlockId = [u8; 32];
 pub const BLOCK: usize = 512 * 1024;
 pub const FRAME: usize = 16 * 1024;
+/// Smaller frames are requested only from peers advertising support.
+pub const SLICE: usize = 2 * 1024;
 pub const LABEL: &str = "ie-blocks-1";
 
 fn invalid() -> io::Error {
@@ -68,7 +70,7 @@ impl<R: Read + Seek> Pack<R> {
     /// Reply with the verified bytes split into FRAME-sized binary messages
     /// or send the text "miss". Only one request per direction may be active.
     pub fn serve(&mut self, request: &str) -> io::Result<Option<Vec<u8>>> {
-        let value = request.strip_prefix("get ").ok_or_else(invalid)?;
+        let value = request.strip_prefix("get ").or_else(|| request.strip_prefix("get2 ")).ok_or_else(invalid)?;
         if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid());
         }
@@ -85,24 +87,37 @@ impl<R: Read + Seek> Pack<R> {
 pub struct Receiver {
     id: BlockId,
     size: usize,
+    frame: usize,
     bytes: Vec<u8>,
 }
 
 impl Receiver {
     pub fn new(id: BlockId, size: usize) -> io::Result<Self> {
         if !(1..=BLOCK).contains(&size) { return Err(invalid()); }
-        Ok(Self { id, size, bytes: Vec::with_capacity(size) })
+        Ok(Self { id, size, frame: FRAME, bytes: Vec::with_capacity(size) })
+    }
+
+    pub fn sliced(id: BlockId, size: usize) -> io::Result<Self> {
+        let mut receiver = Self::new(id, size)?;
+        receiver.frame = SLICE;
+        Ok(receiver)
     }
 
     pub fn request(&self) -> String {
         use std::fmt::Write;
-        let mut line = String::from("get ");
+        let mut line = String::from(if self.frame == SLICE { "get2 " } else { "get " });
         for byte in self.id { write!(&mut line, "{byte:02x}").unwrap(); }
         line
     }
 
+    /// Quarantined bytes for HTTP range repair only. Never use or share
+    /// these bytes until the reassembled block passes its full digest check.
+    pub fn into_unverified_prefix(self) -> Option<Vec<u8>> {
+        (self.bytes.len() >= SLICE && self.bytes.len() < self.size).then_some(self.bytes)
+    }
+
     pub fn push(&mut self, frame: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        if self.size == 0 || frame.len() != (self.size-self.bytes.len()).min(FRAME) {
+        if self.size == 0 || frame.len() != (self.size-self.bytes.len()).min(self.frame) {
             return Err(invalid());
         }
         self.bytes.extend_from_slice(frame);
@@ -117,6 +132,23 @@ impl Receiver {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn sliced_transfer_has_a_fixed_frame_size_and_only_incomplete_prefixes_are_repairable() {
+        let bytes = vec![9; SLICE + 13];
+        let id = Sha256::digest(&bytes).into();
+        let make = || Receiver::sliced(id, bytes.len()).unwrap();
+        let mut rx = make();
+        assert!(rx.request().starts_with("get2 "));
+        assert!(rx.push(&bytes[0..1]).is_err());
+        assert!(rx.push(&bytes[..SLICE]).unwrap().is_none());
+        assert_eq!(rx.into_unverified_prefix().unwrap(), bytes[..SLICE]);
+        let mut rx = make();
+        rx.push(&bytes[..SLICE]).unwrap();
+        assert!(rx.push(&[0; 13]).is_err());
+        assert!(rx.into_unverified_prefix().is_none());
+        assert!(Receiver::new(id, bytes.len()).unwrap().push(&bytes[..SLICE]).is_err());
+    }
 
     #[test]
     fn only_allowlisted_content_can_cross_the_channel() {

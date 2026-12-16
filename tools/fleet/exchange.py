@@ -144,7 +144,8 @@ class Exchange:
             self.users[other]["links"][user["tag"]]=(pair,False)
 
     def handle(self,token,payload):
-        require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave","quality"},"Bad message")
+        require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave","quality","slices"},"Bad message")
+        require(type(payload.get("slices",False)) is bool,"Invalid frame support")
         budget,results=self.quality(payload)
         version=payload.get("version")
         require(type(version) is str and re.fullmatch("[0-9a-f]{64}",version),"Bad version")
@@ -185,6 +186,7 @@ class Exchange:
             join=payload.get("join") is True
             user["share"]=join and payload.get("share") is True and budget>0
             user["budget"]=budget if user["share"] else 0
+            user["slices"]=payload.get("slices",False)
             self.feedback(user,results,now)
             for other,(pair,dial) in list(user["links"].items()):
                 if not join or not (self.users[other]["share"] if dial else user["share"]):
@@ -206,8 +208,9 @@ class Exchange:
             inbox=[msg for msg in user["queue"] if msg["pair"] in active]
             user["queue"]=[]
             key=login.sign(self.key,user["alias"]+"."+str(int(time.time())+120))
-            return 200,{},dict(session=session,ticket=key,floor=self.floor,revision=self.revision,selection=1,
-                               peers=[dict(pair=p,dial=d,serves=self.users[k]["share"],kbps=self.users[k]["budget"])
+            return 200,{},dict(session=session,ticket=key,floor=self.floor,revision=self.revision,selection=1,slices=True,
+                               peers=[dict(pair=p,dial=d,serves=self.users[k]["share"],kbps=self.users[k]["budget"],
+                                           slices=self.users[k].get("slices",False))
                                       for k,(p,d) in user["links"].items()],signals=inbox)
 
 

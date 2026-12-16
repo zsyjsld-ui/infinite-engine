@@ -236,7 +236,11 @@ async fn reliable_ordered_peers_exchange_a_verified_block_and_stop_for_combat() 
     a.floor.store(1024, Relaxed);
     *a.guard.lock().unwrap() = enabled(Instant::now());
     *b.guard.lock().unwrap() = enabled(Instant::now());
-    assert_eq!(a.receive(id, data.len()).await.unwrap(), data);
+    dial.slices.store(true, Relaxed);
+    assert_eq!(
+        a.receive(id, data.len()).await.unwrap(),
+        rtc::Transfer::Verified(data.clone())
+    );
     b.guard.lock().unwrap().update(
         Sample {
             combat: true,
@@ -248,4 +252,71 @@ async fn reliable_ordered_peers_exchange_a_verified_block_and_stop_for_combat() 
     assert_eq!(b.stats.sent.get(), data.len() as u64);
     dial.pc.close().await.unwrap();
     serve.pc.close().await.unwrap();
+}
+
+#[test]
+fn paced_upload_limits_bursts_and_restarts_after_idle() {
+    let mut p = guard::Pacer::default();
+    let start = Instant::now();
+    let mut legacy = guard::Pacer::default();
+    assert_eq!(
+        legacy.reserve(start, 16384, 2048, false) - start,
+        Duration::from_millis(64)
+    );
+    let first = p.reserve(start, 2048, 2048, true);
+    assert_eq!(first - start, Duration::from_millis(16));
+    let second = p.reserve(start, 2048, 2048, true);
+    assert_eq!(second - first, Duration::from_millis(16));
+    let mut due = second;
+    for _ in 0..150 {
+        due = p.reserve(due, 2048, 2048, true);
+    }
+    let fast = p.reserve(due, 2048, 2048, true);
+    assert_eq!(fast - due, Duration::from_millis(8));
+    let restart = fast + Duration::from_secs(1);
+    assert!(p.reserve(restart, 2048, 2048, true) - restart >= Duration::from_millis(10));
+}
+
+#[tokio::test]
+async fn range_repair_authenticates_the_whole_block_and_rejects_wrong_offsets() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    let target = b"abcdefgh";
+    let id = Sha256::digest(target).into();
+    for (prefix, status, range, body, expected) in [
+        ("abcd", 206, "bytes 4-7/8", "efgh", Some(4)),
+        ("abcd", 200, "", "abcdefgh", Some(0)),
+        ("abcd", 206, "bytes 0-3/8", "efgh", None),
+        ("abcd", 206, "bytes 4-7/8", "efg", None),
+        ("abcd", 206, "bytes 4-7/8", "efgh!", None),
+        ("evil", 206, "bytes 4-7/8", "efgh", None),
+        ("abcd", 416, "", "", None),
+    ] {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/test", socket.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = socket.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map_while(std::result::Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert!(
+                headers
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("Range: bytes=4-"))
+            );
+            write!(stream,"HTTP/1.1 {status} fixture\r\nContent-Range: {range}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        });
+        let req = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url);
+        let result = catalog::repair_block(req, prefix.as_bytes().to_vec(), target.len(), id).await;
+        server.join().unwrap();
+        assert_eq!(result.ok(), expected.map(|used| (target.to_vec(), used)));
+    }
 }

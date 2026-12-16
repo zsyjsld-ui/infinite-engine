@@ -15,6 +15,8 @@ struct Partner {
     dial: bool,
     serves: bool,
     kbps: Option<u32>,
+    #[serde(default)]
+    slices: bool,
 }
 #[derive(Deserialize)]
 struct Signal {
@@ -29,6 +31,8 @@ struct Reply {
     ticket: String,
     floor: u32,
     selection: Option<u8>,
+    #[serde(default)]
+    slices: bool,
     peers: Vec<Partner>,
     signals: Vec<Signal>,
 }
@@ -37,6 +41,7 @@ struct Reply {
 struct Exchange {
     session: Option<String>,
     selection: bool,
+    slices: bool,
     repair: bool,
     out: Vec<Value>,
     peer: u64,
@@ -93,6 +98,9 @@ impl Exchange {
         if let Some(session) = &self.session {
             body["session"] = json!(session);
         }
+        if self.slices && join {
+            body["slices"] = json!(true);
+        }
         if self.selection && join {
             body["quality"] = json!({"budget":budget,"results":results});
         }
@@ -131,6 +139,7 @@ impl Exchange {
         self.repair = false;
         *s.ticket.lock().unwrap() = Some(reply.ticket);
         self.selection = reply.selection == Some(1);
+        self.slices = reply.slices;
         self.peer = peer;
         self.origin = origin;
         self.out.clear();
@@ -150,6 +159,7 @@ impl Exchange {
                     }
                     p
                 };
+                p.slices.store(remote.slices, Relaxed);
                 p.offered.store(
                     if remote.serves {
                         remote.kbps.unwrap_or(2048).min(8192)
@@ -195,6 +205,7 @@ pub(crate) async fn run(s: Arc<State>, url: Url, token: String, stun: Option<Str
             // with one non-participating poll before negotiating again.
             x.repair = x.session.is_some();
             x.selection = false;
+            x.slices = false;
             x.out.clear();
             5000
         } else if !x.out.is_empty() || s.peers.lock().unwrap().iter().any(|p| !p.ready()) {

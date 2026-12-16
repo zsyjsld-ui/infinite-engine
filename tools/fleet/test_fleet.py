@@ -86,6 +86,16 @@ class PeerSelectionTest(unittest.TestCase):
         self.poll(3,0)
         self.assertNotIn(3072,[p["kbps"] for p in self.poll(6)])
 
+    def test_small_frames_require_per_peer_opt_in(self):
+        self.poll(1,2048, slices=True)
+        self.poll(2,2048)
+        peers=self.poll(3)
+        self.assertEqual(sorted(p["slices"] for p in peers),[False,True])
+        self.poll(1,2048)
+        self.assertFalse(any(p["slices"] for p in self.poll(3)))
+        with self.assertRaises(agent.Refused):
+            self.poll(4,2048,slices=1)
+
     def test_legacy_peers_and_quality_validation_are_bounded(self):
         self.poll(1,1,quality=None)
         self.assertEqual(self.poll(2)[0]["kbps"],2048)

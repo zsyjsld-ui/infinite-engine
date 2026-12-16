@@ -61,7 +61,9 @@ test('latency drift, send queues, fallback, input stalls and long frames stop up
   }
   const {tick}=rig();
   assert.equal(tick(16),2048);
-  assert.equal(tick(500,{clockMs:58}),1024);
+  // The baseline follows a new receipt by 0.25 ms per echo.
+  assert.equal(tick(250,{clockMs:48}),2048);
+  assert.equal(tick(250,{clockMs:48.5}),1024);
   assert.equal(tick(50,{},60),1024);
   assert.equal(tick(50,{},60),1024);
   assert.equal(tick(50,{},60),0);

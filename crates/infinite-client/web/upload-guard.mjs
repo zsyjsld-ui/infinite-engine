@@ -45,7 +45,7 @@ export class UploadGuard {
       const rise=link.clockMs-this.baseline;
       if (link.clockMs>=180 || rise>=45 || link.jitterMs>=35 ||
           (this.fallbacks!=null && link.inputFallbacks>this.fallbacks)) stop=true;
-      if (link.clockMs>=110 || rise>=18 || link.jitterMs>=15) slow=true;
+      if (link.clockMs>=110 || rise>=12 || link.jitterMs>=15) slow=true;
       this.fallbacks=link.inputFallbacks;
     }
     if (stop) this.holdUntil=now+5000;

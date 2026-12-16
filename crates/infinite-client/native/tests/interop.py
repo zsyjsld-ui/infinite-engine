@@ -1,4 +1,4 @@
-"""Loopback-only browser smoke test. Run with Python 3 on Linux or macOS."""
+"""Loopback-only browser smoke test. Run with Python 3 and a native library."""
 import ctypes as ffi
 import hashlib
 import json
@@ -13,8 +13,17 @@ import threading
 HERE = Path(__file__).resolve().parent
 WEB = HERE.parents[1] / "web"
 sys.path.insert(0, str(HERE.parents[3] / "tools/fleet"))
-import exchange
-import login
+if sys.platform == "win32":
+    # The fleet test broker imports the Linux node agent for validation only.
+    # No node commands or file locking are used in this loopback process.
+    import types
+    from unittest.mock import patch
+    with patch.dict(sys.modules, {"fcntl": types.ModuleType("fcntl")}):
+        import exchange
+        import login
+else:
+    import exchange
+    import login
 
 
 def digest(data):
@@ -26,7 +35,7 @@ def pack(*blocks):
     return b"IEPACK1\n" + struct.pack("<I", len(blocks)) + index + b"".join(blocks)
 
 
-def native(library, config):
+def native(library, config, receive=True, share=True, expected=None):
     lib = ffi.CDLL(str(library))
     u, key, size, ptr = ffi.c_uint32, ffi.c_uint64, ffi.c_size_t, ffi.c_void_p
 
@@ -45,19 +54,20 @@ def native(library, config):
     status = bind("status", ffi.c_int64, key, ptr, size)
     read = bind("read", ffi.c_int64, key, ptr, size, ptr, size)
     close = bind("close", None, key)
-    consent(handle, 1, 1)
+    consent(handle, int(receive), int(share))
+    expected = RIGHT if expected is None else expected
 
-    def control(action):
+    def control(action, rtt=30, jitter=2):
         if action == "stop":
             close(handle)
             return
         if action in ("tick", "fight"):
-            sample(handle, 11 if action == "fight" else 3, 30, 2, 14, 0)
+            sample(handle, 11 if action == "fight" else 3, rtt, jitter, 14, 0)
         if action == "tick":
             return
         if action == "read":
-            buf = ffi.create_string_buffer(len(RIGHT))
-            if read(handle, b"/right.bin", 10, buf, len(RIGHT)) != len(RIGHT) or buf.raw != RIGHT:
+            buf = ffi.create_string_buffer(len(expected))
+            if read(handle, b"/right.bin", 10, buf, len(expected)) != len(expected) or buf.raw != expected:
                 raise ValueError("native digest mismatch")
         buf = ffi.create_string_buffer(512)
         length = status(handle, buf, len(buf))

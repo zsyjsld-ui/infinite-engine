@@ -3,7 +3,7 @@
 import { UploadGuard } from './upload-guard.mjs';
 
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const CHUNK=16*1024;
+const CHUNK=16*1024, SLICE=2*1024;
 const hidden=()=>Boolean(globalThis.document?.hidden);
 const constrained=()=>globalThis.navigator?.connection?.saveData ||
   /2g/.test(globalThis.navigator?.connection?.effectiveType??'');
@@ -46,42 +46,52 @@ class Link {
     dc.onopen=()=>{if (!this.closed && !this.result) this.result=['ready',0]};
     dc.onclose=dc.onerror=()=>this.close();
     dc.onmessage=({data})=>{
-      if (typeof data==='string' && /^get [0-9a-f]{64}$/.test(data)) {
+      if (typeof data==='string' && /^get2? [0-9a-f]{64}$/.test(data)) {
         if (this.sending) return this.close();
-        this.send(data.slice(4)).catch(()=>this.close());
+        this.send(data.slice(-64), data.startsWith('get2 ')?SLICE:CHUNK).catch(()=>this.close());
       } else if (this.receive) this.receive(data);
       else this.close();
     };
   }
 
-  async send(key) {
+  async send(key,frame) {
     this.sending=true;
     const {owner,dc}=this;
     try {
       const bytes=owner.canSend() && await owner.release.share(key,()=>!this.closed && owner.canSend());
       if (this.closed) return;
       if (!bytes || !owner.canSend()) {dc.send('miss');return}
-      for (let offset=0;offset<bytes.length;offset+=CHUNK) {
-        const part=bytes.subarray(offset,offset+CHUNK);
-        if (!await owner.pace(part.length)) return this.close('drop');
+      for (let offset=0;offset<bytes.length;) {
+        // Timer resolution varies by browser. Batch at most two paced slices
+        // after the initial probe and recheck permission before each send.
+        const burst=frame===SLICE && offset>=64*1024 && owner.rate()>1024 ? 2*frame : frame;
+        const end=Math.min(offset+burst,bytes.length);
+        if (!await owner.pace(end-offset,frame===SLICE)) return this.close('drop');
         const until=performance.now()+500;
         while (!this.closed && dc.bufferedAmount>0) {
           if (!owner.canSend() || performance.now()>=until) return this.close('drop');
           await delay(10);
         }
-        if (this.closed || !owner.canSend()) return this.close('drop');
-        dc.send(part);
-        owner.sentBytes+=part.length;
+        while (offset<end) {
+          if (this.closed || !owner.canSend()) return this.close('drop');
+          const part=bytes.subarray(offset,offset+frame);
+          dc.send(part);
+          owner.sentBytes+=part.length;
+          offset+=part.length;
+        }
       }
     } finally {this.sending=false}
   }
 
-  get(key,size) {
+  get(key,size,partial) {
     return new Promise(resolve=>{
       const out=new Uint8Array(size);
+      // Keep the negotiated frame size fixed until this block finishes.
+      const frame=this.peer.slices===true?SLICE:CHUNK;
       // Include a scheduling and round-trip margin. Equal nominal upload
       // and floor rates should not force the last frame to lose a race.
-      const deadline=performance.now()+Math.min(6000,Math.max(1000,500+9*size/(this.owner.floor||1024)));
+      const ramp=frame===SLICE && this.owner.floor>1024 ? Math.min(600,size/256) : 0;
+      const deadline=performance.now()+Math.min(6000,Math.max(1000,500+9*size/(this.owner.floor||1024))+ramp);
       let used=0,timer;
       const finish=data=>{
         clearTimeout(timer);
@@ -92,21 +102,24 @@ class Link {
         clearTimeout(timer);
         timer=setTimeout(()=>this.close(),Math.max(0,Math.min(600,deadline-performance.now())));
       };
-      this.cancel=()=>finish(null);
+      this.cancel=()=>{
+        if (used>=SLICE && used<size) partial?.(out.subarray(0,used));
+        finish(null);
+      };
       this.receive=data=>{
         if (data==='miss' && !used) {
           finish(null);
           if (++this.misses>=3) this.close('drop');
           return;
         }
-        if (!(data instanceof ArrayBuffer) || data.byteLength!==Math.min(CHUNK,size-used)) return this.close();
+        if (!(data instanceof ArrayBuffer) || data.byteLength!==Math.min(frame,size-used)) return this.close();
         out.set(new Uint8Array(data),used);
         used+=data.byteLength;
         if (used===size) finish(out);
         else renew();
       };
       renew();
-      try {this.dc.send('get '+key)} catch {this.close()}
+      try {this.dc.send((frame===SLICE?'get2 ':'get ')+key)} catch {this.close()}
     });
   }
 
@@ -205,10 +218,15 @@ export class AssetDelivery {
     if (this.advertised && !this.canSend()) this.interrupt();
   }
 
-  async pace(bytes) {
-    const rate=this.rate();
-    if (!rate) return false;
+  async pace(bytes,sliced=true) {
+    const limit=this.rate();
+    if (!limit) return false;
     const now=performance.now();
+    if (!this.next || now-this.next>500) this.rampStart=now;
+    // Hold the first 600 ms below the peak while game receipts catch up.
+    const steps=Math.min(4,Math.floor(Math.max(0,now-this.rampStart-300)/300));
+    // A legacy receiver cannot extend its original whole-block deadline.
+    const rate=sliced?Math.min(limit,1024+256*steps):limit;
     this.next=Math.max(this.next,now)+bytes*8/rate;
     await delay(this.next-now);
     return this.canSend();
@@ -262,6 +280,7 @@ export class AssetDelivery {
     const payload={version:this.release.version,join,share:budget>0,session:this.session,
       signals:this.signals.splice(0,2),report:report.some(Boolean)?report:undefined};
     // Older rendezvous servers have a strict request schema. Negotiate first.
+    if (join && this.slices) payload.slices=true;
     if (join && this.selection) {
       const results=[];
       for (const [pair,link] of this.links) {
@@ -280,6 +299,7 @@ export class AssetDelivery {
       if (this.closed || epoch!==this.generation) return;
       if (row.left) {this.session=this.ticket=undefined;this.reset();return}
       this.selection=row.selection===1;
+      this.slices=row.slices===true;
       this.session=row.session;
       this.ticket=row.ticket;
       this.floor=row.floor;
@@ -314,6 +334,7 @@ export class AssetDelivery {
     } catch {
       interval=5000;
       this.ticket=undefined;
+      this.slices=false;
       this.repair=true;
       this.reset();
     } finally {
@@ -352,7 +373,7 @@ export class AssetDelivery {
     }
   }
 
-  async request(key,size) {
+  async request(key,size,partial) {
     if (this.closed || !this.join || hidden() || constrained()) return null;
     if (!this.floor && this.turn++%3===0) return null;
     const tried=new Set(),epoch=this.generation;
@@ -368,7 +389,12 @@ export class AssetDelivery {
         if (link.closed || epoch!==this.generation) return null;
         tried.add(link);
         const at=performance.now();
-        const value=await link.get(key,size);
+        let prefix;
+        const value=await link.get(key,size,bytes=>{prefix=bytes});
+        if (prefix && partial) {
+          partial(prefix);
+          return null;
+        }
         if (value) {
           this.received.set(value,{link,ms:performance.now()-at});
           return value;

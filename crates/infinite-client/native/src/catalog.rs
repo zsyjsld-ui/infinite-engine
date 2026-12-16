@@ -25,8 +25,15 @@ pub(crate) fn hash(id: &str) -> Result<BlockId> {
     Ok(out)
 }
 
-pub(crate) async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
-    if response.status() != 200 || response.content_length().is_some_and(|n| n > limit as u64) {
+pub(crate) async fn bounded(response: Response, limit: usize) -> Result<Vec<u8>> {
+    if response.status() != 200 {
+        return Err("asset service unavailable".into());
+    }
+    body(response, limit).await
+}
+
+async fn body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
         return Err("asset service unavailable".into());
     }
     let mut bytes = Vec::new();
@@ -237,25 +244,80 @@ impl Client {
         if s.stopped.load(Relaxed) {
             return Err("closed".into());
         }
-        let data = if let Some(bytes) = peer {
-            s.stats.peer.add(bytes.len());
-            bytes
-        } else {
-            let url = s
-                .pin
-                .join(&format!("/assets/blocks/{}/{}.bin", &name[..2], name))?;
-            let mut request = s.http.get(url);
-            if let Some(ticket) = s.ticket.lock().unwrap().clone() {
-                request = request.header("X-Infinite-Delivery", ticket);
+        use crate::rtc::Transfer;
+        let data = match peer {
+            Some(Transfer::Verified(bytes)) => {
+                s.stats.peer.add(bytes.len());
+                bytes
             }
-            let data = bounded(request.send().await?, expected).await?;
-            if data.len() != expected || Sha256::digest(&data)[..] != id {
-                return Err("origin hash mismatch".into());
+            other => {
+                let url = s
+                    .pin
+                    .join(&format!("/assets/blocks/{}/{}.bin", &name[..2], name))?;
+                let mut request = s.http.get(url);
+                if let Some(ticket) = s.ticket.lock().unwrap().clone() {
+                    request = request.header("X-Infinite-Delivery", ticket);
+                }
+                if let Some(Transfer::UnverifiedPrefix(bytes)) = other {
+                    if let Some(repair) = request.try_clone() {
+                        if let Ok((data, used)) = repair_block(repair, bytes, expected, id).await {
+                            s.stats.peer.add(used);
+                            s.stats.origin.add(expected - used);
+                            s.catalog.store(id, &data);
+                            return Ok(data);
+                        }
+                    }
+                }
+                if s.stopped.load(Relaxed) {
+                    return Err("closed".into());
+                }
+                let data = bounded(request.send().await?, expected).await?;
+                if data.len() != expected || Sha256::digest(&data)[..] != id {
+                    return Err("origin hash mismatch".into());
+                }
+                s.stats.origin.add(data.len());
+                data
             }
-            s.stats.origin.add(data.len());
-            data
         };
         s.catalog.store(id, &data);
         Ok(data)
     }
+}
+
+// A server may ignore Range and send a complete 200. An inconsistent range
+// or an untrusted prefix never reaches the cache. Retry once without Range.
+pub(super) async fn repair_block(
+    request: reqwest::RequestBuilder,
+    mut prefix: Vec<u8>,
+    size: usize,
+    id: BlockId,
+) -> Result<(Vec<u8>, usize)> {
+    let offset = prefix.len();
+    if offset == 0 || offset >= size {
+        return Err("invalid prefix".into());
+    }
+    let response = request
+        .header("Range", format!("bytes={offset}-"))
+        .send()
+        .await?;
+    let used = match response.status().as_u16() {
+        200 => {
+            prefix.clear();
+            0
+        }
+        206 if response
+            .headers()
+            .get("Content-Range")
+            .and_then(|v| v.to_str().ok())
+            == Some(&format!("bytes {offset}-{}/{size}", size - 1)) =>
+        {
+            offset
+        }
+        _ => return Err("unexpected block range".into()),
+    };
+    prefix.extend(body(response, size - used).await?);
+    if prefix.len() != size || Sha256::digest(&prefix)[..] != id {
+        return Err("repaired hash mismatch".into());
+    }
+    Ok((prefix, used))
 }
