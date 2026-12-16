@@ -78,6 +78,7 @@ impl Station {
             let epoch=world.as_ref().map_or(0,World::epoch);
             let host=world.as_ref().and_then(World::host);
             let entry=host.as_ref().map_or_else(||"null".to_owned(),|h|h.entry_json());
+            let queue=host.as_deref().map_or_else(||"null".to_owned(),combat_queue_json);
             let ingress=host.as_deref().map_or_else(||"null".to_owned(),ingress_json);
             let assessment=host.as_ref().and_then(|h|h.owner_capacity().0);
             let cpu=assessment.map_or(0,|a|a.compute_bps);
@@ -95,7 +96,7 @@ impl Station {
                     a.pending,a.oldest_pending_ms,a.checkpoint_overdue(),a.memory.blocked,a.failed_archives,a.phase,
                     stats.waiting,stats.grants_per_second,stats.deferred)
             });
-            format!(r#"{{"archive":{archive},"entry":{entry},"ingress":{ingress},"spare":{spare},"slot":{},"map":{},"channel":{},"epoch":"{epoch}","players":{online},"out":{out},"cpu":{cpu},"socket":"{socket}","maintenance":{paused}}}"#,spec.slot,spec.map.0,spec.channel.0)
+            format!(r#"{{"archive":{archive},"entry":{entry},"ingress":{ingress},"combatQueue":{queue},"spare":{spare},"slot":{},"map":{},"channel":{},"epoch":"{epoch}","players":{online},"out":{out},"cpu":{cpu},"socket":"{socket}","maintenance":{paused}}}"#,spec.slot,spec.map.0,spec.channel.0)
         }).collect::<Vec<_>>();
         format!("[{}]",rows.join(","))
     }

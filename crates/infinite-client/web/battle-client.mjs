@@ -1,4 +1,5 @@
 import { NativeClient } from './client.mjs';
+import { CombatTiming } from './combat-timing.mjs';
 export { AdaptiveTransport, HybridWebTransportSocket, connectWebTransportSocket } from './client.mjs';
 // Socket/presentation bridge. Rust owns command validation, state replication,
 // event deduplication, IB01 reliable private delta ordering, variable NA01 framing,
@@ -100,6 +101,8 @@ export class NativeBattleClient extends NativeClient {
   }
 
   resetMap(mapBytes) {
+    this.combatTiming?.suspend();
+    this.combatTiming = new CombatTiming();
     this.bootstrap = null;
     this.edgeAccount = undefined;
     this.edgeLease = undefined;
@@ -216,6 +219,7 @@ export class NativeBattleClient extends NativeClient {
   decorate(update, data, isDatagram = false) {
     const sealAck = pkt => (isDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
     if (update.result === 1) {
+      this.combatTiming?.suspend();
       this.applicationSeq = 0n;
       this.applicationPending = false;
       this.applicationSentAt = 0;
@@ -254,6 +258,7 @@ export class NativeBattleClient extends NativeClient {
       const b = data ?? this.output(9);
       const d = new DataView(b.buffer, b.byteOffset, b.byteLength);
       const sequence = d.getBigUint64(0, true);
+      this.combatTiming?.reject(sequence);
       if (sequence > this.lastAckedServerSeq) this.lastAckedServerSeq = sequence;
       return { ...update, rejected: { sequence, reason: b[8] } };
     }

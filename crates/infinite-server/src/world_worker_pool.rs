@@ -477,6 +477,7 @@ impl Default for PlayerSpawnDefaults {
 struct ShardPlayerPeer {
     // Dropping this session closes its transport even when other packet senders remain.
     transport_lifetime: Option<tokio::sync::oneshot::Sender<()>>,
+    probe: Option<Arc<crate::multi_room_daemon::combat_queue::Probe>>,
     peer_inbound_tx: mpsc::Sender<Vec<u8>>,
     peer_inbound_rx: mpsc::Receiver<Vec<u8>>,
     deferred_app_reply: Option<Vec<u8>>,
@@ -748,6 +749,18 @@ impl BattleWorldShard {
 
     pub fn view_half_extents(&self) -> (i32, i32) {
         (self.view_half_w, self.view_half_h)
+    }
+
+    pub(crate) fn timed_inbox(
+        &mut self,
+        account_id: u64,
+        window: &Arc<crate::multi_room_daemon::combat_queue::Window>,
+    ) -> Option<crate::multi_room_daemon::combat_queue::Inbox> {
+        use crate::multi_room_daemon::combat_queue::{Inbox, Probe};
+        let peer = self.players.get_mut(&account_id)?;
+        let probe = Arc::new(Probe::new(window));
+        peer.probe = Some(Arc::clone(&probe));
+        Some(Inbox { tx: peer.peer_inbound_tx.clone(), probe })
     }
 
     pub fn peer_inbound_sender(&self, account_id: u64) -> Option<mpsc::Sender<Vec<u8>>> {
@@ -1171,6 +1184,7 @@ impl BattleWorldShard {
             account_id,
             ShardPlayerPeer {
                 transport_lifetime: None,
+                probe: None,
                 peer_inbound_tx,
                 peer_inbound_rx,
                 deferred_app_reply: None,
@@ -1341,6 +1355,9 @@ impl BattleWorldShard {
         if bytes.starts_with(b"NB01\x02") {
             if let Ok((cmd, stamp16)) = battle::decode_extended_command_stamped(bytes) {
                 if cmd.epoch == peer.token.epoch {
+                    if let Some(probe) = &peer.probe {
+                        probe.visited(cmd.sequence);
+                    }
                     let revision = self.runtime.movement().world().motion_revision(peer.entity)
                         .map_err(|e| format!("motion revision: {e:?}"))?;
                     if cmd.revision < revision { return Ok(()); }

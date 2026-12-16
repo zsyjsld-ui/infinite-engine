@@ -82,3 +82,22 @@ export function aggregate(node) {
   if(live.recovery) Object.assign(live.recovery,{waiting:sum('waiting'),rate:sum('rate'),
     deferred:sum('deferred'),open:lanes.length,total:lanes.length,archives:null});
 }
+
+// Compare complete local percentiles, never average percentiles or
+// count a partition twice through the top-level host alias.
+export function combatWait(node, stale=false) {
+  if (stale || !node?.live) return '—';
+  const lanes=node.setup?.partitions;
+  const active=lanes?.length ? lanes.filter(l=>l.epoch!=='0') : [node.live];
+  let worst=null;
+  for (const lane of active) {
+    const q=lane.combatQueue;
+    if (!q || !Number.isSafeInteger(q.samples) || q.samples<16 ||
+        !Number.isFinite(q.ageMs) || q.ageMs<0 || q.ageMs>10000 ||
+        !Number.isFinite(q.p95Us) || q.p95Us<0) continue;
+    if (!worst || q.p95Us>worst.combatQueue.p95Us) worst=lane;
+  }
+  if (!worst) return '暂无近期样本';
+  const ms=(worst.combatQueue.p95Us/1000).toFixed(1)+' ms';
+  return Number.isSafeInteger(worst.slot) ? '分线 '+worst.slot+' · '+ms : ms;
+}

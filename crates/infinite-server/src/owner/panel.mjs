@@ -1,4 +1,4 @@
-import {aggregate} from './host.mjs';
+import {aggregate,combatWait} from './host.mjs';
 import {hostAction} from './host.mjs';
 import {quickPanel} from './quick.mjs';
 import {capacity,planningSignal} from './planning.mjs';
@@ -312,6 +312,7 @@ function details() {
     $('signals').innerHTML=[
       ['建议新增',plan.label],
       ['计算占用',pct(r.compute)],['主步迟到占比',pct(r.late)],['确认延迟占比',pct(r.delayed)],
+      ['战斗排队 P95（最慢分线）',combatWait(n,stale)],
       ['压缩计算上限',mode??'—'],['移动细节',detail??'—'],
       ['封包检测到出口压力',r.packingPressure==null?'—':r.packingPressure?'是':'否'],
     ].map(v=>detailPair(...v)).join('');

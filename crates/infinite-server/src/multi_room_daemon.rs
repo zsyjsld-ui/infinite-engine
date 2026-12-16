@@ -84,6 +84,8 @@ pub use admission::AdmissionStats;
 mod bandwidth;
 mod groups;
 mod scheduling;
+pub(crate) mod combat_queue;
+pub use combat_queue::CombatQueueStats;
 pub(crate) mod packing;
 pub use packing::PackingStats;
 pub use crate::adaptive::PackingEffort;
@@ -319,7 +321,7 @@ struct ShardJoinInfo {
     session_epoch: u64,
     map_hash: [u8; 32],
     owner_pos: GridPosition,
-    inbound_tx: mpsc::Sender<Vec<u8>>,
+    inbound_tx: combat_queue::Inbox,
 }
 
 struct RelayRoute {
@@ -480,6 +482,7 @@ struct EdgeDaemonShared {
     // Transport tasks await their turn before entering the synchronous pool.
     simulation_turn: groups::Turns,
     combat_wakes: Vec<scheduling::CombatWake>,
+    combat_queue: Arc<combat_queue::Window>,
     pool: groups::Groups,
     // Mount serialization precedes topology. Network admission never takes
     // this mutex, including while a recovery is waiting on durable storage.
@@ -672,7 +675,7 @@ impl EdgeDaemonShared {
                     .map(|v| v.position)
                     .unwrap_or(GridPosition { x: 512, y: 512 });
                 let inbound_tx = bs
-                    .peer_inbound_sender(internal_account_id)
+                    .timed_inbox(internal_account_id, &self.combat_queue)
                     .ok_or_else(|| "missing peer inbound queue".to_string())?;
                 Ok::<_, String>(ShardJoinInfo {
                     guest_stats: guest,
@@ -895,6 +898,7 @@ impl MultiRoomEdgeServer {
             packs: RwLock::new(PackRegistry::new()),
             federation: RwLock::new(None),
             simulation_turn: groups::Turns::new(pool.len()),
+            combat_queue: Arc::default(),
             combat_wakes: (0..pool.len()).map(|_| scheduling::CombatWake::default()).collect(),
             pool,
             map_installation: Mutex::default(),
@@ -2137,6 +2141,11 @@ impl MultiRoomEdgeServer {
         self.shared.admission.stats(&self.shared)
     }
 
+    /// Last 512 sampled waits from authoritative enqueue to shard validation.
+    pub fn combat_queue_stats(&self) -> CombatQueueStats {
+        self.shared.combat_queue.snapshot()
+    }
+
     /// New connections before authentication, shared by HTTP, WS and WT.
     pub fn ingress_stats(&self) -> IngressStats {
         self.shared.ingress.stats()
@@ -2280,7 +2289,7 @@ enum InboundRoute {
     LocalShard {
         shard_id: u64,
         token: ControlToken,
-        inbound_tx: mpsc::Sender<Vec<u8>>,
+        inbound_tx: combat_queue::Inbox,
     },
     VpcTrunk {
         trunk: VpcTrunkClientHandle,
@@ -3831,7 +3840,7 @@ struct AuthorityTunnelEntry {
     shard_id: u64,
     identity: ShardAccount,
     player_out_tx: mpsc::Sender<Vec<u8>>,
-    inbound_tx: mpsc::Sender<Vec<u8>>,
+    inbound_tx: combat_queue::Inbox,
     pump_task: JoinHandle<()>,
 }
 

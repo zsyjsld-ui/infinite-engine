@@ -44,6 +44,6 @@ pub use edge_http::{
     guess_mime_type, sync_http_handler,
 };
 pub use multi_room_daemon::{
-    AdmissionStats, DirectMapSessionGrant, InboundRateLimitConfig, IngressStats, PackingEffort, PackingStats, UnifiedEdgeConfig, UnifiedEdgeHost,
+    AdmissionStats, CombatQueueStats, DirectMapSessionGrant, InboundRateLimitConfig, IngressStats, PackingEffort, PackingStats, UnifiedEdgeConfig, UnifiedEdgeHost,
 };
 pub use world_worker_pool::{OfflineArchive, OfflineArchiveStats, WorldShardSpec};

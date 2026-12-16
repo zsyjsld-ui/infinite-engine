@@ -102,7 +102,25 @@ test('parked, joining and unconfirmed stops are never presented as active or sim
   assert.match(fleet([site('draining')],['B']).result.title,/存档/);
 });
 
-import {aggregate} from './host.mjs';
+import {aggregate,combatWait} from './host.mjs';
+
+test('battle wait shows the slowest sampled live lane and drops stale observations',()=>{
+  const q={p95Us:24520,samples:120,ageMs:800};
+  const n={live:{combatQueue:q}};
+  assert.equal(combatWait(n),'24.5 ms');
+  n.setup={partitions:[
+    {slot:1,epoch:'0',combatQueue:{...q,p95Us:600000}},
+    {slot:2,epoch:'3',combatQueue:{...q,p95Us:41200}},
+    {slot:3,epoch:'4',combatQueue:{...q,p95Us:60000,ageMs:10001}},
+    {slot:4,epoch:'5',combatQueue:{...q,p95Us:70000,samples:2}},
+    {slot:5,epoch:'6',combatQueue:q},
+    {slot:6,epoch:'7'},
+  ]};
+  assert.equal(combatWait(n),'分线 2 · 41.2 ms');
+  assert.equal(combatWait(n,true),'—');
+  n.setup.partitions.length=1;
+  assert.equal(combatWait(n),'暂无近期样本');
+});
 
 test('ingress counters count active partitions once and avoid stale or partial totals',()=>{
   const counters={base:512,limit:512,reduced:false,reductions:2,opens:900,recent:4,

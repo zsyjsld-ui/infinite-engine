@@ -14,6 +14,16 @@ pub use http::{Console,Key};
 
 // Only aggregate values cross the authenticated management channel. This
 // serializer is shared by the single-host and per-partition views.
+fn combat_queue_json(host: &Host) -> String {
+    let s = host.combat_queue_stats();
+    match s.last_sample_age_ms {
+        Some(age) => format!(
+            r#"{{"samples":{},"p50Us":{},"p95Us":{},"maxUs":{},"ageMs":{age}}}"#,
+            s.samples, s.p50_us, s.p95_us, s.max_us),
+        None => "null".into(),
+    }
+}
+
 fn ingress_json(host: &Host) -> String {
     let s = host.ingress_stats();
     format!(concat!(
@@ -161,7 +171,7 @@ impl Local {
                 r#""warningKind":"{}","motionQuality":"{:?}","effort":"{:?}","packingPressure":{},"delayed":{},"late":{},"thinned":{},"#,
                 r#""storage":"{:?}","pending":{},"oldest":{},"failed":{},"overdue":{},"blocked":{},"#,
                 r#""sizing":{},"maintenance":{},"paceSeconds":{},"batch":{},"#,
-                r#""accepted":{},"timeouts":{},"entry":{},"ingress":{},"checkpoints":{},"recovery":{}}}"#),
+                r#""accepted":{},"timeouts":{},"entry":{},"ingress":{},"combatQueue":{},"checkpoints":{},"recovery":{}}}"#),
                 host.local_addr(),a.epoch,*version,host.owner_switches(),host.mounted_world_map_count(),
                 number(assessment.map(|s|s.players)),number(assessment.and_then(|s|s.recommended_players)),
                 number(assessment.map(|s|s.compute_bps)),json_quote(&pressure),
@@ -172,7 +182,7 @@ impl Local {
                 assessment.is_some_and(|v| v.motion_thinned),
                 storage.phase,storage.pending,storage.oldest_pending_ms,storage.failed_archives,
                 storage.checkpoint_overdue(),storage.memory.blocked,
-                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,host.entry_json(),ingress_json(host),checkpoint_json(a.checkpoints),recovery)
+                sizing,host.in_maintenance(),host.owner_pacing(),admission.batch_per_50ms,admission.accepted,admission.timed_out,host.entry_json(),ingress_json(host),combat_queue_json(host),checkpoint_json(a.checkpoints),recovery)
         } else { "null".into() };
         let setup=self.station.as_ref().map(|s|s.status()).unwrap_or_else(||"null".into());
         let transfers=self.group.clone().or_else(||self.station.as_ref().and_then(|s|s.group()))

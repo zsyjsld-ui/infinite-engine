@@ -166,36 +166,63 @@ struct Step {
     peaks: ShardPeaks,
 }
 
-// Only the coordinator advances a world. A successful enqueue can ask it
-// to reconsider the next deadline once, even during a burst of inputs.
+// One bounded arrival window per group. Hash collisions can only
+// underestimate the number of participants. Copies of one input on two
+// transports (or many inputs from one controller) cannot prime a wave.
+#[derive(Clone, Copy, Default)]
+struct Arrivals {
+    first: u64,
+    latest: u64,
+    peers: u128,
+}
+
+impl Arrivals {
+    fn record(&mut self, now: u64, id: u64) -> bool {
+        let first = self.peers == 0;
+        if first {
+            self.first = now;
+        }
+        self.latest = self.latest.max(now);
+        self.peers |= 1 << (id.wrapping_mul(0x9e3779b97f4a7c15) >> 57);
+        first
+    }
+    fn clustered(self) -> bool {
+        self.peers.count_ones() >= 8 && self.latest.saturating_sub(self.first) <= 18
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CombatWake {
-    pending: AtomicBool,
+    pending: Mutex<Arrivals>,
     coordinator: std::sync::OnceLock<std::thread::Thread>,
 }
 
 impl CombatWake {
-    fn notify(&self) {
-        if !self.pending.swap(true, Ordering::Release) {
+    fn notify(&self, now: u64, id: u64) {
+        let first = self.pending.lock().expect("combat wake").record(now, id);
+        if first {
             if let Some(thread) = self.coordinator.get() {
                 thread.unpark();
             }
         }
     }
+    fn take(&self) -> Arrivals {
+        std::mem::take(&mut *self.pending.lock().expect("combat wake"))
+    }
 }
-
-fn combat_input(bytes: &[u8], epoch: u64) -> bool {
+fn combat_sequence(bytes: &[u8], epoch: u64) -> Option<u64> {
     use infinite_protocol::battle::{decode_extended_command_stamped, ExtendedBattleInput};
     use infinite_runtime::BattleInput;
-    bytes.starts_with(b"NB01\x02")
-        && decode_extended_command_stamped(bytes).is_ok_and(|(cmd, _)| {
-            cmd.epoch == epoch
-                && cmd.sequence != 0
-                && !matches!(
-                    cmd.input,
-                    ExtendedBattleInput::Runtime(BattleInput::Move(_))
-                )
-        })
+    if !bytes.starts_with(b"NB01\x02") {
+        return None;
+    }
+    let (cmd, _) = decode_extended_command_stamped(bytes).ok()?;
+    (cmd.epoch == epoch
+        && !matches!(
+            cmd.input,
+            ExtendedBattleInput::Runtime(BattleInput::Move(_))
+        ))
+    .then_some(cmd.sequence)
 }
 
 impl EdgeDaemonShared {
@@ -206,15 +233,25 @@ impl EdgeDaemonShared {
         &self,
         shard: u64,
         token: ControlToken,
-        tx: &mpsc::Sender<Vec<u8>>,
+        inbox: &combat_queue::Inbox,
         bytes: Vec<u8>,
     ) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
-        let combat = combat_input(&bytes, token.epoch);
-        tx.try_send(bytes)?;
-        if combat {
-            if let Some(lane) = self.pool.location(shard) {
-                self.combat_wakes[lane].notify();
+        let Some(seq) = combat_sequence(&bytes, token.epoch) else {
+            return inbox.tx.try_send(bytes);
+        };
+        let permit = match inbox.tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(mpsc::error::TrySendError::Full(bytes))
             }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(mpsc::error::TrySendError::Closed(bytes))
+            }
+        };
+        inbox.probe.mark(seq);
+        permit.send(bytes);
+        if let Some(lane) = self.pool.location(shard) {
+            self.combat_wakes[lane].notify(self.now_ms(), token.id);
         }
         Ok(())
     }
@@ -225,12 +262,7 @@ impl EdgeDaemonShared {
 // the first player after a burst doesn't pay the whole advance at once.
 fn turn_deadline(pacer: &TickPacer, period: u64, last: u64, combat: bool) -> u64 {
     let due = pacer.next_ms;
-    let health = pacer.health;
-    if period < 30
-        || health.under_pressure
-        || health.last_lateness_ms >= period / 4
-        || health.last_work_us >= period * 400
-    {
+    if !can_advance(pacer, period) {
         return due;
     }
     let lead = (period / 3).min(16);
@@ -243,13 +275,110 @@ fn turn_deadline(pacer: &TickPacer, period: u64, last: u64, combat: bool) -> u64
     goal.max(last.saturating_add(period - lead)).min(due)
 }
 
+// Centre the borrowable portion of the next turns on recent waves.
+// Use an absolute phase relative to the original grid, never add
+// successive errors. A burst cannot push the clock away by a full turn.
+#[derive(Default)]
+struct WaveClock {
+    until: u64,
+    shift: u64,
+    goal: u64,
+    peak: u32,
+    crowded: bool,
+}
+
+impl WaveClock {
+    // Only the standard 20 Hz clock is tuned. During a synchronized
+    // fight the first packet often beats the rest by one refresh.
+    // All limits refer to the FIRST packet, even under constant input.
+    fn deadline(&self, pacer: &TickPacer, period: u64, last: u64, arrivals: Arrivals) -> u64 {
+        let count = arrivals.peers.count_ones();
+        let due = turn_deadline(pacer, period, last, count != 0);
+        let warm = last < self.until;
+        if (!warm && !self.crowded) || period != 50 || !can_advance(pacer, period) {
+            return due;
+        }
+        let latest = pacer.next_ms.saturating_add((49 - self.shift).min(8));
+        if count == 0 {
+            return if warm {
+                last.saturating_add(period + 4).min(latest)
+            } else {
+                due
+            };
+        }
+        // On a large map probe for siblings before spending the lead.
+        // An already complete wave doesn't need the full collection time.
+        // Two early controllers can precede a large wave by an entire
+        // refresh. A single controller can never request that interval.
+        let gather = if count == 1 || (count < 4 && self.peak < 16) {
+            if warm {
+                5
+            } else {
+                2
+            }
+        } else if !warm && !arrivals.clustered() {
+            2
+        } else if warm && count >= self.peak {
+            8
+        } else {
+            22
+        };
+        due.max(arrivals.first.saturating_add(gather))
+            .min(latest)
+            .min(last.saturating_add(period + 8))
+    }
+
+    fn advance(&mut self, pacer: &mut TickPacer, period: u64, now: u64, arrivals: Arrivals) {
+        if period != 50 || !can_advance(pacer, period) {
+            return;
+        }
+        if arrivals.clustered() {
+            // Aim the boundary 24 ms after the centre. Once locked,
+            // follow the shortest difference around the 50 ms clock:
+            // a 49 -> 1 ms sample must not move the grid back 48 ms.
+            let centre = arrivals.first + (arrivals.latest - arrivals.first) / 2;
+            let base = pacer.next_ms - self.shift;
+            let wanted = (centre % period + 24 + period - base % period) % period;
+            if now >= self.until {
+                self.peak = 0;
+                self.goal = wanted;
+            } else {
+                let error = ((wanted + 75 - self.goal) % 50) as i64 - 25;
+                if error.abs() > 3 {
+                    self.goal = (self.goal as i64 + error.clamp(-2, 2)).clamp(0, 49) as u64;
+                }
+            }
+            self.peak = self.peak.max(arrivals.peers.count_ones());
+            self.until = now.saturating_add(600);
+        }
+        if now >= self.until {
+            self.goal = 0;
+        }
+        let next = self
+            .goal
+            .clamp(self.shift.saturating_sub(4), self.shift + 4);
+        pacer.next_ms = pacer.next_ms - self.shift + next;
+        self.shift = next;
+    }
+}
+
+fn can_advance(pacer: &TickPacer, period: u64) -> bool {
+    let health = pacer.health;
+    period >= 30
+        && !health.under_pressure
+        && health.last_lateness_ms < period / 4
+        && health.last_work_us < period * 400
+}
+
 fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<Node>>) {
     let mut last = host.now_ms();
     let mut pacer = TickPacer::new(period, last);
     let signal = &host.combat_wakes[index];
+    let mut waves = WaveClock::default();
     let _ = signal.coordinator.set(std::thread::current());
     while !*host.stopping.borrow() {
-        let due = turn_deadline(&pacer, period, last, signal.pending.load(Ordering::Acquire));
+        let arrivals = *signal.pending.lock().expect("combat wake");
+        let due = waves.deadline(&pacer, period, last, arrivals);
         let delay = due.saturating_sub(host.now_ms());
         if delay != 0 {
             std::thread::park_timeout(Duration::from_millis(delay));
@@ -259,9 +388,10 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         let turn = host.simulation_turn.lanes[index].blocking_lock();
         if *host.stopping.borrow() { break; }
         let start = host.now_ms();
-        signal.pending.store(false, Ordering::Release);
+        let batch = signal.take();
         last = start;
         let wake = pacer.wake(start);
+        waves.advance(&mut pacer, period, start, batch);
         let (stride, headroom, quality) = node.lock().expect("node budget").prepare(&host, index, start, pacer.packing_effort());
         if index == 0 { host.retire_migrations(); }
         let (active, delayed);
@@ -275,6 +405,7 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
             work_ns = pool.step_isolated(wake.first_ms.min(start)).sum_shard_cpu_ns;
             peaks = pool.step_peaks;
             (active, delayed) = pool.motion_feedback();
+            waves.crowded = active >= 16;
             if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
                 work_ns = work_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
                 peaks.merge(pool.step_peaks);
@@ -325,6 +456,7 @@ mod tests {
 
     #[test]
     fn only_current_battle_commands_hint_the_coordinator() {
+        let combat_input = |bytes: &[u8], epoch| combat_sequence(bytes, epoch).is_some();
         use infinite_core::EntityId;
         use infinite_protocol::battle::{self, Command, ExtendedBattleInput, ExtendedCommand};
         use infinite_runtime::{BattleInput, Input};
@@ -375,10 +507,10 @@ mod tests {
             for i in 1..=500 {
                 if (i - 1) % stride == 0 {
                     for _ in 0..100 {
-                        signal.notify();
+                        signal.notify(last, 1);
                     }
                 }
-                let combat = signal.pending.swap(false, Ordering::Acquire);
+                let combat = signal.take().peers != 0;
                 assert_eq!(combat, (i - 1) % stride == 0);
                 let turn = turn_deadline(&pacer, 50, last, combat);
                 assert!((34..=54).contains(&(turn - last)));
@@ -394,6 +526,93 @@ mod tests {
             }
             assert_eq!(pacer.health.missed_deadlines, 0);
             assert_eq!(pacer.next_ms, 25050);
+        }
+    }
+
+    #[test]
+    fn one_controller_cannot_prime_an_extra_wait_and_pressure_cancels_it() {
+        let mut arrivals = Arrivals::default();
+        for i in 0..100 {
+            assert_eq!(arrivals.record(40, 100), i == 0);
+        }
+        assert!(!arrivals.clustered());
+        for i in 1..=20 {
+            arrivals.record(44, i);
+        }
+        assert!(arrivals.clustered());
+        let mut pacer = TickPacer::new(50, 0);
+        pacer.wake(0);
+        let clock = WaveClock {
+            until: 100,
+            peak: 30,
+            ..Default::default()
+        };
+        assert_eq!(clock.deadline(&pacer, 50, 0, arrivals), 58);
+        arrivals.record(61, 50);
+        assert!(!arrivals.clustered());
+        let mut early = Arrivals::default();
+        early.record(36, 1);
+        assert_eq!(clock.deadline(&pacer, 50, 0, early), 41);
+        early.record(40, 1);
+        assert_eq!(clock.deadline(&pacer, 50, 0, early), 41);
+        early.record(40, 2);
+        assert_eq!(clock.deadline(&pacer, 50, 0, early), 58);
+        early.record(40, 3);
+        early.record(40, 4);
+        assert_eq!(clock.deadline(&pacer, 50, 0, early), 58);
+        pacer.health.under_pressure = true;
+        assert_eq!(clock.deadline(&pacer, 50, 0, early), 50);
+        let mut custom = TickPacer::new(40, 0);
+        custom.wake(0);
+        assert_eq!(
+            clock.deadline(&custom, 40, 0, early),
+            turn_deadline(&custom, 40, 0, true)
+        );
+    }
+
+    #[test]
+    fn repeated_attacks_at_every_phase_keep_the_clock_bounded_then_return_to_idle() {
+        for phase in 0..50 {
+            let mut pacer = TickPacer::new(50, 0);
+            pacer.wake(0);
+            let mut waves = WaveClock::default();
+            let mut last = 0;
+            let mut incoming = 200 + phase;
+            let mut attacks = 0;
+            let mut worst = 0;
+            for step in 1..=600 {
+                let mut arrivals = Arrivals::default();
+                waves.crowded = true;
+                let idle = waves.deadline(&pacer, 50, last, arrivals);
+                if incoming <= idle && attacks < 100 {
+                    for id in 1..=100 {
+                        arrivals.record(incoming, id);
+                    }
+                    attacks += 1;
+                }
+                let deadline = waves.deadline(&pacer, 50, last, arrivals);
+                let at = if arrivals.peers == 0 {
+                    deadline
+                } else {
+                    deadline.max(incoming)
+                };
+                if arrivals.peers != 0 {
+                    if attacks > 12 {
+                        worst = worst.max(at - incoming);
+                    }
+                    incoming += 200;
+                }
+                assert!((34..=58).contains(&(at - last)));
+                pacer.wake(at);
+                waves.advance(&mut pacer, 50, at, arrivals);
+                assert_eq!(pacer.next_ms, (step + 1) * 50 + waves.shift);
+                assert!(waves.shift < 50);
+                last = at;
+            }
+            assert_eq!(attacks, 100);
+            assert!(worst <= 18, "phase={phase}, worst={worst}");
+            assert_eq!(waves.shift, 0);
+            assert_eq!(pacer.health.missed_deadlines, 0);
         }
     }
 

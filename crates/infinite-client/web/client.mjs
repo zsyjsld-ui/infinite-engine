@@ -525,6 +525,7 @@ export class NativeClient {
   _observeInputAck() {
     if (!this.e.received_sequence) return;
     const received = BigInt.asUintN(64, this.e.received_sequence());
+    if (this.combatTiming?.pending.size) this.combatTiming.confirm(received,performance.now());
     if (received > this.lastAckedServerSeq) this.lastAckedServerSeq = received;
     const state = this.unackedMove;
     if (!state || received < state.seq) return;
@@ -722,6 +723,7 @@ export class NativeClient {
     const hybrid = socket.isWebTransport && typeof socket.sendUnreliable === 'function';
     if (hybrid) this.setDatagramMode(true);
     const movement = kind >= 0 && kind <= 4;
+    if (!movement) this.combatTiming?.sent(seq,kind,performance.now());
     const pending = this.unackedMove;
     const hasPending = pending && pending.seq > this.lastAckedServerSeq;
     const stalled = hasPending && pending.firstSeq > this.lastAckedServerSeq;
@@ -777,6 +779,7 @@ export class NativeClient {
     return this.sealWire(this.output(this.e.make_ping(BigInt(nowUs))));
   }
   disconnect() {
+    this.combatTiming?.suspend();
     this._clearUnackedMove();
     this.ready = false;
     this.wireSealed = false;
