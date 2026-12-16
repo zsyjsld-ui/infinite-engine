@@ -50,6 +50,8 @@ test('page accepts different destination geometry and restores the ticket issuer
   };
   const wasm = globalThis.WebAssembly;
   let compiled, instances = 0;
+  let wall = Date.now();
+  t.mock.method(Date, 'now', () => wall);
   const extensions=[];
   const globals={
     onTestPanel:options=>extensions.push(options),
@@ -65,6 +67,10 @@ test('page accepts different destination geometry and restores the ticket issuer
     fetch:async url=>{
       urls.push(url);
       if (url === '/session') return new Response(JSON.stringify(sessionPayload));
+      if (url === '/maps/3/map.bin') {
+        wall += 12000;
+        sessionPayload = {...sessionPayload,ws:'ws://localhost/new-lobby'};
+      }
       assert.ok(Object.hasOwn(assets,url),url);
       return new Response(assets[url]);
     },
@@ -115,8 +121,12 @@ test('page accepts different destination geometry and restores the ticket issuer
   const returned=await nextSocket(4);
   feed(returned,welcome(a,4n));
   // Cutover from battle scene (NativeBattleClient) -> pure movement scene (NativeClient) MUST call init_map, not init_battle_map!
-  sessionPayload = {ws:'ws://localhost/lobby', mapId:3, token:moveToken.toString('base64')};
+  const before = urls.filter(url=>url==='/session').length;
+  sessionPayload = {ws:'ws://localhost/lobby', mapId:3, token:moveToken.toString('base64'),ticketTtlMs:10000};
   element('reconnect').onclick();const lobby=await nextSocket(5);
+  assert.equal(lobby.url,'ws://localhost/new-lobby');
+  assert.equal(urls.filter(url=>url==='/session').length,before+2);
+  assert.equal(urls.filter(url=>url==='/maps/3/map.bin').length,1);
   assert.equal(String.fromCharCode(...lobby.sent[0].subarray(0,4)),'NM04');
   assert.equal(element('title').textContent,'无限引擎 · Lobby');
   feed(lobby,movementWelcome(c,5n));

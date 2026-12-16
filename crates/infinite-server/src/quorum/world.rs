@@ -18,6 +18,8 @@ pub(crate) mod reconnect;
 pub use reconnect::{Stats as ReconnectStats,Retry as ReconnectRetry,Pressure as ReconnectPressure};
 use images::{Images,CONTROL};
 
+const ENTRY_TTL_MS: u64 = 10_000;
+
 #[derive(Clone)]
 pub struct Map {
     pub archive:ArchiveSpec,
@@ -188,7 +190,7 @@ impl World {
         if !self.fence.ready() || host.world_stopping() || host.in_maintenance() { return Err(Error::Stopped); }
         let result=tokio::task::spawn_blocking(move || {
             let id=getrandom::u64().map_err(|_|Error::Stopped)?.max(1);
-            let ticket=host.issue_direct_map_entry_session(player.account,id,slot.map,slot.channel,10_000)
+            let ticket=host.issue_direct_map_entry_session(player.account,id,slot.map,slot.channel,ENTRY_TTL_MS)
                 .map_err(Error::Archive)?;
             Ok::<_,Error>((ticket,pass))
         }).await.map_err(|_|Error::Stopped)?;
@@ -219,7 +221,7 @@ impl World {
                 .with_header("Cache-Control","no-store"),
             Err(_)=>return unavailable(),
         };
-        let mut fields=format!(r#""ws":{},"token":"{}","mapId":{},"channelId":{},"mapEpoch":"{}","maintenanceCheck":true,"nodeId":{}"#,
+        let mut fields=format!(r#""ws":{},"token":"{}","mapId":{},"channelId":{},"mapEpoch":"{}","maintenanceCheck":true,"nodeId":{},"ticketTtlMs":{ENTRY_TTL_MS}"#,
             crate::edge_http::json_quote(&ticket.ws_endpoint),Base64::encode_string(&ticket.token_bytes),
             ticket.map_id.0,ticket.channel_id.0,ticket.map_epoch,self.node.0);
         if let Some(keys)=ticket.bootstrap_keys {

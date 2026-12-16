@@ -8,6 +8,43 @@ const ok = (mapEpoch, channelId = 1) => ({
   ok:true, json:async () => ({ws:'wss://edge.test/ws', token:btoa('demo'), mapId:8, channelId, mapEpoch}),
 });
 
+test('slow scene changes renew only the affected entry, including time spent fetching it',async t => {
+  const pool = new SessionPool(paths,page);
+  let now = 200, wall = 10000, count = 0;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(Date,'now',()=>wall);
+  t.mock.method(globalThis,'fetch',async () => {
+    now += 1200;
+    return {ok:true, json:async()=>({...await ok('1').json(),token:btoa(String(++count)),ticketTtlMs:10000})};
+  });
+  const first = await pool.fresh();
+  now += 6799;
+  assert.equal(pool.needsRenewal(first),false);
+  now++;
+  assert.equal(pool.needsRenewal(first),true);
+  const next = await pool.fresh();
+  assert.notEqual(next.token,first.token);
+  assert.equal(pool.needsRenewal(next),false);
+  assert.equal(pool.needsRenewal(first),true);
+  wall += 8001; // Sleep on systems where the monotonic clock pauses.
+  assert.equal(pool.needsRenewal(next),true);
+});
+
+test('unmanaged grants and invalid lifetime hints never force a second admission',async t => {
+  const pool = new SessionPool(paths,page);
+  let now = 0;
+  t.mock.method(performance,'now',()=>now);
+  for (const ticketTtlMs of [undefined,null,'10000',0,-1,1.5,true,60001]) {
+    const fetch = t.mock.method(globalThis,'fetch',async()=>({
+      ok:true,json:async()=>({...await ok('1').json(),ticketTtlMs}),
+    }));
+    const grant = await pool.fresh();
+    now += 120000;
+    assert.equal(pool.needsRenewal(grant),false);
+    fetch.mock.restore();
+  }
+});
+
 test('rotate on outage, stick to healthy entry and never leak queries to another origin', async t => {
   const pool = new SessionPool(paths,page);
   const calls = [];

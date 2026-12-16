@@ -2108,6 +2108,19 @@ class LoginTest(unittest.TestCase):
         status[2]["closed"]=False
         self.assertEqual(b.select_slot([2]),2)
 
+    def test_login_preserves_only_bounded_ticket_lifetimes(self):
+        from unittest.mock import MagicMock
+        data=dict(mapId=2,channelId=1,mapEpoch="7",nodeId=1,token="one")
+        response=MagicMock(status=200)
+        response.getheader.return_value=""
+        with patch.object(login.http.client,"HTTPConnection") as connection:
+            connection.return_value.getresponse.return_value=response
+            for ttl in (None,10000,"10000",True,0,-1,60001):
+                response.read.return_value=json.dumps(dict(data,ticketTtlMs=ttl))
+                code,_,grant=self.b.nodes[0].request(2,100,login.SESSION)
+                self.assertEqual(code,200)
+                self.assertEqual(grant.get("ticketTtlMs"),10000 if ttl==10000 else None)
+
     def test_udp_requires_config_and_a_pin_from_the_current_issuer(self):
         from unittest.mock import MagicMock
         pin=login.base64.b64encode(bytes(range(32))).decode()

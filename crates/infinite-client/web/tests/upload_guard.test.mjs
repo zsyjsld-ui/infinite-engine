@@ -168,3 +168,78 @@ test('revoke sharing immediately interrupts uploads, not a separate download',()
   assert.equal(d.join,true);
   d.close();
 });
+
+test('combat under pressure skips only unproven long paths while fallback is viable',async t=>{
+  let now=1000;
+  t.mock.method(performance,'now',()=>now);
+  const d=new AssetDelivery({managed:false});
+  d.participate(true,true);
+  d.floor=768;
+  const data=new Uint8Array(65536);
+  const link={peer:{kbps:2048},dc:{readyState:'open'},longPathUntil:31000,
+    get:async()=>data,close(){}};
+  d.links.set('path',link);
+  const request=()=>d.request('file',data.length);
+  d.connecting();
+  const pressure=()=>d.gameFrame({clockMs:280,samples:5,echo:now},16,1,false);
+  pressure();
+  assert.equal(await request(),data);
+  d.combat();
+  assert.equal(await request(),null);
+  assert.equal(d.status().bypassed,1);
+  assert.equal(await d.request('small',4096),data);
+  link.speed=1500;link.speedUntil=now+200;
+  assert.equal(await request(),data);
+  now+=201;
+  assert.equal(await request(),null);
+  link.longPathUntil=now;
+  assert.equal(await request(),data);
+  link.longPathUntil=31000;
+  d.originResult(0,0,0);
+  assert.equal(await request(),data);
+  d.originResult(65536,600,0);
+  now+=5000;
+  assert.equal(await request(),data);
+  pressure();
+  assert.equal(await request(),null);
+  now+=3000;
+  assert.equal(await request(),data);
+  d.close();
+});
+
+test('channel startup samples only the selected pair without blocking on browser stats',async t=>{
+  const saved=globalThis.RTCPeerConnection;
+  t.after(()=>{
+    if (saved===undefined) delete globalThis.RTCPeerConnection;
+    else globalThis.RTCPeerConnection=saved;
+  });
+  let calls=0;
+  globalThis.RTCPeerConnection=class {
+    async getStats(){
+      calls++;
+      if (calls===3) throw Error('stats unavailable');
+      return new Map([
+        ['unselected',{type:'candidate-pair',state:'succeeded',currentRoundTripTime:1}],
+        ['selected',{type:'candidate-pair',state:'succeeded',currentRoundTripTime:calls===1?0.29:0.04}],
+        ['transport',{type:'transport',selectedCandidatePairId:'selected'}],
+      ]);
+    }
+    close(){}
+  };
+  for(const distant of [true,false,false]){
+    const d=new AssetDelivery({managed:false,fetcher:async()=>Response.json({
+      selection:1,floor:768,peers:[{pair:'p',dial:false}],signals:[],
+    })});
+    await d.attach({counters:{peerBytes:0}});
+    d.participate(true);
+    await d.poll();
+    const l=d.links.get('p');
+    l.pc.ondatachannel({channel:{label:'ie-blocks-1',ordered:true,readyState:'open'}});
+    l.dc.onopen();
+    assert.equal(d.status().connected,1);
+    await Promise.resolve();
+    assert.equal(l.longPathUntil>performance.now(),distant);
+    d.close();
+  }
+  assert.equal(calls,3);
+});

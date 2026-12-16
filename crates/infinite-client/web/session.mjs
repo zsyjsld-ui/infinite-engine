@@ -55,6 +55,7 @@ export class SessionPool {
     this.index = 0;
     this.round = 0;
     this.epochs = new Map();
+    this.issued = new WeakMap();
     this.page = page;
     this.readings = new Map();
     this.avoid = new Map();
@@ -207,6 +208,16 @@ export class SessionPool {
     }
   }
 
+  // The timer starts before the successful request, including its return
+  // trip and any route survey. Keep a handshake margin after a slow map
+  // load. A suspended browser may advance only one of the two clocks.
+  needsRenewal(grant) {
+    const stamp = this.issued.get(grant);
+    if (!stamp) return false;
+    const elapsed = Math.max(performance.now()-stamp.at, Date.now()-stamp.wall);
+    return elapsed >= stamp.ttl - Math.min(2000, stamp.ttl/4);
+  }
+
   async fresh(search = '') {
     this.cancel();
     const current = this.round;
@@ -216,6 +227,7 @@ export class SessionPool {
       const timer = setTimeout(() => controller.abort(), 3500);
       try {
         // Do not forward the page's query or referrer to another origin.
+        const at = performance.now(), wall = Date.now();
         const response = await fetch(href + (same ? search : ''), {
           cache:'no-store', credentials:'include', redirect:'error', referrerPolicy:'no-referrer',
           signal:controller.signal,
@@ -264,6 +276,10 @@ export class SessionPool {
           clearTimeout(timer);
           await this.select(grant,ws,this.entries[this.index],controller.signal);
           if (current !== this.round || controller.signal.aborted) throw Error('会话已过期');
+        }
+        const ttl = grant.ticketTtlMs;
+        if (Number.isSafeInteger(ttl) && ttl > 0 && ttl <= 60000) {
+          this.issued.set(grant, {at, wall, ttl});
         }
         return grant;
       } catch (error) {

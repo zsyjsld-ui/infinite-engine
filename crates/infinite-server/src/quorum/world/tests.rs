@@ -304,6 +304,7 @@ async fn authenticated_session_is_scoped_and_cross_origin_requires_explicit_allo
     let lower=response.to_lowercase();
     assert!(lower.contains("access-control-allow-origin: https://client.test"));
     assert!(lower.contains("cache-control: no-store"));
+    assert!(response.contains(&format!(r#""ticketTtlMs":{ENTRY_TTL_MS}"#)));
     let token=response.split("\"token\":\"").nth(1).unwrap().split('"').next().unwrap();
     let bytes=Base64::decode_vec(token).unwrap();
     let decoded=infinite_protocol::cluster::ClientRedirectResumeWire::decode(&bytes).unwrap();

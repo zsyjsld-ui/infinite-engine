@@ -137,6 +137,9 @@ class Node:
                 return FAIL
             # No private endpoints or unverified transport hints reach the browser.
             result = {name:data[name] for name in ("mapId","channelId","mapEpoch","nodeId","token")}
+            ttl = data.get("ticketTtlMs")
+            if type(ttl) is int and 0 < ttl <= 60000:
+                result["ticketTtlMs"] = ttl
             if "wireBootstrap" in data:
                 result["wireBootstrap"] = data["wireBootstrap"]
             # Public UDP forwarding is opt-in. Use the pin from this exact

@@ -44,7 +44,13 @@ class Link {
     if (dc.label!=='ie-blocks-1' || this.dc || !dc.ordered) {dc.close();this.close();return}
     this.dc=dc;
     dc.binaryType='arraybuffer';
-    dc.onopen=()=>{if (!this.closed && !this.result) this.result=['ready',0]};
+    dc.onopen=()=>{
+      if (this.closed) return;
+      if (!this.result) this.result=['ready',0];
+      // One optional sample per channel. No addresses leave the browser,
+      // and the reader never waits for stats or a connectivity probe.
+      void this.samplePath();
+    };
     dc.onclose=dc.onerror=()=>this.close();
     dc.onmessage=({data})=>{
       if (typeof data==='string' && /^get2? [0-9a-f]{64}$/.test(data)) {
@@ -53,6 +59,20 @@ class Link {
       } else if (this.receive) this.receive(data);
       else this.close();
     };
+  }
+
+  async samplePath() {
+    try {
+      const stats=await this.pc.getStats();
+      for (const row of stats.values()) {
+        if (row.type!=='transport' || !row.selectedCandidatePairId) continue;
+        const pair=stats.get(row.selectedCandidatePairId);
+        // One round trip already consumes a complete progress window.
+        if (pair?.state==='succeeded' && Number.isFinite(pair.currentRoundTripTime) &&
+            pair.currentRoundTripTime>=0.2) this.longPathUntil=performance.now()+30000;
+        return;
+      }
+    } catch { /* Stats may be unavailable on older engines or after close. */ }
   }
 
   async send(key,frame) {
@@ -393,12 +413,21 @@ export class AssetDelivery {
     for (let i=0;i<this.waiters.length;) {
       const job=this.waiters[i];
       let best=null,top=0,busy=false,bypassed=false;
-      const reference=this.origin.reference(this.floor,performance.now());
+      const now=performance.now();
+      const reference=this.origin.reference(this.floor,now);
+      const protect=job.size>=32768 && reference>=768 &&
+        now<this.guard.battleUntil && now<this.guard.holdUntil;
       if (!this.closed && this.join && !hidden() && !constrained()) {
         for (const l of this.links.values()) {
           if (l.closed || l.peer?.serves===false || l.dc?.readyState!=='open' || job.tried.has(l)) continue;
           const kbps=l.peer?.kbps || 2048;
-          const speed=l.speedUntil<=performance.now()?0:l.speed;
+          const speed=l.speedUntil<=now?0:l.speed;
+          // During a game stall in combat, prefer a proven link or the
+          // fallback over trial transfers on a newly opened, distant peer.
+          if (protect && !speed && now<l.longPathUntil) {
+            bypassed=true;
+            continue;
+          }
           const rate=Math.min(speed||8192,kbps);
           if ((l.peer?.kbps && job.size*8/kbps>job.timeout) || slower(job.size,rate,reference)) {
             bypassed=true;

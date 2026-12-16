@@ -436,6 +436,13 @@ async function connect(handover = null) {
     if (generation !== connection) return;
     activeMapId = targetMap;
     loader.delivery?.mapLoaded(performance.now()-mapStarted);
+    // Re-enter the normal queue with the loaded scene still active. A fresh
+    // grant can change the destination, epoch, transport or bootstrap keys.
+    // A handover has its own single-use hello bound to the chosen endpoint.
+    if (!handover && sessions.needsRenewal(session)) {
+      $('loading').textContent = '地图已加载，正在更新入场凭证…';
+      return connect();
+    }
   } else travel.reset();
 
   if (session.wireBootstrap) {
