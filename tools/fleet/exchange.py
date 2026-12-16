@@ -3,6 +3,7 @@
 from collections import deque
 import hashlib
 import hmac
+import heapq
 import http.server
 import json
 import math
@@ -66,8 +67,85 @@ class Exchange:
                         uploaders=sum(x["share"] for x in self.users.values()),samples=len(times),
                         p95=times[math.ceil(len(times)*.95)-1] if times else 0)
 
+    @staticmethod
+    def quality(payload):
+        # Optional after selection=1. Never accept an identity or a global
+        # reputation score. Each observation is scoped to one current pair.
+        data=payload.get("quality")
+        if data is None:
+            return 2048,[]
+        require(type(data) is dict and set(data)=={"budget","results"} and
+                type(data["budget"]) is int and 0<=data["budget"]<=8192 and
+                type(data["results"]) is list and len(data["results"])<=2,"Invalid peer report")
+        seen=set()
+        for row in data["results"]:
+            require(type(row) is list and len(row)==3 and type(row[0]) is str and
+                    re.fullmatch("[0-9a-f]{24}",row[0]) and row[0] not in seen and
+                    row[1] in ("ok","ready","drop","fail") and type(row[2]) is int and
+                    0<=row[2]<=8192 and bool(row[2])==(row[1]=="ok"),"Invalid pair result")
+            seen.add(row[0])
+        return data["budget"],data["results"]
+
+    def feedback(self,user,rows,now):
+        history=user["history"]
+        for pair,outcome,kbps in rows:
+            other=next((tag for tag,(p,_) in user["links"].items() if p==pair),None)
+            if not other:
+                continue
+            remote=self.users[other]
+            key=remote["alias"]
+            score=history.pop(key,None)
+            if not score or now-score["at"]>120:
+                score=dict(good=0,bad=0,rate=0,until=0)
+            score["at"]=now
+            if outcome in ("fail","drop"):
+                score["bad"]=min(8,score["bad"]+(outcome=="fail"))
+                score["until"]=now+(30 if outcome=="fail" else 10)
+                remote["links"].pop(user["tag"],None)
+                del user["links"][other]
+            else:
+                score["good"]=min(8,score["good"]+1)
+                if kbps:
+                    score["rate"]=(score["rate"]+kbps)//2 if score["rate"] else kbps
+            if len(history)>=16:
+                history.pop(next(iter(history)))
+            history[key]=score
+
+    def match(self,user,now):
+        # Leave a second slot on each contributor for a download-only player.
+        limit=1 if user["share"] else 2
+        if len(user["links"])>=limit:
+            return
+        busy={self.users[k]["account"] for k in user["links"]}
+        busy.add(user["account"])
+        candidates={}
+        for other,remote in self.users.items():
+            account=remote["account"]
+            if (account in busy or not remote["share"] or remote["version"]!=user["version"] or
+                    len(remote["links"])>=limit or now-remote["at"]>10):
+                continue
+            rate=remote["budget"]
+            reliability=2/3
+            prior=user["history"].get(remote["alias"])
+            if prior and now-prior["at"]<=120:
+                if now<prior["until"]:
+                    continue
+                if prior["rate"]:
+                    rate=min(rate,prior["rate"])
+                reliability=(2+prior["good"])/(3+prior["good"]+prior["bad"])
+            # Load matters even for a fast peer. Randomize equal candidates.
+            rank=rate*reliability/(1+len(remote["links"]))
+            candidate=(rank,other)
+            if account not in candidates or candidate>candidates[account]:
+                candidates[account]=candidate
+        for _,other in heapq.nlargest(limit-len(user["links"]),candidates.values()):
+            pair=secrets.token_hex(12)
+            user["links"][other]=(pair,True)
+            self.users[other]["links"][user["tag"]]=(pair,False)
+
     def handle(self,token,payload):
-        require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave"},"Bad message")
+        require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave","quality"},"Bad message")
+        budget,results=self.quality(payload)
         version=payload.get("version")
         require(type(version) is str and re.fullmatch("[0-9a-f]{64}",version),"Bad version")
         who=login.identity(self.login_key,token)
@@ -90,7 +168,8 @@ class Exchange:
                 old=[k for k,v in self.users.items() if v["account"]==who[0]]
                 if len(old)>=3:
                     self.remove(min(old,key=lambda tag:self.users[tag]["at"]))
-                user=dict(account=who[0],alias=alias,at=now-1,version=version,share=False,links={},queue=[],until=now+3600)
+                user=dict(tag=session,account=who[0],alias=alias,at=now-1,version=version,share=False,
+                          budget=0,history={},links={},queue=[],until=now+3600)
                 self.users[session]=user
             if payload.get("leave") is True or now>=user["until"]:
                 self.remove(session)
@@ -104,31 +183,15 @@ class Exchange:
                         all(type(x) is int and 0<=x<=limit for x,limit in zip(report,[1<<30,1<<30,600000])),"Invalid sample")
                 self.samples.append((now,*report,user["alias"]))
             join=payload.get("join") is True
-            user["share"]=join and payload.get("share") is True
+            user["share"]=join and payload.get("share") is True and budget>0
+            user["budget"]=budget if user["share"] else 0
+            self.feedback(user,results,now)
             for other,(pair,dial) in list(user["links"].items()):
                 if not join or not (self.users[other]["share"] if dial else user["share"]):
                     self.users[other]["links"].pop(session,None)
                     del user["links"][other]
-            if join and len(user["links"])<2:
-                # Two contributors can exchange content, but reserve a slot on
-                # each of them for a downloader. Avoid always picking the first
-                # two accounts, or picking two tabs on the same uplink.
-                busy={self.users[k]["account"] for k in user["links"]}
-                candidates=list(self.users.items())
-                secrets.SystemRandom().shuffle(candidates)
-                for other,remote in candidates:
-                    if user["share"] and user["links"]:
-                        break
-                    if (remote["account"]==user["account"] or remote["account"] in busy or not remote["share"] or
-                            remote["version"]!=version or len(remote["links"])>=(1 if user["share"] else 2) or
-                            now-remote["at"]>10):
-                        continue
-                    busy.add(remote["account"])
-                    pair=secrets.token_hex(12)
-                    user["links"][other]=(pair,True)
-                    remote["links"][session]=(pair,False)
-                    if len(user["links"])>=2:
-                        break
+            if join:
+                self.match(user,now)
             signals=payload.get("signals",[])
             require(type(signals) is list and len(signals)<=2,"Invalid message count")
             for msg in signals:
@@ -139,10 +202,13 @@ class Exchange:
                         inbox=self.users[other]["queue"]
                         if len(inbox)<2:
                             inbox.append(msg)
-            inbox,user["queue"]=user["queue"],[]
+            active={p for p,_ in user["links"].values()}
+            inbox=[msg for msg in user["queue"] if msg["pair"] in active]
+            user["queue"]=[]
             key=login.sign(self.key,user["alias"]+"."+str(int(time.time())+120))
-            return 200,{},dict(session=session,ticket=key,floor=self.floor,revision=self.revision,
-                               peers=[dict(pair=p,dial=d,serves=self.users[k]["share"]) for k,(p,d) in user["links"].items()],signals=inbox)
+            return 200,{},dict(session=session,ticket=key,floor=self.floor,revision=self.revision,selection=1,
+                               peers=[dict(pair=p,dial=d,serves=self.users[k]["share"],kbps=self.users[k]["budget"])
+                                      for k,(p,d) in user["links"].items()],signals=inbox)
 
 
 class Handler(login.Handler):

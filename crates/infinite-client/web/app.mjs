@@ -2,7 +2,7 @@ import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
 import { SessionPool, watchSocket } from './session.mjs';
 import { SpriteView, prepareScene } from './renderer.mjs';
 import { attachHealth } from './health-panel.mjs';
-import { FramePacer, playing, startFrameLoop, watchFrameInput } from './frame-pacing.mjs';
+import { FramePacer, personalCombat, playing, startFrameLoop, watchFrameInput } from './frame-pacing.mjs';
 import { inputPoint, viewMove } from './ground-view.mjs';
 import { selectConnectedShorelineGoal, WorldInteraction } from './sprite-geometry.mjs';
 import { SoundScheduler } from './audio.mjs';
@@ -185,6 +185,7 @@ function send(kind, x = 0, y = 0) {
   try {
     const inputAt = performance.now();
     if (!client?.send(socket, kind, x, y, Math.round(inputAt * 1000))) return false;
+    if (kind >= 5 && kind <= 7) loader.delivery?.combat();
     if (kind !== 3) pacer.wake();
     performanceCapture?.command(connection, client.seq, kind, lastSample, inputAt);
     if (kind !== 3) {
@@ -360,6 +361,7 @@ async function connect(handover = null) {
   sessions.cancel();
   stopMaintenance?.();
   maintenance = false;
+  loader.delivery?.connecting();
   socketWatch?.stop();
   gestures?.pointerCancel();
   joystick?.pointerCancel();
@@ -498,8 +500,9 @@ async function connect(handover = null) {
         for (const u of updates) battlePanel?.receive(u);
       }
 
+      if (loader.delivery?.share && personalCombat(battlePanel)) loader.delivery.combat();
       for (const update of updates) {
-        pacer.receive(update,battlePanel?.state?.owner?.id);
+        if (pacer.receive(update,battlePanel?.state?.owner?.id)) loader.delivery?.combat();
         if (update.result === 1 && applyMapDeltaFn) {
           applyMapDeltaFn(scene, null, true);
         }
@@ -596,6 +599,7 @@ async function connect(handover = null) {
     socketWatch?.stop();
     stopMaintenance?.();
     maintenance = false;
+    loader.delivery?.connecting();
     ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
     if (!handover && !ws.isWebTransport && !client.ready && event.code === 1006)
       sessions.failedPath(session);
@@ -730,6 +734,7 @@ function draw(now) {
         });
       }
       const renderEnd = performance.now();
+      loader.delivery?.gameFrame(link,pacer.callbackGap,renderEnd-begin,s.frozen && s.pending);
       refreshHealth?.();
       frameMsRingIdx = pushRing(metrics.frameMs, renderEnd - begin, 2048, frameMsRingIdx);
 
@@ -1256,6 +1261,7 @@ globalThis.infiniteDiagnostics = () => ({
   metrics,
   timing: timing(),
   loader: loader?.snapshot() ?? null,
+  resourceSharing: loader?.delivery?.status() ?? null,
   sceneTravel: {...travel.stats},
   resourceBudget: view?.resourceBudget?.snapshot() ?? null,
   textureMemory: view?.memorySnapshot?.() ?? null,
@@ -1421,15 +1427,19 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
   destinations();
   if (performanceButton) $('destinations').append(performanceButton);
   if (battle) {
+    const cast=sent=>{
+      if (sent) loader.delivery?.combat();
+      return Boolean(sent);
+    };
     nextScene.castHandlers = {
       castPoint: (skillId, aimX, aimY, flags = 0) =>
-        Boolean(client?.castPoint?.(socket, skillId, aimX, aimY, us(), flags)),
+        cast(client?.castPoint?.(socket, skillId, aimX, aimY, us(), flags)),
       castDirection: (skillId, dx, dy, flags = 0) =>
-        Boolean(client?.castDirection?.(socket, skillId, dx, dy, us(), flags)),
+        cast(client?.castDirection?.(socket, skillId, dx, dy, us(), flags)),
       castEntity: (skillId, target, flags = 0) =>
-        Boolean(client?.castEntity?.(socket, skillId, target, us(), flags)),
+        cast(client?.castEntity?.(socket, skillId, target, us(), flags)),
       chargeSkill: (skillId, phase, aimX, aimY, flags = 0) =>
-        Boolean(client?.chargeSkill?.(socket, skillId, phase, aimX, aimY, us(), flags)),
+        cast(client?.chargeSkill?.(socket, skillId, phase, aimX, aimY, us(), flags)),
       requestVariableApplication,
     };
     battlePanel = new BattlePanel(
@@ -1473,6 +1483,7 @@ async function assetOptions() {
   const assetPin=document.querySelector?.('meta[name="infinite-assets"]')?.content ?? null;
   const policy=document.querySelector?.('meta[name="infinite-delivery"]')?.content;
   const delivery=assetPin && policy ? await import('./delivery.mjs').then(m=>m.playerDelivery(policy)) : null;
+  delivery?.connecting();
   return {assetPin,delivery};
 }
 

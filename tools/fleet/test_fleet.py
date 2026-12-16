@@ -35,6 +35,75 @@ def snapshot():
             for i in range(1,5)}
 
 
+class PeerSelectionTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctrl=delivery.Control(Path(tmp.name),dict(group=GROUP))
+        self.secret="39"*32
+        self.ex=exchange.Exchange(dict(secret=self.secret,group=GROUP),ctrl.path)
+        self.sessions={}
+        self.now=exchange.time.monotonic()
+
+    def poll(self,account,capacity=0,results=None,**options):
+        token=login.issue(login.key(self.secret),account,1)
+        data=dict(version=OLD,session=self.sessions.get(account,""),join=True,share=capacity>0,
+                  quality=dict(budget=capacity,results=results or []))
+        data.update(options)
+        self.now+=.4
+        with patch.object(exchange.time,"monotonic",return_value=self.now):
+            code,_,reply=self.ex.handle(token,data)
+        self.assertEqual(code,200)
+        self.assertEqual(reply["selection"],1)
+        self.sessions[account]=reply["session"]
+        return reply["peers"]
+
+    def seeds(self):
+        for i,speed in enumerate([512,1024,3072,2048],1):
+            self.poll(i,speed)
+
+    def test_capacity_then_receiver_specific_failure_cooldown_preserves_good_links(self):
+        self.seeds()
+        first=self.poll(5)
+        self.assertEqual([p["kbps"] for p in first],[3072,2048])
+        bad,good=[p["pair"] for p in first]
+        next_peers=self.poll(5,results=[[bad,"fail",0],[good,"ok",1820]])
+        self.assertEqual(next_peers[0]["pair"],good)
+        self.assertEqual(next_peers[1]["kbps"],1024)
+        self.assertEqual(self.poll(6)[0]["kbps"],3072)
+        self.assertNotIn(self.sessions[3],json.dumps(next_peers))
+        self.assertNotIn("history",json.dumps(next_peers))
+        self.assertEqual(self.poll(5,results=[[bad,"ok",8192]]),next_peers)
+
+    def test_recent_measured_rate_and_slot_load_influence_reselection(self):
+        self.seeds()
+        peers=self.poll(5)
+        self.poll(5,results=[[peers[0]["pair"],"ok",200]])
+        self.poll(5,join=False)
+        self.assertEqual([p["kbps"] for p in self.poll(5)],[2048,1024])
+        # The same link is unproven for an unrelated player.
+        self.assertEqual(self.poll(6)[0]["kbps"],3072)
+        self.poll(3,0)
+        self.assertNotIn(3072,[p["kbps"] for p in self.poll(6)])
+
+    def test_legacy_peers_and_quality_validation_are_bounded(self):
+        self.poll(1,1,quality=None)
+        self.assertEqual(self.poll(2)[0]["kbps"],2048)
+        p="1"*24
+        for data in (dict(budget=True,results=[]),dict(budget=8193,results=[]),dict(budget=10,results=[
+            [p,"ok",1],[p,"drop",0]]),dict(budget=100,results=[[p,"fail",30]]),
+            dict(budget=1,results=[["bad","ready",0]]),dict(budget=1,results=[],account=7)):
+            with self.assertRaises(agent.Refused):
+                self.poll(2,quality=data)
+
+    def test_unrelated_pair_cannot_disconnect_or_rank_another_account(self):
+        self.seeds()
+        victim=self.poll(5)
+        self.poll(6,results=[[victim[0]["pair"],"fail",0]])
+        self.assertEqual(self.poll(5),victim)
+        self.assertFalse(self.ex.users[self.sessions[6]]["history"])
+
+
 class AutoDeliveryTest(unittest.TestCase):
     def setUp(self):
         folder=tempfile.TemporaryDirectory()

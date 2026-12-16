@@ -98,11 +98,11 @@ export class AssetRelease {
     return {count:pack.count,bytes:pack.bytes};
   }
 
-  async #packed(id,size) {
+  async #packed(id,size,allowed) {
     if (!this.pack || this.allowed.get(id)!==size) return null;
     try {
       const data=await this.pack.read(id);
-      if (!data) return null;
+      if (!data || (allowed && !allowed())) return null;
       if (data.length===size && await digest(data)===id) return data;
       this.counters.corrupt++;
     } catch { /* e.g. OS revoked read access */ }
@@ -110,12 +110,13 @@ export class AssetRelease {
   }
 
   // Serving another player must never cause a download or a recursive request.
-  async share(id) {
+  async share(id,allowed=()=>true) {
     const size=this.allowed?.get(id);
-    if (!size) return null;
+    if (!size || !allowed()) return null;
     const data=await this.cache.get(id);
+    if (!allowed()) return null;
     if (data?.byteLength===size && await digest(data)===id) return data;
-    return this.#packed(id,size);
+    return allowed()?this.#packed(id,size,allowed):null;
   }
 
   async #read(id, size, url, job) {
@@ -144,7 +145,9 @@ export class AssetRelease {
       let data;
       try { data=await delivery.request(id,size); } catch { this.counters.peerFailures++; }
       if (data) {
-        if (await valid(data)) {
+        const verified=await valid(data);
+        delivery.checked?.(data,verified);
+        if (verified) {
           this.counters.peerBytes+=size;
           await this.cache.put(id,data);
           return data;

@@ -841,6 +841,14 @@ node crates/infinite-client/examples/publish-assets.mjs client-input public-asse
 - 初始关闭直连和上传。玩家先选择是否接受直连，再决定是否分享。直连可能向对方暴露 IP 地址。仅在前台、未检测到省流量或 2G 模式时互传，分享的合计目标上限默认为 2048 kbps。不可靠的网络类型检测不能代替用户选择。需要跨网地址发现时在网页模板加入指向自有 STUN 服务的 `<meta name="infinite-stun" content="stun:stun.example.org:3478">`。不配置 TURN。无法直连、对方缺块、无进展或超时就用 HTTPS 补块。浏览器不支持 WebRTC 时仍可导入和回源。
 - 网页宿主也可以在可信页面标签中指定 `<meta name="infinite-delivery" content="managed">`。不使用内置界面时，创建 [AssetDelivery](../crates/infinite-client/web/delivery.mjs) 并以 `{delivery}` 传给 `AssetRelease.open`。在取得用户同意后调用 `delivery.participate(允许接收,允许分享)`，切图完成时调用 `delivery.mapLoaded(毫秒)`，销毁时调用 `delivery.close()`。用 `release.importPack(file)` 选择本地包。`release.snapshot()` 可读 `packBytes`、`peerBytes`、`peerFailures` 以及原有计数。
 
+#### 游戏优先的资源分享
+
+内置网页在重连、切图和等待链路采样时暂停分享。攻击、施法、本人受击或前摇会立即暂停上传，最后一次相关事件后保护 8 秒，再以较低速度运行 4 秒。其他人的交战不会单独触发保护。已提交给浏览器网络栈的数据可能仍在途中。上传按 16 KiB 发送，每次等待前一段离开发送队列，暂停时关闭仍在发送的资源通道。下载端只接受通过 SHA-256 校验的完整块，缺块可找另一名玩家或回源。
+
+- 链路稳定后使用现有游戏回执、发送积压和帧耗时评估负载。回执均值升高 18 毫秒、抖动达到 15 毫秒或绘制变慢时先降速。回执均值达到 180 毫秒、比近期基线高 45 毫秒、抖动达到 35 毫秒、积压达 4096 字节、输入通道回退或连续长帧时暂停至少 5 秒。恢复期上限为原额度的一半，最多 1024 kbps。没有新增游戏探测包。
+- 页面不可见、浏览器报告蜂窝网络、节省流量或有效网络为 3G 及以下时不上传。部分浏览器不提供网络类型，无法据此识别所有移动数据连接。流量有限时请保持分享关闭。可在“资源设置”中查看本机暂停状态和当前上限。
+- 自定义网页宿主在首次连接与每次重连前调用 `delivery.connecting()`。按绘制帧调用 `delivery.gameFrame(transport.diagnostics(socket), callbackGapMs, cpuMs, waiting)`，传入实际回调间隔、绘制耗时和输入停滞状态。本人发起战斗或受到攻击时调用 `delivery.combat()`。调用 `delivery.status()` 检查本机状态。宿主没有接入游戏信号时无法感知战斗和游戏链路压力，应保持上传关闭。
+
 #### 原生宿主对接
 
 [原生 Rust 接口](../crates/infinite-client/src/asset_pack.rs)适用于 Windows 和 Android 的可定位文件读取器。原生安装程序也可单独运行 `node crates/infinite-client/examples/pack-assets.mjs public-assets 版本摘要 新文件.iepack`。包头为 ASCII 的 `IEPACK1` 加一个 LF、四字节小端块数，随后是按数据顺序排列的索引。每条为 32 字节 SHA-256 和四字节小端长度。连续块数据无填充。最多 65536 块，每块 1 至 524288 字节。不要按包内声明自行扩充允许列表。

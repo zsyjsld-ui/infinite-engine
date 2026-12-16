@@ -1,5 +1,7 @@
 // Opt-in asset distribution. No media permissions, game tickets, host
 // filesystem paths, or application messages on the peer data channel.
+import { UploadGuard } from './upload-guard.mjs';
+
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const CHUNK=16*1024;
 const hidden=()=>Boolean(globalThis.document?.hidden);
@@ -11,6 +13,8 @@ class Link {
     this.owner=owner;
     this.peer=peer;
     this.started=performance.now();
+    this.misses=0;
+    this.speed=0;
     this.pc=new RTCPeerConnection({iceServers:owner.iceServers});
     this.pc.onconnectionstatechange=()=>{
       if (['failed','closed'].includes(this.pc.connectionState)) this.close();
@@ -39,6 +43,7 @@ class Link {
     if (dc.label!=='ie-blocks-1' || this.dc || !dc.ordered) {dc.close();this.close();return}
     this.dc=dc;
     dc.binaryType='arraybuffer';
+    dc.onopen=()=>{if (!this.closed && !this.result) this.result=['ready',0]};
     dc.onclose=dc.onerror=()=>this.close();
     dc.onmessage=({data})=>{
       if (typeof data==='string' && /^get [0-9a-f]{64}$/.test(data)) {
@@ -53,15 +58,20 @@ class Link {
     this.sending=true;
     const {owner,dc}=this;
     try {
-      const bytes=owner.canSend() && await owner.release.share(key);
-      if (!bytes) {dc.send('miss');return}
+      const bytes=owner.canSend() && await owner.release.share(key,()=>!this.closed && owner.canSend());
+      if (this.closed) return;
+      if (!bytes || !owner.canSend()) {dc.send('miss');return}
       for (let offset=0;offset<bytes.length;offset+=CHUNK) {
-        while (!this.closed && dc.bufferedAmount>128*1024) await delay(15);
-        if (this.closed || !owner.canSend()) return this.close();
         const part=bytes.subarray(offset,offset+CHUNK);
-        await owner.pace(part.length);
-        if (this.closed || !owner.canSend()) return this.close();
+        if (!await owner.pace(part.length)) return this.close('drop');
+        const until=performance.now()+500;
+        while (!this.closed && dc.bufferedAmount>0) {
+          if (!owner.canSend() || performance.now()>=until) return this.close('drop');
+          await delay(10);
+        }
+        if (this.closed || !owner.canSend()) return this.close('drop');
         dc.send(part);
+        owner.sentBytes+=part.length;
       }
     } finally {this.sending=false}
   }
@@ -84,7 +94,11 @@ class Link {
       };
       this.cancel=()=>finish(null);
       this.receive=data=>{
-        if (data==='miss' && !used) return finish(null);
+        if (data==='miss' && !used) {
+          finish(null);
+          if (++this.misses>=3) this.close('drop');
+          return;
+        }
         if (!(data instanceof ArrayBuffer) || data.byteLength!==Math.min(CHUNK,size-used)) return this.close();
         out.set(new Uint8Array(data),used);
         used+=data.byteLength;
@@ -96,9 +110,21 @@ class Link {
     });
   }
 
-  close() {
+  checked(valid,size,ms) {
+    if (this.closed) return;
+    if (!valid) return this.close();
+    this.misses=0;
+    if (size>=CHUNK) {
+      const kbps=Math.max(1,Math.min(8192,Math.round(8*size/Math.max(1,ms))));
+      this.speed=this.speed?Math.round((this.speed+kbps)/2):kbps;
+      this.result=['ok',this.speed];
+    }
+  }
+
+  close(outcome='fail') {
     if (this.closed) return;
     this.closed=true;
+    this.result=[outcome,0];
     this.cancel?.();
     this.pc.close();
   }
@@ -111,7 +137,10 @@ export class AssetDelivery {
     this.iceServers=iceServers;
     this.fetcher=fetcher;
     this.uploadKbps=Math.max(128,Math.min(8192,uploadKbps|0));
-    this.next=0;
+    this.guard=new UploadGuard(this.uploadKbps);
+    this.sentBytes=this.next=0;
+    this.received=new WeakMap();
+    this.waiters=[];
     this.signals=[];
     this.links=new Map();
     this.floor=0;
@@ -128,6 +157,8 @@ export class AssetDelivery {
       else this.wake();
     };
     globalThis.document?.addEventListener('visibilitychange',this.visibility);
+    this.network=()=>{this.interrupt();this.wake()};
+    globalThis.navigator?.connection?.addEventListener?.('change',this.network);
     // Never hold boot or login waiting for another player.
     void this.poll();
   }
@@ -142,16 +173,58 @@ export class AssetDelivery {
     this.wake();
   }
 
-  canSend() { return !this.closed && this.share && !hidden() && !constrained() }
+  rate() { return this.closed || !this.share || hidden()?0:this.guard.rate() }
+  canSend() { return this.rate()>0 }
+
+  status() {
+    return {sharing:this.share,uploadKbps:this.rate(),sentBytes:this.sentBytes,
+      combat:this.guard.now()<this.guard.battleUntil,
+      connected:[...this.links.values()].filter(l=>!l.closed && l.dc?.readyState==='open').length};
+  }
+
+  interrupt() {
+    if (!this.share || this.canSend()) return;
+    for (const link of this.links.values()) if (link.sending) link.close('drop');
+    this.next=0;
+    if (this.advertised) {this.advertised=0;this.wake()}
+  }
+
+  connecting() {
+    this.guard.connecting();
+    this.interrupt();
+  }
+
+  combat() {
+    this.guard.combat();
+    this.interrupt();
+  }
+
+  gameFrame(link,gap,cpu,waiting) {
+    if (!this.share) return;
+    this.guard.observe(link,gap,cpu,waiting);
+    if (this.advertised && !this.canSend()) this.interrupt();
+  }
+
   async pace(bytes) {
+    const rate=this.rate();
+    if (!rate) return false;
     const now=performance.now();
-    this.next=Math.max(this.next,now)+bytes*8/this.uploadKbps;
+    this.next=Math.max(this.next,now)+bytes*8/rate;
     await delay(this.next-now);
+    return this.canSend();
+  }
+
+  checked(bytes,valid) {
+    const result=this.received.get(bytes);
+    if (!result) return;
+    this.received.delete(bytes);
+    result.link.checked?.(valid,bytes.length,result.ms);
   }
 
   reset() {
     for (const link of this.links.values()) link.close();
     this.links.clear();
+    this.dispatch();
     this.signals.length=0;
     this.generation=(this.generation??0)+1;
   }
@@ -160,6 +233,7 @@ export class AssetDelivery {
     clearTimeout(this.timer);
     this.reset();
     globalThis.document?.removeEventListener('visibilitychange',this.visibility);
+    if (this.network) globalThis.navigator?.connection?.removeEventListener?.('change',this.network);
   }
 
   mapLoaded(ms) {
@@ -184,8 +258,18 @@ export class AssetDelivery {
     const timer=setTimeout(()=>controller.abort(),2500);
     const peer=this.release.counters.peerBytes,source=this.sourceBytes;
     const report=[peer-this.reportedPeer,source-this.reportedSource,this.mapTimes[0]??0];
-    const payload={version:this.release.version,join,share:this.canSend(),session:this.session,
+    const budget=this.advertised=join?this.rate():0;
+    const payload={version:this.release.version,join,share:budget>0,session:this.session,
       signals:this.signals.splice(0,2),report:report.some(Boolean)?report:undefined};
+    // Older rendezvous servers have a strict request schema. Negotiate first.
+    if (join && this.selection) {
+      const results=[];
+      for (const [pair,link] of this.links) {
+        if (link.result) results.push([pair,...link.result]);
+        link.result=null;
+      }
+      payload.quality={budget,results};
+    }
     let interval=join?2000:5000;
     try {
       const response=await this.fetcher('/session/assets',{method:'POST',credentials:'same-origin',
@@ -195,6 +279,7 @@ export class AssetDelivery {
       const row=await response.json();
       if (this.closed || epoch!==this.generation) return;
       if (row.left) {this.session=this.ticket=undefined;this.reset();return}
+      this.selection=row.selection===1;
       this.session=row.session;
       this.ticket=row.ticket;
       this.floor=row.floor;
@@ -205,6 +290,10 @@ export class AssetDelivery {
       for (const [pair,link] of this.links) {
         if (!row.peers.some(p=>p.pair===pair)) {link.close();this.links.delete(pair)}
         else if (link.closed || link.dc?.readyState!=='open' && performance.now()-link.started>15000) {
+          if (this.selection) {
+            link.close();
+            continue;
+          }
           this.reset();
           this.repair=true;
           return;
@@ -220,7 +309,7 @@ export class AssetDelivery {
       }
       for (const m of row.signals) {
         const link=this.links.get(m.pair);
-        if (link) link.negotiate(m).catch(()=>link.close());
+        if (link && !link.closed) link.negotiate(m).catch(()=>link.close());
       }
     } catch {
       interval=5000;
@@ -234,26 +323,61 @@ export class AssetDelivery {
     }
   }
 
+  // Reserve a free lane before waking its oldest eligible reader. Polling
+  // allowed a new request to steal that lane while the older one slept.
+  dispatch() {
+    for (let i=0;i<this.waiters.length;) {
+      const job=this.waiters[i];
+      let best=null,top=0,busy=false;
+      if (!this.closed && this.join && !hidden() && !constrained()) {
+        for (const l of this.links.values()) {
+          if (l.closed || l.peer?.serves===false || l.dc?.readyState!=='open' || job.tried.has(l)) continue;
+          const kbps=l.peer?.kbps || 2048;
+          if (l.peer?.kbps && job.size*8/kbps>job.timeout) continue;
+          if (l.reserved || l.receive) {busy=true;continue}
+          const score=Math.min(l.speed||8192,kbps)/(1+(l.misses||0));
+          if (score>top) {best=l;top=score}
+        }
+      }
+      const left=job.until-performance.now();
+      if (!best && busy && this.floor && left>0) {
+        if (!job.timer) job.timer=setTimeout(()=>this.dispatch(),Math.ceil(left));
+        i++;
+        continue;
+      }
+      clearTimeout(job.timer);
+      this.waiters.splice(i,1);
+      if (best) best.reserved=true;
+      job.resolve(best);
+    }
+  }
+
   async request(key,size) {
     if (this.closed || !this.join || hidden() || constrained()) return null;
-    // All: one origin lane always makes progress. Floor: try direct peers
-    // first, with bounded waits and no duplicate speculative origin requests.
     if (!this.floor && this.turn++%3===0) return null;
-    const tried=new Set();
-    const start=performance.now();
-    while (this.join && !hidden()) {
-      const links=[...this.links.values()].filter(l=>l.peer?.serves!==false && !tried.has(l) && !l.closed && l.dc?.readyState==='open');
-      if (!links.length) return null;
-      const ready=links.find(l=>!l.receive);
-      if (ready) {
-        tried.add(ready);
-        const value=await ready.get(key,size);
-        if (value) return value;
-      } else {
-        if (!this.floor || performance.now()-start>=Math.min(3000,500+9*size/this.floor)) return null;
-        await delay(20);
+    const tried=new Set(),epoch=this.generation;
+    const timeout=Math.min(6000,Math.max(1000,500+9*size/(this.floor||1024)));
+    const until=performance.now()+Math.min(3000,timeout);
+    while (this.join && epoch===this.generation && tried.size<2) {
+      const link=await new Promise(resolve=>{
+        this.waiters.push({size,tried,timeout,until,resolve});
+        this.dispatch();
+      });
+      if (!link) return null;
+      try {
+        if (link.closed || epoch!==this.generation) return null;
+        tried.add(link);
+        const at=performance.now();
+        const value=await link.get(key,size);
+        if (value) {
+          this.received.set(value,{link,ms:performance.now()-at});
+          return value;
+        }
+      } finally {
+        link.reserved=false;
+        this.dispatch();
       }
-      if (performance.now()-start>=3000) return null;
+      if (performance.now()>=until) return null;
     }
     return null;
   }
@@ -278,7 +402,8 @@ export function playerDelivery(policy) {
       '<small style="display:block;overflow-wrap:anywhere"></small>'+
       '<p role="status"></p><section hidden><label><input type="checkbox"> 允许从玩家直连获取</label>'+
       '<label style="display:block"><input type="checkbox" disabled> 也分享已校验的公开资源</label>'+
-      '<p style="font-size:13px;color:#ccdceb">直连可能向对方显示网络地址。分享会使用上行流量，合计上限约 2 Mbps。离开前台后暂停。</p></section>'+
+      '<div data-share-state style="font-size:13px;color:#9be4d0"></div>'+
+      '<p style="font-size:13px;color:#ccdceb">直连可能向对方显示网络地址。分享最高约 2 Mbps。战斗、网络拥堵、切到后台或识别到移动网络时暂停。部分浏览器无法识别移动网络，流量有限时请勿开启分享。</p></section>'+
       '<button style="width:100%;padding:10px 18px;border-radius:8px">继续</button>';
     document.body.append(dialog);
     const [file,join,send]=dialog.querySelectorAll('input');
@@ -300,7 +425,18 @@ export function playerDelivery(policy) {
       } catch {status.textContent='资源包无法识别或版本不匹配。可重新选择，也可以直接继续。'}
       finally {file.value='';file.disabled=done.disabled=false}
     };
+    const sharing=dialog.querySelector('[data-share-state]');
+    let timer;
+    const refresh=()=>{
+      const s=delivery.status();
+      sharing.textContent=!s.sharing?'':s.combat?'正在战斗，分享已暂停':
+        s.uploadKbps?'当前分享上限 '+s.uploadKbps+' kbps':'正在保护本机体验，分享已暂停';
+    };
     const open=()=>{
+      if (sharing && managed) {
+        refresh();
+        timer=setInterval(refresh,1000);
+      }
       if (typeof dialog.showModal==='function') dialog.showModal();
       else {dialog.setAttribute('open','');dialog.style.zIndex=99999}
     };
@@ -308,6 +444,7 @@ export function playerDelivery(policy) {
     const initial=new Promise(resolve=>{ready=resolve});
     dialog.oncancel=e=>{e.preventDefault();if (!done.disabled) done.click()};
     done.onclick=()=>{
+      clearInterval(timer);
       delivery.participate(managed && join.checked,send.checked);
       if (dialog.close) dialog.close(); else dialog.removeAttribute('open');
       ready();

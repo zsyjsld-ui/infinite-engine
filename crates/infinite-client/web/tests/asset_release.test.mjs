@@ -533,3 +533,22 @@ test('peer first and all-player origin lanes react to a live change and keep sha
   assert.equal(await d.request('x',5),null);
   assert.equal(d.links.size,0);
 });
+
+test('credit only verified peer bytes and skip local share work after revocation',async t=>{
+  const {put,build,calls,open}=setup(t);
+  put('other.bin',Buffer.from('world'));
+  const d=new AssetDelivery({managed:false});
+  const release=await open(build(),{delivery:d});
+  d.participate(true,true);
+  d.floor=2048;
+  const checks=[];
+  d.links.set('test',{dc:{readyState:'open'},get:async()=>Buffer.from('wrong'),
+    checked:valid=>checks.push(valid),close(){}});
+  assert.equal(new TextDecoder().decode(await release.read('other.bin')),'world');
+  assert.deepEqual(checks,[false]);
+  assert.equal(release.snapshot().peerBytes,0);
+  assert.equal(calls.length,2);
+  const id=release.files['/other.bin'].blocks[0];
+  assert.equal(await release.share(id,()=>false),null);
+  d.close();
+});

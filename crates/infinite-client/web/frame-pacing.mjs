@@ -38,10 +38,11 @@ export class FramePacer {
       for (const event of update.events) {
         if (owner==null || event.attacker===owner || event.target===owner) {
           this.wake();
-          break;
+          return owner!=null;
         }
       }
     }
+    return false;
   }
 
   // Returns true for one presentation. Pass a monotonic timestamp in ms.
@@ -109,11 +110,14 @@ export function watchFrameInput(pacer,root=globalThis) {
   return ()=>{for (const type of events) root.removeEventListener(type,wake,{capture:true});};
 }
 
-export function playing(sample,panel) {
+export function personalCombat(panel) {
   const phase=panel?.state?.phase;
+  return panel?.personalWindup || (phase>=1 && phase<=4) || phase===9;
+}
+
+export function playing(sample,panel) {
   return sample.motion?.moving || sample.phase===1 || sample.phase===2 || sample.displayWaiting ||
-    sample.catchupBacklogUs>0 || panel?.pendingApproach || panel?.personalWindup ||
-    (phase>=1 && phase<=4) || phase===9;
+    sample.catchupBacklogUs>0 || panel?.pendingApproach || personalCombat(panel);
 }
 
 // Some Windows Chromium compositors pause RAF for hundreds of milliseconds
