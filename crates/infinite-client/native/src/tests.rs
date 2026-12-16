@@ -273,9 +273,9 @@ fn paced_upload_limits_bursts_and_restarts_after_idle() {
         Duration::from_millis(64)
     );
     let first = p.reserve(start, 2048, 2048, true);
-    assert_eq!(first - start, Duration::from_millis(16));
+    assert_eq!(first - start, Duration::from_millis(32));
     let second = p.reserve(start, 2048, 2048, true);
-    assert_eq!(second - first, Duration::from_millis(16));
+    assert_eq!(second - first, Duration::from_millis(32));
     let mut due = second;
     for _ in 0..150 {
         due = p.reserve(due, 2048, 2048, true);
@@ -409,4 +409,48 @@ fn only_pressure_during_upload_learns_a_lower_cap_and_recovery_is_gradual() {
         at,
     );
     assert_eq!((clean.cap(), clean.rate(at)), (2048, 0));
+}
+
+#[test]
+fn sustained_queue_growth_yields_only_after_a_real_upload() {
+    let t = Instant::now();
+    let raised = Sample {
+        rtt_ms: 51,
+        ..normal()
+    };
+    let mut g = enabled(t);
+    g.update(raised, t);
+    g.update(raised, t + Duration::from_millis(500));
+    assert_eq!(g.cap(), 2048);
+    let start = t + Duration::from_secs(1);
+    g.sent(start);
+    for ms in [0, 5, 50, 410, 499] {
+        let now = start + Duration::from_millis(ms);
+        g.update(raised, now);
+        assert_eq!(g.rate(now), 1024);
+    }
+    let stop = start + Duration::from_millis(500);
+    g.update(raised, stop);
+    assert_eq!(g.rate(stop), 0);
+    assert_eq!(g.cap(), 1024);
+    let mut clear = enabled(t);
+    clear.sent(t);
+    clear.update(raised, t);
+    clear.update(normal(), t + Duration::from_millis(250));
+    clear.update(raised, t + Duration::from_millis(500));
+    assert_eq!(clear.rate(t + Duration::from_millis(500)), 1024);
+}
+
+#[test]
+fn late_game_sample_only_shortens_an_active_upload() {
+    let t = Instant::now();
+    let mut g = enabled(t);
+    let late = t + Duration::from_millis(650);
+    assert_eq!(g.rate(late), 2048);
+    g.sent(t + Duration::from_millis(100));
+    assert_eq!(g.rate(late - Duration::from_millis(1)), 2048);
+    assert_eq!(g.rate(late), 0);
+    assert_eq!(g.cap(), 2048);
+    g.update(normal(), late);
+    assert_eq!(g.rate(late), 2048);
 }

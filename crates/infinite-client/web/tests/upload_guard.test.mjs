@@ -258,3 +258,90 @@ test('a missing clock pauses actual sharing without blaming the uplink',()=>{
   assert.equal(guard.cap,2048);
   assert.equal(tick(500),2048);
 });
+
+test('unsmoothed queue growth yields before the averaged clock trips protection',()=>{
+  const {guard,tick}=rig();
+  assert.equal(tick(0),2048);
+  guard.sent();
+  assert.equal(tick(500,{latestMs:57,clockMs:39}),1024);
+  // Repainting the same receipt must not count as a second rise.
+  for(let i=0;i<20;i++) assert.equal(tick(16,{echo:500,latestMs:57,clockMs:39}),1024);
+  guard.sent();
+  assert.equal(tick(180,{latestMs:60,clockMs:42}),0);
+  assert.equal(guard.cap,1024);
+  assert.equal(tick(4999),0);
+  assert.equal(tick(1),1024);
+});
+
+test('one large upload-time spike stops sharing, an idle or stale link does not cut its cap',()=>{
+  const {guard,tick}=rig();
+  tick(0);
+  assert.equal(tick(500,{latestMs:94,clockMs:43}),2048);
+  assert.equal(guard.cap,2048);
+  guard.sent();
+  assert.equal(tick(500,{latestMs:94,clockMs:43}),0);
+  assert.equal(guard.cap,1024);
+  const idle=rig();
+  idle.tick(0);
+  idle.guard.sent();
+  idle.tick(1200,{latestMs:88,clockMs:42});
+  assert.equal(idle.guard.cap,2048);
+});
+
+test('a late receipt promptly pauses an active sender and a fresh receipt reopens it',()=>{
+  const {guard,tick}=rig();
+  tick(0);
+  assert.equal(tick(650,{echo:0}),2048);
+  tick(50);
+  guard.sent();
+  assert.equal(tick(649,{echo:700}),2048);
+  assert.equal(tick(1,{echo:700}),0);
+  assert.equal(guard.cap,2048);
+  assert.equal(tick(100),2048);
+});
+
+test('sliced uploads probe gently, ramp up and restart after idle without slowing legacy blocks',async t=>{
+  let now=100;
+  const waits=[];
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(globalThis,'setTimeout',(cb,delay)=>{waits.push(delay);cb();return 1;});
+  const delivery=new AssetDelivery();
+  delivery.rate=()=>2048;
+  delivery.canSend=()=>true;
+  for (now of [100,500,600,900,1150,1400,1650,1900,2410]) {
+    assert.equal(await delivery.pace(2048),true);
+  }
+  now=2500;
+  assert.equal(await delivery.pace(16384,false),true);
+  assert.deepEqual(waits.map(ms=>Math.round(ms*100)),[3200,3200,2133,1600,1280,1067,914,800,3200,6400]);
+});
+
+test('combat preempts an in-flight slice before a 512 kbps uplink builds a backlog',async t=>{
+  let now=1000;
+  t.mock.method(performance,'now',()=>now);
+  const delivery=new AssetDelivery({managed:false});
+  delivery.participate(true,true);
+  delivery.connecting();
+  delivery.gameFrame({clockMs:40,samples:6,echo:960},16,4,false);
+  const attack=now+350;
+  let tail=now, sent=0;
+  t.mock.method(globalThis,'setTimeout',(cb,delay)=>{
+    if (now<attack && now+delay>=attack) {
+      const end=now+delay;
+      now=attack;
+      delivery.combat();
+      now=end;
+    } else now+=delay;
+    cb();
+    return 1;
+  });
+  while (sent<32 && await delivery.pace(2048)) {
+    assert.ok(now<attack);
+    delivery.guard.sent();
+    tail=Math.max(now,tail)+2048*8/512;
+    sent++;
+  }
+  assert.ok(sent>0 && now>=attack);
+  assert.ok(tail-attack<=32);
+  assert.equal(delivery.rate(),0);
+});

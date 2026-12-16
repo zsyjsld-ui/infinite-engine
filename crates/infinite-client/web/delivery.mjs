@@ -269,10 +269,12 @@ export class AssetDelivery {
     if (!limit) return false;
     const now=performance.now();
     if (!this.next || now-this.next>500) this.rampStart=now;
-    // Hold the first 600 ms below the peak while game receipts catch up.
-    const steps=Math.min(4,Math.floor(Math.max(0,now-this.rampStart-300)/300));
+    // Reserve headroom for the first game echo on a shared uplink.
+    const elapsed=now-this.rampStart;
+    const probe=elapsed<500 ? 512 : elapsed<800 ? 768 :
+      Math.min(2048,1024+256*Math.floor((elapsed-800)/250));
     // A legacy receiver cannot extend its original whole-block deadline.
-    const rate=sliced?Math.min(limit,1024+256*steps):limit;
+    const rate=sliced?Math.min(limit,probe):limit;
     this.next=Math.max(this.next,now)+bytes*8/rate;
     await delay(this.next-now);
     return this.canSend();

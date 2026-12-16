@@ -34,6 +34,32 @@ async function measure(origin, cancel) {
   return {origin, ms, jitter, miss, score:miss===3 ? 1200 : ms+jitter+180*miss};
 }
 
+// Six reliable game clocks, sampled at 500 ms. The third-highest
+// observation ignores one-off spikes without letting a single fast
+// response hide a congested path. A batch after a stall isn't a trend.
+export class EchoWindow {
+  samples = [];
+
+  reset() { this.samples.length = 0; }
+
+  add(now, ms) {
+    const samples = this.samples;
+    const last = samples.at(-1);
+    if (last && (now < last.at || now - last.at > 1250)) this.reset();
+    if (samples.length === 6) samples.shift();
+    samples.push({at:now, ms});
+    if (samples.length < 6 || now - samples[0].at < 2000) return null;
+    let first = 0, second = 0, third = 0;
+    for (const sample of samples) {
+      const value = sample.ms;
+      if (value >= first) { third = second; second = first; first = value; }
+      else if (value >= second) { third = second; second = value; }
+      else if (value > third) third = value;
+    }
+    return {peak:first, repeated:third};
+  }
+}
+
 // Session origins come from the deploying page, never from URL parameters
 // or a previous server's error response. Each successful fetch is single use.
 export class SessionPool {
@@ -189,18 +215,14 @@ export class SessionPool {
     const path = this.playing.get(grant);
     if (!path || !Number.isFinite(ms) || ms < 0 || ms > 4000) return;
     const now = performance.now();
-    if (now-path.at > 1250) path.window.length = 0;
-    path.at = now;
-    path.window.push(ms);
-    if (path.window.length > 6) path.window.shift();
-    if (path.window.length < 6) return;
-    const floor = Math.min(...path.window);
+    const recent = path.window.add(now, ms);
+    if (!recent) return;
     const slow = Math.max(150, path.edge+80);
-    if (floor >= slow) {
+    if (recent.repeated >= slow) {
       this.gameCosts.delete(path.key);
       if (this.gameCosts.size >= 24) this.gameCosts.delete(this.gameCosts.keys().next().value);
-      this.gameCosts.set(path.key, {ms:Math.min(1000, floor), until:now+30000});
-    } else if (Math.max(...path.window) < slow) {
+      this.gameCosts.set(path.key, {ms:Math.min(1000, recent.repeated), until:now+30000});
+    } else if (recent.peak < slow) {
       this.gameCosts.delete(path.key);
     }
   }
@@ -214,14 +236,21 @@ export class SessionPool {
     const prev = this.preferred.get(lane) ?? ws.origin;
     const now = performance.now();
     const key = s=>lane + s.origin;
+    // A newer grant may be using a different line. Never promote a
+    // partially reachable edge solely because the current one was slow.
+    const alternatives = samples.filter(s=>s.miss===0 && !this.avoid.has(s.origin));
+    const adjust = alternatives.length > 1 &&
+      alternatives.some(s=>this.gameCosts.get(key(s))?.until > now);
     const cost = s=>{
-      const game = this.gameCosts.get(key(s));
-      return Math.max(s.score, game?.until>now ? game.ms : 0)+(s.origin===prev ? 0 : 20);
+      const game = adjust && this.gameCosts.get(key(s));
+      const adjusted = game?.until>now ? Math.max(s.score, game.ms) : s.score;
+      return adjusted+(s.origin===prev ? 0 : 20);
     };
-    const best = samples.reduce((a,b)=>cost(b)<cost(a)?b:a);
+    const ranked = adjust ? alternatives : samples;
+    const best = ranked.reduce((a,b)=>cost(b)<cost(a)?b:a);
     const chosen = samples.every(s=>s.miss===3) && !this.avoid.has(ws.origin) ? samples[0] : best;
     if (samples.length>1 && chosen.miss===0) {
-      this.playing.set(grant, {key:key(chosen), edge:chosen.ms, at:now, window:[]});
+      this.playing.set(grant, {key:key(chosen), edge:chosen.ms, window:new EchoWindow()});
     }
     if (chosen.origin!==ws.origin) {
       grant.ws = chosen.origin + ws.pathname;

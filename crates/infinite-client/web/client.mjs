@@ -1,6 +1,8 @@
 // Browser boundary only: sockets (WebTransport QUIC BiStream + UDP Datagrams & WebSocket fallback),
 // buffers and render samples. All authoritative decoding, collision, planning and prediction execute in shared Rust/WASM.
 
+import { EchoWindow } from './session.mjs';
+
 // Keep transport timing per connection. Only a matching movement receipt
 // can clear an input cooldown. A clock echo tunes retries, not delivery.
 const routes = new WeakMap();
@@ -36,6 +38,7 @@ function observeClock(path, now, receipt) {
     path.mean += (age - path.mean) / 8;
     path.samples++;
   }
+  path.latest = age;
   path.clockAt = now;
   path.echo = sent;
   return true;
@@ -307,12 +310,14 @@ export class AdaptiveTransport {
   #forceWebSocket = false;
   #progress = new WeakMap();
   #tcp = new Map();
+  #preferTcp = new Map();
 
   diagnostics(socket) {
     const path = socket && routes.get(socket);
     if (!path) return null;
     const now = performance.now();
     return {
+      latestMs: now - path.clockAt <= 1100 ? Math.round(path.latest) : null,
       clockMs: now - path.clockAt <= 3000 ? Math.round(path.mean) : null,
       jitterMs: now - path.clockAt <= 3000 && path.samples >= 3 ? Math.round(path.jitter) : null,
       samples: now - path.clockAt <= 3000 ? path.samples : 0,
@@ -329,27 +334,40 @@ export class AdaptiveTransport {
     for (const [key, expiry] of this.#blocked) {
       if (expiry <= now) this.#blocked.delete(key);
     }
-    let origin;
+    let origin, wtPath;
     let pin;
     if (wt && !this.#forceWebSocket && typeof globalThis.WebTransport === 'function') {
       try {
         const url = new URL(wt);
-        if (url.protocol === 'https:') origin = url.origin;
+        if (url.protocol === 'https:') {
+          origin = url.origin;
+          wtPath = origin + url.pathname;
+        }
         pin = typeof wtCertHashSha256 === 'string'
           ? Uint8Array.from(atob(wtCertHashSha256), c => c.charCodeAt(0))
           : wtCertHashSha256;
       } catch { /* unusable optional endpoint */ }
     }
     this.#forceWebSocket = false;
-    let tcpOrigin;
-    try { tcpOrigin = new URL(ws).origin; } catch { /* keep relative WS endpoints usable */ }
-    if (!origin || pin?.byteLength !== 32 || this.#blocked.has(origin)) {
+    let tcpPath;
+    try {
+      const url = new URL(ws);
+      // Never store ticket parameters. A different lane on the same
+      // host must establish its own TCP reference.
+      if (url.protocol === 'wss:') tcpPath = url.origin + url.pathname;
+    } catch { /* keep relative WS endpoints usable */ }
+    const pair = tcpPath && wtPath && JSON.stringify([wtPath,tcpPath]);
+    const preference = this.#preferTcp.get(pair);
+    const tcp = this.#tcp.get(tcpPath);
+    const better = preference?.until > now && tcp &&
+      preference.delay >= Math.max(150, tcp.cost * 2, tcp.cost + 80);
+    if (!origin || pin?.byteLength !== 32 || this.#blocked.has(origin) || better) {
       const socket = new WebSocket(ws);
-      if (tcpOrigin) this.#progress.set(socket, { tcp: true, tcpOrigin });
+      this.#progress.set(socket, { tcp: true, tcpPath });
       return socket;
     }
     const socket = connectWebTransportSocket(wt, pin);
-    const state = { ready: false, progress: now, lastCheck: now, tcpOrigin, slow: 0, since: now,
+    const state = { ready: false, progress: now, lastCheck: now, tcpPath, pair, window:new EchoWindow(), slow: 0, since: now,
       timely: 0, silence: 4000, lastPacket: now };
     this.#progress.set(socket, state);
     socket.addEventListener('open', () => { state.progress = performance.now(); });
@@ -359,6 +377,7 @@ export class AdaptiveTransport {
       if (globalThis.document?.hidden || time - state.lastCheck > 1500) {
         state.progress = time;
         state.slow = state.timely = 0;
+        state.window.reset();
         state.silence = 4000;
         const path = routes.get(socket);
         if (path) {
@@ -390,7 +409,7 @@ export class AdaptiveTransport {
   }
 
   // Call after successful decoding. Send the usual reliable ping every 500 ms.
-  observe(socket, packet, ready, isDatagram = false) {
+  observe(socket, packet, ready, isDatagram = false, localStall = false) {
     const state = this.#progress.get(socket);
     if (!state || !ready || !packet) return;
     const now = performance.now();
@@ -398,14 +417,22 @@ export class AdaptiveTransport {
     state.lastPacket = now;
     if (!state.ready || clock) state.progress = now;
     state.ready = true;
-    if (!clock || globalThis.document?.hidden) return;
+    if (!clock) return;
+    if (globalThis.document?.hidden || localStall) {
+      state.window?.reset();
+      state.slow = state.timely = 0;
+      state.silence = 4000;
+      return;
+    }
     const path = route(socket);
     const gap = now - path.clockAt;
     if (!observeClock(path, now, clock)) return;
     if (gap > 1500) state.slow = 0;
     if (state.tcp) {
+      // Local WS previews still need game clocks for upload protection.
+      if (!state.tcpPath) return;
       if (path.samples >= 4 && gap <= 1500) {
-        this.#tcp.set(state.tcpOrigin, { at: now, cost: path.mean + 2 * path.jitter });
+        this.#tcp.set(state.tcpPath, { at: now, cost: path.mean + 2 * path.jitter });
         if (this.#tcp.size > 32) this.#tcp.delete(this.#tcp.keys().next().value);
       }
       // Only validated, foreground, strictly newer WSS clock replies
@@ -425,7 +452,20 @@ export class AdaptiveTransport {
     // Streams and datagrams share QUIC congestion control. Do not tear down
     // a session for high RTT alone. Require a recent, materially faster TCP
     // alternative, sustained slow echoes and no timely movement progress.
-    const tcp = this.#tcp.get(state.tcpOrigin);
+    const tcp = this.#tcp.get(state.tcpPath);
+    // Intermittent QUIC latency only affects a future grant. Require
+    // a recent faster WSS measurement for this exact pair of endpoints.
+    const recent = state.window.add(now, rtt);
+    if (recent && tcp && now - tcp.at <= 60_000) {
+      const slow = Math.max(150, tcp.cost * 2, tcp.cost + 80);
+      if (recent.repeated >= slow) {
+        this.#preferTcp.delete(state.pair);
+        if (this.#preferTcp.size >= 32) this.#preferTcp.delete(this.#preferTcp.keys().next().value);
+        this.#preferTcp.set(state.pair, {
+          delay:recent.repeated, until:Math.min(tcp.at+60_000, now+30_000),
+        });
+      } else if (recent.peak < slow) this.#preferTcp.delete(state.pair);
+    }
     if (!tcp || now - tcp.at > 300_000 || now - path.lastMove < 3000 ||
         now - clock.echoMs < Math.max(1200, 3 * tcp.cost) || now - state.lastCheck > 1500) {
       state.slow = 0;
@@ -433,7 +473,7 @@ export class AdaptiveTransport {
     }
     if (state.slow++ === 0) state.since = now;
     if (state.slow >= 6 && now - state.since >= 3000 && socket.readyState === 1) {
-      this.#tcp.delete(state.tcpOrigin);
+      this.#tcp.delete(state.tcpPath);
       socket._finalizeClose(1006, 'wt-sustained-latency');
     }
   }

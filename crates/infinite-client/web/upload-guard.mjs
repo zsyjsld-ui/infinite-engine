@@ -18,6 +18,7 @@ export class UploadGuard {
     this.echoLimit=1800;
     this.baseline=Infinity;
     this.echo=this.fallbacks=null;
+    this.rising=false;
     this.slowFrames=0;
     this.window=this.now();
   }
@@ -66,6 +67,7 @@ export class UploadGuard {
     }
     if (link && Number.isFinite(link.clockMs) && link.samples>=3) {
       if (this.echo!==link.echo) {
+        const fresh=now-this.lastEcho<=this.echoLimit;
         this.lastEcho=now;
         this.echo=link.echo;
         // Once the 500 ms game clock is established, yield after two
@@ -73,6 +75,16 @@ export class UploadGuard {
         this.echoLimit=link.samples>=4 ? 1100 : 1800;
         // Allow very gradual route drift. A queue spike must not reset the baseline.
         this.baseline=Math.min(this.baseline+0.25,link.clockMs);
+        // A smoothed clock can hide the first several hundred ms of
+        // queue growth. Use each fresh receipt once, only while sending.
+        const extra=(link.latestMs ?? link.clockMs)-this.baseline;
+        const uploading=fresh && now-this.lastSent<=1000 && now>=this.battleUntil;
+        const rising=uploading && extra>=18;
+        if (rising) {
+          slow=true;
+          if (extra>=45 || this.rising) stop=true;
+        }
+        this.rising=rising;
       }
       const rise=link.clockMs-this.baseline;
       if (link.clockMs>=180 || rise>=45 || link.jitterMs>=35 ||
@@ -90,6 +102,9 @@ export class UploadGuard {
     const network=connection?.effectiveType;
     if (connection?.saveData || connection?.type==='cellular' ||
         network==='slow-2g' || network==='2g' || network==='3g') return 0;
+    // During an actual upload, yield if a game echo is 150 ms late.
+    // Do not count silence as evidence against the long-term cap.
+    if (this.tracked && this.lastSent>=this.lastEcho && now-this.lastEcho>=650) return 0;
     if (now<this.battleUntil || now<this.holdUntil ||
         (this.tracked && (now-this.lastFrame>500 || now-this.lastEcho>this.echoLimit))) return 0;
     return now<this.slowUntil ? Math.min(this.cap,1024,Math.floor(this.limit/2)) : this.cap;

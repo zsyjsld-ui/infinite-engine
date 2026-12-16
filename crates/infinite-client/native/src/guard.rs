@@ -32,13 +32,14 @@ impl Pacer {
             self.start = Some(now);
         }
         let elapsed = now.saturating_duration_since(self.start.unwrap_or(now));
-        let steps = (elapsed.as_millis().saturating_sub(300) / 300).min(4);
-        // Legacy peers enforce their original whole-block deadline.
-        let rate = if sliced {
-            limit.min(1024 + 256 * steps as u32)
-        } else {
-            limit
+        // Leave space for the first 500 ms game receipt before ramping.
+        let probe = match elapsed.as_millis() {
+            0..=499 => 512,
+            500..=799 => 768,
+            ms => 1024 + 256 * ((ms - 800) / 250).min(4) as u32,
         };
+        // Legacy peers enforce their original whole-block deadline.
+        let rate = if sliced { limit.min(probe) } else { limit };
         let interval = Duration::from_micros(bytes as u64 * 8000 / u64::from(rate));
         // Carry a small timer overrun, never catch up by sending a burst.
         let earliest = now + interval.mul_f32(0.65);
@@ -64,6 +65,7 @@ pub(crate) struct Guard {
     last_sent: Option<Instant>,
     last_cut: Option<Instant>,
     healthy_since: Option<Instant>,
+    rising_since: Option<Instant>,
 }
 
 impl Guard {
@@ -110,6 +112,7 @@ impl Guard {
             || !healthy_link
         {
             self.samples = 0;
+            self.rising_since = None;
             self.last_sent = None;
             self.healthy_since = None;
         }
@@ -138,7 +141,22 @@ impl Guard {
             self.strikes = self.strikes.saturating_add(1);
         }
         let rise = s.rtt_ms - self.base;
-        let stop = s.stalled
+        // Host callbacks may repeat a receipt every frame. Require a
+        // sustained rise while uploading, not a count of callbacks.
+        let rising = !s.combat
+            && rise >= 18
+            && self
+                .last_sent
+                .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(1));
+        let growing = if rising {
+            let since = *self.rising_since.get_or_insert(now);
+            now.duration_since(since) >= Duration::from_millis(500)
+        } else {
+            self.rising_since = None;
+            false
+        };
+        let stop = growing
+            || s.stalled
             || s.queued_bytes >= 4096
             || s.rtt_ms >= 180
             || rise >= 45
@@ -172,7 +190,10 @@ impl Guard {
                 .is_some_and(|t| now.duration_since(t) <= Duration::from_secs(1))
     }
     pub fn rate(&self, now: Instant) -> u32 {
-        if !self.active(now) || !self.share || self.samples < 3 || self.hold > Some(now) {
+        let late = self.last.is_some_and(|at| {
+            self.last_sent >= Some(at) && now.duration_since(at) >= Duration::from_millis(650)
+        });
+        if late || !self.active(now) || !self.share || self.samples < 3 || self.hold > Some(now) {
             0
         } else if self.slow > Some(now) {
             self.cap().min(1024)

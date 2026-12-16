@@ -321,3 +321,72 @@ test('ingress feedback uses only fresh reliable WSS clock receipts', async t => 
   assert.equal(policy.observe(wt,echo,true),undefined);
   wt.close();
 });
+
+test('intermittent WT delay prefers a proven WSS lane only on the next grant', async t=>{
+  const {policy,advance}=setup(t);
+  const echo=(socket,ms,blocked=false)=>{
+    advance(500);
+    return policy.observe(socket,{result:5,echoMs:performance.now()-ms},true,false,blocked);
+  };
+  const open=async()=>{
+    const wt=policy.open(session);
+    assert.ok(wt.isWebTransport);
+    await new Promise(resolve=>{wt.onopen=resolve});
+    return wt;
+  };
+  const spikes=[240,45,260,42,245,50];
+  const unknown=await open();
+  for (const ms of spikes) echo(unknown,ms);
+  unknown.close();
+  const tcp=policy.open({ws:session.ws});
+  for (let i=0;i<6;i++) echo(tcp,42);
+  const wt=await open();
+  for (const ms of spikes) echo(wt,ms,true);
+  const unpenalized=await open();
+  unpenalized.close();
+  for (const ms of spikes) echo(wt,ms);
+  assert.equal(wt.readyState,1);
+  assert.equal(wt.retryViaWebSocket,false);
+  assert.equal(policy.diagnostics(wt).latestMs,50);
+  wt.close();
+  const adjacent=policy.open({...session,ws:session.ws+'/other'});
+  assert.ok(adjacent.isWebTransport);
+  adjacent.close();
+  const otherPath=policy.open({...session,wt:session.wt+'/other'});
+  assert.ok(otherPath.isWebTransport);
+  otherPath.close();
+  const preferred=policy.open({...session,wt:session.wt+'?fresh'});
+  assert.equal(preferred.url,session.ws);
+  for(let i=0;i<5;i++) echo(preferred,290);
+  const changed=await open();
+  changed.close();
+});
+
+test('a temporary WT preference expires and never masks fresh play on a different lane',async t=>{
+  const {policy,advance}=setup(t);
+  const echo=(socket,ms)=>{
+    advance(500);
+    policy.observe(socket,{result:5,echoMs:performance.now()-ms},true);
+  };
+  const ws=policy.open({ws:session.ws});
+  for(let i=0;i<5;i++) echo(ws,48);
+  const wt=policy.open(session);
+  await new Promise(resolve=>{wt.onopen=resolve});
+  for(const ms of [260,50,260,50,260,50]) echo(wt,ms);
+  wt.close();
+  assert.equal(policy.open(session).url,session.ws);
+  advance(30_000);
+  const next=policy.open(session);
+  assert.ok(next.isWebTransport);
+  next.close();
+});
+
+test('plain WS still informs upload protection without supplying an ingress reference',t=>{
+  const {policy,advance}=setup(t);
+  const local=policy.open({ws:'ws://localhost/game'});
+  advance(500);
+  assert.equal(policy.observe(local,{result:5,echoMs:455},true),undefined);
+  assert.equal(policy.diagnostics(local).latestMs,45);
+  advance(1101);
+  assert.equal(policy.diagnostics(local).latestMs,null);
+});

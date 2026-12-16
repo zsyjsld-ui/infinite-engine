@@ -313,9 +313,9 @@ test('sustained game delay behind a fast edge changes only the next matching gra
       pool.observePath(first,ms);
     }
   };
-  feed(290,5);
-  feed(45,1);
-  feed(290,5);
+  feed(290,2);
+  feed(45,4);
+  feed(290,2);
   assert.equal((await pool.fresh()).ws,first.ws);
   feed(290,1,2000);
   feed(290,4);
@@ -358,4 +358,58 @@ test('a slow game upstream cannot authorize a route or promote an unreachable ed
     pool.observePath({...first},20);
   }
   assert.equal((await pool.fresh()).ws,first.ws);
+});
+
+test('recurrent latency behind a fast edge changes a later grant even with fast samples between spikes', async t=>{
+  const pool=new SessionPool([],page);
+  let now=0;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async url=>url==='/session'?{ok:true,json:grant}:{status:204});
+  const first=await pool.fresh();
+  for (const ms of [415,270,108,262,510,214,41]) {
+    now+=500;
+    pool.observePath(first,ms);
+  }
+  assert.equal(first.ws,grant().ws);
+  const next=await pool.fresh();
+  assert.equal(next.ws,routes[1]+'/line/2/ws');
+  assert.equal(next.wt,undefined);
+  assert.equal([...pool.gameCosts.values()][0].ms,262);
+});
+
+test('a batched clock burst or two isolated spikes cannot move an otherwise stable player',async t=>{
+  const pool = new SessionPool([],page);
+  let now=0;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async url=>url==='/session'?{ok:true,json:grant}:{status:204});
+  const first=await pool.fresh();
+  for (let i=0;i<6;i++) {
+    now+=10;
+    pool.observePath(first,300);
+  }
+  assert.equal((await pool.fresh()).ws,first.ws);
+  now+=2000;
+  for (const ms of [400,45,40,390,45,40]) {
+    now+=500;
+    pool.observePath(first,ms);
+  }
+  assert.equal((await pool.fresh()).ws,first.ws);
+});
+
+test('do not promote an alternate missing one probe based on a slow game upstream',async t=>{
+  const pool=new SessionPool([],page);
+  let now=0, probes=0;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async url=>{
+    if (url==='/session') return {ok:true,json:grant};
+    return {status:url.includes('alt.test') && ++probes===1 ? 503 : 204};
+  });
+  const first=await pool.fresh();
+  for (const ms of [520,48,510,45,500,49]) {
+    now+=500;
+    pool.observePath(first,ms);
+  }
+  assert.equal(pool.gameCosts.size,1);
+  assert.equal((await pool.fresh()).ws,grant().ws);
+  assert.equal(probes,3);
 });
