@@ -495,7 +495,9 @@ async function connect(handover = null) {
       performanceCapture?.count('receivedBytes', bytes.length);
       performanceCapture?.count('packets');
 
+      const wasReady = client.ready;
       const packet = client.receive(bytes, us(), { isDatagram: !!event.isDatagram });
+      if (!wasReady && client.ready) pacer.reset();
       if (!packet) return;
       const stalled = pacer.lastCallback != null && begin-pacer.lastCallback >= 120;
       const gameMs = transport.observe(ws, packet, client.ready, event.isDatagram, stalled);
@@ -743,7 +745,7 @@ function draw(now) {
         });
       }
       const renderEnd = performance.now();
-      loader.delivery?.gameFrame(link,pacer.callbackGap,renderEnd-begin,s.frozen && s.pending);
+      loader.delivery?.gameFrame(link,pacer.callbackGap,renderEnd-begin,pacer.recovering || (s.frozen && s.pending));
       refreshHealth?.();
       frameMsRingIdx = pushRing(metrics.frameMs, renderEnd - begin, 2048, frameMsRingIdx);
 
@@ -1546,7 +1548,7 @@ try {
   if (initVp.hudCollapsedDefault && $('hud-toggle')) {
     $('hud-toggle').click();
   }
-  startFrameLoop(pacer,draw);
+  startFrameLoop(pacer,draw,globalThis,()=>client?.ready && !hidden && !!view && !view.contextLost);
   await connect();
 } catch (e) {
   $('loading').textContent = '启动失败：' + e.message;

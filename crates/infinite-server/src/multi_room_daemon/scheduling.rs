@@ -166,10 +166,91 @@ struct Step {
     peaks: ShardPeaks,
 }
 
+// Only the coordinator advances a world. A successful enqueue can ask it
+// to reconsider the next deadline once, even during a burst of inputs.
+#[derive(Default)]
+pub(super) struct CombatWake {
+    pending: AtomicBool,
+    coordinator: std::sync::OnceLock<std::thread::Thread>,
+}
+
+impl CombatWake {
+    fn notify(&self) {
+        if !self.pending.swap(true, Ordering::Release) {
+            if let Some(thread) = self.coordinator.get() {
+                thread.unpark();
+            }
+        }
+    }
+}
+
+fn combat_input(bytes: &[u8], epoch: u64) -> bool {
+    use infinite_protocol::battle::{decode_extended_command_stamped, ExtendedBattleInput};
+    use infinite_runtime::BattleInput;
+    bytes.starts_with(b"NB01\x02")
+        && decode_extended_command_stamped(bytes).is_ok_and(|(cmd, _)| {
+            cmd.epoch == epoch
+                && cmd.sequence != 0
+                && !matches!(
+                    cmd.input,
+                    ExtendedBattleInput::Runtime(BattleInput::Move(_))
+                )
+        })
+}
+
+impl EdgeDaemonShared {
+    // Shared by direct WS, both WT paths and the authoritative end of a
+    // relay. Keep packet order, admission, per-peer limits and validation
+    // in the original queue. An input hint cannot run gameplay itself.
+    pub(super) fn enqueue_input(
+        &self,
+        shard: u64,
+        token: ControlToken,
+        tx: &mpsc::Sender<Vec<u8>>,
+        bytes: Vec<u8>,
+    ) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        let combat = combat_input(&bytes, token.epoch);
+        tx.try_send(bytes)?;
+        if combat {
+            if let Some(lane) = self.pool.location(shard) {
+                self.combat_wakes[lane].notify();
+            }
+        }
+        Ok(())
+    }
+}
+
+// Borrow up to a third of one period from the next sleep. Deadlines stay
+// anchored to the original grid. Return at most 4 ms per quiet turn so
+// the first player after a burst doesn't pay the whole advance at once.
+fn turn_deadline(pacer: &TickPacer, period: u64, last: u64, combat: bool) -> u64 {
+    let due = pacer.next_ms;
+    let health = pacer.health;
+    if period < 30
+        || health.under_pressure
+        || health.last_lateness_ms >= period / 4
+        || health.last_work_us >= period * 400
+    {
+        return due;
+    }
+    let lead = (period / 3).min(16);
+    let earliest = due.saturating_sub(lead);
+    let goal = if combat {
+        earliest
+    } else {
+        last.saturating_add(period + 4).max(earliest)
+    };
+    goal.max(last.saturating_add(period - lead)).min(due)
+}
+
 fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<Node>>) {
-    let mut pacer = TickPacer::new(period, host.now_ms());
+    let mut last = host.now_ms();
+    let mut pacer = TickPacer::new(period, last);
+    let signal = &host.combat_wakes[index];
+    let _ = signal.coordinator.set(std::thread::current());
     while !*host.stopping.borrow() {
-        let delay = pacer.next_ms.saturating_sub(host.now_ms());
+        let due = turn_deadline(&pacer, period, last, signal.pending.load(Ordering::Acquire));
+        let delay = due.saturating_sub(host.now_ms());
         if delay != 0 {
             std::thread::park_timeout(Duration::from_millis(delay));
             continue;
@@ -178,6 +259,8 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         let turn = host.simulation_turn.lanes[index].blocking_lock();
         if *host.stopping.borrow() { break; }
         let start = host.now_ms();
+        signal.pending.store(false, Ordering::Release);
+        last = start;
         let wake = pacer.wake(start);
         let (stride, headroom, quality) = node.lock().expect("node budget").prepare(&host, index, start, pacer.packing_effort());
         if index == 0 { host.retire_migrations(); }
@@ -188,7 +271,8 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
             let Ok(mut pool) = host.pool.pools[index].lock() else { break };
             pool.set_tick_pressure(pacer.health.under_pressure);
             pool.set_motion_schedule(stride, headroom, quality);
-            work_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
+            // Never stamp a snapshot with a future time on an early wake.
+            work_ns = pool.step_isolated(wake.first_ms.min(start)).sum_shard_cpu_ns;
             peaks = pool.step_peaks;
             (active, delayed) = pool.motion_feedback();
             if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
@@ -238,6 +322,98 @@ pub(super) fn start(host: &Arc<EdgeDaemonShared>, period: u64, monitor: Monitor,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_current_battle_commands_hint_the_coordinator() {
+        use infinite_core::EntityId;
+        use infinite_protocol::battle::{self, Command, ExtendedBattleInput, ExtendedCommand};
+        use infinite_runtime::{BattleInput, Input};
+
+        let encode = |input| {
+            battle::command(Command {
+                epoch: 7,
+                sequence: 1,
+                revision: 0,
+                input,
+            })
+            .unwrap()
+        };
+        let mut attack = encode(BattleInput::Attack(EntityId {
+            index: 2,
+            generation: 1,
+        }));
+        assert!(combat_input(&attack, 7));
+        assert!(!combat_input(&attack, 8));
+        assert!(!combat_input(&attack[..39], 7));
+        attack[16..24].fill(0);
+        assert!(!combat_input(&attack, 7));
+        assert!(!combat_input(&encode(BattleInput::Move(Input::Stop)), 7));
+        assert!(!combat_input(&battle::acknowledge(7, 1, 1), 7));
+        assert!(combat_input(&encode(BattleInput::CancelAttack), 7));
+        let cast = battle::extended_command(ExtendedCommand {
+            epoch: 7,
+            sequence: 1,
+            revision: 0,
+            input: ExtendedBattleInput::CastPoint {
+                skill_id: 1,
+                flags: 0,
+                aim_x: 1,
+                aim_y: 2,
+            },
+        })
+        .unwrap();
+        assert!(combat_input(&cast, 7));
+    }
+
+    #[test]
+    fn bursts_cannot_multiply_turns_or_accumulate_a_clock_advance() {
+        for stride in [1, 2, 3, 5, 9] {
+            let mut pacer = TickPacer::new(50, 0);
+            let mut last = 0;
+            let signal = CombatWake::default();
+            pacer.wake(0);
+            for i in 1..=500 {
+                if (i - 1) % stride == 0 {
+                    for _ in 0..100 {
+                        signal.notify();
+                    }
+                }
+                let combat = signal.pending.swap(false, Ordering::Acquire);
+                assert_eq!(combat, (i - 1) % stride == 0);
+                let turn = turn_deadline(&pacer, 50, last, combat);
+                assert!((34..=54).contains(&(turn - last)));
+                assert!((i * 50 - 16..=i * 50).contains(&turn));
+                if stride == 5 {
+                    assert_eq!(turn, i * 50 - 16 + 4 * ((i - 1) % 5));
+                }
+                let wake = pacer.wake(turn);
+                assert_eq!(wake.first_ms, i * 50);
+                assert_eq!(pacer.recover(wake, 500), None);
+                pacer.finish(turn + 1, 500);
+                last = turn;
+            }
+            assert_eq!(pacer.health.missed_deadlines, 0);
+            assert_eq!(pacer.next_ms, 25050);
+        }
+    }
+
+    #[test]
+    fn busy_late_and_short_period_worlds_keep_the_normal_deadline() {
+        let mut pacer = TickPacer::new(50, 0);
+        pacer.wake(0);
+        assert_eq!(turn_deadline(&pacer, 50, 0, true), 34);
+        pacer.finish(20, 20_000);
+        assert_eq!(turn_deadline(&pacer, 50, 0, true), 50);
+        pacer.wake(65);
+        pacer.finish(66, 500);
+        assert_eq!(turn_deadline(&pacer, 50, 65, true), 100);
+        pacer.wake(100);
+        pacer.health.under_pressure = true;
+        assert_eq!(turn_deadline(&pacer, 50, 100, true), 150);
+        let mut fast = TickPacer::new(20, 0);
+        fast.wake(0);
+        assert_eq!(turn_deadline(&fast, 20, 0, true), 20);
+    }
 
     #[test]
     fn peers_report_a_blocked_group_without_recounting_its_return() {

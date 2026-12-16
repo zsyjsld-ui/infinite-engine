@@ -6,6 +6,8 @@ export class FramePacer {
   constructor() {
     this.drawn=this.skipped=this.fallbacks=0;
     this.nativeUntil=-Infinity;
+    this.recovering=false;
+    this.recoveryFrames=this.recoveryEpisodes=this.maxRefreshGap=0;
     this.reset();
   }
 
@@ -94,7 +96,8 @@ export class FramePacer {
 
   snapshot() {
     return {reason:this.reason,targetFps:this.target || null,drawn:this.drawn,
-      skipped:this.skipped,fallbacks:this.fallbacks};
+      skipped:this.skipped,fallbacks:this.fallbacks,recovering:this.recovering,
+      recoveryFrames:this.recoveryFrames,recoveryEpisodes:this.recoveryEpisodes,maxRefreshGap:this.maxRefreshGap};
   }
 }
 
@@ -123,14 +126,57 @@ export function playing(sample,panel) {
 // Some Windows Chromium compositors pause RAF for hundreds of milliseconds
 // after repeated callbacks without a swap. Use one interruptible foreground
 // pulse there while throttled. Never run two loops or poll a hidden page.
-export function startFrameLoop(pacer,draw,host=globalThis) {
+export function startFrameLoop(pacer,draw,host=globalThis,ready=()=>true) {
   const nav=host.navigator;
   const windows=(nav?.userAgentData?.platform==='Windows' || nav?.platform==='Win32');
   const pulse=windows && !!host.chrome && !nav?.userAgentData?.mobile;
   let timer=null,raf=null,stopped=false,bridge=0,last=-Infinity;
+  let alarm=null,lastFrame=0,lastRefresh=null,suspended=false,checking=false;
+  const graceMs=80,recoveryMs=34;
+  const visible=()=>!stopped && !suspended && !host.document.hidden;
+  const watchable=()=>visible() && raf!=null && timer==null && (!pacer.target || pacer.pending) && ready();
+  function disarm() {
+    if (alarm!=null) host.clearTimeout(alarm);
+    alarm=null;
+    pacer.recovering=false;
+    lastRefresh=null;
+  }
+  // Keep the native callback pending. If only the refresh clock has
+  // stopped, sample the current pose at most 30 times/s until it returns.
+  // Never replay missed frames or create a second RAF chain.
+  function checkRefresh() {
+    alarm=null;
+    if (!watchable()) return disarm();
+    const now=host.performance.now();
+    const remaining=(pacer.recovering?recoveryMs:graceMs)-(now-lastFrame);
+    if (remaining>0) {
+      alarm=host.setTimeout(checkRefresh,Math.ceil(remaining));
+      return;
+    }
+    if (!pacer.recovering) pacer.recoveryEpisodes++;
+    pacer.recovering=true;
+    pacer.recoveryFrames++;
+    pacer.maxRefreshGap=Math.max(pacer.maxRefreshGap,now-lastRefresh);
+    lastFrame=now;
+    last=Math.max(last,now);
+    // Drawing can reset the pacer and synchronously call interrupt().
+    checking=true;
+    try { draw(last); } finally { checking=false; }
+    if (watchable()) alarm=host.setTimeout(checkRefresh,recoveryMs);
+    else disarm();
+  }
+  function arm() {
+    if (checking) return;
+    if (!watchable()) return disarm();
+    if (alarm==null) {
+      if (lastRefresh==null) lastRefresh=lastFrame=host.performance.now();
+      alarm=host.setTimeout(checkRefresh,graceMs);
+    }
+  }
   function next() {
     if (stopped) return;
-    if (pulse && !host.document.hidden && pacer.target && !pacer.pending) {
+    if (pulse && visible() && pacer.target && !pacer.pending) {
+      disarm();
       bridge=12;
       timer=host.setTimeout(tick,16);
       return;
@@ -138,18 +184,32 @@ export function startFrameLoop(pacer,draw,host=globalThis) {
     raf=host.requestAnimationFrame(run);
     // Returning to RAF after an idle swap chain can delay the next frame.
     // For a bounded handoff, the first clock to fire cancels the other.
-    if (bridge && !host.document.hidden) {
+    if (bridge && visible()) {
+      disarm();
       bridge--;
       timer=host.setTimeout(tick,20);
-    } else bridge=0;
+    } else {
+      bridge=0;
+      arm();
+    }
   }
   function run(now) {
+    const native=raf!=null;
     raf=null;
     if (timer!=null) {
       host.clearTimeout(timer);
       timer=null;
     }
     if (stopped) return;
+    if (native && visible() && lastRefresh!=null) {
+      const wall=host.performance.now();
+      pacer.maxRefreshGap=Math.max(pacer.maxRefreshGap,wall-lastRefresh);
+      lastRefresh=wall;
+      const duplicate=pacer.recovering && wall-lastFrame<8;
+      pacer.recovering=false;
+      if (duplicate) return next();
+      lastFrame=wall;
+    }
     // RAF timestamps refer to the start of a refresh. A timer may
     // already have submitted a newer pose in that same refresh period.
     if (now<last) now=Math.max(last,host.performance.now());
@@ -160,10 +220,15 @@ export function startFrameLoop(pacer,draw,host=globalThis) {
   function tick() {
     timer=null;
     if (raf!=null) host.cancelAnimationFrame(raf);
+    raf=null;
     run(host.performance.now());
   }
   function interrupt() {
-    if (timer==null || raf!=null) return;
+    if (raf!=null) {
+      if (timer==null) arm();
+      return;
+    }
+    if (timer==null) return;
     host.clearTimeout(timer);
     timer=null;
     if (host.document.hidden || !pacer.target) {
@@ -171,10 +236,28 @@ export function startFrameLoop(pacer,draw,host=globalThis) {
       next();
     } else timer=host.setTimeout(tick,0);
   }
+  function visibility(event) {
+    if (event.type==='pagehide') suspended=true;
+    if (event.type==='pageshow') suspended=false;
+    disarm();
+    if (!visible()) {
+      if (timer!=null) host.clearTimeout(timer);
+      timer=null;
+      bridge=0;
+    } else if (raf==null) next();
+    else arm();
+  }
+  host.document.addEventListener?.('visibilitychange',visibility);
+  host.addEventListener?.('pagehide',visibility);
+  host.addEventListener?.('pageshow',visibility);
   pacer.interrupt=interrupt;
   next();
   return ()=>{
     stopped=true;
+    disarm();
+    host.document.removeEventListener?.('visibilitychange',visibility);
+    host.removeEventListener?.('pagehide',visibility);
+    host.removeEventListener?.('pageshow',visibility);
     if (timer!=null) host.clearTimeout(timer);
     if (raf!=null) host.cancelAnimationFrame(raf);
     pacer.interrupt=null;

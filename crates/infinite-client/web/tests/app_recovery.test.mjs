@@ -27,6 +27,14 @@ test('session retries recover without a page reload or another render loop', asy
     lastDrawOptions = null;
   const listeners = new Map(),
     winListeners = new Map();
+  // The page and the presentation loop both observe visibility changes.
+  const listen = registry => (type, cb) => {
+    const prior = registry.get(type);
+    registry.set(type, event => {
+      prior?.(event);
+      cb({type, ...event});
+    });
+  };
   const packets = [{result: 2}, {updates: [{result: 3}, {result: 8}]}, {result: 4}, {result: 7}];
   const globals = {
     nextDecodedPacket: () => packets.shift(),
@@ -35,8 +43,8 @@ test('session retries recover without a page reload or another render loop', asy
       lastDrawOptions = opts;
     },
     onSample(){ samples++; return {presentation:{x:0,y:0},predictedPresentation:{x:0,y:0},motion:{moving:false},phase:0}; },
-    document: {hidden:true, getElementById:el, addEventListener(name,cb){listeners.set(name,cb);}, body:{classList:{toggle(){}}}},
-    location:{search:''}, addEventListener(name,cb){winListeners.set(name,cb);},
+    document: {hidden:true, getElementById:el, addEventListener:listen(listeners), body:{classList:{toggle(){}}}},
+    location:{search:''}, addEventListener:listen(winListeners),
     requestAnimationFrame: cb => frames.push(cb),
     setTimeout(cb, delay) { const id = Symbol(); timers.set(id, {cb,delay}); return id; },
     clearTimeout: id => timers.delete(id),
@@ -179,10 +187,14 @@ test('session retries recover without a page reload or another render loop', asy
   assert.deepEqual(extEvents, ['tap:stall-overlay', 'ctx:stall-overlay']);
   unregisterExt();
 
+  const guards = () => [...timers.values()].filter(t=>t.delay===80).length;
+  assert.equal(guards(),1);
   winListeners.get('pagehide')();
+  assert.equal(guards(),0);
   frames.shift()(300);
   assert.equal(draws,1);
   winListeners.get('pageshow')({persisted:true});
+  assert.equal(guards(),1);
   frames.shift()(60300);
   assert.equal(draws,2);
   assert.equal(lastDrawOptions.continuous,false);

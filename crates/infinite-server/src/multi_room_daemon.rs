@@ -479,6 +479,7 @@ struct EdgeDaemonShared {
     federation: RwLock<Option<(FederationPeerRegistry, StatClampEnvelope)>>,
     // Transport tasks await their turn before entering the synchronous pool.
     simulation_turn: groups::Turns,
+    combat_wakes: Vec<scheduling::CombatWake>,
     pool: groups::Groups,
     // Mount serialization precedes topology. Network admission never takes
     // this mutex, including while a recovery is waiting on durable storage.
@@ -894,6 +895,7 @@ impl MultiRoomEdgeServer {
             packs: RwLock::new(PackRegistry::new()),
             federation: RwLock::new(None),
             simulation_turn: groups::Turns::new(pool.len()),
+            combat_wakes: (0..pool.len()).map(|_| scheduling::CombatWake::default()).collect(),
             pool,
             map_installation: Mutex::default(),
             topology: Mutex::new(()),
@@ -2665,11 +2667,8 @@ async fn handle_edge_ws_connection(
                                     }
                                 }
                                 match &inbound_route {
-                                    InboundRoute::LocalShard {
-                                        inbound_tx,
-                                        ..
-                                    } => {
-                                        if inbound_tx.try_send(plain).is_err() { break End::Queue; }
+                                    InboundRoute::LocalShard { shard_id, token, inbound_tx } => {
+                                        if shared.enqueue_input(*shard_id, *token, inbound_tx, plain).is_err() { break End::Queue; }
                                     }
                                     InboundRoute::VpcTrunk { trunk, tunnel_id } => {
                                         if !trunk.send_client_to_authority(*tunnel_id, plain) { break End::Queue; }
@@ -3168,8 +3167,8 @@ async fn handle_edge_wt_connection(
                             }
                         }
                         match &inbound_route {
-                            InboundRoute::LocalShard { inbound_tx, .. } => {
-                                if inbound_tx.try_send(plain).is_err() { break End::Queue; }
+                            InboundRoute::LocalShard { shard_id, token, inbound_tx } => {
+                                if shared.enqueue_input(*shard_id, *token, inbound_tx, plain).is_err() { break End::Queue; }
                             }
                             InboundRoute::VpcTrunk { trunk, tunnel_id } => {
                                 if !trunk.send_client_to_authority(*tunnel_id, plain) { break End::Queue; }
@@ -3240,8 +3239,8 @@ async fn handle_edge_wt_connection(
                             }
                         }
                         match &inbound_route {
-                            InboundRoute::LocalShard { inbound_tx, .. } => {
-                                let _ = inbound_tx.try_send(plain);
+                            InboundRoute::LocalShard { shard_id, token, inbound_tx } => {
+                                let _ = shared.enqueue_input(*shard_id, *token, inbound_tx, plain);
                             }
                             InboundRoute::VpcTrunk { trunk, tunnel_id } => {
                                 let _ = trunk.send_client_to_authority(*tunnel_id, plain);
@@ -4054,7 +4053,7 @@ async fn handle_authority_vpc_trunk(
         match frame {
             VpcTrunkFrame::ClientToAuthority { tunnel_id, payload } => {
                 if let Some(entry) = tunnels.get(&tunnel_id) {
-                    if entry.inbound_tx.try_send(payload).is_err() {
+                    if shared.enqueue_input(entry.shard_id, entry.token, &entry.inbound_tx, payload).is_err() {
                         let _ = out_tx.send(VpcTrunkFrame::ClosePlayerTunnel { tunnel_id, account_id: entry.identity.account_id() }).await;
                     }
                 }

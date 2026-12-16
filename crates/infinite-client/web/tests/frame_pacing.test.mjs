@@ -139,7 +139,7 @@ test('foreground pulse wakes immediately, handoff cancels its loser and visibili
   display(8035); // stale RAF timestamp immediately after a timer won
   assert.deepEqual(draws,[0,8000,8020,8040,8041]);
   for (let i=1;i<=12;i++) display(8056+i*16);
-  assert.equal(timeouts.size,0);
+  assert.deepEqual([...timeouts.values()].map(t=>t.delay),[80]);
   display(18000);
   assert.equal(timeouts.size,1);
   host.document.hidden=true;
@@ -157,13 +157,84 @@ test('foreground pulse wakes immediately, handoff cancels its loser and visibili
 
 test('touch browsers stay on their own refresh clock while idle',()=>{
   const p=new FramePacer();
-  let cb;
-  const host={navigator:{platform:'iPhone',maxTouchPoints:5},document:{hidden:false},
+  let cb,alarm;
+  const host={performance:{now:()=>0},navigator:{platform:'iPhone',maxTouchPoints:5},document:{hidden:false},
     requestAnimationFrame:fn=>{cb=fn;return 1;},cancelAnimationFrame(){},
-    setTimeout(){assert.fail('unexpected idle timer');}};
+    setTimeout(fn){alarm=fn;return 1;},clearTimeout(){alarm=null;}};
   const stop=startFrameLoop(p,now=>p.due(now,{}),host);
   cb(0);cb(8000);cb(8016);
   assert.equal(p.target,15);
   assert.equal(p.skipped,1);
+  assert.equal(alarm,null);
   stop();
+});
+
+test('one foreground clock covers missing refresh callbacks and yields on resume',()=>{
+  const p=new FramePacer(),frames=[],timers=new Map(),callbacks=new Map();
+  const doc=new EventTarget(),host=new EventTarget();
+  let id=0,t=0,ready=false;
+  doc.hidden=false;
+  Object.assign(host,{navigator:{platform:'iPhone'},document:doc,performance:{now:()=>t},
+    requestAnimationFrame:fn=>{callbacks.set(++id,fn);return id;},
+    cancelAnimationFrame:key=>callbacks.delete(key),
+    setTimeout:(fn,delay)=>{timers.set(++id,{fn,due:t+delay});return id;},
+    clearTimeout:key=>timers.delete(key)});
+  const refresh=(wall,stamp=wall)=>{
+    assert.equal(callbacks.size,1);
+    const [key,fn]=[...callbacks][0];
+    callbacks.delete(key);
+    t=wall;
+    fn(stamp);
+  };
+  const alarm=(due,wall=due)=>{
+    assert.equal(timers.size,1);
+    const [key,task]=[...timers][0];
+    assert.equal(task.due,due);
+    timers.delete(key);
+    t=wall;
+    task.fn();
+  };
+  const stop=startFrameLoop(p,now=>{
+    if (p.recovering && p.recoveryFrames===1) p.reset();
+    if (p.due(now,{},true)) frames.push(now);
+  },host,()=>ready);
+  assert.equal(timers.size,0);
+  ready=true;
+  p.reset();
+  refresh(16);
+  alarm(80); // healthy refresh moves the deadline forward
+  assert.deepEqual(frames,[16]);
+  alarm(96);
+  assert.equal(callbacks.size,1);
+  alarm(130,900); // delayed timers never replay missed frames
+  assert.deepEqual(frames,[16,96,900]);
+  assert.ok(p.recovering);
+  refresh(905,870);
+  assert.equal(p.recovering,false);
+  assert.equal(frames.length,3);
+  refresh(920);
+  assert.deepEqual(frames,[16,96,900,920]);
+  assert.equal(p.snapshot().maxRefreshGap,889);
+  assert.equal(p.recoveryEpisodes,1);
+  assert.equal(p.recoveryFrames,2);
+  doc.hidden=true;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  p.wake();
+  assert.equal(timers.size,0);
+  doc.hidden=false;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  host.dispatchEvent(new Event('pagehide'));
+  assert.equal(timers.size,0);
+  host.dispatchEvent(new Event('pageshow'));
+  alarm(1000);
+  assert.equal(p.recoveryEpisodes,2);
+  ready=false;
+  alarm(1034);
+  assert.equal(p.recovering,false);
+  assert.equal(timers.size,0);
+  ready=true;
+  refresh(1060);
+  stop();
+  host.dispatchEvent(new Event('pageshow'));
+  assert.equal(callbacks.size+timers.size,0);
 });

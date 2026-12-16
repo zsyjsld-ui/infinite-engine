@@ -1078,6 +1078,10 @@ if let Some(report) = host.capacity_report() {
 
 每组独立按固定步长推进和限制补帧，组间的步号可能不同。某一地图的慢回调仍可能拖延同组其他地图。应用应避免在模拟回调中等待磁盘或网络。
 
+WebSocket、WebTransport 和跨服转发的权威端收到当前会话的战斗指令并成功入队后，会唤醒对应组的协调线程。每个主步前合并多次唤醒。移动和确认包沿用正常调度。指令仍按原队列顺序、每人处理上限和分片校验规则执行。唤醒不代表服务器已接受这次攻击。
+
+默认 50 ms 步长下，下一步最多提前 16 ms，之后每个安静步最多多等 4 ms，逐步回到原时间表。整个组共用这个时序，连续输入不会增加长期步数。持续每步都有战斗时，提前量用完后仍需等下一步。提前量上限为步长的三分之一且不超过 16 ms。步长小于 30 ms、组处于压力状态、上一步耗时达到步长的 40% 或唤醒迟到约四分之一步时，直接按原时间表调度。此时可能一次还回全部提前量。
+
 如果应用需要统一等待所有地图完成一步，或要对照评估分组开销，可以保留线程数，单独限制组数。下面用 1 组运行，沿用默认的断线保留时间。需要恢复联邦发件箱时应传入已有的 `Some(outbox)`。
 
 ```rust
@@ -1179,9 +1183,10 @@ node crates/infinite-client/examples/map_delta_bench.mjs
 实现参考 [Android 游戏能效指南](https://developer.android.com/games/optimize/power) 和 [MDN 的动画帧时序说明](https://developer.mozilla.org/en-US/docs/Web/API/Window/requestAnimationFrame)。浏览器宿主控制绘制次数，实际刷新和合成仍由系统安排。未测量温度、电池状态或实际耗电。
 
 - 一般使用浏览器动画帧回调，按经过时间安排下一次绘制，错过多个时段也只绘制当前画面。Windows 上部分 Chromium 环境连续跳过画布提交时，前台回调可能长时间暂停。该环境在限帧时改用约 16 ms 的单个可打断定时器，唤醒时回到浏览器回调。切回的前 12 个回调各有一次 20 ms 超时保护，先到的一方取消另一方。进入后台不保留空闲轮询。
+- 前台跟随浏览器刷新时，若约 80 ms 仍未得到回调，宿主暂时用定时器绘制当前画面，间隔至少 34 ms。原回调始终只保留一个，恢复后停止定时器并避开重复提交。页面隐藏、进入历史缓存或客户端未就绪时暂停保护。此机制要求主线程和图形设备仍能工作，无法保证系统实际显示的时间。
 - 限帧期间，若 6 秒内出现两次至少 100 ms 的回调间隔，就恢复跟随浏览器刷新 30 秒，然后重新判断。设备刷新率和系统调度可能使实际帧率低于目标。
-- `infiniteDiagnostics().framePacing` 给出当前原因、目标帧率、绘制和跳过次数、回退次数。目标为 `null` 时跟随浏览器。比较 `timing.frameGapMs` 和 `timing.drawGapMs` 可以区分回调停顿与计划内的绘制间隔。CPU 统计覆盖实际绘制的回调，不能直接换算为设备功耗。
-- 自定义宿主可参考 `app.mjs` 接入 `frame-pacing.mjs`。使用一个 `startFrameLoop`，通过 `watchFrameInput` 监听输入，业务事件可调用 `wake()`。在预测和输入处理之后用 `due()` 判断是否绘制，向 `draw` 传入 `paced` 和 `callbackGapMs`。后台切换与换图时调用 `reset()`，退出时执行两个注册函数返回的清理函数。
+- `infiniteDiagnostics().framePacing` 给出当前原因、目标帧率、绘制和跳过次数、回退次数。目标为 `null` 时跟随浏览器。`recovering` 表示正在临时绘制，`recoveryEpisodes` 和 `recoveryFrames` 记录触发次数及临时回调次数。`maxRefreshGap` 记录保护期间原生刷新回调的最长间隔（毫秒），临时绘制不缩短该记录。比较 `timing.frameGapMs` 和 `timing.drawGapMs` 可以区分回调停顿与计划内的绘制间隔。CPU 统计覆盖实际绘制的回调，不能直接换算为设备功耗。
+- 自定义宿主可参考 `app.mjs` 接入 `frame-pacing.mjs`。使用一个 `startFrameLoop(pacer, draw, host, ready)`，可通过第四个参数返回当前是否允许临时绘制，通过 `watchFrameInput` 监听输入，业务事件可调用 `wake()`。在预测和输入处理之后用 `due()` 判断是否绘制，向 `draw` 传入 `paced` 和 `callbackGapMs`。后台切换与换图时调用 `reset()`，退出时执行两个注册函数返回的清理函数。
 
 #### 纹理回收和页面生命周期
 
