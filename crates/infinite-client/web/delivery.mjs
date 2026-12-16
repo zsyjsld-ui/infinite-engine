@@ -328,6 +328,7 @@ export class AssetDelivery {
       // ignore the header and continue to use the same strict JSON schema.
       const headers={'Content-Type':'application/json'};
       if (join) headers['X-Infinite-Offer']='1';
+      if (budget) headers['X-Infinite-Stripes']='1';
       const response=await this.fetcher('/session/assets',{method:'POST',credentials:'same-origin',
         redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',headers,
         body:JSON.stringify(payload),signal:controller.signal});
@@ -417,9 +418,21 @@ export class AssetDelivery {
     }
   }
 
-  async request(key,size,partial) {
+  stripe() {
+    if (!this.join || this.rate()<768 || constrained() || this.origin.measured(performance.now())>=1350)
+      return null;
+    for (const link of this.links.values()) {
+      const p=link.peer;
+      if (!link.closed && link.dc?.readyState==='open' && p?.serves && p.kbps>=768 &&
+          Number.isInteger(p.stripe) && p.stripe>=0 && p.stripe<33554432) return p.stripe;
+    }
+    return null;
+  }
+
+  async request(key,size,partial,route) {
     if (this.closed || !this.join || hidden() || constrained()) return null;
-    if (!this.floor && this.turn++%3===0) return null;
+    if (route==='origin') return null;
+    if (!route && !this.floor && this.turn++%3===0) return null;
     const tried=new Set(),epoch=this.generation;
     const timeout=Math.min(6000,Math.max(1000,500+9*size/(this.floor||1024)));
     const now=performance.now();

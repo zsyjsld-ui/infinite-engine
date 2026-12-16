@@ -45,14 +45,14 @@ class PeerSelectionTest(unittest.TestCase):
         self.sessions={}
         self.now=exchange.time.monotonic()
 
-    def poll(self,account,capacity=0,results=None,prefer=False,**options):
+    def poll(self,account,capacity=0,results=None,prefer=False,stripes=False,**options):
         token=login.issue(login.key(self.secret),account,1)
         data=dict(version=OLD,session=self.sessions.get(account,""),join=True,share=capacity>0,
                   quality=dict(budget=capacity,results=results or []))
         data.update(options)
         self.now+=.4
         with patch.object(exchange.time,"monotonic",return_value=self.now):
-            code,_,reply=self.ex.handle(token,data,prefer_offer=prefer)
+            code,_,reply=self.ex.handle(token,data,prefer_offer=prefer,stripes=stripes)
         self.assertEqual(code,200)
         self.assertEqual(reply["selection"],1)
         self.sessions[account]=reply["session"]
@@ -109,6 +109,19 @@ class PeerSelectionTest(unittest.TestCase):
         self.assertEqual(self.poll(6)[0]["kbps"],3072)
         self.poll(3,0)
         self.assertNotIn(3072,[p["kbps"] for p in self.poll(6)])
+
+    def test_cold_scheduling_requires_two_capable_volunteers(self):
+        self.poll(1,2048,stripes=True)
+        self.assertNotIn("stripe",self.poll(2,2048)[0])
+        self.assertNotIn("stripe",self.poll(1,2048,stripes=True)[0])
+        remote=self.poll(2,2048,stripes=True)[0]
+        local=self.poll(1,2048,stripes=True)[0]
+        self.assertEqual(remote["pair"],local["pair"])
+        self.assertEqual(remote["stripe"]^local["stripe"],1)
+        self.assertTrue(0<=remote["stripe"]<2**25)
+        self.assertNotIn("stripe",self.poll(2,512,stripes=True)[0])
+        self.assertNotIn("stripe",self.poll(1,2048,stripes=True)[0])
+        self.assertNotIn("stripe",self.poll(3,stripes=True)[0])
 
     def test_small_frames_require_per_peer_opt_in(self):
         self.poll(1,2048, slices=True)
@@ -169,6 +182,11 @@ class AutoDeliveryTest(unittest.TestCase):
             with patch.object(delivery,"sample",side_effect=[row,None if missing else x]):
                 c.refresh()
         return c.view()
+
+    def test_crowd_telemetry_is_bounded_and_visible(self):
+        self.assertEqual(self.tick(2,active=100)["active"],100)
+        self.assertEqual(self.tick(active=256)["active"],256)
+        self.assertFalse(self.tick(active=257)["online"])
 
     def test_auto_sustained_pressure_recovery_and_cooldown(self):
         self.assertTrue(self.tick()["auto"])

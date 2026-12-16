@@ -1050,6 +1050,9 @@ pub(crate) async fn serve_http_connection(
         }
         let first_wait = if req_idx == 0 {
             HTTP_IO_STEP_TIMEOUT
+        } else if matches!(traffic, Traffic::Assets(_)) {
+            // Idle proxy sockets should not occupy the next scene's slots.
+            Duration::from_secs(1)
         } else {
             HTTP_IDLE_KEEPALIVE_TIMEOUT
         };

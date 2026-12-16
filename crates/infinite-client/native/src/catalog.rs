@@ -62,6 +62,7 @@ pub(crate) struct Catalog {
     pub allowed: HashMap<BlockId, usize>,
     pack: Mutex<Option<Pack<File>>>,
     cache: Mutex<VecDeque<(BlockId, Vec<u8>)>>,
+    pending: Mutex<HashMap<BlockId, usize>>,
 }
 
 fn media(path: &str) -> bool {
@@ -140,6 +141,7 @@ impl Catalog {
             allowed,
             pack: Mutex::new(pack),
             cache: Mutex::new(VecDeque::new()),
+            pending: Mutex::default(),
         })
     }
 
@@ -151,6 +153,14 @@ impl Catalog {
             return Some(bytes.clone());
         }
         self.pack.lock().ok()?.as_mut()?.read(id).ok()?
+    }
+
+    pub fn downloading(&self, id: &BlockId) -> bool {
+        self.pending.lock().unwrap().contains_key(id)
+    }
+    fn mark(&self, id: BlockId) -> InFlight<'_> {
+        *self.pending.lock().unwrap().entry(id).or_default() += 1;
+        InFlight(self, id)
     }
 
     pub fn store(&self, id: BlockId, bytes: &[u8]) {
@@ -182,6 +192,25 @@ pub(crate) fn endpoint(raw: &str) -> Result<Url> {
     Ok(u)
 }
 
+struct InFlight<'a>(&'a Catalog, BlockId);
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut map = self.0.pending.lock().unwrap();
+        let count = map.get_mut(&self.1).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            map.remove(&self.1);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Normal,
+    Peer,
+    Origin,
+}
+
 impl Client {
     pub(crate) async fn load(&self, path: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
         let e = self
@@ -201,6 +230,27 @@ impl Client {
             if self.inner.stopped.load(Relaxed) {
                 return Err("closed".into());
             }
+            // Rotate only complete, distinct public blocks in this requested
+            // range. The other side of the pair starts on the opposite parity.
+            let count = (end / BLOCK).saturating_sub(i).min(16) & !1;
+            if count >= 2 && i * BLOCK >= offset {
+                if let Some(lane) = self.inner.stripe() {
+                    let ids = &e.blocks[i..i + count];
+                    if ids.iter().collect::<HashSet<_>>().len() == count
+                        && ids.iter().all(|id| {
+                            hash(id).is_ok_and(|key| {
+                                self.inner.catalog.allowed.get(&key) == Some(&BLOCK)
+                            })
+                        })
+                    {
+                        let start = out.len();
+                        out.resize(start + count * BLOCK, 0);
+                        self.read_stripe(e, i, lane, &mut out[start..]).await?;
+                        i += count;
+                        continue;
+                    }
+                }
+            }
             let pair = (i + 1) * BLOCK < end
                 && self
                     .inner
@@ -212,10 +262,13 @@ impl Client {
                     .count()
                     >= 2;
             let (first, second) = if pair {
-                let (a, b) = tokio::join!(self.block(e, i), self.block(e, i + 1));
+                let (a, b) = tokio::join!(
+                    self.block(e, i, Route::Normal),
+                    self.block(e, i + 1, Route::Normal)
+                );
                 (a?, Some(b?))
             } else {
-                (self.block(e, i).await?, None)
+                (self.block(e, i, Route::Normal).await?, None)
             };
             for data in std::iter::once(first).chain(second) {
                 let start = offset.saturating_sub(i * BLOCK);
@@ -226,7 +279,57 @@ impl Client {
         }
         Ok(out)
     }
-    async fn block(&self, entry: &Entry, i: usize) -> Result<Vec<u8>> {
+
+    // The output slice covers only complete blocks. Write to the original
+    // offsets regardless of the pairing order, including for range reads.
+    async fn read_stripe(
+        &self,
+        entry: &Entry,
+        base: usize,
+        lane: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let count = out.len() / BLOCK;
+        let index = |pos: usize| ((lane & !1) + (pos ^ (lane & 1))) % count;
+        let read = |pos, route| self.block(entry, base + index(pos), route);
+        let mut put = |pos, data: Vec<u8>| {
+            let at = index(pos) * BLOCK;
+            out[at..at + BLOCK].copy_from_slice(&data);
+        };
+        let before = self.inner.stats.origin.get();
+        put(0, read(0, Route::Peer).await?);
+        let cold = self.inner.stats.origin.get() > before;
+        for pos in (1..count).step_by(2) {
+            // Don't split a fast connection into two slower streams and
+            // then mistake those samples for congestion.
+            if cold && self.inner.fast_origin() {
+                for j in pos..(pos + 2).min(count) {
+                    put(j, read(j, Route::Origin).await?);
+                }
+                continue;
+            }
+            let paired = self.inner.stripe() == Some(lane);
+            let next = read(pos, if paired { Route::Peer } else { Route::Normal });
+            if pos + 1 < count {
+                let route = if paired && cold {
+                    Route::Origin
+                } else {
+                    Route::Normal
+                };
+                let (a, b) = tokio::join!(next, read(pos + 1, route));
+                put(pos, a?);
+                put(pos + 1, b?);
+            } else {
+                put(pos, next.await?);
+            }
+        }
+        Ok(())
+    }
+
+    async fn block(&self, entry: &Entry, i: usize, route: Route) -> Result<Vec<u8>> {
+        if self.inner.stopped.load(Relaxed) {
+            return Err("closed".into());
+        }
         let name = &entry.blocks[i];
         let id = hash(name)?;
         let expected = (entry.size - i * BLOCK).min(BLOCK);
@@ -237,8 +340,8 @@ impl Client {
             return Ok(data);
         }
         let public = s.catalog.allowed.get(&id) == Some(&expected);
-        let peer = if public {
-            s.receive(id, expected).await
+        let peer = if public && route != Route::Origin {
+            s.receive(id, expected, route == Route::Peer).await
         } else {
             None
         };
@@ -246,12 +349,14 @@ impl Client {
             return Err("closed".into());
         }
         use crate::rtc::Transfer;
+        let _marker;
         let data = match peer {
             Some(Transfer::Verified(bytes)) => {
                 s.stats.peer.add(bytes.len());
                 bytes
             }
             other => {
+                _marker = (route != Route::Normal).then(|| s.catalog.mark(id));
                 let url = s
                     .pin
                     .join(&format!("/assets/blocks/{}/{}.bin", &name[..2], name))?;

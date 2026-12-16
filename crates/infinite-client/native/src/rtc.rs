@@ -37,6 +37,7 @@ pub(crate) struct Peer {
     pub failed: AtomicBool,
     pub offered: AtomicU32,
     pub slices: AtomicBool,
+    pub stripe: AtomicU32,
     speed: Mutex<Option<(Instant, u32)>>,
     misses: AtomicU32,
     pub report: Mutex<Option<(&'static str, u32)>>,
@@ -85,6 +86,7 @@ impl Peer {
             failed: false.into(),
             offered: 0.into(),
             slices: false.into(),
+            stripe: u32::MAX.into(),
             speed: Mutex::default(),
             misses: 0.into(),
             report: Mutex::default(),
@@ -241,6 +243,16 @@ impl Peer {
         let dc = self.dc.get().ok_or("not connected")?;
         let catalog = s.catalog.clone();
         let data = if s.rate() > 0 && catalog.allowed.contains_key(&id) {
+            // A slightly faster partner may ask while the local origin read
+            // is finishing. Do not initiate reads or await another peer here.
+            let until = Instant::now() + Duration::from_millis(140);
+            while catalog.downloading(&id) && Instant::now() < until && s.rate() > 0 && self.ready()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+            if s.rate() == 0 || !self.ready() {
+                return Err("upload suspended".into());
+            }
             tokio::task::spawn_blocking(move || catalog.local(&id)).await?
         } else {
             None
@@ -410,9 +422,23 @@ impl Peer {
 }
 
 impl State {
-    pub async fn receive(&self, id: BlockId, size: usize) -> Option<Transfer> {
+    pub(crate) fn fast_origin(&self) -> bool {
+        self.origin.lock().unwrap().measured(Instant::now()) >= 1350
+    }
+
+    pub(crate) fn stripe(&self) -> Option<usize> {
+        if self.rate() < 768 || self.fast_origin() {
+            return None;
+        }
+        self.peers.lock().unwrap().iter().find_map(|p| {
+            let lane = p.stripe.load(Relaxed);
+            (lane < 1 << 25 && p.ready() && p.offered.load(Relaxed) >= 768).then_some(lane as usize)
+        })
+    }
+
+    pub async fn receive(&self, id: BlockId, size: usize, prefer: bool) -> Option<Transfer> {
         let floor = self.floor.load(Relaxed);
-        if !self.active() || floor == 0 && self.turn.fetch_add(1, Relaxed) % 3 == 0 {
+        if !self.active() || !prefer && floor == 0 && self.turn.fetch_add(1, Relaxed) % 3 == 0 {
             return None;
         }
         let ms = (500 + 9 * size as u64 / u64::from(if floor == 0 { 1024 } else { floor }))

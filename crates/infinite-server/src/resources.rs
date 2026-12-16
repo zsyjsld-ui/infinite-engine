@@ -2,13 +2,17 @@
 //! Serve only a trusted read-only release directory, behind TLS.
 use crate::{EdgeHttpHandler, EdgeHttpRequest, EdgeHttpResponse as Response, async_http_handler,
     edge_http::{self, Traffic}, machine::Clock};
-use std::{io, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex},
+use std::{collections::HashSet, io, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex},
     time::{Duration, Instant}};
-use tokio::{net::TcpListener, sync::watch, task::{JoinHandle, JoinSet}};
+use tokio::{net::TcpSocket, sync::watch, task::{JoinHandle, JoinSet}};
 
 mod allocation;
 pub(crate) use allocation::Transfer;
 const PREFIX: &str = "/assets/";
+// A hundred changing scenes can have two origin reads each. Leave room
+// for manifests, resumed requests and the controller without an unbounded queue.
+const MAX_CONNECTIONS: usize = 256;
+const OBSERVATION: Duration = Duration::from_millis(500);
 
 /// Install a redirect only for anonymous public asset reads. Other routes,
 /// including /session, stay on the game host. Never forward query strings.
@@ -113,6 +117,11 @@ struct Window {
     stats: Stats,
     start: Instant,
     slow: u32,
+    blocked: HashSet<allocation::Player>,
+    bytes_at_start: u64,
+    last_rate: Option<u32>,
+    peak_active: usize,
+    last_cut: Option<Instant>,
     healthy: u32,
     allocation: allocation::Allocation,
 }
@@ -130,6 +139,7 @@ impl Delivery {
         Ok(Self { clock: Clock::default(), ceiling, window: Mutex::new(Window {
             stats: Stats { target_kbps: ceiling, sent_bytes: 0, reductions: 0 },
             start: Instant::now(), slow: 0, healthy: 0, allocation: Default::default(),
+            blocked: Default::default(), bytes_at_start: 0, last_cut: None, last_rate: None, peak_active: 0,
         }) })
     }
 
@@ -138,22 +148,61 @@ impl Delivery {
     }
 
     pub fn sent(&self, n: usize, waited: Duration) {
+        self.record(n, waited, None);
+    }
+
+    fn record(&self, n: usize, waited: Duration, player: Option<allocation::Player>) {
         let mut w = self.window.lock().unwrap();
+        if player.is_some() {
+            w.allocation.sent = w.allocation.sent.saturating_add(n as u64);
+        }
         w.stats.sent_bytes = w.stats.sent_bytes.saturating_add(n as u64);
-        if waited >= Duration::from_millis(80) { w.slow += 1; }
-        if w.start.elapsed() < Duration::from_millis(500) { return; }
-        if w.slow >= 2 {
-            let reduced = w.stats.target_kbps - w.stats.target_kbps / 4;
+        if waited >= Duration::from_millis(80) {
+            w.slow = w.slow.saturating_add(1);
+            if let Some(key) = player {
+                if w.blocked.len() < MAX_CONNECTIONS { w.blocked.insert(key); }
+            }
+        }
+        w.peak_active = w.peak_active.max(w.allocation.players.len());
+        let elapsed = w.start.elapsed();
+        if elapsed < OBSERVATION { return; }
+        let active = w.peak_active;
+        let crowd = active >= 8;
+        let common = crowd && w.blocked.len() * 4 >= active;
+        let target = w.stats.target_kbps;
+        let sent = w.stats.sent_bytes - w.bytes_at_start;
+        let observed = ((sent as u128 * 8000) / elapsed.as_micros()).min(u32::MAX as u128) as u32;
+        let smoothed = w.last_rate.map_or(observed, |prev| prev / 2 + observed / 2);
+        // Many blocked accounts are evidence of shared congestion. A single
+        // slow recipient with several sockets must not throttle everyone.
+        // Allow the old socket queues to drain before counting them again.
+        let settled = w.last_cut.is_none_or(|at| at.elapsed() >= Duration::from_millis(850));
+        // A managed tail with just one slow downloader must not penalize
+        // the next wave. Unmanaged servers retain their socket fallback.
+        let small = !crowd && w.slow >= 2 &&
+            (w.allocation.policy.is_none() || w.blocked.len() >= 2);
+        if (common && settled && smoothed < target) || small {
+            let reduced = if common {
+                smoothed.saturating_add(smoothed / 10).clamp(target / 3, target - target / 10)
+            } else { target - target / 4 };
             w.stats.target_kbps = reduced.max(self.ceiling.min(512));
             w.stats.reductions += 1;
+            w.last_cut = Some(Instant::now());
             w.healthy = 0;
-        } else if w.slow == 0 {
+        } else if w.slow == 0 || crowd && w.blocked.len() * 10 < active {
             w.healthy = w.healthy.saturating_add(1);
-            if w.healthy >= 3 {
-                w.stats.target_kbps = w.stats.target_kbps.saturating_add(w.stats.target_kbps / 8).min(self.ceiling);
+            if crowd && w.healthy >= 2 && observed >= target - target / 4 {
+                let step = if w.healthy <= 3 { target / 4 } else { target };
+                w.stats.target_kbps = target.saturating_add(step).min(self.ceiling);
+            } else if w.healthy >= 3 {
+                w.stats.target_kbps = target.saturating_add(target / 8).min(self.ceiling);
             }
         } else { w.healthy = 0; }
         w.start = Instant::now();
+        w.bytes_at_start = w.stats.sent_bytes;
+        w.last_rate = crowd.then_some(observed);
+        w.peak_active = 0;
+        w.blocked.clear();
         w.slow = 0;
     }
 }
@@ -175,7 +224,13 @@ impl ResourceServer {
         }
         let delivery = Arc::new(Delivery::new(mbps)?);
         let budget = delivery.clone();
-        let server = TcpListener::bind(bind).await?;
+        // A smaller OS accept queue can delay a simultaneous second request
+        // until TCP retries even when plenty of worker slots are available.
+        let socket = if bind.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket.bind(bind)?;
+        let server = socket.listen(MAX_CONNECTIONS as u32)?;
         let addr = server.local_addr()?;
         let handler = handler(dir, delivery.clone());
         let (stop, mut signal) = watch::channel(false);
@@ -185,11 +240,14 @@ impl ResourceServer {
                 tokio::select! {
                     _ = signal.changed() => break,
                     _ = jobs.join_next(), if !jobs.is_empty() => {}
-                    connection = server.accept(), if jobs.len() < 64 => {
+                    connection = server.accept(), if jobs.len() < MAX_CONNECTIONS => {
                         let Ok((socket, peer)) = connection else {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         };
+                        // Keep short blocks from hiding a stalled consumer in a large
+                        // kernel buffer. Best effort on platforms with fixed buffers.
+                        let _ = socket2::SockRef::from(&socket).set_send_buffer_size(32 * 1024);
                         let (link, serve, shutdown) = (budget.clone(), handler.clone(), signal.clone());
                         jobs.spawn(async move {
                             edge_http::serve_http_connection(socket,peer,serve,0,shutdown,Traffic::Assets(&link)).await;

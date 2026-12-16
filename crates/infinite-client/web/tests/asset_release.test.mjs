@@ -68,6 +68,45 @@ test('pinned boot, map cutover, no optional downloads, same release offline', as
   assert.equal(b.degradedOptional.length,1);
 });
 
+test('paired cold requests seed opposite public blocks, assemble in order and keep tails intact', async t => {
+  const {put,build,open}=setup(t);
+  const blocks=[1,2,3,4].map(n=>Buffer.alloc(BLOCK,n));
+  const body=Buffer.concat([...blocks,Buffer.alloc(777,5)]);
+  put('crowd.glb',body);
+  put('copies.glb',Buffer.concat([blocks[0],blocks[0]]));
+  const pin=build();
+  for (const lane of [2,3]) {
+    const calls=[];
+    const delivery={attach(){},stripe:()=>lane,request(id,size,partial,route){calls.push([id,route])}};
+    const r=await open(pin,{cache:new AssetCache(),delivery});
+    assert.deepEqual(Buffer.from(await r.read('crowd.glb')),body);
+    const ids=r.files['/crowd.glb'].blocks;
+    assert.deepEqual(calls.map(([id])=>ids.indexOf(id)),lane===2?[2,3,0,1,4]:[3,2,1,0,4]);
+    assert.deepEqual(calls.map(([,route])=>route),['probe','peer','origin','peer',undefined]);
+    assert.equal(r.snapshot().networkBytes>=body.length,true);
+    assert.equal(r.assembling,0);
+  }
+  const calls=[];
+  const delivery={attach(){},stripe:()=>3,request(id,size,partial,route){calls.push(route)}};
+  const r=await open(pin,{cache:new AssetCache(),delivery});
+  await r.read('copies.glb');
+  assert.deepEqual(calls,[undefined]);
+});
+
+test('consent or rate changes resume ordinary loading without requesting the seed twice', async t => {
+  const {put,build,open}=setup(t);
+  const bytes=Buffer.concat([1,2,3,4].map(n=>Buffer.alloc(BLOCK,n)));
+  put('crowd.glb',bytes);
+  const routes=[];
+  const delivery={attach(){},stripe:()=>routes.length?null:3,
+    request(id,size,partial,route){routes.push(route)}};
+  const r=await open(build(),{delivery});
+  assert.deepEqual(Buffer.from(await r.read('crowd.glb')),bytes);
+  assert.deepEqual(routes,['probe',undefined,undefined,undefined]);
+  assert.equal(r.snapshot().hits,0);
+  assert.equal(r.assembling,0);
+});
+
 test('one edited byte transfers one block, renamed assets reuse bytes, old tabs stay pinned', async t => {
   const {src,put,build,calls,open} = setup(t);
   const a = Buffer.concat([Buffer.alloc(BLOCK,1),Buffer.alloc(BLOCK,2),Buffer.alloc(17,3)]);

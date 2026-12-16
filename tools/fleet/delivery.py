@@ -176,7 +176,7 @@ class Control:
             if not isinstance(stats,dict) or stats.get("group")!=self.group or not (
                 isinstance(stats.get("revision"),str) and re.fullmatch("[0-9a-f]{16}",stats["revision"]) and
                 all(type(stats.get(k)) is int and 0<=stats[k]<=cap for k,cap in
-                    [("target",2**32-1),("bytes",2**63-1),("active",64),("anonymous",64),("floor",100000)])):
+                    [("target",2**32-1),("bytes",2**63-1),("active",256),("anonymous",256),("floor",100000)])):
                 self.previous=None
                 self.observed={}
                 return

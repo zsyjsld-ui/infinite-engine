@@ -119,6 +119,14 @@ export class AssetRelease {
   async share(id,allowed=()=>true) {
     const size=this.allowed?.get(id);
     if (!size || !allowed()) return null;
+    // Only await an origin request the local player has already started.
+    // Never wait on another peer or trigger an upstream fetch on behalf of one.
+    const job=this.pending.get(id);
+    if (job?.origin && job.route) {
+      const ready=await Promise.race([job.promise.catch(()=>null),wait(140)]);
+      if (!allowed()) return null;
+      if (ready) return ready;
+    }
     const data=await this.cache.get(id);
     if (!allowed()) return null;
     if (data?.byteLength===size && await digest(data)===id) return data;
@@ -152,7 +160,7 @@ export class AssetRelease {
       let data;
       try { data=await delivery.request(id,size,bytes=>{
         if (bytes instanceof Uint8Array && bytes.length>0 && bytes.length<size) prefix=bytes;
-      }); } catch { this.counters.peerFailures++; }
+      },job?.route); } catch { this.counters.peerFailures++; }
       if (data) {
         const verified=await valid(data);
         delivery.checked?.(data,verified);
@@ -165,6 +173,7 @@ export class AssetRelease {
         this.counters.corrupt++;
       }
     }
+    if (job) job.origin=true;
     // One optional range repair before the normal full-block retry budget.
     // Never publish an incomplete block, even to another local reader.
     for (let attempt = prefix ? -1 : 0;;attempt++) {
@@ -220,7 +229,7 @@ export class AssetRelease {
     }
   }
 
-  #block(file, index, background) {
+  #block(file, index, background, route) {
     const id = file.blocks[index];
     const size = Math.min(BLOCK, file.size - index * BLOCK);
     let job = this.pending.get(id);
@@ -230,7 +239,7 @@ export class AssetRelease {
       this.counters.coalesced++;
     } else {
       if (this.pending.size >= 256) throw Error('资源队列已满');
-      job = {id, size, background};
+      job = {id, size, background, route};
       job.promise = new Promise((resolve,reject) => Object.assign(job,{resolve,reject}));
       this.pending.set(id,job);
       this.queue.push(job);
@@ -261,11 +270,51 @@ export class AssetRelease {
     if (file.size + this.assembling > MAX_FILE) throw Error('资源组装内存不足');
     const out = new Uint8Array(file.size);
     this.assembling += file.size;
-    let cursor = 0, stopped = false, failure;
+    let cursor = 0, seeded = -1, stopped = false, failure;
+    // Seed different blocks on each side, then overlap the partner's block
+    // with the next origin read. No barrier across accounts or map loads.
+    const striped = async () => {
+      if (background || this.limit<2 || !this.delivery?.stripe) return;
+      while (cursor+1<file.blocks.length) {
+        const lane=this.delivery.stripe();
+        if (lane==null) break;
+        const count=Math.min(16,Math.floor(file.size/BLOCK)-cursor)&~1;
+        if (!count) break;
+        const ids=file.blocks.slice(cursor,cursor+count);
+        if (new Set(ids).size!==count || !ids.every(id=>this.allowed?.get(id)===BLOCK)) break;
+        const read=async(pos,route)=>{
+          signal?.throwIfAborted();
+          const index=cursor+((lane&~1)+(pos^(lane&1)))%count;
+          const bytes=await this.#block(file,index,false,route);
+          signal?.throwIfAborted();
+          out.set(bytes,index*BLOCK);
+        };
+        const before=this.counters.networkBytes;
+        await read(0,'probe');
+        // Resume normal parallel loading immediately on a fast origin or
+        // after a change of partner, without fetching the seed twice.
+        if (this.delivery.stripe()!==lane) {
+          seeded=cursor+lane%count;
+          break;
+        }
+        const cold=this.counters.networkBytes>before;
+        for (let i=1;i<count;i+=2) {
+          const active=this.delivery.stripe()===lane;
+          const reads=[read(i,active?'peer':undefined)];
+          if (i+1<count) reads.push(read(i+1,active && cold?'origin':undefined));
+          // Finish both jobs before releasing the assembly memory budget.
+          const results=await Promise.allSettled(reads);
+          const error=results.find(r=>r.status==='rejected');
+          if (error) throw error.reason;
+        }
+        cursor+=count;
+      }
+    };
     const worker = async () => {
       try {
         while (!stopped && cursor < file.blocks.length) {
           const index = cursor++;
+          if (index===seeded) continue;
           if (background && task) await task.wait(signal);
           signal?.throwIfAborted();
           const optional=background && !task?.promoted;
@@ -278,7 +327,8 @@ export class AssetRelease {
       } catch (error) { stopped = true; failure ??= error; }
     };
     try {
-      await Promise.all(Array.from({length:Math.min(background ? 1 : this.limit, file.blocks.length)}, worker));
+      await striped();
+      await Promise.all(Array.from({length:Math.min(background ? 1 : this.limit, file.blocks.length-cursor)}, worker));
       if (stopped) throw failure;
       return out.buffer;
     } finally { this.assembling -= file.size; }

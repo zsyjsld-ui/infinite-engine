@@ -680,6 +680,7 @@ dependencies = [
  "rustls",
  "rustls-rustcrypto",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-tungstenite",
 ]

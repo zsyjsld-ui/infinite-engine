@@ -74,6 +74,7 @@ pub(super) struct Allocation {
     pub policy: Option<Policy>,
     pub players: HashMap<Player, (usize, Arc<Clock>)>,
     pub sent: u64,
+    pub idle_since: Option<Instant>,
 }
 
 pub(crate) struct Transfer<'a> {
@@ -95,6 +96,22 @@ impl Delivery {
                 let source=if ip.is_loopback() { req.header("x-infinite-source").and_then(|s|s.parse().ok()) } else { None };
                 Player::Anonymous(source.unwrap_or(ip))
             });
+        // A new wave after a drained queue may have an entirely different
+        // share of the uplink. Probe within the configured global ceiling.
+        if let Some(at) = w.allocation.idle_since.take() {
+            if at.elapsed() >= OBSERVATION {
+                // No block requests for a whole window. Restart as for the
+                // first burst, retaining both per-user and global clocks.
+                w.stats.target_kbps = self.ceiling;
+                w.start = Instant::now();
+                w.bytes_at_start = w.stats.sent_bytes;
+                w.peak_active = 0;
+                w.slow = 0;
+                w.healthy = 0;
+                w.last_rate = None;
+                w.blocked.clear();
+            }
+        }
         let (n,clock)=w.allocation.players.entry(player).or_default();
         *n+=1;
         Some(Transfer { origin:self, player, clock:clock.clone() })
@@ -125,11 +142,7 @@ impl Transfer<'_> {
         self.origin.grant(n).await
     }
     pub fn sent(&self, n:usize, bulk:bool, waited:Duration) {
-        if bulk {
-            let mut w=self.origin.window.lock().unwrap();
-            w.allocation.sent=w.allocation.sent.saturating_add(n as u64);
-        }
-        self.origin.sent(n,waited);
+        self.origin.record(n,waited,bulk.then_some(self.player));
     }
 }
 
@@ -139,5 +152,6 @@ impl Drop for Transfer<'_> {
         let entry=w.allocation.players.get_mut(&self.player).unwrap();
         entry.0-=1;
         if entry.0==0 { w.allocation.players.remove(&self.player); }
+        if w.allocation.players.is_empty() { w.allocation.idle_since = Some(Instant::now()); }
     }
 }

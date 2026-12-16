@@ -117,6 +117,35 @@ fn shared_origin_backs_off_and_recovers_gradually() {
 }
 
 #[test]
+fn crowd_backoff_needs_independent_recipients_and_ignores_old_queues() {
+    let link = Delivery::new(200).unwrap();
+    let account = |i| allocation::Player::Signed([i; 16]);
+    for i in 1..=100 {
+        link.window.lock().unwrap().allocation.players.insert(account(i), Default::default());
+    }
+    let flush = || {
+        link.window.lock().unwrap().start -= Duration::from_secs(1);
+        link.sent(0, Duration::ZERO);
+        link.window.lock().unwrap().stats.target_kbps
+    };
+    let stall = Duration::from_millis(90);
+    for _ in 0..40 { link.record(2048, stall, Some(account(1))); }
+    assert_eq!(flush(), 176_000);
+    for i in 1..=24 { link.record(2048, stall, Some(account(i))); }
+    assert_eq!(flush(), 176_000);
+    for i in 1..=25 { link.record(2048, stall, Some(account(i))); }
+    let reduced = flush();
+    assert_eq!(reduced, 176_000 / 3);
+    for i in 1..=100 { link.record(2048, stall, Some(account(i))); }
+    assert_eq!(flush(), reduced);
+    for _ in 0..4 {
+        link.sent(22_000_000, Duration::ZERO);
+        flush();
+    }
+    assert_eq!(link.window.lock().unwrap().stats.target_kbps, 176_000);
+}
+
+#[test]
 fn live_pacing_groups_connections_and_preserves_global_backoff() {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -158,6 +187,15 @@ fn live_pacing_groups_connections_and_preserves_global_backoff() {
     drop(a);
     drop(b);
     assert!(d.window.lock().unwrap().allocation.players.is_empty());
+    // Reusing a socket immediately preserves the measured target. A new burst
+    // after an idle interval can probe again, still bound by the group ceiling.
+    let next=d.begin(&request(4,90)).unwrap();
+    assert_eq!(next.rate(),600);
+    drop(next);
+    d.window.lock().unwrap().allocation.idle_since=Some(Instant::now()-Duration::from_secs(2));
+    let next=d.begin(&request(4,90)).unwrap();
+    assert_eq!(next.rate(),4400);
+    drop(next);
 }
 
 #[test]

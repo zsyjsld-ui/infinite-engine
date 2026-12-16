@@ -27,6 +27,7 @@ tokio-tungstenite = { version = "=0.28.0", default-features = false, features = 
 futures-util = { version = "=0.3.31", default-features = false, features = ["std", "sink", "async-await"] }
 bytes = { version = "=1.12.1", optional = true }
 sha2 = "=0.10.9"
+socket2 = "=0.6.5"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"], optional = true }
 quinn-proto = { version = "0.11", default-features = false, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }

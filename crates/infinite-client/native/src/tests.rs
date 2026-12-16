@@ -236,9 +236,18 @@ async fn reliable_ordered_peers_exchange_a_verified_block_and_stop_for_combat() 
     a.floor.store(1024, Relaxed);
     *a.guard.lock().unwrap() = enabled(Instant::now());
     *b.guard.lock().unwrap() = enabled(Instant::now());
+    assert_eq!(a.stripe(), None);
+    dial.stripe.store(3, Relaxed);
+    assert_eq!(a.stripe(), Some(3));
+    a.guard.lock().unwrap().share = false;
+    assert_eq!(a.stripe(), None);
+    a.guard.lock().unwrap().share = true;
+    dial.offered.store(512, Relaxed);
+    assert_eq!(a.stripe(), None);
+    dial.offered.store(2048, Relaxed);
     dial.slices.store(true, Relaxed);
     assert_eq!(
-        a.receive(id, data.len()).await.unwrap(),
+        a.receive(id, data.len(), false).await.unwrap(),
         rtc::Transfer::Verified(data.clone())
     );
     b.guard.lock().unwrap().update(
@@ -248,7 +257,7 @@ async fn reliable_ordered_peers_exchange_a_verified_block_and_stop_for_combat() 
         },
         Instant::now(),
     );
-    assert!(a.receive(id, data.len()).await.is_none());
+    assert!(a.receive(id, data.len(), false).await.is_none());
     assert_eq!(b.stats.sent.get(), data.len() as u64);
     dial.pc.close().await.unwrap();
     serve.pc.close().await.unwrap();

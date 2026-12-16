@@ -110,6 +110,18 @@ assets.mapActivated(waitMs);
 
 发布前还应使用 Android 真机与 iPhone、Mac Safari 在不同运营商下测试。检查退后台、Wi-Fi 转蜂窝、受击、重连、版本不匹配、弱网回源及切图长帧。直连成功时双方的 `peer_bytes` 或 `peerBytes` 应增长，原生端用 `ie_assets_status` 或 `statistics()` 检查 `upload_kbps`、`sent_bytes`、`origin_bytes`。网络恢复后需等有效采样和保护期结束。
 
+### 百人冷启动对照
+
+从本目录运行。需要已构建的本机原生库和 Python 3.10 以上版本。每次使用全新的临时凭据、同一份合成资源和空缓存。建议先以 4 个玩家试跑，再交替运行多轮。
+
+~~~powershell
+$library = "target/release/infinite_native_assets.dll"
+python -B tests/cold_start.py $library --players 100 --blocks 2 --mbps 20 --legacy
+python -B tests/cold_start.py $library --players 100 --blocks 2 --mbps 20
+~~~
+
+`--legacy` 仅禁用配对双方的互补选块，两组都允许正常互传。可换成 `--mbps 200` 测速率充裕时的退出。每个原生句柄都用真实 WebRTC 和独立账号，HTTP 回源使用本机共享限速队列。等待配对最多 12 秒，未配对者也进入读取与校验。输出给出连接人数、首批各块请求数、收到互传的玩家数、校验后的有效来源字节和读取耗时。耗时从同步发起读取计至整份数据校验完成，不含登录和渲染。测试模拟允许上传的健康前台，未包含玩家暂停分享、真实设备负载和公网穿透损失。另见[资源服并发压测](../../../tools/fleet/README.md#本机集中切图压测)。
+
 ### 本机弱网对照
 
 先安装 Python 3.10+ 和 `websockets` 14+，准备上面的原生库。例子以 Windows PowerShell 为例，在本目录运行一次命令后，打开它打印的回环页面，在前台等待结果。每次运行使用新的临时身份与独立源，结束或超时后自动退出。其他平台替换库文件名。

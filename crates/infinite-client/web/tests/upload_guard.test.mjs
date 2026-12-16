@@ -102,6 +102,31 @@ test('verified performance outranks advertised speed and new reads cannot jump t
   d.close();
 });
 
+test('cold scheduling is optional, bounded and always subordinate to the local player',()=>{
+  const d=new AssetDelivery({managed:false});
+  d.participate(true,true);
+  const peer={serves:true,kbps:2048};
+  d.links.set('pair',{peer,dc:{readyState:'open'},close(){}});
+  assert.equal(d.stripe(),null);
+  for (const lane of [-1,3.5,2**25,'1']) {
+    peer.stripe=lane;
+    assert.equal(d.stripe(),null);
+  }
+  peer.stripe=0;
+  assert.equal(d.stripe(),0);
+  d.origin.sample(524288,2000,performance.now());
+  assert.equal(d.stripe(),null);
+  d.origin.reset();
+  peer.kbps=512;
+  assert.equal(d.stripe(),null);
+  peer.kbps=2048;
+  assert.equal(d.stripe(),0);
+  d.combat();
+  assert.equal(d.stripe(),null);
+  assert.equal(d.canSend(),false);
+  d.close();
+});
+
 test('revoke sharing immediately interrupts uploads, not a separate download',()=>{
   const d=new AssetDelivery({managed:false});
   d.participate(true,true);

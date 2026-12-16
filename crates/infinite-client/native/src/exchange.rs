@@ -15,6 +15,7 @@ struct Partner {
     dial: bool,
     serves: bool,
     kbps: Option<u32>,
+    stripe: Option<u32>,
     #[serde(default)]
     slices: bool,
 }
@@ -111,9 +112,11 @@ impl Exchange {
                 map
             ]);
         }
-        let response = s
-            .http
-            .post(url.clone())
+        let mut request = s.http.post(url.clone());
+        if join && budget > 0 {
+            request = request.header("X-Infinite-Stripes", "1");
+        }
+        let response = request
             .bearer_auth(token)
             .timeout(Duration::from_millis(2500))
             .json(&body)
@@ -160,6 +163,7 @@ impl Exchange {
                     p
                 };
                 p.slices.store(remote.slices, Relaxed);
+                p.stripe.store(remote.stripe.unwrap_or(u32::MAX), Relaxed);
                 p.offered.store(
                     if remote.serves {
                         remote.kbps.unwrap_or(2048).min(8192)

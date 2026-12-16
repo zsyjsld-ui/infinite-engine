@@ -159,7 +159,7 @@ class Exchange:
             user["links"][other]=Pair(pair,True,dial)
             remote["links"][user["tag"]]=Pair(pair,False,not dial)
 
-    def handle(self,token,payload,*,prefer_offer=False):
+    def handle(self,token,payload,*,prefer_offer=False,stripes=False):
         require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave","quality","slices"},"Bad message")
         require(type(payload.get("slices",False)) is bool,"Invalid frame support")
         budget,results=self.quality(payload)
@@ -204,6 +204,7 @@ class Exchange:
             user["budget"]=budget if user["share"] else 0
             user["slices"]=payload.get("slices",False)
             user["prefer_offer"]=prefer_offer
+            user["stripes"]=stripes
             self.feedback(user,results,now)
             for other,link in list(user["links"].items()):
                 if not join or not (self.users[other]["share"] if link.receives else user["share"]):
@@ -225,10 +226,18 @@ class Exchange:
             inbox=[msg for msg in user["queue"] if msg["pair"] in active]
             user["queue"]=[]
             key=login.sign(self.key,user["alias"]+"."+str(int(time.time())+120))
-            return 200,{},dict(session=session,ticket=key,floor=self.floor,revision=self.revision,selection=1,slices=True,
-                               peers=[dict(pair=link.id,dial=link.dial,serves=self.users[k]["share"],kbps=self.users[k]["budget"],
-                                           slices=self.users[k].get("slices",False))
-                                      for k,link in user["links"].items()],signals=inbox)
+            peers=[]
+            for k,link in user["links"].items():
+                other=self.users[k]
+                peer=dict(pair=link.id,dial=link.dial,serves=other["share"],kbps=other["budget"],
+                          slices=other["slices"])
+                if (stripes and other["stripes"] and user["share"] and other["share"]
+                        and min(user["budget"],other["budget"])>=768):
+                    # Complementary offsets without collecting file names or inventories.
+                    peer["stripe"]=2*int(link.id[:6],16)+int(link.dial)
+                peers.append(peer)
+            return 200,{},dict(session=session,ticket=key,floor=self.floor,revision=self.revision,
+                               selection=1,slices=True,peers=peers,signals=inbox)
 
 
 class Handler(login.Handler):
@@ -246,7 +255,8 @@ class Handler(login.Handler):
         try:
             payload=json.loads(self.rfile.read(int(lengths[0])))
             prefer=self.headers.get("X-Infinite-Offer")=="1"
-            self.reply(*self.server.exchange.handle(self.credential(),payload,prefer_offer=prefer))
+            stripes=self.headers.get("X-Infinite-Stripes")=="1"
+            self.reply(*self.server.exchange.handle(self.credential(),payload,prefer_offer=prefer,stripes=stripes))
         except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,Refused):
             self.reply(400,{},{})
 
