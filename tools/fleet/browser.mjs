@@ -102,6 +102,10 @@ async function scene(cfg,mode) {
       while(performance.now()<until) {
         assertHealthy();
         const r=await page.evaluate(()=>{
+          // Exercise a new player's direct download. Never opt the test
+          // account into peer connections or select files on the host.
+          const prompt=document.querySelector('dialog[data-infinite-delivery][open]');
+          if (prompt && !prompt.querySelector('input:checked')) prompt.querySelector('button')?.click();
           const d=window.infiniteDiagnostics?.(),v=d?.renderer;
           return {version:d?.loader?.assets?.version,projection:v?.projection,
             epoch:d?.lastSample?.epoch,tick:d?.lastSample?.tick,frames:d?.metrics.frames,

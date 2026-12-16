@@ -15,6 +15,7 @@ import threading
 import time
 
 import fleet
+import delivery
 from agent import LIMIT, TRANSIENT, Refused, digest, origin, require
 
 
@@ -86,6 +87,7 @@ class Board:
         self.changed = threading.Event()
         self.worker = None
         self.config_path=config
+        self.delivery=None
         self.drill_host=None
         self.drill_wake=threading.Event()
         self.backup_active=threading.Event()
@@ -169,6 +171,8 @@ class Board:
     def snapshot(self):
         with self.lock:
             result = self.data.copy()
+            if self.delivery:
+                result['delivery']=self.delivery.view()
             if result.get("backup",{}).get("at"):
                 backup=result["backup"]
                 result["backup"]=dict(backup,age=int(time.time())-backup["at"])
@@ -283,6 +287,11 @@ class Board:
             s = self.snapshot()
             require(not s["busy"] and not s.get("stale") and group==s["group"] and nonce==s["nonce"] and
                     time.monotonic()-self.at <= 60, "状态已改变")
+            if op=="delivery":
+                require(self.delivery and s["delivery"]["online"],"资源服未连接")
+                self.delivery.apply(name)
+                self.update(nonce=secrets.token_hex(16))
+                return self.snapshot()
             require(op in ("publish","rollout","rollback","recover") and
                     (op=="recover") == s["recover"], "批次不匹配")
             if op in ("rollback","recover"):
@@ -383,6 +392,11 @@ def main():
             path.unlink()
         with socketserver.UnixStreamServer(str(path),Handler) as server:
             server.board=board
+            try:
+                board.delivery=delivery.Control(board.folder,board.config)
+                threading.Thread(target=board.delivery.run,daemon=True).start()
+            except TRANSIENT:
+                print("资源分发设置不可用，请检查私有目录和组号。其他管理服务继续运行。",flush=True)
             threading.Thread(target=board.run,daemon=True).start()
             if board.config.get("starter"):
                 threading.Thread(target=board.backups,args=(root,),daemon=True).start()

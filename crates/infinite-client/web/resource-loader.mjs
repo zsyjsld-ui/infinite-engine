@@ -14,6 +14,7 @@ export class StagedResourceLoader {
     onProgress = null,
     assetPin = null,
     assetCache = undefined,
+    delivery = null,
   } = {}) {
     if (typeof fetcher !== 'function') {
       throw Error('StagedResourceLoader requires a fetch implementation');
@@ -26,6 +27,7 @@ export class StagedResourceLoader {
     this.onProgress = onProgress;
     this.assetPin = assetPin;
     this.assetCache = assetCache;
+    this.delivery = delivery;
 
     this.phase = 'idle';
     this.loadedBytes = 0;
@@ -51,7 +53,7 @@ export class StagedResourceLoader {
     if (this.assetPin === null) return;
     this.opening ??= import('./asset-release.mjs').then(({AssetRelease}) =>
       AssetRelease.open(this.assetPin, {
-        fetcher:this.fetcher, cache:this.assetCache, concurrency:this.concurrency,
+        fetcher:this.fetcher, cache:this.assetCache, concurrency:this.concurrency, delivery:this.delivery,
         maxRetries:this.maxRetries, baseBackoffMs:this.baseBackoffMs, sleep:this.sleep,
       }));
     try { this.release = await this.opening; }

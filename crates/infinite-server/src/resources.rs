@@ -6,6 +6,8 @@ use std::{io, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex},
     time::{Duration, Instant}};
 use tokio::{net::TcpListener, sync::watch, task::{JoinHandle, JoinSet}};
 
+mod allocation;
+pub(crate) use allocation::Transfer;
 const PREFIX: &str = "/assets/";
 
 /// Install a redirect only for anonymous public asset reads. Other routes,
@@ -76,17 +78,21 @@ fn file(root: &Path, req: &EdgeHttpRequest, name: &str) -> Response {
     Response::serve_static_file_for_request(req, root, name, Some("public, max-age=300"))
 }
 
-fn handler(root: PathBuf) -> Arc<dyn EdgeHttpHandler> {
+fn handler(root: PathBuf, delivery: Arc<Delivery>) -> Arc<dyn EdgeHttpHandler> {
     let root = Arc::new(root);
     async_http_handler(move |req| {
         let root = root.clone();
+        let delivery = delivery.clone();
         async move {
+            if req.method=="GET" && req.path=="/internal/delivery" && req.peer_addr.ip().is_loopback() {
+                return delivery.report();
+            }
             let Some(name) = name(&req) else { return Response::not_found(); };
             let response = match req.method.as_str() {
                 "GET" | "HEAD" => tokio::task::spawn_blocking(move || file(&root, &req, &name))
                     .await.unwrap_or_else(|_| Response::new(503)),
                 "OPTIONS" => Response::new(204).with_header("Access-Control-Allow-Methods","GET, HEAD")
-                    .with_header("Access-Control-Allow-Headers", "Range"),
+                    .with_header("Access-Control-Allow-Headers", "Range, X-Infinite-Delivery"),
                 _ => Response::new(405),
             };
             response.with_header("Access-Control-Allow-Origin", "*")
@@ -108,6 +114,7 @@ struct Window {
     start: Instant,
     slow: u32,
     healthy: u32,
+    allocation: allocation::Allocation,
 }
 
 pub(crate) struct Delivery {
@@ -122,7 +129,7 @@ impl Delivery {
             .ok_or_else(|| io::Error::other("invalid asset bandwidth"))?;
         Ok(Self { clock: Clock::default(), ceiling, window: Mutex::new(Window {
             stats: Stats { target_kbps: ceiling, sent_bytes: 0, reductions: 0 },
-            start: Instant::now(), slow: 0, healthy: 0,
+            start: Instant::now(), slow: 0, healthy: 0, allocation: Default::default(),
         }) })
     }
 
@@ -170,7 +177,7 @@ impl ResourceServer {
         let budget = delivery.clone();
         let server = TcpListener::bind(bind).await?;
         let addr = server.local_addr()?;
-        let handler = handler(dir);
+        let handler = handler(dir, delivery.clone());
         let (stop, mut signal) = watch::channel(false);
         let task = tokio::spawn(async move {
             let mut jobs = JoinSet::new();
@@ -193,6 +200,23 @@ impl ResourceServer {
             jobs.shutdown().await;
         });
         Ok(Self { addr, delivery, stop, task: Some(task) })
+    }
+
+    /// Reload only a complete private record. A malformed update never
+    /// replaces the last known policy or resets active player clocks.
+    pub async fn reload_delivery(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path=path.as_ref();
+        if tokio::fs::metadata(path).await?.len()>256 {
+            return Err(io::Error::other("oversized delivery settings"));
+        }
+        let text=tokio::fs::read_to_string(path).await?;
+        let policy=allocation::Policy::parse(&text).ok_or_else(||io::Error::other("invalid delivery settings"))?;
+        let mut w=self.delivery.window.lock().unwrap();
+        if w.allocation.policy.as_ref().is_some_and(|previous| previous.group!=policy.group) {
+            return Err(io::Error::other("resource group changed"));
+        }
+        w.allocation.policy=Some(policy);
+        Ok(())
     }
 
     pub fn local_addr(&self) -> SocketAddr { self.addr }

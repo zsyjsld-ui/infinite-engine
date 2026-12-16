@@ -613,12 +613,14 @@ pub(crate) enum Traffic<'a> {
     Management(fn(&EdgeHttpResponse) -> bool),
     Game(&'a crate::machine::Meter, &'a std::sync::atomic::AtomicU64),
     Assets(&'a crate::resources::Delivery),
+    Download(&'a crate::resources::Transfer<'a>),
 }
 
 impl Traffic<'_> {
     async fn grant(self, limit: usize) -> usize {
         match self {
             Self::Assets(link) => link.grant(limit).await,
+            Self::Download(t) => t.grant(limit).await,
             Self::Management(_) => crate::machine::process().grant_bulk(limit).await,
             Self::Game(meter, _) => meter.machine.grant_bulk(limit).await,
         }
@@ -629,6 +631,7 @@ impl Traffic<'_> {
         match self {
             Self::Management(_) => {}
             Self::Assets(link) => link.sent(n, waited),
+            Self::Download(t) => t.sent(n, bulk, waited),
             Self::Game(meter, total) => {
                 if bulk { meter.files.fetch_add(n as u64, Relaxed); }
                 total.fetch_add(n as u64, Relaxed);
@@ -1059,6 +1062,11 @@ pub(crate) async fn serve_http_connection(
                 let is_head = req.method == "HEAD";
                 let keep_alive =
                     client_keep_alive && (req_idx + 1 < MAX_KEEPALIVE_REQUESTS_PER_CONN);
+                let transfer = match traffic {
+                    Traffic::Assets(link) => link.begin(&req),
+                    _ => None,
+                };
+                let traffic=transfer.as_ref().map_or(traffic,Traffic::Download);
                 let resp = handler.handle(req).await;
                 let resp_forces_close = resp
                     .headers

@@ -305,3 +305,18 @@ test('release checks separate tested content from deployment and name the failin
     assert.ok(result.detail.includes(reason) && result.detail.includes('停服前拦截'));
   }
 });
+
+import {deliverySummary} from './releases.mjs';
+
+test('live origin status separates pending settings, shortfall, anonymous sources and client samples',()=>{
+  const state={online:true,applied:true,target:5000,active:4,liveFloor:2048,anonymous:1,used:2340};
+  assert.equal(deliverySummary({online:false}).badge,'未连接');
+  assert.equal(deliverySummary({...state,applied:false}).badge,'等待生效');
+  const constrained=deliverySummary(state);
+  assert.equal(constrained.badge,'带宽不足');
+  assert.match(constrained.load,/匿名来源/);
+  assert.match(constrained.alert,/1250 kbps/);
+  const normal=deliverySummary({...state,liveFloor:0,exchange:{sourceBytes:1,peerBytes:1048576,p95:1400,samples:3,uploaders:2}});
+  assert.match(normal.usage,/全员供给/);
+  assert.match(normal.peers,/1.0 MiB.*1.40 秒/);
+});

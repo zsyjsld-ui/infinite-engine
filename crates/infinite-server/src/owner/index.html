@@ -84,6 +84,27 @@
       </div>
     </section>
     <section id="setup" hidden>
+      <article id="deliveryBox" class="panel" hidden>
+        <div class="head"><h2>玩家资源下载</h2><span id="deliveryBadge"></span></div>
+        <div class="body">
+          <strong id="deliveryUsage"></strong>
+          <p id="deliveryLoad" class="muted"></p>
+          <p id="deliveryAlert" class="amber" hidden></p>
+          <div class="row">
+            <select id="deliveryMode" aria-label="分发策略">
+              <option value="all">全员供给</option>
+              <option value="floor">按需托底</option>
+            </select>
+            <label id="deliveryLabel" hidden>
+              <input id="deliveryRate" type="number" aria-label="每人托底目标，千比特每秒" min="256" max="100000" step="1" value="2048" inputmode="numeric" required> kbps
+            </label>
+            <button id="applyDelivery" class="primary" type="button" disabled>应用策略</button>
+          </div>
+          <p id="deliveryTip" class="muted"></p>
+          <p id="deliveryResult" role="status"></p>
+          <details><summary>互传流量与切图耗时</summary><p id="deliveryPeers" class="muted"></p></details>
+        </div>
+      </article>
       <article id="releaseBox" class="panel" hidden>
         <div class="head"><h2>服务端版本</h2><span id="releaseBadge"></span></div>
         <div class="body">

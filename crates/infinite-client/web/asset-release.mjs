@@ -1,5 +1,6 @@
 import { BOOT, BLOCK, MAX_MANIFEST, MAX_FILE, assetKey, blockPath, validateManifest } from './asset-format.mjs';
 import { AssetCache } from './asset-cache.mjs';
+import { mountPack, publicBlocks } from './asset-pack.mjs';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -9,9 +10,10 @@ async function digest(bytes) {
 }
 
 // Also limit decoded bytes for chunked responses and content encodings.
-async function download(fetcher, url, limit, signal) {
+async function download(fetcher, url, limit, signal, ticket, progress) {
   const response = await fetcher(url, {
     signal, cache:'no-store', credentials:'omit', referrerPolicy:'no-referrer',
+    ...(ticket?{headers:{'X-Infinite-Delivery':ticket},redirect:'error'}:{}),
   });
   if (response.status !== 200 || !response.body) {
     await response.body?.cancel();
@@ -23,6 +25,7 @@ async function download(fetcher, url, limit, signal) {
   for (;;) {
     const {done, value} = await reader.read();
     if (done) break;
+    progress?.();
     total += value.byteLength;
     if (total > limit) {
       await reader.cancel();
@@ -54,14 +57,19 @@ export class AssetRelease {
     const boot = BOOT.map(key => release.files[release.scenePath(key)]);
     release.cache.protect?.([release.version, ...boot.flatMap(f => f.blocks)],
       boot.reduce((n, f) => n + f.size, raw.byteLength));
+    if (release.delivery) {
+      release.allowed=publicBlocks(release.files);
+      await release.delivery.attach(release);
+    }
     return release;
   }
 
   constructor(url, version, {
     cache = new AssetCache(), fetcher = globalThis.fetch?.bind(globalThis),
-    concurrency = 4, maxRetries = 2, baseBackoffMs = 250, sleep = wait,
+    concurrency = 4, maxRetries = 2, baseBackoffMs = 250, sleep = wait, delivery = null,
   }) {
     this.version = version;
+    this.delivery=delivery;
     this.base = new URL('../', url);
     this.cache = cache;
     this.fetcher = fetcher;
@@ -70,7 +78,7 @@ export class AssetRelease {
     this.delay = Math.max(0, baseBackoffMs | 0);
     this.limit = Math.min(8, Math.max(1, concurrency | 0));
     this.counters = {networkBytes:0, cachedBytes:0, hits:0, coalesced:0, retries:0,
-      corrupt:0, repaired:0, preloaded:0, preloadFailures:0};
+      corrupt:0, repaired:0, preloaded:0, preloadFailures:0, packBytes:0, peerBytes:0, peerFailures:0};
     this.pending = new Map();
     this.queue = [];
     this.active = 0;
@@ -81,6 +89,33 @@ export class AssetRelease {
   snapshot() {
     return {version:this.version, persistent:Boolean(this.cache.persistent),
       ...this.counters, active:this.active, queued:this.queue.length};
+  }
+
+  async importPack(file) {
+    this.allowed??=publicBlocks(this.files);
+    const pack=await mountPack(file,this.allowed);
+    this.pack=pack;
+    return {count:pack.count,bytes:pack.bytes};
+  }
+
+  async #packed(id,size) {
+    if (!this.pack || this.allowed.get(id)!==size) return null;
+    try {
+      const data=await this.pack.read(id);
+      if (!data) return null;
+      if (data.length===size && await digest(data)===id) return data;
+      this.counters.corrupt++;
+    } catch { /* e.g. OS revoked read access */ }
+    return null;
+  }
+
+  // Serving another player must never cause a download or a recursive request.
+  async share(id) {
+    const size=this.allowed?.get(id);
+    if (!size) return null;
+    const data=await this.cache.get(id);
+    if (data?.byteLength===size && await digest(data)===id) return data;
+    return this.#packed(id,size);
   }
 
   async #read(id, size, url, job) {
@@ -94,22 +129,56 @@ export class AssetRelease {
       return hit;
     }
     if (hit) this.counters.corrupt++;
+    const publicData=size && this.allowed?.get(id)===size;
+    const delivery=publicData && this.delivery;
+    if (publicData) {
+      const packed=await this.#packed(id,size);
+      if (packed) {
+        this.counters.packBytes+=size;
+        await this.cache.put(id,packed);
+        return packed;
+      }
+    }
+    if (job?.background && this.delivery?.onDemand) throw Error('资源尚未导入');
+    if (delivery?.request) {
+      let data;
+      try { data=await delivery.request(id,size); } catch { this.counters.peerFailures++; }
+      if (data) {
+        if (await valid(data)) {
+          this.counters.peerBytes+=size;
+          await this.cache.put(id,data);
+          return data;
+        }
+        this.counters.peerFailures++;
+        this.counters.corrupt++;
+      }
+    }
     for (let attempt = 0;;attempt++) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
+      // A paced transfer can take longer than one ordinary request. Bound
+      // silence independently of total duration while bytes keep arriving.
+      let timer;
+      const progress=()=>{
+        clearTimeout(timer);
+        timer=setTimeout(()=>controller.abort(),15000);
+      };
+      progress();
+      const deadline=delivery && setTimeout(()=>controller.abort(),120000);
       try {
-        const data = await download(this.fetcher, url, size || MAX_MANIFEST, controller.signal);
+        const data = await download(this.fetcher, url, size || MAX_MANIFEST, controller.signal,
+          delivery?.ticket,delivery ? progress : undefined);
         this.counters.networkBytes += data.byteLength;
         if (!await valid(data)) {
           this.counters.corrupt++;
           throw Error('资源内容与发布版本不符');
         }
+        if (delivery) delivery.sourceBytes=(delivery.sourceBytes??0)+data.length;
         await this.cache.put(id, data);
         if (hit) this.counters.repaired++;
         return data;
       } catch (error) {
         if (job?.background || attempt >= this.retries) throw error;
-      } finally { clearTimeout(timer); }
+      } finally { clearTimeout(timer); if (deadline) clearTimeout(deadline); }
       this.counters.retries++;
       await this.sleep(this.delay * 2 ** attempt);
     }

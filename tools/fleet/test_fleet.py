@@ -10,6 +10,8 @@ import unittest
 from unittest.mock import patch
 
 import acceptance
+import delivery
+import exchange
 import capacity
 import browser
 import preview
@@ -90,6 +92,72 @@ class ReleaseTest(unittest.TestCase):
                          starter=True,owners=[1,2])}
         b=self.board()
         return b
+
+    def test_delivery_changes_are_private_persistent_and_require_fresh_confirmation(self):
+        b=self.board()
+        b.delivery=delivery.Control(self.folder,b.config)
+        ctrl=b.delivery
+        record=lambda:delivery.settings(ctrl.path,GROUP)
+        rev,rate,key=record()
+        self.assertEqual(rate,0)
+        body=GROUP+"/"+b.snapshot()["nonce"]+"/delivery/"
+        with self.assertRaises(agent.Refused):
+            b.command(body+"2048")
+        def refresh(version,rate):
+            row=dict(group=GROUP,revision=version,active=2,anonymous=1,target=2000,bytes=50,floor=rate)
+            with patch.object(delivery,"sample",side_effect=[row,None]):
+                ctrl.refresh()
+        refresh(rev,0)
+        for invalid in ("0","250","100001","0256","-1"):
+            with self.assertRaises(agent.Refused):
+                b.command(body+invalid)
+        reply=b.command(body+"2048")
+        self.assertFalse(reply["delivery"]["applied"])
+        self.assertNotIn(key.hex(),json.dumps(reply))
+        self.assertFalse(reply["busy"])
+        self.assertEqual(record()[1:],(2048,key))
+        with self.assertRaises(agent.Refused):
+            b.command(body+"all")
+        self.assertEqual(delivery.Control(self.folder,b.config).view()["floor"],2048)
+        refresh(record()[0],2048)
+        self.assertTrue(b.snapshot()["delivery"]["applied"])
+        b.command(GROUP+"/"+reply["nonce"]+"/delivery/all")
+        self.assertEqual(record()[1],0)
+        self.assertFalse(self.changes)
+
+    def test_exchange_requires_permission_and_never_returns_credentials_or_another_version(self):
+        b=self.board()
+        ctrl=delivery.Control(self.folder,b.config)
+        private="39"*32
+        ex=exchange.Exchange(dict(secret=private,group=GROUP),ctrl.path)
+        def poll(account,version=OLD,**args):
+            token=login.issue(login.key(private),account,1)
+            code,_,row=ex.handle(token,dict(version=version,join=True,**args))
+            self.assertEqual(code,200)
+            self.assertNotIn(token,json.dumps(row))
+            return row
+        self.assertEqual(ex.handle("",dict(version=OLD))[0],401)
+        first=poll(1,share=True)
+        self.assertEqual(poll(2,NEW)["peers"],[])
+        self.assertEqual(poll(1)["peers"],[])
+        second=poll(3,report=[10,20,123])
+        pair=second["peers"][0]["pair"]
+        self.assertNotIn(first["session"],json.dumps(second))
+        self.assertNotIn(first["ticket"],json.dumps(second))
+        self.assertEqual(ex.summary()["p95"],123)
+        self.assertEqual(ex.handle(login.issue(login.key(private),4,1),
+                         dict(version=OLD,session=first["session"]))[0],403)
+        with patch.object(exchange.time,"monotonic",return_value=exchange.time.monotonic()+1):
+            poll(3,session=second["session"],signals=[dict(pair=pair,type="offer",sdp="test")])
+            answer=poll(1,session=first["session"],share=True)
+            self.assertEqual(answer["signals"][0]["pair"],pair)
+            self.assertFalse(answer["peers"][0]["dial"])
+        with patch.object(exchange.time,"monotonic",return_value=exchange.time.monotonic()+3):
+            row=poll(1,session=first["session"],share=False)
+            self.assertEqual(row["peers"],[])
+        with patch.object(exchange.time,"monotonic",return_value=exchange.time.monotonic()+130):
+            self.assertEqual(ex.summary()["samples"],0)
+            self.assertFalse(ex.users)
 
     def publish_on(self,b):
         b.command(GROUP+"/"+b.snapshot()["nonce"]+"/publish/v2")

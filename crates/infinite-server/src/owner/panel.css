@@ -265,3 +265,20 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 #mapChecks{max-height:22rem;overflow:auto}
 #mapRecovery .archiveNote{padding-top:12px}
 #mapRecovery .head{flex-wrap:wrap;gap:8px}
+
+#deliveryBox{margin-bottom:18px}
+#deliveryBox .body{display:grid;gap:10px}
+#deliveryBox .row{gap:10px}
+#deliveryLabel:not([hidden]){display:flex;gap:7px;align-items:center;font-weight:500;white-space:nowrap}
+#deliveryBox #deliveryRate{width:7.6em;min-width:0}
+#deliveryAlert{border-radius:8px;padding:9px 12px}
+#deliveryResult:empty,#deliveryLoad:empty{display:none}
+#deliveryBox details{border-top:1px solid var(--line);padding-top:10px}
+#deliveryBox summary{cursor:pointer;color:var(--green)}
+#deliveryPeers{margin-top:6px}
+@media(max-width:540px){
+  #deliveryBox .row{display:grid;grid-template-columns:minmax(0,1fr) auto}
+  #deliveryMode{min-width:0}
+  #deliveryBox #deliveryRate{width:6.5em}
+  #applyDelivery{grid-column:1/-1}
+}

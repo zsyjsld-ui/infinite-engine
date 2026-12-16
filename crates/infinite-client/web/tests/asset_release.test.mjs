@@ -451,3 +451,85 @@ test('a hidden view cancels budget waiters without starting a block read',async 
   assert.equal(calls.length,before);
   assert.equal(release.snapshot().preloadFailures,0);
 });
+
+import { pack } from '../../examples/pack-assets.mjs';
+import { AssetDelivery } from '../delivery.mjs';
+
+test('import reads the index lazily, accepts reusable old blocks and excludes executable content',async t=>{
+  const {src,dest,put,build,calls,open,cache}=setup(t);
+  const file=path.join(src,'..','local.iepack');
+  const big=Buffer.alloc(BLOCK+3,39);
+  put('maps/2/data.bin',big);
+  const old=build();
+  pack(dest,old.version,file);
+  const raw=fs.readFileSync(file);
+  assert.throws(()=>pack(dest,old.version,file));
+  assert.throws(()=>pack(dest,old.version,path.join(dest,'bad.iepack')));
+  big[BLOCK]=10;
+  put('maps/2/data.bin',big);
+  const pin=build();
+  const release=await open(pin,{delivery:new AssetDelivery({managed:false})});
+  const slices=[];
+  await release.importPack({size:raw.length,slice(a,b){slices.push(b-a);return new Blob([raw.subarray(a,b)])}});
+  assert.equal(slices.length,2);
+  assert.equal(calls.length,1);
+  await assert.rejects(release.importPack(new Blob([raw.subarray(0,-1)])));
+  const id=release.files['/client.wasm'].blocks[0];
+  await cache.put(id,new Uint8Array(fs.readFileSync(path.join(src,'client.wasm'))));
+  assert.equal(await release.share(id),null);
+  assert.equal(await release.share('a'.repeat(64)),null);
+  assert.equal((await release.share(release.files['/map.bin'].blocks[0])).length,9);
+  assert.equal(calls.length,1);
+  const bytes=await release.read('maps/2/data.bin');
+  assert.deepEqual(Buffer.from(bytes),big);
+  assert.equal(calls.length,2);
+  assert.equal(release.snapshot().packBytes,BLOCK);
+  assert.equal(release.delivery.sourceBytes,3);
+  assert.equal(Math.max(...slices),BLOCK);
+});
+
+test('damaged local or peer content falls back per block and never warms from network',async t=>{
+  const {src,dest,put,build,calls,open}=setup(t);
+  put('tile.bin',Buffer.alloc(256,5));
+  const pin=build();
+  const file=path.join(src,'..','test.iepack');
+  pack(dest,pin.version,file);
+  const raw=fs.readFileSync(file);
+  raw[raw.length-1]^=1;
+  let requests=0;
+  const delivery=new AssetDelivery({managed:false});
+  delivery.request=async(_id,size)=>{requests++;return new Uint8Array(size)};
+  const r=await open(pin,{delivery});
+  await r.importPack(new Blob([raw]));
+  await r.prefetch(['tile.bin']);
+  await assert.rejects(r.warm('tile.bin'));
+  await assert.rejects(r.warmPrefix('tile.bin',BLOCK));
+  await assert.rejects(r.read('tile.bin',{background:true}));
+  assert.equal(requests,0);
+  assert.equal(calls.length,1);
+  assert.equal(new Uint8Array(await r.read('tile.bin'))[0],5);
+  assert.equal(requests,1);
+  assert.equal(calls.length,2);
+  assert.equal(r.snapshot().peerFailures,1);
+  assert.equal((await r.read('tile.bin')).byteLength,256);
+  assert.equal(calls.length,2);
+});
+
+test('peer first and all-player origin lanes react to a live change and keep sharing opt-in',async t=>{
+  const {put,build,calls,open}=setup(t);
+  const data=Buffer.alloc(5,8);
+  put('other.bin',data);
+  const d=new AssetDelivery({managed:false});
+  const r=await open(build(),{delivery:d});
+  d.participate(true,false);
+  assert.equal(d.canSend(),false);
+  d.links.set('test',{dc:{readyState:'open'},get:async()=>data,close(){}});
+  assert.equal(await d.request('x',5),null);
+  d.floor=1024;
+  await Promise.all([r.read('other.bin'),r.read('other.bin')]);
+  assert.equal(calls.length,1);
+  assert.equal(r.snapshot().peerBytes,5);
+  d.participate(false,false);
+  assert.equal(await d.request('x',5),null);
+  assert.equal(d.links.size,0);
+});

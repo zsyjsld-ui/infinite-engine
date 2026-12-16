@@ -115,3 +115,47 @@ fn shared_origin_backs_off_and_recovers_gradually() {
     }
     assert_eq!(link.window.lock().unwrap().stats.target_kbps,148_500);
 }
+
+#[test]
+fn live_pacing_groups_connections_and_preserves_global_backoff() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let policy=allocation::Policy::parse(&format!("\"IEAS1 abcdef012345 123456789abcdef0 2048 {}\"","11".repeat(32))).unwrap();
+    let d=Delivery::new(5).unwrap();
+    d.window.lock().unwrap().allocation.policy=Some(policy);
+    let request=|player: u8, ttl: u64| {
+        let expires=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+ttl;
+        let body=format!("{player:032x}.{expires}");
+        let mut mac=Hmac::<Sha256>::new_from_slice(&[17;32]).unwrap();
+        mac.update(body.as_bytes());
+        EdgeHttpRequest {
+            method:"GET".into(),path:"/assets/blocks/ab/test.bin".into(),
+            headers:vec![("x-infinite-delivery".into(),format!("{body}.{:x}",mac.finalize().into_bytes()))],
+            raw_target:String::new(),body:vec![],peer_addr:"127.0.0.1:9000".parse().unwrap(),
+            query:None,version:"HTTP/1.1".into(),
+        }
+    };
+    let a=d.begin(&request(1,10)).unwrap();
+    let b=d.begin(&request(1,90)).unwrap();
+    assert!(Arc::ptr_eq(&a.clock,&b.clock));
+    assert_eq!(a.rate(),2048);
+    let c=d.begin(&request(2,90)).unwrap();
+    assert!(!Arc::ptr_eq(&a.clock,&c.clock));
+    let expired=d.begin(&request(3,0)).unwrap();
+    let mut wrong=request(4,10);
+    wrong.headers[0].1.push('0');
+    let anonymous=d.begin(&wrong).unwrap();
+    assert!(Arc::ptr_eq(&expired.clock,&anonymous.clock));
+    assert_eq!(c.rate(),4400/3);
+    drop(expired);
+    drop(anonymous);
+    d.window.lock().unwrap().allocation.policy.as_mut().unwrap().floor=0;
+    assert_eq!(a.rate(),2200);
+    d.window.lock().unwrap().stats.target_kbps=600;
+    assert_eq!(b.rate(),300);
+    drop(c);
+    assert_eq!(a.rate(),600);
+    drop(a);
+    drop(b);
+    assert!(d.window.lock().unwrap().allocation.players.is_empty());
+}

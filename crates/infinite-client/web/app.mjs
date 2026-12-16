@@ -410,6 +410,7 @@ async function connect(handover = null) {
   if ((!handover || targetMap != null) && activeMapId !== targetMap) {
     $('loading').style.display = '';
     $('loading').textContent = '正在加载目标地图…';
+    const mapStarted=performance.now();
     try {
       const request = scenePreparation = new AbortController();
       const signal = request.signal;
@@ -432,6 +433,7 @@ async function connect(handover = null) {
     }
     if (generation !== connection) return;
     activeMapId = targetMap;
+    loader.delivery?.mapLoaded(performance.now()-mapStarted);
   } else travel.reset();
 
   if (session.wireBootstrap) {
@@ -1467,9 +1469,16 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
   syncViewportLayout();
 }
 
+async function assetOptions() {
+  const assetPin=document.querySelector?.('meta[name="infinite-assets"]')?.content ?? null;
+  const policy=document.querySelector?.('meta[name="infinite-delivery"]')?.content;
+  const delivery=assetPin && policy ? await import('./delivery.mjs').then(m=>m.playerDelivery(policy)) : null;
+  return {assetPin,delivery};
+}
+
 try {
   loader = new StagedResourceLoader({
-    assetPin: document.querySelector?.('meta[name="infinite-assets"]')?.content ?? null,
+    ...await assetOptions(),
     onProgress: p => {
       if ($('loading').style.display !== 'none') {
         $('loading').textContent = `正在加载资源 (${p.completedItems}/${p.totalItems})…`;

@@ -828,6 +828,27 @@ node crates/infinite-client/examples/publish-assets.mjs client-input public-asse
 
 使用自己的模板时在页面头部保留一个 `<!-- infinite-assets -->` 占位符，或省略 `--page`，由发布流程把标准输出的 `meta` 标签写入可信页面。省略域名时使用同源 `/assets/`，适合已配置公开重定向的宿主。使用完整资源域名可避免每个块都经过游戏机跳转。未添加版本标签的旧页面继续使用原始资源加载路径。
 
+### 导入包与按需加载
+
+在完成公开输入目录检查后，可用一次发布生成增量清单、浏览器入口和供安装程序分发的独立资源包。已存在的块按摘要复用。入口与包均写入新文件，安装包保存在公开资源根以外。
+
+~~~sh
+node crates/infinite-client/examples/publish-assets.mjs client-input public-assets https://assets.example.org --delivery managed --pack assets.iepack --page crates/infinite-client/web/index.html index-next.html
+~~~
+
+- `--delivery local` 启用浏览器导入及本地预测，缺块从资源服获取。`--delivery managed` 额外启用[资源服在线策略与可选互传](../tools/fleet/README.md#在线分发策略与玩家互传)。这两种模式均不提供整包预下载按钮。前台获取当前使用的内容，场景预取、预热和未转为前台的切图预测只查本地。自定义宿主必须为预测读取传入 `{background:true}`。省略该参数的普通读取表示当前需要。未指定网页分发模式时保留原有客户端加载策略。
+- 首次进入可选本地文件，也可直接继续。以后通过“资源设置”更换文件。浏览器先读索引，使用时按块读取并验证，已读的有效内容进入原有缓存。刷新后可能需重新选择文件，系统可能回收站点缓存。选择旧包时只复用当前可信清单中长度和摘要都吻合的块。导入失败时仍可继续进图。页面、登录、版本清单和 WASM 仍需通过可信入口提供。
+- 初始关闭直连和上传。玩家先选择是否接受直连，再决定是否分享。直连可能向对方暴露 IP 地址。仅在前台、未检测到省流量或 2G 模式时互传，分享的合计目标上限默认为 2048 kbps。不可靠的网络类型检测不能代替用户选择。需要跨网地址发现时在网页模板加入指向自有 STUN 服务的 `<meta name="infinite-stun" content="stun:stun.example.org:3478">`。不配置 TURN。无法直连、对方缺块、无进展或超时就用 HTTPS 补块。浏览器不支持 WebRTC 时仍可导入和回源。
+- 网页宿主也可以在可信页面标签中指定 `<meta name="infinite-delivery" content="managed">`。不使用内置界面时，创建 [AssetDelivery](../crates/infinite-client/web/delivery.mjs) 并以 `{delivery}` 传给 `AssetRelease.open`。在取得用户同意后调用 `delivery.participate(允许接收,允许分享)`，切图完成时调用 `delivery.mapLoaded(毫秒)`，销毁时调用 `delivery.close()`。用 `release.importPack(file)` 选择本地包。`release.snapshot()` 可读 `packBytes`、`peerBytes`、`peerFailures` 以及原有计数。
+
+#### 原生宿主对接
+
+[原生 Rust 接口](../crates/infinite-client/src/asset_pack.rs)适用于 Windows 和 Android 的可定位文件读取器。原生安装程序也可单独运行 `node crates/infinite-client/examples/pack-assets.mjs public-assets 版本摘要 新文件.iepack`。包头为 ASCII 的 `IEPACK1` 加一个 LF、四字节小端块数，随后是按数据顺序排列的索引。每条为 32 字节 SHA-256 和四字节小端长度。连续块数据无填充。最多 65536 块，每块 1 至 524288 字节。不要按包内声明自行扩充允许列表。
+
+1. 先验证发布清单，再按 [publicBlocks](../crates/infinite-client/web/asset-pack.mjs) 的规则建立媒体块允许列表，排除可执行文件及与其共用的块。把允许列表传给 `Pack::open`。以 `Pack::read` 读取，坏块和缺块按摘要单独修复，版本切换时更新允许列表。
+2. 使用内嵌网页运行时可直接复用网页传输模块。使用原生网络栈时，由宿主提供 WebRTC、授权、用户选择、限速和连接生命周期。配对协议参考 [exchange.py](../tools/fleet/exchange.py) 和网页模块。向同源 `/session/assets` 以 JSON 发送 `version`、`join`、`share`，后续携带返回的临时 `session`，只在同一配对中交换 `pair`、`type`、`sdp`。回源只向受信资源域名的块请求附加短期 `X-Infinite-Delivery`，值取自返回的 `ticket`。禁止把登录密钥、游戏票据及存档发给节点或资源服。
+3. 有序可靠数据通道名为 `ie-blocks-1`，每个方向最多一个未完成请求。`Receiver::request` 生成 `get 空格 小写十六进制摘要`，用 `Pack::serve` 获取允许分享的本机内容。缺块回复文本 `miss`，有效块以 16384 字节的二进制消息发送，末帧可短。接收端调用 `Receiver::push`，只使用完整且校验通过的字节。超时、畸形或晚到消息时关闭该通道并回源，不通过其他玩家触发代下载。
+
 ### 地图预编译
 
 运行上面的发布命令即可。工具保留原始 `scene.json` 和 `map.bin`，为符合条件的根场景和 `maps/<数字>/scene.json` 自动生成同目录的逻辑文件 `scene.isc1`。控制台的 `compiled scenes` 给出生成数量。输入目录无需也不接受手工添加的 ISC1 文件。新旧客户端可使用同一份清单，资源端继续提供普通的校验块。

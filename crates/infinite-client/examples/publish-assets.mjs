@@ -142,13 +142,25 @@ export function stagePage(template, output, release) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
-  const page = args.indexOf('--page');
-  const staging = page < 0 ? [] : args.splice(page);
-  if (args.length < 2 || args.length > 3 || (page >= 0 && staging.length !== 3)) {
-    throw Error('Usage: publish-assets.mjs PUBLIC_INPUT PUBLIC_OUTPUT [HTTPS_ORIGIN] [--page TEMPLATE NEW_HTML]');
+  const option=(name,count)=>{
+    const i=args.indexOf(name);
+    if (i<0) return null;
+    const values=args.splice(i,count+1).slice(1);
+    if (values.length!==count || values.some(v=>!v || v.startsWith('--'))) throw Error('Check '+name);
+    return values;
+  };
+  const page=option('--page',2), output=option('--pack',1), mode=option('--delivery',1)?.[0];
+  if (args.length<2 || args.length>3 || args.some(s=>s.startsWith('--')) ||
+      mode && !['local','managed'].includes(mode)) {
+    throw Error('Usage: publish-assets.mjs PUBLIC_INPUT PUBLIC_OUTPUT [HTTPS_ORIGIN] [--delivery local|managed] [--pack NEW_FILE.iepack] [--page TEMPLATE NEW_HTML]');
   }
-  const result = publish(...args);
-  if (page >= 0) stagePage(staging[1], staging[2], result);
+  const result=publish(...args);
+  if (mode) result.tag+='\n<meta name="infinite-delivery" content="'+mode+'">';
+  if (output) {
+    const {pack}=await import('./pack-assets.mjs');
+    console.error('Pack blocks:',pack(args[1],result.version,output[0]));
+  }
+  if (page) stagePage(page[0],page[1],result);
   console.error('Asset bytes written: %d, reused: %d, compiled scenes: %d', result.written, result.reused, result.compiled);
   console.log(result.tag);
 }
