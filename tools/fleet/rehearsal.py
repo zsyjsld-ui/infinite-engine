@@ -24,6 +24,7 @@ if __name__=="__main__":
     sys.path.insert(0,str(Path(__file__).resolve().parent))
 
 import agent
+import capacity
 import fleet
 from agent import require, sha, TRANSIENT
 from vault import Vault, digest, MAX_INDEX, STABLE_BLOCK
@@ -35,7 +36,21 @@ ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C","HOME":"/"}
 STAGES={20:"isolation",21:"boot",22:"restore",23:"health",24:"shutdown",25:"timeout"}
 
 
-def isolate(lifetime=TIMEOUT):
+def preview_storage():
+    # Only the synthetic server's new data directory belongs here. The
+    # executable, backup, restore and compatibility checks remain on disk.
+    Path("scratch").mkdir(mode=0o700)
+    try:
+        result=subprocess.run(["mount","-i","-n","-t","tmpfs","-o",
+                               "size=64m,nr_inodes=4096,nosuid,nodev,noexec,mode=0700",
+                               "tmpfs","scratch"],check=False,timeout=3,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    return result.returncode==0 and os.path.ismount("scratch")
+
+
+def isolate(lifetime=TIMEOUT,*,temporary=False):
     # Only the dedicated, single-threaded PID 1 may start a rehearsal.
     mapping=Path("/proc/self/uid_map").read_text().split()
     require(os.getpid()==1 and os.geteuid()==0 and len(mapping)==3 and
@@ -51,6 +66,7 @@ def isolate(lifetime=TIMEOUT):
         _,hard=resource.getrlimit(key)
         cap=limit if hard==resource.RLIM_INFINITY else min(hard,limit)
         resource.setrlimit(key,(cap,cap))
+    ram=temporary and preview_storage()
     libc=ctypes.CDLL(None,use_errno=True)
     os.chroot(".")
     os.chdir("/")
@@ -59,6 +75,7 @@ def isolate(lifetime=TIMEOUT):
     NOROOT_LOCKED=1|2
     require(libc.prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)==0 and
             libc.prctl(PR_SET_SECUREBITS,NOROOT_LOCKED,0,0,0)==0,"不能限制子进程权限")
+    return ram
 
 
 def console(child):
@@ -124,7 +141,7 @@ def worker(node,players=False,preview_fd=None):
     @contextmanager
     def server(binary,first):
         step(21)
-        root=Path("/data")/f"node-{node}"
+        root=data/f"node-{node}"
         index=root/"recover/index"
         header=index.read_text().splitlines()[0] if index.exists() else None
         if temporary:
@@ -133,7 +150,7 @@ def worker(node,players=False,preview_fd=None):
             require(bool(header)==(not players or not Path("/previous").is_file()),"缺少受检备份或原版程序")
         count=int(header.split()[3]) if header else 4
         require(2<=count<=8 and (root/"membership").exists()!=first,"演练目录状态异常")
-        cmd=[binary,"--partitioned","--node",str(node),"--data","/data",
+        cmd=[binary,"--partitioned","--node",str(node),"--data",str(data),
              "--port","0","--voter","127.0.0.1:0","--pair-port","0","--seconds",str(lifetime)]
         if temporary and Path("/preview.map").is_file():
             cmd.extend(["--preview-map","/preview.map"])
@@ -165,8 +182,9 @@ def worker(node,players=False,preview_fd=None):
                     step(23)
                     require(healthy(json.loads(call("0/state")),node,count),"玩家离开后分线异常")
                 step(24)
-                Path("/data/STOP").touch(exist_ok=False)
-                require(child.wait(timeout=40)==0 and not Path("/data/STOP").exists(),"未正常停服")
+                stop=data/"STOP"
+                stop.touch(exist_ok=False)
+                require(child.wait(timeout=40)==0 and not stop.exists(),"未正常停服")
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -176,9 +194,10 @@ def worker(node,players=False,preview_fd=None):
             import acceptance
         if temporary:
             import preview
-        isolate(lifetime)
+        ram=isolate(lifetime,temporary=temporary)
+        data=Path("/scratch/data" if ram else "/data")
         if temporary:
-            preview.serve(preview_fd,server,step)
+            preview.serve(preview_fd,server,step,"memory" if ram else "disk")
             ready=time.monotonic_ns()
         elif players:
             acceptance.journey(node,step,server)
@@ -212,7 +231,7 @@ def runtime(root):
 
 def namespace(mode,arg):
     return ["unshare","--user","--map-root-user","--net","--ipc","--pid","--fork",
-            "--kill-child","--mount-proc",sys.executable,"-I","-B",str(Path(__file__).resolve()),
+            "--kill-child","--mount","--propagation","private","--mount-proc",sys.executable,"-I","-B",str(Path(__file__).resolve()),
             mode,str(arg)]
 
 
@@ -284,7 +303,7 @@ def public(record,historical=False):
     return view
 
 
-def schedule(config,host,paused,notify):
+def schedule(config,host,defer,notify):
     """Check once. Neither the status lock nor the catalogue lock spans a boot."""
     store=Vault(config)
     with (store.root/"rehearsal.lock").open("a") as lock:
@@ -292,8 +311,6 @@ def schedule(config,host,paused,notify):
         path=store.root/"rehearsal.json"
         last=json.loads(path.read_text()) if path.exists() else None
         now=int(time.time())
-        if paused:
-            return dict(status="waiting",stage="upgrade")
         if not host:
             return public(last,True) if last else dict(status="waiting",stage="host")
         config_data=json.loads(config.read_text())
@@ -315,6 +332,17 @@ def schedule(config,host,paused,notify):
             return dict(status="waiting",stage="version")
         if not store.path.exists():
             return dict(status="waiting",stage="backup")
+        # Yield only when a new drill is due. A delay must never overwrite
+        # the previous result, consume the failure retry or block a backup.
+        reason=defer()
+        if not reason:
+            try:
+                capacity.admit()
+            except capacity.Deferred as error:
+                return dict(status="waiting",**error.report)
+            reason=defer()
+        if reason:
+            return dict(status="waiting",stage=reason)
         source=store.public/"releases"/version/"launch"
         record=attempt(store,host,source,notify)
         now=int(time.time())

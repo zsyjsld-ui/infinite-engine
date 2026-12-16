@@ -251,11 +251,17 @@ test('rehearsal distinguishes an actual boot from history and blocked attempts',
     assert.doesNotMatch(view.detail,/预计恢复/);
   }
   assert.match(drillSummary({status:'failed',stage:'isolation'}).tip,/命名空间/);
+  assert.match(drillSummary({status:'waiting',stage:'transfer'}).tip,/异地备份.*自动重试/);
+  const delayed=drillSummary({status:'waiting',stage:'capacity',reason:'memory',availableMiB:777,requiredMiB:1280});
+  assert.equal(delayed.label,'待演练');
+  assert.match(delayed.tip,/777 MiB.*1280 MiB.*自动重试/);
 });
 
 test('pressure and separate entry checks give the owner actionable, scoped results',()=>{
   const row={firstMs:1000,p95:33,reconnectMs:1300,entryMs:213,resumeEntryMs:395};
   const metrics={classic:row,'3d':row};
+  assert.match(browserSummary({status:'passed',mode:'local',storage:'memory',metrics}),/内存盘.*临时环境已清理/);
+  assert.match(browserSummary({status:'passed',mode:'local',storage:'disk',metrics}),/临时磁盘目录/);
   assert.match(browserSummary({status:'passed',mode:'split',metrics}),/独立登录.*WSS.*213 毫秒.*395 毫秒/s);
   const bad={status:'failed',mode:'split',stage:'capacity'};
   assert.match(browserSummary({...bad,reason:'memory',availableMiB:201,requiredMiB:512}),/保护.*201 MiB.*512 MiB/);

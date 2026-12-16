@@ -88,11 +88,13 @@ class Board:
         self.config_path=config
         self.drill_host=None
         self.drill_wake=threading.Event()
+        self.backup_active=threading.Event()
         self.update(starter=self.config.get("starter"))
 
     def backups(self,portal):
         from vault import Vault, tunnel
         while True:
+            self.backup_active.set()
             state=dict(active=True,ok=False,at=0,lanes=0,sent=0)
             try:
                 store=Vault(self.config_path)
@@ -120,20 +122,28 @@ class Board:
                 state["ok"]=False
             state["active"]=False
             self.update(backup=state)
+            self.backup_active.clear()
             if state["ok"]:
                 self.drill_wake.set()
             time.sleep(60 if state["ok"] else 15)
 
+    def drill_delay(self):
+        with self.lock:
+            if self.data["busy"] or self.data["recover"]:
+                return "upgrade"
+            if self.backup_active.is_set():
+                return "transfer"
+        return None
+
     def rehearse(self):
         import rehearsal
         with self.lock:
-            paused=self.data["busy"] or self.data["recover"]
-            if paused:
+            if self.drill_delay()=="upgrade":
                 self.update(drill=dict(status="waiting",stage="upgrade"))
-                return
+                return 60
             host=self.drill_host if time.monotonic()-self.at<=60 else None
         try:
-            result=rehearsal.schedule(self.config_path,host,paused,lambda d:self.update(drill=d))
+            result=rehearsal.schedule(self.config_path,host,self.drill_delay,lambda d:self.update(drill=d))
         except BlockingIOError:
             result=dict(status="running")
         except TRANSIENT+(AttributeError,IndexError):
@@ -144,12 +154,13 @@ class Board:
                     for k in ("version","backupId","group"))):
                 result["historical"]=True
             self.update(drill=result)
+        return 20 if result.get("stage") in ("capacity","transfer") else 60
 
     def rehearsals(self):
         while True:
             self.drill_wake.clear()
-            self.rehearse()
-            self.drill_wake.wait(60)
+            delay=self.rehearse()
+            self.drill_wake.wait(delay)
 
     def update(self, **fields):
         with self.lock:

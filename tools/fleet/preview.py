@@ -3,6 +3,7 @@ import base64
 import fcntl
 import hmac
 import json
+import mmap
 import os
 from pathlib import Path
 import secrets
@@ -61,8 +62,8 @@ class Handler(login.Handler):
             self.reply(status,headers,data)
         elif self.path=="/line/1/ws":
             self.upgrade()
-        elif self.path in s.files:
-            mime,data=s.files[self.path]
+        elif (asset:=s.files.get(self.path)) is not None:
+            mime,data=asset
             self.send_response(200)
             self.send_header("Content-Type",mime)
             self.send_header("Cache-Control","no-store")
@@ -130,12 +131,21 @@ class Entrance(login.Server):
                 url="/"+path.relative_to(root).as_posix()
                 if url.endswith("/index.html"):
                     url=url[:-10]
-                self.files[url]=(types[path.suffix],path.read_bytes())
+                # Pin the prepared file before starting the candidate. The
+                # handler never resolves a request path against the live jail.
+                # Unlink large files so a candidate cannot truncate a mapping.
+                if path.stat().st_size>=128*1024:
+                    with path.open("rb") as file:
+                        body=mmap.mmap(file.fileno(),0,access=mmap.ACCESS_READ)
+                    path.unlink()
+                else:
+                    body=path.read_bytes()
+                self.files[url]=(types[path.suffix],body)
         self.broker=login.Broker(dict(secret=params["secret"],starter=1,nodes=[dict(
             id=1,ip="127.0.0.1",key=entry,wss="wss://preview.invalid")]))
 
 
-def serve(fd,server,step):
+def serve(fd,server,step,storage):
     from acceptance import presence
     step(40)
     params=json.loads(sys.stdin.buffer.readline(4096))
@@ -149,7 +159,7 @@ def serve(fd,server,step):
                 thread=threading.Thread(target=gateway.serve_forever,args=(.05,),daemon=True)
                 thread.start()
                 try:
-                    print("READY",flush=True)
+                    print("READY",storage,flush=True)
                     done=sys.stdin.buffer.readline(16)
                 finally:
                     gateway.stopping.set()
@@ -159,6 +169,7 @@ def serve(fd,server,step):
                 presence(call)
         finally:
             gateway.broker.pool.shutdown()
+            gateway.files.clear()
 
 
 def run(jail,listener,params,exercise):
@@ -172,7 +183,8 @@ def run(jail,listener,params,exercise):
             proc.stdin.flush()
             if not select.select([proc.stdout],[],[],55)[0]:
                 return dict(stage="timeout")
-            if proc.stdout.readline(32)!=b"READY\n":
+            ready=proc.stdout.readline(32)
+            if ready not in (b"READY memory\n",b"READY disk\n"):
                 code=proc.wait(timeout=5)
                 return dict(stage="isolation" if code in (1,20) else "startup")
             result=exercise()
@@ -182,7 +194,7 @@ def run(jail,listener,params,exercise):
             if code or not proc.stdout.readline(32).strip().isdigit():
                 reason={41:"presence",23:"health",24:"shutdown"}.get(code,"worker")
                 return dict(stage="cleanup",reason=reason)
-            return result
+            return dict(result,storage="memory" if ready==b"READY memory\n" else "disk")
         finally:
             if proc.poll() is None:
                 try:
@@ -233,7 +245,7 @@ def check(folder,config,build,baseline,measure):
             fcntl.flock(lock,fcntl.LOCK_EX)
             require(shutil.disk_usage(private).free>source.stat().st_size+2*1024**3,"验收空间不足")
             # The browser checks again after the candidate has booted.
-            capacity.admit()
+            capacity.window()
             with tempfile.TemporaryDirectory(prefix="preview-",dir=private) as tmp:
                 jail=Path(tmp)
                 stage="version"

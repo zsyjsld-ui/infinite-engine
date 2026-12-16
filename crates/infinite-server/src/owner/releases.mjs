@@ -36,6 +36,7 @@ export function backupSummary(b,now=Math.floor(Date.now()/1000)) {
 }
 
 const drillAdvice={
+  transfer:'正在校验或接收异地备份，完成后自动重试。',
   host:'等待确认首机的存档历史和运行版本，请检查 SSH 和版本助手。',
   upgrade:'版本切换结束后将自动重新检查。',
   version:'请在服务端版本中发布与首机当前运行版本完全一致的程序。',
@@ -48,6 +49,18 @@ const drillAdvice={
   shutdown:'演练进程未正常停服，请检查停机存档流程。',
   timeout:'演练超时，请检查资源服负载和磁盘速度。'
 };
+
+function capacityAdvice(b) {
+  const reason={
+    memory:'可用内存估计 '+b.availableMiB+' MiB，至少需要 '+b.requiredMiB+' MiB。',
+    cpu:'CPU 持续繁忙。',
+    steal:'虚拟 CPU 被持续抢占。',
+    reclaim:'内存回收压力较高。',
+    io:'磁盘读写持续阻塞。',
+    measurement:'无法读取资源指标，请检查 Linux 进程和内存统计权限。',
+  };
+  return reason[b.reason]||'请检查资源服负载。';
+}
 
 export function drillSummary(d) {
   const stamp=t=>new Date(t*1000).toLocaleString();
@@ -63,6 +76,7 @@ export function drillSummary(d) {
   const tip=running?'演练使用临时副本，玩家仍连接原服。':pass?
     (d.historical?'仅代表此前的备份和版本。':
     '本次用时 '+span(d.ms)+'。按最近 '+d.samples+' 次同版本演练估算，不含新机准备、跨云传输和入口切换。'):
+    d.stage==='capacity'?capacityAdvice(d)+'将自动重试，持续等待时请检查资源服负载。':
     drillAdvice[d.stage] || '请检查资源服演练进程。';
   return {label,tone,detail,time,tip};
 }
@@ -113,15 +127,9 @@ export function browserSummary(b) {
   const labels={classic:'经典 2.5D','3d':'自由视角 3D'};
   if(b.status!=='passed') {
     if(b.stage==='capacity') {
-      const reason={
-        memory:'可用内存 '+b.availableMiB+' MiB，至少需要 '+b.requiredMiB+' MiB。请释放内存后重试。',
-        cpu:'CPU 持续繁忙，请在低峰重试。',
-        steal:'虚拟 CPU 被持续抢占，请错峰重试或更换宿主。',
-        reclaim:'内存回收压力较高，请释放内存后重试。',
-        io:'磁盘读写持续阻塞，请等待磁盘恢复。',
-        measurement:'无法读取资源指标，请检查 Linux 进程和内存统计权限。',
-      };
-      return scope+'资源服保护已拦截本次验收。'+(reason[b.reason]||'请检查资源服负载后重试。');
+      const action=['memory','reclaim'].includes(b.reason)?'请释放内存后重试。':
+        b.reason==='steal'?'请错峰重试或更换宿主。':'请等待负载恢复后重试。';
+      return scope+'资源服保护已拦截本次验收。'+capacityAdvice(b)+action;
     }
     if(b.stage==='cleanup' && b.reason) {
       const detail={presence:'角色未确认离线',health:'分线未恢复健康',shutdown:'未收到停服确认'};
@@ -142,7 +150,8 @@ export function browserSummary(b) {
     const advice=(b.mode==='local' && localAdvice[b.stage]) || (b.mode && previewAdvice[b.stage]) || entryAdvice[b.stage];
     return scope+(labels[b.view]||'浏览器')+'未通过。'+(advice||'请检查验收环境。')+why;
   }
-  return scope+'浏览器验收通过。'+(b.mode?'临时环境已清理。':'')+Object.entries(labels).map(([id,name])=>{
+  const storage=b.storage==='memory'?'测试存档使用内存盘。':b.storage==='disk'?'测试存档使用临时磁盘目录。':'';
+  return scope+'浏览器验收通过。'+(b.mode?storage+'临时环境已清理。':'')+Object.entries(labels).map(([id,name])=>{
     const m=b.metrics[id];
     const link=b.mode==='split'?'\n领票到入场　首次 '+m.entryMs+' 毫秒，重连 '+m.resumeEntryMs+' 毫秒':'';
     return '\n'+name+'　首屏 '+(m.firstMs/1000).toFixed(2)+' 秒，重连 '+(m.reconnectMs/1000).toFixed(2)+' 秒'+

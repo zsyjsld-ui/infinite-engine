@@ -16,9 +16,29 @@ class Deferred(Exception):
         self.report=dict(stage="capacity",reason=reason,**values)
 
 
+def cache_credit(folder,remaining):
+    # Only estimate clean file pages. Counters can overlap: double subtraction
+    # is conservative. Never apply this credit to host MemAvailable.
+    try:
+        fields=dict(row.split() for row in (folder/"memory.stat").read_text().splitlines())
+        def count(name):
+            value=int(fields[name])
+            if value<0:
+                raise ValueError("negative memory counter")
+            return value
+        protected=sum(count(key) for key in
+                      ("shmem","file_mapped","file_dirty","file_writeback","unevictable"))
+        clean=min(count("file")-protected,count("active_file")+count("inactive_file"))
+        # Retain one third for a hot working set. At least half of the
+        # reported headroom must already be free, even under a hard limit.
+        return max(0,min(clean*2//3,512<<20,remaining))
+    except (OSError,KeyError,ValueError):
+        return 0
+
+
 def memory():
-    # MemAvailable covers the host. A service or its parent slice may run
-    # out sooner. Treat the v2 hard limits conservatively, including cache.
+    # Re-evaluate each ancestor independently. A parent slice may run out
+    # before the resource service, even with ample host memory.
     lines=(PROC/"meminfo").read_text().splitlines()
     free=next(int(row.split()[1])*1024 for row in lines if row.startswith("MemAvailable:"))
     if (GROUPS/"cgroup.controllers").exists():
@@ -35,8 +55,10 @@ def memory():
                 except FileNotFoundError:
                     limit="max"
                 if limit!="max":
+                    if full_pressure(folder/"memory.pressure")>=1:
+                        raise Deferred("reclaim")
                     remaining=int(limit)-int((folder/"memory.current").read_text())
-                    free=min(free,remaining)
+                    free=min(free,remaining+cache_credit(folder,remaining))
                 if folder==GROUPS:
                     break
                 folder=folder.parent
@@ -45,8 +67,12 @@ def memory():
 
 
 def pressure(name):
+    return full_pressure(PROC/"pressure"/name)
+
+
+def full_pressure(path):
     try:
-        rows=(PROC/"pressure"/name).read_text().splitlines()
+        rows=path.read_text().splitlines()
     except FileNotFoundError:
         return 0
     for line in rows:
@@ -122,6 +148,18 @@ def admit():
         time.sleep(.35)
         if not guard.sample():
             return guard
+
+
+def window():
+    # Briefly stagger a launch behind a backup flush. Do not hold an
+    # upgrade waiting on a transfer or retry a failed browser journey.
+    for delay in (.5,1,2,2,None):
+        try:
+            return admit()
+        except Deferred as error:
+            if delay is None or error.report["reason"]!="io":
+                raise
+            time.sleep(delay)
 
 
 def communicate(proc,data,guard,limit=115):

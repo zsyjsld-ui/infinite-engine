@@ -213,6 +213,9 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn("pending",ctrl.state)
 
     def rehearsal_board(self):
+        check=patch.object(capacity,"admit")
+        self.admission=check.start()
+        self.addCleanup(check.stop)
         b=self.starter_board()
         store,item=self.seed(b)
         state={"versions":{}}
@@ -232,6 +235,36 @@ class ReleaseTest(unittest.TestCase):
             elif name=="disk":
                 self.space=mocked
         return b,store,item
+
+    def test_rehearsal_waits_for_backup_and_rechecks_after_sampling(self):
+        b,store,_=self.rehearsal_board()
+        b.backup_active.set()
+        self.assertEqual(b.rehearse(),20)
+        self.assertEqual(b.snapshot()["drill"],dict(status="waiting",stage="transfer"))
+        self.admission.assert_not_called()
+        b.backup_active.clear()
+        self.admission.side_effect=b.backup_active.set
+        b.rehearse()
+        self.assertEqual(b.snapshot()["drill"]["stage"],"transfer")
+        b.backup_active.clear()
+        self.admission.side_effect=capacity.Deferred("io")
+        self.assertEqual(b.rehearse(),20)
+        self.assertEqual(b.snapshot()["drill"],dict(status="waiting",stage="capacity",reason="io"))
+        path=store.root/"rehearsal.json"
+        self.assertFalse(path.exists())
+        self.launch.assert_not_called()
+        self.admission.side_effect=None
+        self.launch.side_effect=lambda *_:(0,rehearsal.time.monotonic_ns())
+        self.assertEqual(b.rehearse(),60)
+        self.assertEqual(b.snapshot()["drill"]["status"],"passed")
+        previous=path.read_bytes()
+        b.backup_active.set()
+        b.rehearse()
+        self.assertEqual(b.snapshot()["drill"]["status"],"passed")
+        with patch.object(rehearsal.time,"time",return_value=b.snapshot()["drill"]["next"]):
+            self.assertEqual(b.rehearse(),20)
+        self.assertEqual(path.read_bytes(),previous)
+        self.assertEqual(self.launch.call_count,1)
 
     def test_rehearsal_pins_the_export_not_the_running_server_and_survives_restart(self):
         b,store,item=self.rehearsal_board()
@@ -762,6 +795,52 @@ class CapacityTest(unittest.TestCase):
         mask.start()
         self.addCleanup(mask.stop)
 
+    def test_credit_excludes_protected_pages_and_respects_each_limit(self):
+        folder=self.groups/"owner/web"
+        (folder/"memory.max").write_text(str(2048<<20))
+        (folder/"memory.current").write_text(str(848<<20))
+        fields=dict(file=600,active_file=520,inactive_file=80,shmem=100,file_mapped=100,
+                    file_dirty=50,file_writeback=50,unevictable=30)
+        def write(**changes):
+            (folder/"memory.stat").write_text("".join(f"{k} {v<<20}\n" for k,v in dict(fields,**changes).items()))
+        write()
+        self.assertEqual(capacity.memory(),1380)
+        write(active_file=10)
+        self.assertEqual(capacity.memory(),1260)
+        write(file_dirty=-1)
+        self.assertEqual(capacity.memory(),1200)
+        write(shmem=600)
+        self.assertEqual(capacity.memory(),1200)
+        write(file=2000,active_file=1600)
+        self.assertEqual(capacity.cache_credit(folder,900<<20),512<<20)
+        self.assertEqual(capacity.cache_credit(folder,100<<20),100<<20)
+        write()
+        (folder.parent/"memory.max").write_text(str(3072<<20))
+        (folder.parent/"memory.current").write_text(str(1800<<20))
+        self.assertEqual(capacity.memory(),1272)
+        (self.proc/"meminfo").write_text("MemAvailable: 1024000 kB")
+        self.assertEqual(capacity.memory(),1000)
+        (folder.parent/"memory.pressure").write_text("full avg10=1.00 total=123")
+        with self.assertRaises(capacity.Deferred) as failed:
+            capacity.admit()
+        self.assertEqual(failed.exception.report["reason"],"reclaim")
+
+    def test_only_transient_io_can_delay_admission(self):
+        with patch.object(capacity.time,"sleep") as sleep,patch.object(capacity,"admit") as admit:
+            admit.side_effect=[capacity.Deferred("io"),"ready"]
+            self.assertEqual(capacity.window(),"ready")
+            sleep.assert_called_once_with(.5)
+            sleep.reset_mock()
+            admit.side_effect=capacity.Deferred("io")
+            with self.assertRaises(capacity.Deferred):
+                capacity.window()
+            self.assertEqual([args[0] for args,_ in sleep.call_args_list],[.5,1,2,2])
+            sleep.reset_mock()
+            admit.side_effect=capacity.Deferred("memory")
+            with self.assertRaises(capacity.Deferred):
+                capacity.window()
+            sleep.assert_not_called()
+
     def test_parent_budget_and_missing_memory_stats(self):
         for group,left in [("owner",384),("owner/web",1950)]:
             (self.groups/group/"memory.max").write_text(str(2048<<20))
@@ -917,9 +996,24 @@ class PreviewTest(unittest.TestCase):
             spec["game"]="wss://other.preview.example.org"
             self.assertNotEqual(a["scope"],self.run_check()["scope"])
 
+    def test_preview_mount_is_private_bounded_and_optional(self):
+        cmd=rehearsal.namespace("--preview",3)
+        self.assertEqual(cmd[cmd.index("--propagation")+1],"private")
+        with patch.object(Path,"mkdir"),patch.object(rehearsal.subprocess,"run") as mount, \
+             patch.object(os.path,"ismount",return_value=True):
+            mount.return_value.returncode=0
+            self.assertTrue(rehearsal.preview_storage())
+            args=mount.call_args[0][0]
+            self.assertIn("size=64m,nr_inodes=4096,nosuid,nodev,noexec,mode=0700",args)
+            self.assertEqual(args[-2:],["tmpfs","scratch"])
+            mount.return_value.returncode=1
+            self.assertFalse(rehearsal.preview_storage())
+            mount.side_effect=FileNotFoundError()
+            self.assertFalse(rehearsal.preview_storage())
+
     def test_capacity_refusal_precedes_candidate_copy(self):
         self.admission.side_effect=capacity.Deferred("io")
-        with patch.object(preview,"run") as start:
+        with patch.object(preview,"run") as start,patch.object(capacity.time,"sleep"):
             self.assertEqual(self.run_check(),dict(stage="capacity",reason="io",mode="local"))
             start.assert_not_called()
         self.assertFalse(list(self.root.glob("preview-*")))
@@ -976,7 +1070,13 @@ class PreviewTest(unittest.TestCase):
             self.assertEqual(fetch("/classic/",**auth)[0],200)
             manifest="/assets/releases/"+request["classic"]+".json"
             self.assertEqual(fetch(manifest,**auth)[0],403)
-            self.assertEqual(fetch(manifest,**{"X-Infinite-Preview":request["assets"]})[0],200)
+            proof={"X-Infinite-Preview":request["assets"]}
+            status,_,body=fetch(manifest,**proof)
+            self.assertEqual(status,200)
+            block=json.loads(body)["files"]["/client.wasm"]["blocks"][0]
+            status,_,data=fetch("/assets/blocks/"+block[:2]+"/"+block+".bin",**proof)
+            self.assertEqual(status,200)
+            self.assertEqual(vault.digest(data),block)
             status,headers,payload=fetch("/session",**auth)
             self.assertEqual(status,200)
             self.assertEqual(headers["X-Infinite-Build"],self.build)
@@ -989,7 +1089,10 @@ class PreviewTest(unittest.TestCase):
             raise subprocess.TimeoutExpired("node",115)
         with patch.object(browser,"launch",side_effect=probe):
             for expected in ("display","timeout"):
-                self.assertEqual(self.run_check()["stage"],expected)
+                row=self.run_check()
+                self.assertEqual(row["stage"],expected)
+                if expected=="display":
+                    self.assertIn(row["storage"],("memory","disk"))
                 self.assertFalse(list(self.root.glob("preview-*")))
                 site=urlsplit(requests[-1]["origin"])
                 with socket.socket() as s:

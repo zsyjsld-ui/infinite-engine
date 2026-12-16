@@ -24,7 +24,7 @@ def launch(request):
     # Keep the private fleet folder and inherited deployment credentials out.
     script=Path(__file__).resolve().with_suffix(".mjs")
     env={k:os.environ[k] for k in ("PATH","HOME","LANG","PLAYWRIGHT_BROWSERS_PATH") if k in os.environ}
-    guard=capacity.admit()
+    guard=capacity.window()
     with subprocess.Popen(["nice","-n","10","node",str(script)],cwd=script.parent,env=env,start_new_session=True,
                           stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
         try:

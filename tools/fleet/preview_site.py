@@ -1,5 +1,7 @@
 """Build the two temporary scenes from the stock web client and WASM."""
 import hashlib
+import io
+import shutil
 import json
 from pathlib import Path
 import re
@@ -24,7 +26,7 @@ def pack(client,wasm,output,*,installed=False):
     for name,path in sources.items():
         if not path.is_file() or path.is_symlink() or not 0<path.stat().st_size<=32*1024**2:
             raise ValueError("missing preview asset")
-        (output/name).write_bytes(path.read_bytes())
+        shutil.copyfile(path,output/name)
 
 
 def grid():
@@ -63,21 +65,32 @@ def prepare(jail):
                navigation=dict(columnWidth=48,rowHeight=12,blocked=[False]*256),
                tiles={},tileIds=[],decor=[],decorAssets={},
                groundImages=[dict(x=0,y=0,w=1024,h=768,texture="/grid.png")])
-    wasm=(site/"client.wasm").read_bytes()
-    if not wasm.startswith(b"\0asm"):
-        raise ValueError("invalid client module")
-    (site/"client.wasm").unlink()
-    def entry(data):
+    def blocks(stream):
         keys=[]
-        for i in range(0,len(data),BLOCK):
-            part=data[i:i+BLOCK]
+        size=0
+        while True:
+            part=stream.read(BLOCK)
+            if not part:
+                break
+            size+=len(part)
             key=hashlib.sha256(part).hexdigest()
             path=site/"assets/blocks"/key[:2]/(key+".bin")
             if not path.exists():
                 put(path,part)
             keys.append(key)
-        return dict(size=len(data),blocks=keys)
-    shared={"/client.wasm":entry(wasm),"/map.bin":entry(collision),"/grid.png":entry(grid())}
+        return dict(size=size,blocks=keys)
+
+    def entry(data):
+        return blocks(io.BytesIO(data))
+
+    wasm=site/"client.wasm"
+    with wasm.open("rb") as source:
+        if source.read(4)!=b"\0asm":
+            raise ValueError("invalid client module")
+        source.seek(0)
+        client=blocks(source)
+    wasm.unlink()
+    shared={"/client.wasm":client,"/map.bin":entry(collision),"/grid.png":entry(grid())}
     pins={}
     for mode in ("classic","3d"):
         if mode=="3d":
