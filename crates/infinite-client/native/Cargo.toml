@@ -1,0 +1,34 @@
+[package]
+name = "infinite-native-assets"
+version = "0.2.0-dev.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+# Keep the native RTC/TLS stack out of browser and server builds.
+[workspace]
+resolver = "3"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
+[dependencies]
+infinite-client = { path = ".." }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
+webrtc = "0.14.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+strip = "symbols"

@@ -1,0 +1,261 @@
+use crate::{Client, Result};
+use infinite_client::asset_pack::{BLOCK, BlockId, Pack};
+use reqwest::{Response, Url};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::Ordering::Relaxed;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    sync::Mutex,
+};
+
+pub(crate) fn hash(id: &str) -> Result<BlockId> {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("bad digest".into());
+    }
+    let mut out = [0; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&id[2 * i..2 * i + 2], 16)?;
+    }
+    Ok(out)
+}
+
+pub(crate) async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    if response.status() != 200 || response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err("asset service unavailable".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len() + chunk.len() > limit {
+            return Err("response too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    format: u8,
+    files: HashMap<String, Entry>,
+}
+#[derive(Deserialize)]
+pub(crate) struct Entry {
+    pub size: usize,
+    pub blocks: Vec<String>,
+}
+pub(crate) struct Catalog {
+    pub files: HashMap<String, Entry>,
+    pub allowed: HashMap<BlockId, usize>,
+    pack: Mutex<Option<Pack<File>>>,
+    cache: Mutex<VecDeque<(BlockId, Vec<u8>)>>,
+}
+
+fn media(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "json"
+            | "isc1"
+            | "bin"
+            | "glb"
+            | "gltf"
+            | "ktx2"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "avif"
+            | "ogg"
+            | "m4a"
+            | "aac"
+            | "wav"
+            | "mp3"
+            | "opus"
+            | "woff2"
+    )
+}
+
+impl Catalog {
+    pub fn open(raw: &[u8], version: &str, pack: Option<&str>) -> Result<Self> {
+        if raw.len() > 4 * 1024 * 1024 || Sha256::digest(raw)[..] != hash(version)? {
+            return Err("manifest mismatch".into());
+        }
+        let Manifest { format, mut files } = serde_json::from_slice(raw)?;
+        if format != 1
+            || files.len() > 16384
+            || ["/scene.json", "/map.bin", "/client.wasm"]
+                .iter()
+                .any(|key| files.get(*key).is_none_or(|e| e.size == 0))
+        {
+            return Err("invalid manifest".into());
+        }
+        let mut allowed = HashMap::new();
+        let mut denied = HashSet::new();
+        for (path, entry) in &files {
+            if !path.starts_with('/')
+                || path.len() > 1024
+                || path.contains(['\\', ':', '?', '#', '%'])
+                || path.chars().any(char::is_control)
+                || path[1..]
+                    .split('/')
+                    .any(|s| s.is_empty() || s.starts_with('.') || s.ends_with([' ', '.']))
+                || entry.size > 256 * 1024 * 1024
+                || entry.blocks.len() != entry.size.div_ceil(BLOCK)
+            {
+                return Err("invalid asset entry".into());
+            }
+            let public = media(path);
+            for (i, id) in entry.blocks.iter().enumerate() {
+                let key = hash(id)?;
+                let size = (entry.size - i * BLOCK).min(BLOCK);
+                if !public || allowed.insert(key, size).is_some_and(|n| n != size) {
+                    denied.insert(key);
+                }
+            }
+        }
+        allowed.retain(|k, _| !denied.contains(k));
+        files.retain(|path, _| media(path));
+        // A missing pack must not prevent a new release from loading.
+        let pack = pack
+            .and_then(|p| File::open(p).ok())
+            .and_then(|f| Pack::open(f, &allowed).ok());
+        Ok(Self {
+            files,
+            allowed,
+            pack: Mutex::new(pack),
+            cache: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub fn local(&self, id: &BlockId) -> Option<Vec<u8>> {
+        if !self.allowed.contains_key(id) {
+            return None;
+        }
+        if let Some((_, bytes)) = self.cache.lock().ok()?.iter().find(|(k, _)| k == id) {
+            return Some(bytes.clone());
+        }
+        self.pack.lock().ok()?.as_mut()?.read(id).ok()?
+    }
+
+    pub fn store(&self, id: BlockId, bytes: &[u8]) {
+        if self.allowed.get(&id) != Some(&bytes.len()) {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        if cache.iter().any(|(k, _)| k == &id) {
+            return;
+        }
+        if cache.len() == 32 {
+            cache.pop_front();
+        }
+        cache.push_back((id, bytes.to_vec()));
+    }
+}
+
+pub(crate) fn endpoint(raw: &str) -> Result<Url> {
+    let u = Url::parse(raw)?;
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if (u.scheme() != "https" && !(local && u.scheme() == "http"))
+        || u.query().is_some()
+        || u.fragment().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return Err("use a trusted https endpoint".into());
+    }
+    Ok(u)
+}
+
+impl Client {
+    pub(crate) async fn load(&self, path: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let e = self
+            .inner
+            .catalog
+            .files
+            .get(path)
+            .ok_or("unknown media path")?;
+        let end = offset
+            .checked_add(len)
+            .filter(|end| *end <= e.size)
+            .ok_or("range outside asset")?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)?;
+        let mut i = offset / BLOCK;
+        while i * BLOCK < end && out.len() < len {
+            if self.inner.stopped.load(Relaxed) {
+                return Err("closed".into());
+            }
+            let pair = (i + 1) * BLOCK < end
+                && self
+                    .inner
+                    .peers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.ready() && p.offered.load(Relaxed) > 0)
+                    .count()
+                    >= 2;
+            let (first, second) = if pair {
+                let (a, b) = tokio::join!(self.block(e, i), self.block(e, i + 1));
+                (a?, Some(b?))
+            } else {
+                (self.block(e, i).await?, None)
+            };
+            for data in std::iter::once(first).chain(second) {
+                let start = offset.saturating_sub(i * BLOCK);
+                let stop = (end - i * BLOCK).min(data.len());
+                out.extend_from_slice(&data[start..stop]);
+                i += 1;
+            }
+        }
+        Ok(out)
+    }
+    async fn block(&self, entry: &Entry, i: usize) -> Result<Vec<u8>> {
+        let name = &entry.blocks[i];
+        let id = hash(name)?;
+        let expected = (entry.size - i * BLOCK).min(BLOCK);
+        let s = &self.inner;
+        let source = s.catalog.clone();
+        if let Some(data) = tokio::task::spawn_blocking(move || source.local(&id)).await? {
+            s.stats.local.add(data.len());
+            return Ok(data);
+        }
+        let public = s.catalog.allowed.get(&id) == Some(&expected);
+        let peer = if public {
+            s.receive(id, expected).await
+        } else {
+            None
+        };
+        if s.stopped.load(Relaxed) {
+            return Err("closed".into());
+        }
+        let data = if let Some(bytes) = peer {
+            s.stats.peer.add(bytes.len());
+            bytes
+        } else {
+            let url = s
+                .pin
+                .join(&format!("/assets/blocks/{}/{}.bin", &name[..2], name))?;
+            let mut request = s.http.get(url);
+            if let Some(ticket) = s.ticket.lock().unwrap().clone() {
+                request = request.header("X-Infinite-Delivery", ticket);
+            }
+            let data = bounded(request.send().await?, expected).await?;
+            if data.len() != expected || Sha256::digest(&data)[..] != id {
+                return Err("origin hash mismatch".into());
+            }
+            s.stats.origin.add(data.len());
+            data
+        };
+        s.catalog.store(id, &data);
+        Ok(data)
+    }
+}

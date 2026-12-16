@@ -851,10 +851,12 @@ node crates/infinite-client/examples/publish-assets.mjs client-input public-asse
 
 #### 原生宿主对接
 
+Windows x64 和 Android ARM64 可直接接入[原生资源库与示例](../crates/infinite-client/native/README.md)。原生库管理版本清单、安装包、配对、传输和上传保护。宿主传入可信的版本入口、玩家授权、前后台状态和游戏遥测，按需读取资源。网页端继续使用 `--delivery managed`。各端沿用同一套资源服分发策略。自建网络栈时遵循下列协议。
+
 [原生 Rust 接口](../crates/infinite-client/src/asset_pack.rs)适用于 Windows 和 Android 的可定位文件读取器。原生安装程序也可单独运行 `node crates/infinite-client/examples/pack-assets.mjs public-assets 版本摘要 新文件.iepack`。包头为 ASCII 的 `IEPACK1` 加一个 LF、四字节小端块数，随后是按数据顺序排列的索引。每条为 32 字节 SHA-256 和四字节小端长度。连续块数据无填充。最多 65536 块，每块 1 至 524288 字节。不要按包内声明自行扩充允许列表。
 
 1. 先验证发布清单，再按 [publicBlocks](../crates/infinite-client/web/asset-pack.mjs) 的规则建立媒体块允许列表，排除可执行文件及与其共用的块。把允许列表传给 `Pack::open`。以 `Pack::read` 读取，坏块和缺块按摘要单独修复，版本切换时更新允许列表。
-2. 使用内嵌网页运行时可直接复用网页传输模块。使用原生网络栈时，由宿主提供 WebRTC、授权、用户选择、限速和连接生命周期。配对协议参考 [exchange.py](../tools/fleet/exchange.py) 和网页模块。向同源 `/session/assets` 以 JSON 发送 `version`、`join`、`share`，后续携带返回的临时 `session`，只在同一配对中交换 `pair`、`type`、`sdp`。回源只向受信资源域名的块请求附加短期 `X-Infinite-Delivery`，值取自返回的 `ticket`。禁止把登录密钥、游戏票据及存档发给节点或资源服。
+2. 使用内嵌网页运行时可直接复用网页传输模块。自行实现原生网络栈时，需提供 WebRTC、授权、用户选择、限速和连接生命周期。配对协议参考 [exchange.py](../tools/fleet/exchange.py) 和网页模块。向同源 `/session/assets` 以 JSON 发送 `version`、`join`、`share`，后续携带返回的临时 `session`，只在同一配对中交换 `pair`、`type`、`sdp`。回源只向受信资源域名的块请求附加短期 `X-Infinite-Delivery`，值取自返回的 `ticket`。禁止把登录密钥、游戏票据及存档发给节点或资源服。
 3. 有序可靠数据通道名为 `ie-blocks-1`，每个方向最多一个未完成请求。`Receiver::request` 生成 `get 空格 小写十六进制摘要`，用 `Pack::serve` 获取允许分享的本机内容。缺块回复文本 `miss`，有效块以 16384 字节的二进制消息发送，末帧可短。接收端调用 `Receiver::push`，只使用完整且校验通过的字节。超时、畸形或晚到消息时关闭该通道并回源，不通过其他玩家触发代下载。
 
 ### 地图预编译

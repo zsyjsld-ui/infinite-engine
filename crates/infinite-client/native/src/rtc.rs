@@ -1,0 +1,363 @@
+use crate::{Result, State, catalog::hash};
+use infinite_client::asset_pack::{BlockId, FRAME, LABEL, Receiver};
+use std::{
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::oneshot,
+    time::{sleep, timeout},
+};
+use webrtc::{
+    api::{APIBuilder, setting_engine::SettingEngine},
+    data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState},
+    ice_transport::ice_server::RTCIceServer,
+    peer_connection::{
+        RTCPeerConnection, configuration::RTCConfiguration,
+        peer_connection_state::RTCPeerConnectionState,
+        sdp::session_description::RTCSessionDescription,
+    },
+};
+
+pub(crate) struct Peer {
+    pub id: String,
+    pub dial: bool,
+    pub pc: Arc<RTCPeerConnection>,
+    pub started: Instant,
+    dc: OnceLock<Arc<RTCDataChannel>>,
+    sending: AtomicBool,
+    fetching: AtomicBool,
+    pub failed: AtomicBool,
+    pub offered: AtomicU32,
+    speed: AtomicU32,
+    misses: AtomicU32,
+    pub report: Mutex<Option<(&'static str, u32)>>,
+    incoming: Mutex<Option<Pending>>,
+}
+struct Pending {
+    rx: Receiver,
+    progress: Instant,
+    started: bool,
+    done: oneshot::Sender<Option<Vec<u8>>>,
+}
+impl Peer {
+    pub async fn new(
+        s: &Arc<State>,
+        id: String,
+        dial: bool,
+        stun: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        let mut settings = SettingEngine::default();
+        settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::QueryOnly);
+        if s.pin.host_str() == Some("127.0.0.1") {
+            settings.set_include_loopback_candidate(true);
+        }
+        let api = APIBuilder::new().with_setting_engine(settings).build();
+        let mut config = RTCConfiguration::default();
+        if let Some(url) = stun {
+            config.ice_servers.push(RTCIceServer {
+                urls: vec![url.to_string()],
+                ..Default::default()
+            });
+        }
+        let pc = Arc::new(api.new_peer_connection(config).await?);
+        let p = Arc::new(Self {
+            id,
+            dial,
+            pc: pc.clone(),
+            started: Instant::now(),
+            dc: OnceLock::new(),
+            sending: false.into(),
+            fetching: false.into(),
+            failed: false.into(),
+            offered: 0.into(),
+            speed: 0.into(),
+            misses: 0.into(),
+            report: Mutex::default(),
+            incoming: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&p);
+        pc.on_peer_connection_state_change(Box::new(move |status| {
+            if matches!(
+                status,
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+            ) {
+                if let Some(p) = weak.upgrade() {
+                    p.fail("fail");
+                }
+            }
+            Box::pin(async {})
+        }));
+        let weak = Arc::downgrade(&p);
+        let state = Arc::downgrade(s);
+        pc.on_data_channel(Box::new(move |dc| {
+            let peer = weak.upgrade();
+            let state = state.upgrade();
+            Box::pin(async move {
+                if let (Some(peer), Some(state)) = (peer, state) {
+                    if !peer.dial && peer.bind(&state, dc.clone()) {
+                        return;
+                    }
+                    peer.fail("fail");
+                }
+                let _ = dc.close().await;
+            })
+        }));
+        if dial {
+            let dc = pc.create_data_channel(LABEL, None).await?;
+            if !p.bind(s, dc) {
+                return Err("invalid RTC channel".into());
+            }
+        }
+        Ok(p)
+    }
+
+    pub fn ready(&self) -> bool {
+        !self.failed.load(Relaxed)
+            && self
+                .dc
+                .get()
+                .is_some_and(|d| d.ready_state() == RTCDataChannelState::Open)
+    }
+    pub fn fail(&self, reason: &'static str) {
+        if self.failed.swap(true, Relaxed) {
+            return;
+        }
+        self.incoming.lock().unwrap().take();
+        *self.report.lock().unwrap() = Some((reason, 0));
+        let pc = self.pc.clone();
+        tokio::spawn(async move {
+            let _ = pc.close().await;
+        });
+    }
+    fn bind(self: &Arc<Self>, s: &Arc<State>, dc: Arc<RTCDataChannel>) -> bool {
+        if dc.label() != LABEL
+            || !dc.ordered()
+            || dc.max_packet_lifetime().is_some()
+            || dc.max_retransmits().is_some()
+            || self.dc.set(dc.clone()).is_err()
+        {
+            return false;
+        }
+        let weak = Arc::downgrade(self);
+        dc.on_open(Box::new(move || {
+            Box::pin(async move {
+                if let Some(p) = weak.upgrade() {
+                    *p.report.lock().unwrap() = Some(("ready", 0));
+                }
+            })
+        }));
+        let weak = Arc::downgrade(self);
+        dc.on_close(Box::new(move || {
+            if let Some(p) = weak.upgrade() {
+                p.fail("fail")
+            }
+            Box::pin(async {})
+        }));
+        let weak = Arc::downgrade(self);
+        let state = Arc::downgrade(s);
+        dc.on_message(Box::new(move |msg| {
+            let peer = weak.upgrade();
+            let state = state.upgrade();
+            Box::pin(async move {
+                let (Some(p), Some(s)) = (peer, state) else {
+                    return;
+                };
+                if !p.ready() {
+                    return;
+                }
+                if msg.is_string && msg.data.starts_with(b"get ") {
+                    let key = std::str::from_utf8(&msg.data[4..])
+                        .ok()
+                        .and_then(|id| hash(id).ok());
+                    let Some(key) = key else {
+                        return p.fail("fail");
+                    };
+                    if p.sending.swap(true, Relaxed) {
+                        return p.fail("fail");
+                    }
+                    tokio::spawn(async move {
+                        if !matches!(
+                            timeout(Duration::from_secs(6), p.send(&s, key)).await,
+                            Ok(Ok(()))
+                        ) {
+                            p.fail("drop")
+                        }
+                        p.sending.store(false, Relaxed);
+                    });
+                } else if !p.accept(msg.is_string, &msg.data) {
+                    p.fail("fail")
+                }
+            })
+        }));
+        true
+    }
+    fn accept(&self, text: bool, data: &[u8]) -> bool {
+        let mut incoming = self.incoming.lock().unwrap();
+        let Some(req) = incoming.as_mut() else {
+            return false;
+        };
+        let result = if text {
+            if data != b"miss" || req.started {
+                return false;
+            }
+            None
+        } else {
+            req.started = true;
+            req.progress = Instant::now();
+            match req.rx.push(data) {
+                Ok(Some(v)) => Some(v),
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        };
+        let req = incoming.take().unwrap();
+        let _ = req.done.send(result);
+        true
+    }
+
+    async fn send(&self, s: &State, id: BlockId) -> Result<()> {
+        let dc = self.dc.get().ok_or("not connected")?;
+        let catalog = s.catalog.clone();
+        let data = if s.rate() > 0 && catalog.allowed.contains_key(&id) {
+            tokio::task::spawn_blocking(move || catalog.local(&id)).await?
+        } else {
+            None
+        };
+        let Some(data) = data else {
+            dc.send_text("miss").await?;
+            return Ok(());
+        };
+        for chunk in data.chunks(FRAME) {
+            let rate = s.rate();
+            if rate == 0 || !self.ready() {
+                return Err("upload suspended".into());
+            }
+            let due = {
+                let mut next = s.next.lock().unwrap();
+                *next = (*next).max(Instant::now())
+                    + Duration::from_micros(chunk.len() as u64 * 8000 / u64::from(rate));
+                *next
+            };
+            loop {
+                if !self.ready() || s.rate() == 0 {
+                    return Err("upload suspended".into());
+                }
+                if Instant::now() >= due && dc.buffered_amount().await == 0 {
+                    break;
+                }
+                if Instant::now() > due + Duration::from_millis(500) {
+                    return Err("congested channel".into());
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            if s.rate() == 0 {
+                return Err("upload suspended".into());
+            }
+            dc.send(&chunk.to_vec().into()).await?;
+            s.stats.sent.add(chunk.len());
+        }
+        Ok(())
+    }
+    pub async fn description(&self, offer: Option<String>) -> Result<String> {
+        let desc = if let Some(raw) = offer {
+            self.pc
+                .set_remote_description(RTCSessionDescription::offer(raw)?)
+                .await?;
+            self.pc.create_answer(None).await?
+        } else {
+            self.pc.create_offer(None).await?
+        };
+        let mut gather = self.pc.gathering_complete_promise().await;
+        self.pc.set_local_description(desc).await?;
+        let _ = timeout(Duration::from_millis(1500), gather.recv()).await;
+        let sdp = self.pc.local_description().await.ok_or("missing SDP")?.sdp;
+        if sdp.len() > 8192 {
+            return Err("oversized SDP".into());
+        }
+        Ok(sdp)
+    }
+
+    fn estimate(&self) -> u32 {
+        let speed = self.speed.load(Relaxed);
+        self.offered
+            .load(Relaxed)
+            .min(if speed == 0 { 8192 } else { speed })
+            / (1 + self.misses.load(Relaxed))
+    }
+
+    async fn fetch(&self, s: &State, id: BlockId, size: usize, ms: u64) -> Result<Option<Vec<u8>>> {
+        let dc = self.dc.get().ok_or("closed")?;
+        let rx = Receiver::new(id, size)?;
+        let request = rx.request();
+        let (done, mut response) = oneshot::channel();
+        let at = Instant::now();
+        *self.incoming.lock().unwrap() = Some(Pending {
+            rx,
+            progress: at,
+            done,
+            started: false,
+        });
+        timeout(Duration::from_millis(500), dc.send_text(request)).await??;
+        let value = loop {
+            tokio::select! {
+                v=&mut response=>break v?,
+                _=sleep(Duration::from_millis(50))=>{
+                    if !s.active() || at.elapsed()>=Duration::from_millis(ms) ||
+                     self.incoming.lock().unwrap().as_ref().is_some_and(|r|r.progress.elapsed()>Duration::from_millis(600)){
+                        return Err("peer timeout".into())
+                    }
+                }
+            }
+        };
+        if value.is_some() {
+            self.misses.store(0, Relaxed);
+            if size >= FRAME {
+                let speed =
+                    (size as u128 * 8 / at.elapsed().as_millis().max(1)).clamp(1, 8192) as u32;
+                self.speed.store(speed, Relaxed);
+                *self.report.lock().unwrap() = Some(("ok", speed));
+            }
+        } else if self.misses.fetch_add(1, Relaxed) >= 2 {
+            self.fail("drop");
+        }
+        Ok(value)
+    }
+}
+
+impl State {
+    pub async fn receive(&self, id: BlockId, size: usize) -> Option<Vec<u8>> {
+        let floor = self.floor.load(Relaxed);
+        if !self.active() || floor == 0 && self.turn.fetch_add(1, Relaxed) % 3 == 0 {
+            return None;
+        }
+        let ms = (500 + 9 * size as u64 / u64::from(if floor == 0 { 1024 } else { floor }))
+            .clamp(1000, 6000);
+        let started = Instant::now();
+        let mut peers = self.peers.lock().unwrap().clone();
+        peers.sort_by_key(|p| std::cmp::Reverse(p.estimate()));
+        for p in peers {
+            let remaining = ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if !self.active()
+                || remaining == 0
+                || !p.ready()
+                || u64::from(p.offered.load(Relaxed)) * remaining < 8 * size as u64
+                || p.fetching.swap(true, Relaxed)
+            {
+                continue;
+            }
+            let result = p.fetch(self, id, size, remaining).await;
+            if result.is_err() {
+                p.fail("fail")
+            }
+            p.fetching.store(false, Relaxed);
+            if let Ok(Some(bytes)) = result {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+}

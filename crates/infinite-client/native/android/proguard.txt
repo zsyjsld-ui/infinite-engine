@@ -1,0 +1,2 @@
+# The JNI symbols include this exact package, class and method names.
+-keep class org.infinite.assets.NativeAssets { *; }

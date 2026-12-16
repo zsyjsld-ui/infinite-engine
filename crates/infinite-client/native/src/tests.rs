@@ -1,0 +1,251 @@
+use super::*;
+use infinite_client::asset_pack::{BLOCK, FRAME};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn normal() -> Sample {
+    Sample {
+        foreground: true,
+        connected: true,
+        rtt_ms: 30,
+        frame_ms: 15,
+        ..Default::default()
+    }
+}
+fn warm(g: &mut Guard, t: Instant) {
+    for _ in 0..3 {
+        g.update(normal(), t)
+    }
+}
+fn enabled(t: Instant) -> Guard {
+    let mut g = Guard::default();
+    warm(&mut g, t);
+    assert_eq!(g.rate(t), 0);
+    g.join = true;
+    assert_eq!(g.rate(t), 0);
+    g.share = true;
+    assert_eq!(g.rate(t), 2048);
+    g
+}
+
+#[test]
+fn no_sharing_without_consent_or_current_game_samples() {
+    let now = Instant::now();
+    for bad in [
+        Sample {
+            connected: false,
+            ..normal()
+        },
+        Sample {
+            metered: true,
+            ..normal()
+        },
+        Sample {
+            foreground: false,
+            ..normal()
+        },
+        Sample {
+            rtt_ms: 0,
+            ..normal()
+        },
+    ] {
+        let mut g = enabled(now);
+        g.update(bad, now);
+        assert_eq!(g.rate(now), 0);
+        g.update(normal(), now);
+        assert_eq!(g.rate(now), 0);
+        warm(&mut g, now);
+        assert_eq!(g.rate(now + Duration::from_millis(1001)), 0);
+    }
+}
+
+#[test]
+fn combat_holds_longer_than_pressure_and_recovers_in_steps() {
+    let now = Instant::now();
+    let mut g = enabled(now);
+    g.update(
+        Sample {
+            combat: true,
+            ..normal()
+        },
+        now,
+    );
+    g.update(
+        Sample {
+            stalled: true,
+            ..normal()
+        },
+        now,
+    );
+    for sec in 0..=12 {
+        let t = now + Duration::from_secs(sec);
+        g.update(normal(), t);
+        assert_eq!(
+            g.rate(t),
+            match sec {
+                0..=7 => 0,
+                8..=11 => 1024,
+                _ => 2048,
+            }
+        );
+    }
+}
+
+#[test]
+fn preempt_on_jitter_queueing_frame_spikes_and_input_delay() {
+    let t = Instant::now();
+    for bad in [
+        Sample {
+            jitter_ms: 35,
+            ..normal()
+        },
+        Sample {
+            rtt_ms: 75,
+            ..normal()
+        },
+        Sample {
+            frame_ms: 120,
+            ..normal()
+        },
+        Sample {
+            queued_bytes: 4096,
+            ..normal()
+        },
+        Sample {
+            stalled: true,
+            ..normal()
+        },
+    ] {
+        let mut g = enabled(t);
+        g.update(bad, t);
+        assert_eq!(g.rate(t), 0);
+        let after = t + Duration::from_secs(5);
+        warm(&mut g, after);
+        assert_eq!(g.rate(after), 1024);
+    }
+    let mut g = enabled(t);
+    for rate in [1024, 1024, 0] {
+        g.update(
+            Sample {
+                frame_ms: 50,
+                ..normal()
+            },
+            t,
+        );
+        assert_eq!(g.rate(t), rate);
+    }
+}
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn manifest(parts: &[&[u8]]) -> Vec<u8> {
+    let entry = |d: &[u8]| json!({"size":d.len(),"blocks":[digest(d)]});
+    serde_json::to_vec(&json!({"format":1,"files":{
+        "/scene.json":entry(b"{}"), "/client.wasm":entry(b"program"),"/shared.bin":entry(b"program"),
+        "/map.bin":{"size":parts.iter().map(|p|p.len()).sum::<usize>(),"blocks":parts.iter().map(|p|digest(p)).collect::<Vec<_>>()}
+    }})).unwrap()
+}
+fn state(parts: &[&[u8]]) -> Arc<State> {
+    let raw = manifest(parts);
+    let version = digest(&raw);
+    let catalog = catalog::Catalog::open(&raw, &version, None).unwrap();
+    State::new(
+        Url::parse("http://127.0.0.1:1/").unwrap(),
+        version,
+        reqwest::Client::new(),
+        Arc::new(catalog),
+    )
+}
+#[test]
+fn reject_wrong_pin_inconsistent_blocks_and_untrusted_urls() {
+    let raw = manifest(&[b"x"]);
+    assert!(catalog::Catalog::open(&raw, &digest(b"bad"), None).is_err());
+    let wrong = manifest(&[b"x", b"y"]);
+    assert!(catalog::Catalog::open(&wrong, &digest(&wrong), None).is_err());
+    for url in [
+        "http://example.org",
+        "file:/pack",
+        "https://u@example.org/",
+        "https://example.org/?query",
+    ] {
+        assert!(catalog::endpoint(url).is_err());
+    }
+}
+#[test]
+fn executable_and_shared_digests_never_enter_the_peer_cache() {
+    let s = state(&[b"map"]);
+    let key = Sha256::digest(b"program").into();
+    assert!(!s.catalog.files.contains_key("/client.wasm"));
+    s.catalog.store(key, b"program");
+    assert!(s.catalog.local(&key).is_none());
+}
+#[test]
+fn ranges_check_bounds_and_cross_block_boundaries() {
+    let a = vec![3; BLOCK];
+    let b = b"test";
+    let inner = state(&[&a, b]);
+    for part in [a.as_slice(), b.as_slice()] {
+        inner.catalog.store(Sha256::digest(part).into(), part);
+    }
+    let c = Client {
+        inner,
+        runtime: tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    };
+    assert_eq!(
+        c.read_range("/map.bin", BLOCK - 2, 4).unwrap(),
+        [3, 3, b't', b'e']
+    );
+    assert_eq!(c.read_range("/map.bin", BLOCK + 4, 0).unwrap().len(), 0);
+    assert!(c.read_range("/map.bin", BLOCK, 5).is_err());
+    assert!(c.read_range("/map.bin", usize::MAX, 1).is_err());
+    c.stop();
+    assert!(c.read_range("/map.bin", 0, 1).is_err());
+}
+
+#[tokio::test]
+async fn reliable_ordered_peers_exchange_a_verified_block_and_stop_for_combat() {
+    use tokio::time::{sleep, timeout};
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    let data = vec![9; FRAME + 37];
+    let id = Sha256::digest(&data).into();
+    let a = state(&[&data]);
+    let b = state(&[&data]);
+    b.catalog.store(id, &data);
+    let dial = rtc::Peer::new(&a, "pair".into(), true, None).await.unwrap();
+    let serve = rtc::Peer::new(&b, "pair".into(), false, None)
+        .await
+        .unwrap();
+    let offer = dial.description(None).await.unwrap();
+    let answer = serve.description(Some(offer)).await.unwrap();
+    dial.pc
+        .set_remote_description(RTCSessionDescription::answer(answer).unwrap())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !dial.ready() || !serve.ready() {
+            sleep(Duration::from_millis(25)).await
+        }
+    })
+    .await
+    .unwrap();
+    dial.offered.store(2048, Relaxed);
+    a.peers.lock().unwrap().push(dial.clone());
+    a.floor.store(1024, Relaxed);
+    *a.guard.lock().unwrap() = enabled(Instant::now());
+    *b.guard.lock().unwrap() = enabled(Instant::now());
+    assert_eq!(a.receive(id, data.len()).await.unwrap(), data);
+    b.guard.lock().unwrap().update(
+        Sample {
+            combat: true,
+            ..normal()
+        },
+        Instant::now(),
+    );
+    assert!(a.receive(id, data.len()).await.is_none());
+    assert_eq!(b.stats.sent.get(), data.len() as u64);
+    dial.pc.close().await.unwrap();
+    serve.pc.close().await.unwrap();
+}
