@@ -185,12 +185,16 @@ export function deliverySummary(d) {
   const load='资源块发送 '+(d.used==null?'采样中':(d.used/1000).toFixed(1)+' Mbps')+' · 出口预算 '+(d.target/1000).toFixed(1)+' Mbps'+
     (d.total==null?'':' · 总发送 '+(d.total/1000).toFixed(1)+' Mbps')+
     (d.anonymous?' · 含 '+d.anonymous+' 组匿名来源':'');
-  const alert=warning?'每组约可分 '+fair+' kbps，'+(d.auto?'已按可用带宽均分，持续不足时建议增加出口。':'建议降低托底目标或增加出口。'):'';
+  const slow=d.slowReceipts===true;
+  const alert=warning?'每组约可分 '+fair+' kbps，'+(d.auto?'已按可用带宽均分，持续不足时建议增加出口。':'建议降低托底目标或增加出口。'):
+    slow?'玩家回源中位速度 '+d.originMedian+' kbps。请检查共享出口、代理响应缓冲和玩家线路。':'';
   const x=d.exchange;
-  const peers=x?'近两分钟客户端上报 · 互传接收 '+(x.peerBytes/1048576).toFixed(1)+' MiB · 回源 '+(x.sourceBytes/1048576).toFixed(1)+
+  const receipts=d.originPlayers?'近 15 秒实测回源中位速度 '+d.originMedian+' kbps（'+d.originPlayers+' 个账号）。':'';
+  const peers=x?receipts+'近两分钟客户端上报 · 互传接收 '+(x.peerBytes/1048576).toFixed(1)+' MiB · 回源 '+(x.sourceBytes/1048576).toFixed(1)+
     ' MiB · 可供资源 '+x.uploaders+' 人'+(x.samples?' · 切图 P95 '+(x.p95/1000).toFixed(2)+' 秒（'+x.samples+' 次）':' · 暂无切图样本'):
     '互传服务未连接或策略同步中。玩家仍可回源。';
-  return {tone:!d.applied || warning?'amber':'green',badge:!d.applied?'等待生效':warning?'带宽不足':'已生效',usage,reason,load,alert,peers};
+  return {tone:!d.applied || warning || slow?'amber':'green',
+    badge:!d.applied?'等待生效':warning?'带宽不足':slow?'回源偏慢':'已生效',usage,reason,load,alert,peers};
 }
 
 // The portal may only request reviewed files from the private staging area.

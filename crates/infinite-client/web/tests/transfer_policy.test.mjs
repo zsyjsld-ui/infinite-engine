@@ -68,6 +68,22 @@ test('skip a known slow peer, switch on miss and allow a fresh probe after expir
   d.close();
 });
 
+test('fast direct transfers spare peers until the origin sample expires',async()=>{
+  const d=new AssetDelivery({managed:false});
+  d.participate(true);
+  d.turn=1;
+  d.originResult(524288,2000,0);
+  let calls=0;
+  d.links.set('ready',{peer:{kbps:2048},dc:{readyState:'open'},close(){},
+    async get(){calls++;return new Uint8Array(block)}});
+  assert.equal(await d.request('one',block),null);
+  assert.equal(calls,0);
+  d.origin.until=0;
+  assert.ok(await d.request('two',block));
+  assert.equal(calls,1);
+  d.close();
+});
+
 test('only pressure during a recent upload reduces the learned limit',()=>{
   let now=0;
   const g=new UploadGuard(2048,()=>now);

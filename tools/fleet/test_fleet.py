@@ -45,14 +45,14 @@ class PeerSelectionTest(unittest.TestCase):
         self.sessions={}
         self.now=exchange.time.monotonic()
 
-    def poll(self,account,capacity=0,results=None,prefer=False,stripes=False,**options):
+    def poll(self,account,capacity=0,results=None,prefer=False,stripes=False,supply="",kbps=0,**options):
         token=login.issue(login.key(self.secret),account,1)
         data=dict(version=OLD,session=self.sessions.get(account,""),join=True,share=capacity>0,
                   quality=dict(budget=capacity,results=results or []))
         data.update(options)
         self.now+=.4
         with patch.object(exchange.time,"monotonic",return_value=self.now):
-            code,_,reply=self.ex.handle(token,data,prefer_offer=prefer,stripes=stripes)
+            code,_,reply=self.ex.handle(token,data,prefer_offer=prefer,stripes=stripes,supply=supply,origin_kbps=kbps)
         self.assertEqual(code,200)
         self.assertEqual(reply["selection"],1)
         self.sessions[account]=reply["session"]
@@ -123,6 +123,54 @@ class PeerSelectionTest(unittest.TestCase):
         self.assertNotIn("stripe",self.poll(1,2048,stripes=True)[0])
         self.assertNotIn("stripe",self.poll(3,stripes=True)[0])
 
+    def test_mixed_crowd_is_fair_and_late_joiners_do_not_displace_a_pair(self):
+        self.assertFalse(self.poll(1,2048,supply="pack",stripes=True))
+        self.assertFalse(self.poll(2,2048,supply="auto",stripes=True))
+        pair=self.poll(3,2048,supply="auto",stripes=True)[0]
+        self.assertIn("stripe",pair)
+        primary=self.poll(4,supply="auto")
+        self.assertEqual(len(primary),1)
+        self.assertEqual(self.poll(1,2048,supply="pack")[0]["pair"],primary[0]["pair"])
+        second=self.poll(5,supply="auto")
+        self.assertEqual(len(second),1)
+        self.assertNotEqual(second[0]["pair"],primary[0]["pair"])
+        self.assertFalse(self.poll(6,2048,supply="auto",stripes=True))
+        self.now+=2
+        extra=self.poll(6,2048,supply="auto",stripes=True)
+        self.assertEqual(len(extra),1)
+        self.assertNotIn("stripe",extra[0])
+        self.assertEqual(self.poll(3,2048,supply="auto",stripes=True)[0],pair)
+        self.assertTrue(all(len(u["links"])<=2 for u in self.ex.users.values()))
+        self.assertNotIn("pack",json.dumps(primary))
+        self.assertEqual(self.poll(1,0,supply="auto",join=False),[])
+
+    def test_invalid_first_report_does_not_block_later_joins(self):
+        with self.assertRaises(agent.Refused):
+            self.poll(1,report="broken")
+        self.assertEqual(self.poll(2,2048,supply="auto"),[])
+        self.assertEqual(len(self.poll(3,2048,supply="auto")),1)
+
+    def test_receipts_need_distinct_recent_accounts_and_verified_volume(self):
+        report=[0,524288,0]
+        def recent():
+            with patch.object(exchange.time,"monotonic",return_value=self.now):
+                return self.ex.summary()["recent"]
+        for i,k in enumerate([1,190,200,220],1):
+            self.poll(i,report=report,kbps=k)
+        self.sessions.pop(3)
+        self.poll(3,report=report,kbps=210)
+        self.poll(5,report=[0,10,0],kbps=400)
+        self.poll(6,report=report,kbps=100001)
+        self.poll(7,report=report,kbps=120,join=False)
+        self.assertNotIn("originMedian",recent())
+        self.poll(5,report=report,kbps=100000)
+        self.assertEqual((recent()["originPlayers"],recent()["originMedian"]),(5,210))
+        self.poll(5,join=False)
+        self.assertNotIn("originMedian",recent())
+        self.poll(5,report=report,kbps=440)
+        self.now+=16
+        self.assertNotIn("originMedian",recent())
+
     def test_small_frames_require_per_peer_opt_in(self):
         self.poll(1,2048, slices=True)
         self.poll(2,2048)
@@ -187,6 +235,23 @@ class AutoDeliveryTest(unittest.TestCase):
         self.assertEqual(self.tick(2,active=100)["active"],100)
         self.assertEqual(self.tick(active=256)["active"],256)
         self.assertFalse(self.tick(active=257)["online"])
+
+    def test_receipts_can_release_only_automatic_limits(self):
+        self.assertEqual(self.tick(4)["floor"],1536)
+        self.assertNotIn("originMedian",self.tick(originPlayers=4,originMedian=20))
+        self.assertNotIn("originMedian",self.tick(originPlayers=5,originMedian=True))
+        slow=dict(originPlayers=5,originMedian=190)
+        d=self.tick(**slow)
+        self.assertTrue(d["slowReceipts"])
+        self.assertEqual(d["floor"],0)
+        self.assertIn("回源较慢",d["reason"])
+        self.control.apply("1024")
+        d=self.tick(5,**slow)
+        self.assertEqual(d["floor"],1024)
+        self.assertTrue(d["slowReceipts"])
+        self.assertFalse(self.tick(active=20,**slow)["slowReceipts"])
+        self.assertFalse(self.tick(originPlayers=5,originMedian=800)["slowReceipts"])
+        self.assertNotIn("slowReceipts",self.tick(missing=True))
 
     def test_auto_sustained_pressure_recovery_and_cooldown(self):
         self.assertTrue(self.tick()["auto"])

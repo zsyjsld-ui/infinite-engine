@@ -45,6 +45,12 @@ async fn public_assets_take_a_separate_link_and_game_credentials_stay_local() {
     assert_eq!(slice, data[7..17]);
     assert!(head.contains("206 Partial Content") && head.contains("Access-Control-Allow-Origin: *"));
     assert!(head.contains("Content-Type: model/gltf-binary"));
+    assert!(!head.contains("X-Accel-Buffering"));
+    std::fs::create_dir(root.join("blocks")).unwrap();
+    std::fs::write(root.join("blocks/test.bin"), &data).unwrap();
+    let (head, slice) = request(addr, "GET", "/assets/blocks/test.bin", "Range: bytes=7-16\r\n").await;
+    assert!(head.contains("X-Accel-Buffering: no"));
+    assert_eq!(slice, data[7..17]);
     for bad in ["/assets/%2e%2e/config","/assets/.private","/assets/a%5Cb","/assets/a%0D%0A"] {
         assert!(request(addr,"GET",bad,"").await.0.starts_with("HTTP/1.1 404"));
     }
@@ -64,6 +70,8 @@ async fn public_assets_take_a_separate_link_and_game_credentials_stay_local() {
     assert_eq!(request(game,"GET","/session","").await.1,b"session");
     assert!(request(game,"GET",path,"").await.0.starts_with("HTTP/1.1 307"));
     host.shutdown().await;
+    std::fs::remove_file(root.join("blocks/test.bin")).unwrap();
+    std::fs::remove_dir(root.join("blocks")).unwrap();
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(root).unwrap();
 }

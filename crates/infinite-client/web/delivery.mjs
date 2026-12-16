@@ -327,7 +327,12 @@ export class AssetDelivery {
       // Prefer browser offers across native/browser pairs. Older brokers
       // ignore the header and continue to use the same strict JSON schema.
       const headers={'Content-Type':'application/json'};
-      if (join) headers['X-Infinite-Offer']='1';
+      if (join) {
+        headers['X-Infinite-Offer']='1';
+        headers['X-Infinite-Supply']=budget && this.release.pack?'pack':'auto';
+        const kbps=this.origin.measured(performance.now());
+        if (report[1]>=32768 && kbps) headers['X-Infinite-Origin-Kbps']=String(kbps);
+      }
       if (budget) headers['X-Infinite-Stripes']='1';
       const response=await this.fetcher('/session/assets',{method:'POST',credentials:'same-origin',
         redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',headers,
@@ -431,7 +436,8 @@ export class AssetDelivery {
 
   async request(key,size,partial,route) {
     if (this.closed || !this.join || hidden() || constrained()) return null;
-    if (route==='origin') return null;
+    if (route==='origin' || (!this.floor && size>=32768 && this.origin.measured(performance.now())>=1350))
+      return null;
     if (!route && !this.floor && this.turn++%3===0) return null;
     const tried=new Set(),epoch=this.generation;
     const timeout=Math.min(6000,Math.max(1000,500+9*size/(this.floor||1024)));

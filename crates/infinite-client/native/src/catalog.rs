@@ -155,6 +155,10 @@ impl Catalog {
         self.pack.lock().ok()?.as_mut()?.read(id).ok()?
     }
 
+    pub fn has_pack(&self) -> bool {
+        self.pack.try_lock().is_ok_and(|pack| pack.is_some())
+    }
+
     pub fn downloading(&self, id: &BlockId) -> bool {
         self.pending.lock().unwrap().contains_key(id)
     }
@@ -234,7 +238,18 @@ impl Client {
             // range. The other side of the pair starts on the opposite parity.
             let count = (end / BLOCK).saturating_sub(i).min(16) & !1;
             if count >= 2 && i * BLOCK >= offset {
-                if let Some(lane) = self.inner.stripe() {
+                let lane = self.inner.stripe();
+                // A newcomer can begin its first read before ICE completes.
+                // Vary just the first two full blocks locally. Never hold the
+                // player's read waiting for signaling or download extra data.
+                let opening = lane.is_none()
+                    && i == 0
+                    && self.inner.rate() >= 768
+                    && self.inner.stats.origin.get() == 0
+                    && !self.inner.catalog.has_pack()
+                    && !self.inner.peers.lock().unwrap().iter().any(|p| p.ready());
+                if lane.is_some() || opening {
+                    let count = if opening { 2 } else { count };
                     let ids = &e.blocks[i..i + count];
                     if ids.iter().collect::<HashSet<_>>().len() == count
                         && ids.iter().all(|id| {
@@ -286,9 +301,13 @@ impl Client {
         &self,
         entry: &Entry,
         base: usize,
-        lane: usize,
+        assigned: Option<usize>,
         out: &mut [u8],
     ) -> Result<()> {
+        let lane = assigned.unwrap_or_else(|| {
+            use std::hash::{BuildHasher, RandomState};
+            RandomState::new().hash_one(base) as usize & 1
+        });
         let count = out.len() / BLOCK;
         let index = |pos: usize| ((lane & !1) + (pos ^ (lane & 1))) % count;
         let read = |pos, route| self.block(entry, base + index(pos), route);
@@ -297,7 +316,18 @@ impl Client {
             out[at..at + BLOCK].copy_from_slice(&data);
         };
         let before = self.inner.stats.origin.get();
-        put(0, read(0, Route::Peer).await?);
+        put(
+            0,
+            read(
+                0,
+                if assigned.is_some() {
+                    Route::Peer
+                } else {
+                    Route::Origin
+                },
+            )
+            .await?,
+        );
         let cold = self.inner.stats.origin.get() > before;
         for pos in (1..count).step_by(2) {
             // Don't split a fast connection into two slower streams and
@@ -308,7 +338,10 @@ impl Client {
                 }
                 continue;
             }
-            let paired = self.inner.stripe() == Some(lane);
+            let paired = self
+                .inner
+                .stripe()
+                .is_some_and(|id| assigned.is_none_or(|expected| id == expected));
             let next = read(pos, if paired { Route::Peer } else { Route::Normal });
             if pos + 1 < count {
                 let route = if paired && cold {

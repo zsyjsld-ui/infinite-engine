@@ -102,6 +102,36 @@ test('verified performance outranks advertised speed and new reads cannot jump t
   d.close();
 });
 
+test('only active participants report origin speed and only healthy volunteers hint at a pack',async t=>{
+  const saved=globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection=class {};
+  t.after(()=>{
+    if (saved===undefined) delete globalThis.RTCPeerConnection;
+    else globalThis.RTCPeerConnection=saved;
+  });
+  const calls=[];
+  const d=new AssetDelivery({managed:false,fetcher:async(url,{headers})=>{
+    calls.push(headers);
+    return Response.json({selection:1,floor:0,peers:[],signals:[]});
+  }});
+  await d.attach({pack:{},counters:{peerBytes:0}});
+  d.sourceBytes=524288;
+  d.originResult(524288,2000,0);
+  await d.poll();
+  assert.equal(calls[0]['X-Infinite-Supply'],undefined);
+  assert.equal(calls[0]['X-Infinite-Origin-Kbps'],undefined);
+  d.participate(true,true);
+  d.sourceBytes+=524288;
+  await d.poll();
+  assert.equal(calls[1]['X-Infinite-Supply'],'pack');
+  assert.equal(calls[1]['X-Infinite-Origin-Kbps'],'2097');
+  d.combat();
+  await d.poll();
+  assert.equal(calls[2]['X-Infinite-Supply'],'auto');
+  assert.equal(calls[2]['X-Infinite-Origin-Kbps'],undefined);
+  d.close();
+});
+
 test('cold scheduling is optional, bounded and always subordinate to the local player',()=>{
   const d=new AssetDelivery({managed:false});
   d.participate(true,true);

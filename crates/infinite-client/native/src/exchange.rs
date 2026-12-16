@@ -113,6 +113,20 @@ impl Exchange {
             ]);
         }
         let mut request = s.http.post(url.clone());
+        if join {
+            let supply = if budget > 0 && s.catalog.has_pack() {
+                "pack"
+            } else {
+                "auto"
+            };
+            request = request.header("X-Infinite-Supply", supply);
+            if origin - self.origin >= 32768 {
+                let rate = s.origin.lock().unwrap().measured(std::time::Instant::now());
+                if rate > 0 {
+                    request = request.header("X-Infinite-Origin-Kbps", rate);
+                }
+            }
+        }
         if join && budget > 0 {
             request = request.header("X-Infinite-Stripes", "1");
         }

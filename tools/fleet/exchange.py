@@ -24,6 +24,7 @@ class Pair(NamedTuple):
     id: str
     receives: bool  # The matching role, independent of who starts WebRTC.
     dial: bool
+    supplemental: bool = False
 
 
 class Exchange:
@@ -69,6 +70,16 @@ class Exchange:
                         uploaders=len({x["alias"] for x in self.users.values() if x["share"] and now-x["at"]<=10}),
                         samples=len(waits),players=len({x[4] for x in rows if x[3]}),
                         p95=waits[math.ceil(len(waits)*.95)-1] if waits else 0)
+            # Only the latest successful receipt per account can vote. Keep
+            # these distinct from origin writes, which may stop at a proxy.
+            speeds={}
+            for u in self.users.values():
+                at,rev,kbps=u.get("speed",(0,None,0))
+                if rev==self.revision and now-at<=15 and at>speeds.get(u["alias"],(-1,0))[0]:
+                    speeds[u["alias"]]=(at,kbps)
+            rates=sorted(rate for _,rate in speeds.values())
+            if len(rates)>=5:
+                recent.update(originPlayers=len(rates),originMedian=rates[len(rates)//2])
             return dict(group=self.group,revision=self.revision,recent=recent,
                         peerBytes=sum(x[1] for x in self.samples),sourceBytes=sum(x[2] for x in self.samples),
                         uploaders=sum(x["share"] for x in self.users.values()),samples=len(times),
@@ -123,14 +134,37 @@ class Exchange:
         limit=1 if user["share"] else 2
         if len(user["links"])>=limit:
             return
+        mixed=user["mixed"]
+        fresh=now-user["created"]<5
+        # Give new downloaders a first link before allocating spare links.
+        # Volunteers with mounted packs initially leave both slots for demand.
+        if mixed and fresh and (user["packed"] or user["links"]):
+            return
+        slots=limit-len(user["links"])
+        if mixed:
+            slots=min(slots,1)
         busy={self.users[k]["account"] for k in user["links"]}
         busy.add(user["account"])
         candidates={}
         for other,remote in self.users.items():
             account=remote["account"]
+            # A late volunteer may borrow a spare download slot after the
+            # initial matching round. Never displace a healthy pair.
+            extra=(mixed and remote["mixed"] and user["share"] and not user["packed"]
+                   and now-user["created"]>=2 and len(remote["links"])==1)
             if (account in busy or not remote["share"] or remote["version"]!=user["version"] or
-                    len(remote["links"])>=limit or now-remote["at"]>10):
+                    (len(remote["links"])>=limit and not extra) or now-remote["at"]>10):
                 continue
+            if mixed and remote["mixed"]:
+                # Give simultaneous cold volunteers one poll to find each
+                # other. Receivers can use mounted packs during that round.
+                if (now-user["created"]<2 and user["share"] and remote["packed"] or
+                        now-remote["created"]<2 and not user["share"] and not remote["packed"]):
+                    continue
+                if user["packed"] and remote["packed"] and now-remote["created"]<5:
+                    continue
+                if not user["share"] and user["links"] and remote["links"]:
+                    continue
             # A sharing peer can become the dialler on the next poll.
             # Respect the other end's cooldown without copying its history.
             reverse=remote["history"].get(user["alias"])
@@ -147,19 +181,24 @@ class Exchange:
                 reliability=(2+prior["good"])/(3+prior["good"]+prior["bad"])
             # Load matters even for a fast peer. Randomize equal candidates.
             rank=rate*reliability/(1+len(remote["links"]))
-            candidate=(rank,other)
+            # A pack is a hint, never proof. No paths, digests or cache
+            # inventories are collected or sent to a partner.
+            if mixed and remote["mixed"] and remote["packed"]:
+                rank*=0.5 if user["share"] else 3
+            candidate=(rank*(0.25 if extra else 1),other)
             if account not in candidates or candidate>candidates[account]:
                 candidates[account]=candidate
-        for _,other in heapq.nlargest(limit-len(user["links"]),candidates.values()):
+        for _,other in heapq.nlargest(slots,candidates.values()):
             pair=secrets.token_hex(12)
             # Keep the role fixed for the life of this pair. The preference
             # affects SDP direction only, never upload consent or slot limits.
             remote=self.users[other]
             dial=user["prefer_offer"] or not remote["prefer_offer"]
-            user["links"][other]=Pair(pair,True,dial)
-            remote["links"][user["tag"]]=Pair(pair,False,not dial)
+            extra=mixed and bool(user["links"] or remote["links"])
+            user["links"][other]=Pair(pair,True,dial,extra)
+            remote["links"][user["tag"]]=Pair(pair,False,not dial,extra)
 
-    def handle(self,token,payload,*,prefer_offer=False,stripes=False):
+    def handle(self,token,payload,*,prefer_offer=False,stripes=False,supply="",origin_kbps=0):
         require(type(payload) is dict and set(payload)<={"version","session","join","share","signals","report","leave","quality","slices"},"Bad message")
         require(type(payload.get("slices",False)) is bool,"Invalid frame support")
         budget,results=self.quality(payload)
@@ -186,7 +225,8 @@ class Exchange:
                 if len(old)>=3:
                     self.remove(min(old,key=lambda tag:self.users[tag]["at"]))
                 user=dict(tag=session,account=who[0],alias=alias,at=now-1,version=version,share=False,
-                          budget=0,history={},links={},queue=[],until=now+3600)
+                          budget=0,history={},links={},queue=[],created=now,until=now+3600,
+                          mixed=False,packed=False,stripes=False,slices=False,prefer_offer=False)
                 self.users[session]=user
             if payload.get("leave") is True or now>=user["until"]:
                 self.remove(session)
@@ -205,6 +245,13 @@ class Exchange:
             user["slices"]=payload.get("slices",False)
             user["prefer_offer"]=prefer_offer
             user["stripes"]=stripes
+            user["mixed"]=supply in ("auto","pack")
+            user["packed"]=user["share"] and supply=="pack"
+            if (join and report and report[1]>=32768 and type(origin_kbps) is int
+                    and 0<origin_kbps<=100000):
+                user["speed"]=(now,self.revision,origin_kbps)
+            if not join:
+                user.pop("speed",None)
             self.feedback(user,results,now)
             for other,link in list(user["links"].items()):
                 if not join or not (self.users[other]["share"] if link.receives else user["share"]):
@@ -232,6 +279,7 @@ class Exchange:
                 peer=dict(pair=link.id,dial=link.dial,serves=other["share"],kbps=other["budget"],
                           slices=other["slices"])
                 if (stripes and other["stripes"] and user["share"] and other["share"]
+                        and not (link.supplemental or user["packed"] or other["packed"])
                         and min(user["budget"],other["budget"])>=768):
                     # Complementary offsets without collecting file names or inventories.
                     peer["stripe"]=2*int(link.id[:6],16)+int(link.dial)
@@ -256,7 +304,10 @@ class Handler(login.Handler):
             payload=json.loads(self.rfile.read(int(lengths[0])))
             prefer=self.headers.get("X-Infinite-Offer")=="1"
             stripes=self.headers.get("X-Infinite-Stripes")=="1"
-            self.reply(*self.server.exchange.handle(self.credential(),payload,prefer_offer=prefer,stripes=stripes))
+            speed=self.headers.get("X-Infinite-Origin-Kbps","")
+            kbps=int(speed) if re.fullmatch("[0-9]{1,6}",speed) else 0
+            self.reply(*self.server.exchange.handle(self.credential(),payload,prefer_offer=prefer,stripes=stripes,
+                       supply=self.headers.get("X-Infinite-Supply",""),origin_kbps=kbps))
         except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,Refused):
             self.reply(400,{},{})
 

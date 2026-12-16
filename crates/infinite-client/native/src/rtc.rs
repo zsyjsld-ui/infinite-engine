@@ -438,7 +438,10 @@ impl State {
 
     pub async fn receive(&self, id: BlockId, size: usize, prefer: bool) -> Option<Transfer> {
         let floor = self.floor.load(Relaxed);
-        if !self.active() || !prefer && floor == 0 && self.turn.fetch_add(1, Relaxed) % 3 == 0 {
+        if !self.active()
+            || (floor == 0 && size >= 32768 && self.fast_origin())
+            || !prefer && floor == 0 && self.turn.fetch_add(1, Relaxed) % 3 == 0
+        {
             return None;
         }
         let ms = (500 + 9 * size as u64 / u64::from(if floor == 0 { 1024 } else { floor }))

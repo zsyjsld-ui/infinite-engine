@@ -78,6 +78,10 @@ class Advisor:
         wait=recent["p95"] if recent["players"]>=3 and recent["samples"]>=5 else 0
         if wait>=4000:
             return self.reset(now,current,"近期切图较慢，优先保障回源")
+        if d.get("slowReceipts"):
+            # Receipts can only release an automatic cap. They can neither
+            # set a global speed nor reduce another player's allocation.
+            return self.reset(now,current,"多名玩家回源较慢，优先全员供给")
         peer=recent["peerBytes"]
         if (recent["uploaders"]<2 or recent["receivers"]<2 or peer<1024*1024 or
                 peer*5<peer+recent["sourceBytes"]):
@@ -220,6 +224,15 @@ class Control:
             fields=names+("receivers","players")
             if counters(recent,fields):
                 info["recent"]={k:recent[k] for k in fields}
+                if (counters(recent,("originPlayers","originMedian")) and
+                        5<=recent["originPlayers"]<=1024 and 0<recent["originMedian"]<=100000):
+                    n,kbps=recent["originPlayers"],recent["originMedian"]
+                    # Per-stream receipts include queueing and the last mile.
+                    # Compare conservatively against both policy and fair share.
+                    expected=stats["target"]//max(n,stats["active"])
+                    expected=min(expected,stats["floor"] or expected)
+                    info.update(originPlayers=n,originMedian=kbps,
+                                slowReceipts=kbps<768 and kbps*2<expected)
         info["supportsAuto"]=full and "recent" in info
         return info
 

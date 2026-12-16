@@ -319,6 +319,12 @@ test('live origin status separates pending settings, shortfall, anonymous source
   const normal=deliverySummary({...state,liveFloor:0,exchange:{sourceBytes:1,peerBytes:1048576,p95:1400,samples:3,uploaders:2}});
   assert.match(normal.usage,/全员供给/);
   assert.match(normal.peers,/1.0 MiB.*1.40 秒/);
+  const slow=deliverySummary({...state,liveFloor:0,slowReceipts:true,originMedian:211,
+    originPlayers:23,exchange:{sourceBytes:1,peerBytes:2,uploaders:4}});
+  assert.equal(slow.badge,'回源偏慢');
+  assert.equal(slow.tone,'amber');
+  assert.match(slow.alert,/211 kbps.*代理/);
+  assert.match(slow.peers,/23 个账号/);
 });
 
 test('automatic delivery identifies actual supply, explains pressure and suppresses obsolete reasons',()=>{

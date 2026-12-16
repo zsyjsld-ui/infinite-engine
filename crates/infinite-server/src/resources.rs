@@ -92,6 +92,7 @@ fn handler(root: PathBuf, delivery: Arc<Delivery>) -> Arc<dyn EdgeHttpHandler> {
                 return delivery.report();
             }
             let Some(name) = name(&req) else { return Response::not_found(); };
+            let block = name.starts_with("blocks/");
             let response = match req.method.as_str() {
                 "GET" | "HEAD" => tokio::task::spawn_blocking(move || file(&root, &req, &name))
                     .await.unwrap_or_else(|_| Response::new(503)),
@@ -99,6 +100,11 @@ fn handler(root: PathBuf, delivery: Arc<Delivery>) -> Arc<dyn EdgeHttpHandler> {
                     .with_header("Access-Control-Allow-Headers", "Range, X-Infinite-Delivery"),
                 _ => Response::new(405),
             };
+            // Do not let a reverse proxy spool a full block before the player
+            // can read it. Leave unrelated downloads and manifests alone.
+            let response = if block {
+                response.with_header("X-Accel-Buffering", "no")
+            } else { response };
             response.with_header("Access-Control-Allow-Origin", "*")
                 .with_header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges")
                 .with_header("X-Content-Type-Options", "nosniff")
