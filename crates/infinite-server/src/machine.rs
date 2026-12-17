@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 mod local;
+pub(crate) mod system;
 pub use local::{coordinate, Coordination};
 
 /// Budget available to bulk work in this process, after foreground traffic.
@@ -104,6 +105,7 @@ struct Sample {
 pub(crate) struct Meter {
     pub machine: Arc<Machine>,
     sample: Arc<Mutex<Sample>>,
+    _system: Option<system::Lease>,
     pub files: AtomicU64,
 }
 
@@ -204,7 +206,9 @@ impl Machine {
         let mut sources = self.sources.lock().unwrap();
         sources.retain(|s| s.strong_count() > 0);
         sources.push(Arc::downgrade(&sample));
-        Meter { machine: self.clone(), sample, files: AtomicU64::new(0) }
+        drop(sources);
+        let _system = if host { system::lease() } else { None };
+        Meter { machine: self.clone(), sample, files: AtomicU64::new(0), _system }
     }
 
     fn load(&self) -> Load {
@@ -225,6 +229,14 @@ impl Machine {
     }
 
     pub fn status(&self) -> Status {
+        let mut state = self.raw_status();
+        if let Some(s) = system::snapshot() {
+            state.bulk_kbps = s.protection.bulk(state.bulk_kbps);
+        }
+        state
+    }
+
+    fn raw_status(&self) -> Status {
         let mut load = self.load();
         let peers = self.peers.lock().unwrap();
         match peers.as_ref() {

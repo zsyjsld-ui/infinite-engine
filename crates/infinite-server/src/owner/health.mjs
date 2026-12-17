@@ -79,6 +79,21 @@ export function mapStatus([slot,map,channel,state,age,failures,required]) {
   return {name,detail,label:'等待首次确认',color:'blue',action:'请等待完整快照写入。'};
 }
 
+export function transportStatus(m) {
+  const t=m?.transport;
+  if(!t || !(m.hosts>0)) return null;
+  const reasons=[];
+  if(t.steal) reasons.push('CPU 抢占');
+  if(t.burst) reasons.push('出口突发');
+  if(t.retransmit) reasons.push('TCP 重传增多');
+  if(!reasons.length) return t.recovering
+    ? finding(22,'后台传输逐步恢复','短时压力已回落，等待后台额度自动恢复。') : null;
+  const action=t.steal ? '若反复出现，请检查云主机 CPU 争用，必要时迁移分线。'
+    : t.burst ? '若反复出现，请核对出口额度，将大文件分流到资源服。'
+    : '结合玩家确认延迟检查代理和线路，整机重传也可能来自其他连接。';
+  return finding(36,reasons.join(' · '),'已收紧后台传输，优先保障战斗。'+action);
+}
+
 export function assess(n) {
   const issues = [];
   const add = (...args) => issues.push(finding(...args));
@@ -157,6 +172,8 @@ export function assess(n) {
     if(!issues.length && r.thinned) add(23,'移动更新已降频','暂缓加人，观察出口流量和确认延迟能否恢复。');
     if(!issues.length && r.effort==='Reduced') add(21,'已降低压缩计算量','引擎正在自动调节，先观察计算占用，无需手动切换。');
   }
+  const transport=transportStatus(m);
+  if(transport) issues.push(transport);
   if(m?.waiting) add(52,'同机协调超时','检查同机协调目录和进程权限。');
   if(m?.memory && !live?.blocked) add(61,'同机内存紧张','检查其他进程和存档内存预算，暂缓扩容。');
   if(m?.disk && !live?.failed && (!live || live.storage==='Healthy')) add(62,'同机磁盘繁忙','检查备份和其他进程的读写负载。');

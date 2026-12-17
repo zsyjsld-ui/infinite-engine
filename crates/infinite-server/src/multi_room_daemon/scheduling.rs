@@ -90,6 +90,11 @@ impl Node {
             self.egress.set_join_burst(host.admission.protecting(now));
             let total = self.work.sample(now, host.edge_transform_ns.load(Ordering::Relaxed), self.safe_mcpu);
             let effort = self.lanes.iter().fold(total, |level, lane| level.max(lane.effort));
+            let pressure = crate::machine::system::snapshot().map(|s| s.protection).unwrap_or_default();
+            self.egress.protect_combat(pressure);
+            let effort = if pressure.steal && !pressure.burst && !pressure.retransmit {
+                effort.max(PackingEffort::Reduced)
+            } else { effort };
             self.egress.set_cpu_busy(effort != PackingEffort::Full || self.lanes.iter().any(|l| l.health.under_pressure));
             self.egress.excess = host.ws_excess.load(Ordering::Relaxed);
             let event = self.egress.sample(now, bytes);
@@ -103,7 +108,8 @@ impl Node {
                 });
             }
         }
-        (self.egress.effective_health().coordinate_stride, self.egress.motion_headroom(), self.egress.motion_quality())
+        let snapshot = self.egress.snapshot();
+        (snapshot.effective.coordinate_stride, self.egress.motion_headroom(), snapshot.quality)
     }
 
     fn finish(&mut self, host: &EdgeDaemonShared, index: usize, step: Step) {

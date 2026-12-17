@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {assess,fleet,freshness,mapStatus} from './health.mjs';
+import {assess,fleet,freshness,mapStatus,transportStatus} from './health.mjs';
 
 import {installationScript} from './pair.mjs';
 
@@ -17,6 +17,20 @@ test('only a local single device field is substituted in the cloud-init download
 
 const host = live=>({world:false,live:{storage:'Healthy',players:50,compute:4000,...live}});
 const state = live=>assess(host(live)).result;
+
+test('short host pressure gives scoped advice without masking storage failures',()=>{
+  const machine={hosts:1,transport:{steal:true,burst:true,retransmit:true}};
+  const brief=assess({...host({}),machine}).result;
+  assert.equal(brief.label,'正在保护');
+  assert.match(brief.title,/CPU 抢占.*出口突发.*TCP 重传/);
+  assert.match(brief.action,/迁移分线/);
+  assert.equal(assess({...host({failed:1}),machine}).result.title,'存档写入失败');
+  assert.match(transportStatus({hosts:1,transport:{burst:true}}).action,/资源服/);
+  assert.match(transportStatus({hosts:1,transport:{retransmit:true}}).action,/其他连接/);
+  assert.match(transportStatus({hosts:1,transport:{recovering:true}}).title,/恢复/);
+  for(const m of [null,{}, {hosts:1,transport:null}, {hosts:1,transport:{retryPeak:19}},
+    {...machine,hosts:0}]) assert.equal(transportStatus(m),null);
+});
 
 test('healthy and standby nodes remain distinct from missing or unsampled nodes',()=>{
   assert.equal(state({}).color,'green');

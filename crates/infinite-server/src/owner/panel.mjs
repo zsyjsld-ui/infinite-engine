@@ -2,7 +2,7 @@ import {aggregate,combatWait} from './host.mjs';
 import {hostAction} from './host.mjs';
 import {quickPanel} from './quick.mjs';
 import {capacity,planningSignal} from './planning.mjs';
-import {fleet,freshness,entrySummary,mapStatus} from './health.mjs';
+import {fleet,freshness,entrySummary,mapStatus,transportStatus} from './health.mjs';
 import {pairing} from './pair.mjs';
 import {releases} from './releases.mjs';
 import {wizard} from './wizard.mjs';
@@ -245,16 +245,24 @@ function machineBudget(m) {
   $('machine').hidden=!m;
   if(!m) return;
   const reasons=[m.waiting&&'协调超时',m.congested&&'带宽不足',m.cpu&&'CPU 忙',m.memory&&'存档内存紧张',m.disk&&'存储忙'].filter(Boolean);
+  const t=m.transport, protection=transportStatus(m);
+  if(protection) reasons.push(protection.title);
   $('machineState').textContent=reasons.join(' · ') || (m.bulk?'自动分配':'暂停后台传输');
   $('machineState').className='pill '+(reasons.length || !m.bulk?'amber':'blue');
   $('machineMetrics').innerHTML=[
     ['参与进程',num(m.processes)+' 个'],['游戏宿主',num(m.hosts)+' 个'],
     ['安全出口上限',mb(m.ceiling)+' Mbps'],['前台用量估计',mb(m.foreground)+' Mbps'],
-    ['本进程后台预算',mb(m.bulk)+' Mbps']
+    ['本进程后台预算',mb(m.bulk)+' Mbps'],
+    ...(Number.isFinite(t?.stealPeak)?[['近 5 秒 CPU 抢占峰值',num(t.stealPeak)+'%']]:[]),
+    ...(Number.isFinite(t?.txPeak)?[['近 5 秒出口峰值',mb(t.txPeak)+' Mbps']]:[]),
+    ...(Number.isFinite(t?.retryPeak)?[['近 5 秒单次 TCP 重传峰值',num(t.retryPeak)+' 段']]:[]),
+    ...(Number.isFinite(t?.retrans)&&Number.isFinite(t.out)?
+      [['最近一次 TCP 重传 / 发出',num(t.retrans)+' / '+num(t.out)+' 段']]:[])
   ].map(row=>detailPair(...row)).join('');
   $('machineNote').textContent=m.waiting?'暂时无法取得同机负载，请检查本机协调目录。':
     m.congested?'游戏服出口余量不足，大文件与快照正文已暂停。请检查玩家流量和带宽配置。':
-    '后台预算由快照和本机大文件共用。独立资源服使用自己的出口。';
+    protection?.action || '后台预算由快照和本机大文件共用。独立资源服使用自己的出口。';
+  if(Number.isFinite(t?.retryPeak)) $('machineNote').textContent+=' 约每 200 毫秒采样一次。TCP 计数涵盖本机所有连接，不能据此推算玩家丢包率。';
 }
 function snapshotTransfers(t) {
   $('snapshotTransfers').hidden=!t;

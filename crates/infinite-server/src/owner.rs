@@ -24,6 +24,18 @@ fn combat_queue_json(host: &Host) -> String {
     }
 }
 
+fn transport_json() -> String {
+    let Some(s) = crate::machine::system::snapshot() else { return "null".into() };
+    let number = |n: Option<u64>| n.map_or_else(|| "null".into(), |v| v.to_string());
+    let p = s.protection;
+    format!(concat!(
+        r#"{{"stealPeak":{},"txPeak":{},"retryPeak":{},"out":{},"retrans":{},"#,
+        r#""steal":{},"burst":{},"retransmit":{},"recovering":{}}}"#),
+        number(s.steal_peak.map(u64::from)), number(s.tx_peak.map(u64::from)),
+        number(s.retries_peak), number(s.latest.tcp.map(|v| v.0)), number(s.latest.tcp.map(|v| v.1)),
+        p.steal, p.burst, p.retransmit, p.recovering)
+}
+
 fn ingress_json(host: &Host) -> String {
     let s = host.ingress_stats();
     format!(concat!(
@@ -194,9 +206,9 @@ impl Local {
                     t.streams,t.resumed,t.resumed_bytes)
             }).unwrap_or_else(||"null".into());
         let m=crate::machine::status();
-        let machine=format!(r#"{{"processes":{},"hosts":{},"ceiling":{},"foreground":{},"bulk":{},"cpu":{},"memory":{},"disk":{},"congested":{},"waiting":{}}}"#,
+        let machine=format!(r#"{{"processes":{},"hosts":{},"ceiling":{},"foreground":{},"bulk":{},"cpu":{},"memory":{},"disk":{},"congested":{},"waiting":{},"transport":{}}}"#,
             m.processes,m.hosts,m.ceiling_kbps,m.foreground_kbps,m.bulk_kbps,
-            m.cpu_pressure,m.memory_pressure,m.disk_pressure,m.congested,m.waiting_for_peers);
+            m.cpu_pressure,m.memory_pressure,m.disk_pressure,m.congested,m.waiting_for_peers,transport_json());
         Ok(format!(r#"{{"setup":{setup},"id":{},"world":{},"stopped":{stopped},"replicas":{},{},"transfers":{transfers},"machine":{machine},"live":{}}}"#,
             self.id,self.world,replicas,settings,details))
     }

@@ -97,6 +97,7 @@ pub(crate) struct EgressController {
     queue: QueueEstimate,
     join_burst: bool,
     quality: quality::Quality,
+    host_pressure: crate::machine::system::Protection,
     alerts: notice::Alerts,
 }
 
@@ -123,6 +124,7 @@ impl EgressController {
             queue: QueueEstimate::default(),
             join_burst: false,
             quality: quality::Quality::default(),
+            host_pressure: Default::default(),
             alerts: notice::Alerts::default(),
         }
     }
@@ -140,6 +142,10 @@ impl EgressController {
         self.join_burst = active;
     }
 
+    pub(crate) fn protect_combat(&mut self, pressure: crate::machine::system::Protection) {
+        self.host_pressure = pressure;
+    }
+
     pub fn snapshot(&self) -> EgressSnapshot {
         let mut h = self.health;
         if self.delay.busy && h.target_kbps > 0 {
@@ -153,7 +159,20 @@ impl EgressController {
         if self.join_burst && h.target_kbps > 0 {
             h.coordinate_stride = BURST_STRIDE;
         }
-        EgressSnapshot { measured, effective: h, quality: self.motion_quality() }
+        // Keep measurements and admission independent of protective throttling.
+        // Host TCP counters include other processes. Without supporting game
+        // traffic or delayed players, a retry burst only slows background work.
+        let mut quality = self.motion_quality();
+        let p = self.host_pressure;
+        let link = p.burst || (p.retransmit && (self.delay.busy || self.queue.active()
+            || (h.target_kbps > 0 && h.payload_kbps >= h.target_kbps.div_ceil(2))));
+        if self.active_players > 0 && (p.steal || link) {
+            // Steal alone is not a full link. Keep the fresh owner
+            // attack fast path available while cutting crowd detail.
+            if link { h.coordinate_stride = h.coordinate_stride.max(3); }
+            quality = MotionQuality::Economy;
+        }
+        EgressSnapshot { measured, effective: h, quality }
     }
 
     pub fn effective_health(&self) -> EgressHealth {
@@ -340,6 +359,38 @@ impl SharedDelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_feedback_only_slows_optional_traffic_and_never_relaxes_a_stricter_limit() {
+        use crate::machine::system::Protection;
+        let mut e = EgressController::new(4400);
+        e.record_motion(100, 0);
+        let original = e.snapshot();
+        let retries = Protection { retransmit: true, ..Default::default() };
+        e.protect_combat(retries);
+        assert_eq!(e.snapshot().effective, original.effective);
+        e.health.payload_kbps = 2200;
+        assert_eq!(e.snapshot().effective.coordinate_stride, 3);
+        assert_eq!(e.snapshot().measured.coordinate_stride, 1);
+        assert!(!e.snapshot().effective.saturated);
+        e.protect_combat(Protection { steal: true, ..Default::default() });
+        assert_eq!(e.snapshot().effective.coordinate_stride, 1);
+        assert_eq!(e.snapshot().quality, MotionQuality::Economy);
+        e.protect_combat(Protection { burst: true, ..Default::default() });
+        assert_eq!(e.snapshot().effective.coordinate_stride, 3);
+        e.set_join_burst(true);
+        assert_eq!(e.snapshot().effective.coordinate_stride, BURST_STRIDE);
+        e.set_join_burst(false);
+        e.health.coordinate_stride = 6;
+        assert_eq!(e.snapshot().effective.coordinate_stride, 6);
+        e.health.coordinate_stride = 1;
+        e.quality.mode = MotionQuality::Detail;
+        e.protect_combat(Protection { recovering: true, ..Default::default() });
+        assert_eq!(e.snapshot().quality, MotionQuality::Detail);
+        e.protect_combat(Protection::default());
+        assert_eq!(e.snapshot().quality, MotionQuality::Detail);
+        assert_eq!(e.snapshot().effective, e.snapshot().measured);
+    }
 
     #[test]
     fn long_turns_do_not_release_a_burst_early_or_latch_it_forever() {
