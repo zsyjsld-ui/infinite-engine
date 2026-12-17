@@ -25,10 +25,56 @@ function coolDown(socket, now) {
   socket.preferStreamUntil = now + path.pause;
 }
 
+// The edge stamps Pong on read, before the simulation queue. Compare
+// each direction against its own recent floor. An unknown fixed clock
+// offset cancels out. These are delay variations, not one-way latencies.
+function observeDirections(path, sent, edge, now) {
+  let d = path.directions;
+  if (!Number.isFinite(edge) || edge < 0 || !Number.isSafeInteger(Math.round(edge*1000))) {
+    path.directions = null;
+    return;
+  }
+  const up = edge-sent, down = now-edge, rtt = now-sent;
+  if (!d || now-path.clockAt > 1500 || edge <= d.edge ||
+      Math.abs(up-d.lastUp) > 4000 || Math.abs(down-d.lastDown) > 4000) {
+    d = path.directions = { samples:[], until:0, rising:false };
+  }
+  d.edge = edge;
+  d.lastUp = up;
+  d.lastDown = down;
+  const samples = d.samples;
+  while (samples.length && now-samples[0].at > 12000) samples.shift();
+  d.up = d.down = null;
+  if (samples.length >= 3) {
+    let minUp=up, minDown=down, minRtt=rtt;
+    for (const s of samples) {
+      minUp=Math.min(s.up,minUp);
+      minDown=Math.min(s.down,minDown);
+      minRtt=Math.min(s.rtt,minRtt);
+    }
+    d.up = Math.round(up-minUp);
+    d.down = Math.round(down-minDown);
+    // A clock correction can raise one direction while lowering the
+    // other. Require an increase in the actual round trip as well.
+    const extra = Math.min(d.up,rtt-minRtt);
+    const rising = extra >= 20;
+    if (extra >= 50 || (rising && d.rising)) d.until = now+1200;
+    d.rising = rising;
+  }
+  if (samples.length === 24) samples.shift();
+  samples.push({at:now,up,down,rtt});
+}
+
+export function uplinkBusy(socket, now=performance.now()) {
+  const path = routes.get(socket);
+  return !!path?.directions && now-path.clockAt <= 1100 && now < path.directions.until;
+}
+
 function observeClock(path, now, receipt) {
   const sent = receipt.echoMs;
   const age = now - sent;
   if (!Number.isFinite(sent) || sent <= path.echo || age < 0 || age > 4000) return false;
+  observeDirections(path, sent, receipt.edgeMs, now);
   if (now - path.clockAt > 3000) {
     path.mean = age;
     path.jitter = 0;
@@ -335,6 +381,9 @@ export class AdaptiveTransport {
     const now = performance.now();
     return {
       latestMs: now - path.clockAt <= 1100 ? Math.round(path.latest) : null,
+      uplinkExtraMs: now-path.clockAt <= 1100 ? path.directions?.up ?? null : null,
+      returnExtraMs: now-path.clockAt <= 1100 ? path.directions?.down ?? null : null,
+      uplinkBusy: uplinkBusy(socket, now),
       clockMs: now - path.clockAt <= 3000 ? Math.round(path.mean) : null,
       jitterMs: now - path.clockAt <= 3000 && path.samples >= 3 ? Math.round(path.jitter) : null,
       samples: now - path.clockAt <= 3000 ? path.samples : 0,
@@ -436,6 +485,8 @@ export class AdaptiveTransport {
     state.ready = true;
     if (!clock) return;
     if (globalThis.document?.hidden || localStall) {
+      const path = routes.get(socket);
+      if (path) path.directions = null;
       state.window?.reset();
       state.slow = state.timely = 0;
       state.silence = 4000;
@@ -680,8 +731,9 @@ export class NativeClient {
     this.load(bytes);
     const result = this.checked(this.e.receive_frame(payloadLength, BigInt(nowUs)));
     if (result === 5 && !sealAckAsDatagram && payloadLength === 24) {
-      const echo = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(8, true);
-      return { result, payloadLength, ack: null, ackUnreliable: false, echoMs: Number(echo) / 1000 };
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      return { result, payloadLength, ack: null, ackUnreliable: false,
+        echoMs: Number(view.getBigUint64(8,true))/1000, edgeMs: Number(view.getBigUint64(16,true))/1000 };
     }
     if ([2, 3, 4, 8].includes(result)) this._observeInputAck();
     if (result === 1) {
@@ -723,7 +775,10 @@ export class NativeClient {
     const hybrid = socket.isWebTransport && typeof socket.sendUnreliable === 'function';
     if (hybrid) this.setDatagramMode(true);
     const movement = kind >= 0 && kind <= 4;
-    if (!movement) this.combatTiming?.sent(seq,kind,performance.now());
+    if (!movement && this.combatTiming) {
+      const now=performance.now();
+      this.combatTiming.sent(seq,kind,now,socket.bufferedAmount ?? 0,uplinkBusy(socket,now));
+    }
     const pending = this.unackedMove;
     const hasPending = pending && pending.seq > this.lastAckedServerSeq;
     const stalled = hasPending && pending.firstSeq > this.lastAckedServerSeq;

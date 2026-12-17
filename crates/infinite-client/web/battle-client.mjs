@@ -1,4 +1,4 @@
-import { NativeClient } from './client.mjs';
+import { NativeClient, uplinkBusy } from './client.mjs';
 import { CombatTiming } from './combat-timing.mjs';
 export { AdaptiveTransport, HybridWebTransportSocket, connectWebTransportSocket } from './client.mjs';
 // Socket/presentation bridge. Rust owns command validation, state replication,
@@ -220,6 +220,7 @@ export class NativeBattleClient extends NativeClient {
     const sealAck = pkt => (isDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
     if (update.result === 1) {
       this.combatTiming?.suspend();
+      this.applicationYieldAt = null;
       this.applicationSeq = 0n;
       this.applicationPending = false;
       this.applicationSentAt = 0;
@@ -520,6 +521,19 @@ export class NativeBattleClient extends NativeClient {
     return wirePacket.length;
   }
 
+  #yieldApplication(socket) {
+    if (socket.bufferedAmount > APPLICATION_WATERMARK) return true;
+    const now=performance.now();
+    if (uplinkBusy(socket,now) && (socket.bufferedAmount > 256 || this.combatTiming?.yielding(now))) {
+      // Keep the old hard stop. Even in sustained combat, yield at most
+      // one retry interval for the request at the head of the FIFO.
+      this.applicationYieldAt ??= now;
+      if (now-this.applicationYieldAt < 250) return true;
+    }
+    this.applicationYieldAt = null;
+    return false;
+  }
+
   sendApplication(socket, kind, argument, nowUs, extra) {
     if (
       !Number.isInteger(kind) ||
@@ -536,7 +550,7 @@ export class NativeBattleClient extends NativeClient {
     }
     if (!this.ready || socket?.readyState !== 1 || socket.bufferedAmount > 4096) return 0;
     const entry = { variable: false, kind, argument, extra };
-    if (this.applicationPending || this.applicationQueue.length || socket.bufferedAmount > APPLICATION_WATERMARK) {
+    if (this.applicationPending || this.applicationQueue.length || this.#yieldApplication(socket)) {
       if (kind === 7 && this.applicationQueue.some(q => !q.variable && q.kind === 7 && q.argument === argument)) {
         return 1;
       }
@@ -585,7 +599,7 @@ export class NativeBattleClient extends NativeClient {
       target: parsedTarget,
       payload: payload.slice(),
     };
-    if (this.applicationPending || this.applicationQueue.length || socket.bufferedAmount > APPLICATION_WATERMARK) {
+    if (this.applicationPending || this.applicationQueue.length || this.#yieldApplication(socket)) {
       if (this.applicationQueue.length >= 32) return 0;
       this.applicationQueue.push(entry);
       return 1;
@@ -599,7 +613,7 @@ export class NativeBattleClient extends NativeClient {
       this.applicationPending ||
       !this.applicationQueue.length ||
       socket?.readyState !== 1 ||
-      socket.bufferedAmount > APPLICATION_WATERMARK
+      this.#yieldApplication(socket)
     ) {
       return 0;
     }
@@ -616,7 +630,7 @@ export class NativeBattleClient extends NativeClient {
       !this.applicationPending ||
       nowUs - this.applicationSentAt < 1000000 ||
       socket?.readyState !== 1 ||
-      socket.bufferedAmount > APPLICATION_WATERMARK
+      this.#yieldApplication(socket)
     ) {
       return 0;
     }
@@ -630,6 +644,7 @@ export class NativeBattleClient extends NativeClient {
 
   disconnect() {
     super.disconnect();
+    this.applicationYieldAt = null;
     this.bootstrap = null;
     this.edgeAccount = undefined;
     this.edgeRealm = undefined;

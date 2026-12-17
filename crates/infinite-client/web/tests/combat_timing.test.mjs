@@ -74,3 +74,16 @@ test('optional GPU sample is nonblocking, bounded and cancelled across suspensio
   assert.equal(pending,0);
   assert.equal(t.snapshot().all.inputToGpuMs.samples,1);
 });
+
+test('repeated combat cannot extend the grace period of the oldest outstanding input',()=>{
+  const t=new CombatTiming();
+  t.sent(1n,5,100,720,true);
+  t.sent(2n,6,195,80,false);
+  assert.equal(t.yielding(219),true);
+  assert.equal(t.yielding(220),false);
+  t.confirm(1n,230);
+  assert.equal(t.snapshot().attacks.queuedBytes.max,720);
+  assert.equal(t.snapshot().attacks.uplinkBusy,1);
+  t.reject(2n);
+  assert.equal(t.yielding(240),false);
+});

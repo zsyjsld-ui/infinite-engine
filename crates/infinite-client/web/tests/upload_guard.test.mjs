@@ -447,3 +447,15 @@ test('flat delivery prevents compounded growth unless a local timer missed its w
     assert.ok(w.limit<512);
   }
 });
+
+test('directional pressure prevents a new upload without penalizing an idle contributor',()=>{
+  const {guard,tick}=rig();
+  assert.equal(tick(10),2048);
+  assert.equal(tick(500,{uplinkBusy:true}),0);
+  assert.equal(guard.cap,2048);
+  assert.equal(tick(250),0);
+  assert.equal(tick(250),2048);
+  guard.sent();
+  assert.equal(tick(400,{uplinkBusy:true,latestMs:57}),0);
+  assert.equal(guard.cap,1024);
+});

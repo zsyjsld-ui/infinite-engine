@@ -415,3 +415,57 @@ test('a cast behind unconfirmed movement uses one ordered WT write with two seal
   assert.equal(wt.bufferedAmount,0);
   wt.close();
 });
+
+test('directional estimates remove clock offset and distinguish late WSS replies from a busy uplink',t=>{
+  const {policy,advance}=setup(t);
+  const tcp=policy.open({ws:session.ws});
+  function tick(up=20,down=30,stall=false,offset=93220000) {
+    advance(500);
+    const sent=performance.now()-up-down;
+    policy.observe(tcp,{result:5,echoMs:sent,edgeMs:sent+offset+up},true,false,stall);
+    return policy.diagnostics(tcp);
+  }
+  for(let i=0;i<3;i++) assert.equal(tick().uplinkExtraMs,null);
+  const response=tick(20,150);
+  assert.equal(response.returnExtraMs,120);
+  assert.equal(response.uplinkExtraMs,0);
+  assert.equal(response.uplinkBusy,false);
+  assert.equal(tick(45).uplinkBusy,false);
+  assert.equal(tick().uplinkBusy,false);
+  assert.equal(tick(45).uplinkBusy,false);
+  assert.equal(tick(45).uplinkBusy,true);
+  assert.equal(tick().uplinkBusy,true);
+  tick();
+  assert.equal(tick().uplinkBusy,false);
+  const late=tick(110);
+  assert.equal(late.uplinkExtraMs,90);
+  assert.equal(late.returnExtraMs,0);
+  assert.equal(late.uplinkBusy,true);
+  assert.equal(tick(80,30,true).uplinkBusy,false);
+  assert.equal(tick().uplinkExtraMs,null);
+  tick();tick();
+  assert.equal(tick(20,30,false,93220100).uplinkBusy,false);
+  assert.equal(tick(20,30,false,100).uplinkExtraMs,null);
+  advance(2000);
+  assert.equal(policy.diagnostics(tcp).uplinkExtraMs,null);
+});
+
+test('WT directions require ordered, reliable, current clock replies and reset on a gap',async t=>{
+  const {policy,advance}=setup(t);
+  const socket=policy.open(session);
+  await new Promise(resolve=>{socket.onopen=resolve});
+  const reply=(up,isDatagram=false,edge=true)=>{
+    advance(500);
+    const echoMs=performance.now()-up-25;
+    policy.observe(socket,{result:5,echoMs,edgeMs:edge?echoMs+up+200:undefined},true,isDatagram);
+    return policy.diagnostics(socket);
+  };
+  for(let i=0;i<4;i++) reply(30);
+  assert.equal(reply(120,true).uplinkBusy,false);
+  assert.equal(reply(120).uplinkBusy,true);
+  advance(1250);
+  assert.equal(policy.diagnostics(socket).uplinkBusy,false);
+  assert.equal(reply(100).uplinkExtraMs,null);
+  assert.equal(reply(120,false,false).uplinkExtraMs,null);
+  socket.close();
+});

@@ -17,12 +17,20 @@ export class CombatTiming {
     this.rejected=this.skipped=this.merged=this.overflow=this.missedGpu=0;
   }
 
-  sent(seq,kind,at) {
+  sent(seq,kind,at,queuedBytes=0,uplinkBusy=false) {
     if (this.pending.size===32) {
       this.pending.delete(this.pending.keys().next().value);
       this.overflow++;
     }
-    this.pending.set(seq,{kind,at});
+    this.pending.set(seq,{kind,at,queuedBytes,uplinkBusy});
+  }
+
+  // Give the new command one short turn ahead of application traffic.
+  // Do not extend this grace period by repeating unconfirmed inputs.
+  yielding(now) {
+    if (!this.pending.size) return false;
+    const first=this.pending.values().next().value;
+    return now>=first.at && now-first.at<120;
   }
 
   reject(seq) {
@@ -96,6 +104,8 @@ export class CombatTiming {
       const gpu=draws.filter(r=>r.gpu!=null);
       return {
         confirmMs:distribution(rows.map(r=>r.ack-r.at)),
+        queuedBytes:distribution(rows.map(r=>r.queuedBytes)),
+        uplinkBusy:rows.filter(r=>r.uplinkBusy).length,
         confirmToDrawMs:distribution(draws.map(r=>r.draw-r.ack)),
         inputToDrawMs:distribution(draws.map(r=>r.draw-r.at)),
         drawToGpuMs:distribution(gpu.map(r=>r.gpu-r.draw)),

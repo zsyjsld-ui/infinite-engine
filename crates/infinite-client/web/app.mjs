@@ -806,7 +806,9 @@ function draw(now) {
       if (diagnostics && (!view.cpuLimited || now-metricsAt>=200)) {
         metricsAt=now;
         const response = client.combatTiming?.latestLine() ?? '';
-        $('metrics').textContent = response + `服务 tick ${s.tick} / 输入 ${s.intent}\n预测待确认 ${s.pending} / 本地工作 ${s.navigationWork}\n纠正峰值 ${metrics.maxReplayPx.toFixed(2)} px\n显示滞后 ${displayLagPx.toFixed(2)} px / 恢复失败 ${s.displayFailures}\n收 / 发 ${(metrics.receivedBytes / 1024).toFixed(1)} / ${(metrics.sentBytes / 1024).toFixed(1)} KiB\n渲染 ${view.ground ? '3D' : '2.5D'} ${Math.round((view.renderScale ?? 1) * 100)}% / 待上传 ${((view.cache?.readyBytes ?? 0) / 1048576).toFixed(1)} MiB\n绘制 ${view.drawCalls} 批 / 裁剪 ${view.culledCount} / 纹理 ${(view.textureBytes / 1048576).toFixed(1)} MiB (驱逐 ${view.evictions})\nWASM ${(client.e.memory.buffer.byteLength / 1048576).toFixed(2)} MiB / 音效 ${sound?.metrics.played ?? 0}`;
+        const variation = link?.uplinkExtraMs == null ? '' :
+          `心跳额外等待 (ms)  上行 ${link.uplinkExtraMs} / 回程 ${link.returnExtraMs}${link.uplinkBusy?' · 战斗优先':''}\n`;
+        $('metrics').textContent = response + variation + `服务 tick ${s.tick} / 输入 ${s.intent}\n预测待确认 ${s.pending} / 本地工作 ${s.navigationWork}\n纠正峰值 ${metrics.maxReplayPx.toFixed(2)} px\n显示滞后 ${displayLagPx.toFixed(2)} px / 恢复失败 ${s.displayFailures}\n收 / 发 ${(metrics.receivedBytes / 1024).toFixed(1)} / ${(metrics.sentBytes / 1024).toFixed(1)} KiB\n渲染 ${view.ground ? '3D' : '2.5D'} ${Math.round((view.renderScale ?? 1) * 100)}% / 待上传 ${((view.cache?.readyBytes ?? 0) / 1048576).toFixed(1)} MiB\n绘制 ${view.drawCalls} 批 / 裁剪 ${view.culledCount} / 纹理 ${(view.textureBytes / 1048576).toFixed(1)} MiB (驱逐 ${view.evictions})\nWASM ${(client.e.memory.buffer.byteLength / 1048576).toFixed(2)} MiB / 音效 ${sound?.metrics.played ?? 0}`;
       }
 
       gestures?.tick(now);

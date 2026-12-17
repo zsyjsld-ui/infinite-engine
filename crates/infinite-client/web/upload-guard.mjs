@@ -56,6 +56,9 @@ export class UploadGuard {
     this.lastFrame=now;
     const buffered=link?.buffered ?? 0;
     let stop=waiting || buffered>=4096 || gap>=120 || cpu>=50;
+    // Yield even between uploads. Only a fresh sample during a transfer
+    // can lower the long-term rate below.
+    if (link?.uplinkBusy) this.holdUntil=Math.max(this.holdUntil,now+500);
     let slow=buffered>=1024;
     if (now-this.window>=1000) {
       this.slowFrames=0;
@@ -82,7 +85,7 @@ export class UploadGuard {
         const rising=uploading && extra>=18;
         if (rising) {
           slow=true;
-          if (extra>=45 || this.rising) stop=true;
+          if (extra>=45 || this.rising || link.uplinkBusy) stop=true;
         }
         this.rising=rising;
       }

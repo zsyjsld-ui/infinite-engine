@@ -1056,3 +1056,51 @@ test('application backpressure reserves room for combat and resumes the FIFO in 
   assert.ok(client.retryApplication(socket,1_150_000)>0);
   assert.deepEqual(packets[1],packets[2]);
 });
+
+test('real Pong timestamps protect combat without starving ordered application traffic',async t=>{
+  const {AdaptiveTransport}=await import('../battle-client.mjs');
+  const {instance}=await WebAssembly.instantiate(fs.readFileSync(wasmPath),{});
+  const map=buildMapBin(8,8);
+  const client=new NativeBattleClient(instance,map);
+  client.receive(buildWelcome(map,1n),1000);
+  client.receive(buildOwnerState(1n,1n),50_000);
+  const original=globalThis.WebSocket,packets=[];
+  t.after(()=>{if(original===undefined) delete globalThis.WebSocket; else globalThis.WebSocket=original});
+  globalThis.WebSocket=class {
+    readyState=1;
+    bufferedAmount=0;
+    send(packet){packets.push(packet)}
+  };
+  const transport=new AdaptiveTransport(),socket=transport.open({ws:'wss://example.test/play'});
+  let now=100;
+  t.mock.method(performance,'now',()=>now);
+  function sample(up) {
+    now+=500;
+    const pong=new Uint8Array(24),data=new DataView(pong.buffer);
+    pong.set(client.ping((now-up-25)*1000));
+    pong[4]=130;
+    data.setBigUint64(16,BigInt(now-25+8000)*1000n,true);
+    const reply=client.receive(pong,now*1000);
+    assert.equal(reply.edgeMs,now-25+8000);
+    transport.observe(socket,reply,true);
+  }
+  for(const up of [15,15,15,85]) sample(up);
+  assert.equal(transport.diagnostics(socket).uplinkExtraMs,70);
+  assert.equal(client.cancelAttack(socket,now*1000),true);
+  assert.equal(client.sendApplication(socket,7,101,now*1000),1);
+  assert.equal(client.flushApplicationQueue(socket,now*1000),0);
+  assert.equal(packets.length,1);
+  now+=120;
+  socket.bufferedAmount=300;
+  assert.equal(client.flushApplicationQueue(socket,now*1000),0);
+  assert.equal(client.cancelAttack(socket,now*1000),true);
+  assert.equal(packets.length,2);
+  now+=130;
+  socket.bufferedAmount=3500;
+  assert.equal(client.flushApplicationQueue(socket,now*1000),0);
+  socket.bufferedAmount=300;
+  assert.ok(client.flushApplicationQueue(socket,now*1000)>1);
+  assert.equal(new DataView(packets[2].buffer).getUint32(28,true),101);
+  assert.equal(client.applicationQueue.length,0);
+  assert.equal(client.seq,2n);
+});
