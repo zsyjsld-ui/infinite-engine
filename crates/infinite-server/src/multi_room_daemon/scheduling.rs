@@ -233,6 +233,40 @@ impl CombatWake {
         std::mem::take(&mut batch.arrivals)
     }
 }
+// Connection-local optimization only. The authority still checks the epoch,
+// revision and sequence, even when a late copy has fallen out of this ring.
+#[cfg(any(feature = "webtransport", test))]
+#[derive(Default)]
+pub(super) struct AttackCopies {
+    recent: [Option<[u8; 40]>; 4],
+    next: usize,
+}
+
+#[cfg(any(feature = "webtransport", test))]
+impl AttackCopies {
+    pub(super) fn forward(&mut self, bytes: Vec<u8>, deliver: impl FnOnce(Vec<u8>) -> bool) -> bool {
+        let Ok(packet) = <[u8; 40]>::try_from(bytes.as_slice()) else {
+            return deliver(bytes);
+        };
+        if !packet.starts_with(b"NB01\x02") || !matches!(packet[24], 5 | 6)
+            || infinite_protocol::battle::decode_command_stamped(&packet).is_err()
+        {
+            return deliver(bytes);
+        }
+        if self.recent.contains(&Some(packet)) {
+            return true;
+        }
+        // A congested inbox can decline the datagram. In that case the
+        // ordered stream must still get its original delivery opportunity.
+        if !deliver(bytes) {
+            return false;
+        }
+        self.recent[self.next] = Some(packet);
+        self.next = (self.next + 1) % self.recent.len();
+        true
+    }
+}
+
 fn combat_sequence(bytes: &[u8], epoch: u64) -> Option<(u64, bool)> {
     use infinite_protocol::battle::{decode_extended_command_stamped, ExtendedBattleInput};
     use infinite_runtime::BattleInput;
@@ -512,6 +546,34 @@ pub(super) fn start(host: &Arc<EdgeDaemonShared>, period: u64, monitor: Monitor,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_require_success_and_identical_authenticated_command_bytes() {
+        use infinite_protocol::battle::{command, Command};
+        use infinite_runtime::BattleInput;
+        let mut copies = AttackCopies::default();
+        let packet = |epoch, sequence, revision, input| {
+            command(Command { epoch, sequence, revision, input }).unwrap()
+        };
+        let a = packet(1, 1, 0, BattleInput::CancelAttack);
+        assert!(!copies.forward(a.clone(), |_| false));
+        assert!(copies.forward(a.clone(), |_| true));
+        for other in [
+            packet(2, 1, 0, BattleInput::CancelAttack),
+            packet(1, 1, 1, BattleInput::CancelAttack),
+            packet(1, 1, 0, BattleInput::Attack(infinite_core::EntityId { index: 2, generation: 1 })),
+        ] {
+            assert!(!copies.forward(other.clone(), |_| false));
+            assert!(copies.forward(other.clone(), |_| true));
+            assert!(copies.forward(other, |_| panic!("duplicate")));
+        }
+        assert!(copies.forward(a.clone(), |_| panic!("late duplicate")));
+        assert!(copies.forward(packet(1, 2, 0, BattleInput::CancelAttack), |_| true));
+        assert!(!copies.forward(a, |_| false));
+        let skill = packet(1, 3, 0, BattleInput::Skill(2));
+        assert!(copies.forward(skill.clone(), |_| true));
+        assert!(!copies.forward(skill, |_| false));
+    }
 
     #[test]
     fn only_current_battle_commands_hint_the_coordinator() {

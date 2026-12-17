@@ -469,3 +469,54 @@ test('WT directions require ordered, reliable, current clock replies and reset o
   assert.equal(reply(120,false,false).uplinkExtraMs,null);
   socket.close();
 });
+
+test('exact attack tails with fast clocks influence only the next matching grant', async t => {
+  const { CombatTiming } = await import('../combat-timing.mjs');
+  const {policy,advance} = setup(t);
+  const play = (socket, delays, stalled=false, skip=false) => {
+    const client = Object.create(NativeClient.prototype);
+    client.combatTiming = new CombatTiming();
+    client.e = {};
+    let seq = 0n;
+    for (const ms of delays) {
+      advance(500);
+      const now = performance.now();
+      seq += 2n;
+      client.combatTiming.sent(seq,5,now-ms);
+      client._trackAttack(socket,seq,null,false);
+      client.e.received_sequence = () => skip ? seq+1n : seq;
+      client._observeInputAck();
+      policy.observe(socket,{result:2},true,false,stalled);
+      policy.observe(socket,{result:5,echoMs:now-42},true);
+    }
+  };
+  const open = async () => {
+    const socket = policy.open(session);
+    assert.ok(socket.isWebTransport);
+    await new Promise(resolve => { socket.onopen = resolve; });
+    return socket;
+  };
+  const fast = [60,54,80,65,52,48,50];
+  const slow = [55,260,62,310,55,275,48];
+  const tcp = policy.open({ws:session.ws});
+  play(tcp,fast);
+  const wt = await open();
+  play(wt,slow,true);
+  play(wt,slow,false,true);
+  play(wt,[65,60,290,40,44,62,57]);
+  (await open()).close();
+  play(wt,slow);
+  assert.equal(wt.readyState,1);
+  assert.equal(policy.diagnostics(wt).latestMs,42);
+  const other = policy.open({...session,wt:session.wt+'/next'});
+  assert.ok(other.isWebTransport);
+  other.close();
+  const selected = policy.open({...session,wt:session.wt+'?ticket=next'});
+  assert.equal(selected.url,session.ws);
+  wt.close();
+  play(selected,slow);
+  (await open()).close();
+  play(selected,fast);
+  advance(31000);
+  (await open()).close();
+});

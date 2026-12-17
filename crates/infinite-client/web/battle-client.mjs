@@ -259,6 +259,7 @@ export class NativeBattleClient extends NativeClient {
       const b = data ?? this.output(9);
       const d = new DataView(b.buffer, b.byteOffset, b.byteLength);
       const sequence = d.getBigUint64(0, true);
+      if (this._attack && sequence >= this._attack.seq) this._clearAttack();
       this.combatTiming?.reject(sequence);
       if (sequence > this.lastAckedServerSeq) this.lastAckedServerSeq = sequence;
       return { ...update, rejected: { sequence, reason: b[8] } };

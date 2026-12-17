@@ -172,6 +172,44 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_copies_match_one_hit_and_late_attacks_cannot_undo_cancel() {
+        for early in [false, true] {
+            let exercise = |copies| {
+                let (mut map, _rx, enemy) = pair_with_transport(early, true);
+                let health = |m: &BattleWorldShard| m.runtime.movement().world().health(enemy).unwrap();
+                let before = health(&map);
+                for _ in 0..copies {
+                    enqueue(&map, 1, BattleInput::Attack(enemy));
+                }
+                if early { map.early_attack(FIRST, 116).unwrap(); }
+                map.step_tick(3, 150, 1024).unwrap();
+                assert_eq!(map.runtime.view(1).unwrap().target, Some(enemy));
+                // The default swing has a 150 ms windup and a 500 ms cooldown.
+                assert_eq!(health(&map), before);
+                for tick in 4..=7 {
+                    map.step_tick(tick, tick * 50, 1024).unwrap();
+                }
+                let after = health(&map);
+                assert_eq!(before.current - after.current, 10);
+                for _ in 0..copies {
+                    enqueue(&map, 2, BattleInput::CancelAttack);
+                }
+                map.step_tick(8, 400, 1024).unwrap();
+                if copies > 1 { enqueue(&map, 1, BattleInput::Attack(enemy)); }
+                for tick in 9..=18 {
+                    map.step_tick(tick, tick * 50, 1024).unwrap();
+                }
+                let view = map.runtime.view(1).unwrap();
+                assert_eq!(view.received_sequence, 2);
+                assert_eq!(view.target, None);
+                assert_eq!(health(&map), after);
+                after
+            };
+            assert_eq!(exercise(1), exercise(3));
+        }
+    }
+
+    #[test]
     fn ordinary_step_can_release_one_new_attack_before_observer_frames() {
         use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
         for (pressured, datagrams) in [(true, false), (false, true), (false, false)] {

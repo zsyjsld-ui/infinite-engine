@@ -197,3 +197,62 @@ test('a refused initial movement uses the stream and prevents unconfirmed overta
   assert.deepEqual(writes, [['stream', 1, 1], ['stream', 2, 0]]);
   client.disconnect();
 });
+
+test('a delayed attack copy uses a fresh seal, one commit and the same inner sequence', async t => {
+  let now = 2000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const { AdaptiveTransport } = await import('../client.mjs');
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const policy = new AdaptiveTransport();
+  function setupAttack() {
+    const {client, socket, writes} = createPair();
+    globalThis.WebSocket = class { constructor() { return socket; } };
+    policy.open({ws:'ws://localhost'});
+    for (const age of [1000,500,0]) {
+      const at = now;
+      now -= age;
+      policy.observe(socket,{result:5,echoMs:now-40},true);
+      now = at;
+    }
+    let seals = 0, commits = 0;
+    client.sealDatagram = packet => [...packet, ++seals];
+    client.e.commit_input = () => { commits++; return 0; };
+    const attack = () => client.attack(socket, {index:2,generation:1}, now*1000);
+    const ack = n => { client.e.received_sequence = () => n; client._observeInputAck(); };
+    attack();
+    return { client, socket, writes, ack, attack, commits:()=>commits };
+  }
+  const tick = ms => { now += ms; t.mock.timers.tick(ms); };
+  const one = setupAttack();
+  tick(89);
+  assert.equal(one.writes.length,2);
+  tick(1);
+  assert.deepEqual(one.writes,[['udp',1,5,1],['stream',1,5],['udp',1,5,2]]);
+  assert.equal(one.commits(),1);
+  assert.equal(one.client.seq,1n);
+  assert.equal(one.client.combatTiming.pending.size,1);
+  one.ack(1n);
+  one.attack();
+  tick(200);
+  assert.equal(one.writes.length,5);
+  assert.equal(policy.diagnostics(one.socket).attackRetries,1);
+  for (const interrupt of [
+    p => p.ack(1n), p => p.ack(2n), p => p.client.disconnect(),
+    p => p.client.resetMap(new Uint8Array()), p => p.client.combatTiming.suspend(),
+    p => { p.socket.bufferedAmount = 12; }, p => { p.socket.readyState = 3; },
+    p => { p.socket.preferStreamUntil = now+500; },
+    p => p.client.cancelAttack(p.socket, now*1000),
+    p => { const data=new Uint8Array(9); data[0]=1; p.client.decorate({result:10},data); },
+  ]) {
+    const p = setupAttack();
+    interrupt(p);
+    const count = p.writes.length;
+    tick(90);
+    assert.equal(p.writes.length,count);
+  }
+  const late = setupAttack();
+  tick(500);
+  assert.equal(late.writes.length,2);
+});

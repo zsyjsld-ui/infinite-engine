@@ -374,6 +374,28 @@ export class AdaptiveTransport {
   #progress = new WeakMap();
   #tcp = new Map();
   #preferTcp = new Map();
+  #tcpAttacks = new Map();
+  #slowAttacks = new Map();
+
+  // Only compare real, exact attack confirmations on matching paths. A single
+  // late receipt, a background tab or a slow render turn cannot move a player.
+  #observeAttack(state, path, now, stalled) {
+    const sample = path.receipt;
+    path.receipt = null;
+    if (stalled) {
+      state.attacks?.reset();
+      return;
+    }
+    if (!sample || !state.tcpPath || now - sample.at > 50 || now - path.clockAt > 1500) return;
+    const recent = (state.attacks ??= new EchoWindow()).add(now, sample.ms);
+    if (!recent) return;
+    const key = state.tcp ? state.tcpPath : state.pair;
+    const table = state.tcp ? this.#tcpAttacks : this.#slowAttacks;
+    table.delete(key);
+    if (!state.tcp && (recent.repeated < 180 || !(this.#tcpAttacks.get(state.tcpPath)?.until > now))) return;
+    if (table.size >= 32) table.delete(table.keys().next().value);
+    table.set(key, { delay:recent.repeated, until:now + (state.tcp ? 60_000 : 30_000) });
+  }
 
   diagnostics(socket) {
     const path = socket && routes.get(socket);
@@ -392,6 +414,8 @@ export class AdaptiveTransport {
       input: !socket.isWebTransport ? 'websocket' :
         now < (socket.preferStreamUntil ?? 0) ? 'stream' : path.pause ? 'probing' : 'datagram',
       inputFallbacks: path.count,
+      attackRetries: path.attackRetries ?? 0,
+      attackMs: now - path.attackAt <= 3000 ? Math.round(path.attackMs) : null,
     };
   }
 
@@ -425,8 +449,15 @@ export class AdaptiveTransport {
     const pair = tcpPath && wtPath && JSON.stringify([wtPath,tcpPath]);
     const preference = this.#preferTcp.get(pair);
     const tcp = this.#tcp.get(tcpPath);
-    const better = preference?.until > now && tcp &&
-      preference.delay >= Math.max(150, tcp.cost * 2, tcp.cost + 80);
+    const reference = this.#tcpAttacks.get(tcpPath);
+    const combat = this.#slowAttacks.get(pair);
+    const proven = reference?.until > now;
+    const cost = Math.max(tcp?.cost ?? 0, proven ? reference.delay : 0);
+    const threshold = Math.max(150, cost * 2, cost + 80);
+    const better = tcp && now - tcp.at <= 60_000 && (
+      (preference?.until > now && preference.delay >= threshold) ||
+      (proven && combat?.until > now && combat.delay >= threshold)
+    );
     if (!origin || pin?.byteLength !== 32 || this.#blocked.has(origin) || better) {
       const socket = new WebSocket(ws);
       this.#progress.set(socket, { tcp: true, tcpPath });
@@ -483,8 +514,12 @@ export class AdaptiveTransport {
     state.lastPacket = now;
     if (!state.ready || clock) state.progress = now;
     state.ready = true;
+    const stalled = globalThis.document?.hidden || localStall;
+    const link = routes.get(socket);
+    if (link && (link.receipt || stalled)) this.#observeAttack(state, link, now, stalled);
+    if (stalled && link) link.typical = undefined;
     if (!clock) return;
-    if (globalThis.document?.hidden || localStall) {
+    if (stalled) {
       const path = routes.get(socket);
       if (path) path.directions = null;
       state.window?.reset();
@@ -524,6 +559,7 @@ export class AdaptiveTransport {
     // Intermittent QUIC latency only affects a future grant. Require
     // a recent faster WSS measurement for this exact pair of endpoints.
     const recent = state.window.add(now, rtt);
+    path.typical = recent?.repeated;
     if (recent && tcp && now - tcp.at <= 60_000) {
       const slow = Math.max(150, tcp.cost * 2, tcp.cost + 80);
       if (recent.repeated >= slow) {
@@ -573,9 +609,56 @@ export class NativeClient {
     }
     this.unackedMove = null;
   }
+  _clearAttack() {
+    if (this._attack?.timer != null) clearTimeout(this._attack.timer);
+    this._attack = null;
+  }
+  _trackAttack(socket, seq, packet, mirrored) {
+    const row = this.combatTiming?.pending.get(seq);
+    if (!row || row.queuedBytes || globalThis.document?.hidden) return;
+    const state = this._attack = { socket, seq, row };
+    const path = route(socket);
+    if (!mirrored || path.samples < 3 || row.at - path.clockAt > 1500 ||
+        row.at - (path.retryAt ?? -Infinity) < 750) return;
+    // Wait one normal RTT plus jitter and one server tick. Do not push
+    // more traffic into a persistently slow link or chase a stale attack.
+    // A delayed stream Pong can inflate the moving average for seconds.
+    // Cap that effect using the third slowest of six fresh clock receipts.
+    const budget = Math.min(path.mean + 2 * path.jitter, (path.typical ?? Infinity) + 10);
+    const delay = Math.max(70, Math.ceil(budget + 50));
+    if (delay > 180) return;
+    const original = packet.slice();
+    state.timer = setTimeout(() => {
+      const now = performance.now();
+      if (this._attack !== state || !this.ready || this.seq !== seq || this.lastAckedServerSeq >= seq ||
+          this.combatTiming?.pending.get(seq) !== row || globalThis.document?.hidden ||
+          socket.readyState !== 1 || socket.bufferedAmount || path.pause ||
+          now < (socket.preferStreamUntil ?? 0) || now - row.at > delay + 40 ||
+          now - path.clockAt > 1500 || socket._dgramWriter?.desiredSize < 0) return;
+      // Re-seal the original command with a fresh transport nonce. Never
+      // create another gameplay input, advance prediction or touch the stream.
+      path.retryAt = now;
+      try {
+        if (socket.sendUnreliable(this.sealDatagram(original))) {
+          path.attackRetries = (path.attackRetries ?? 0) + 1;
+        }
+      } catch { coolDown(socket, now); }
+    }, delay);
+    state.timer.unref?.();
+  }
   _observeInputAck() {
     if (!this.e.received_sequence) return;
     const received = BigInt.asUintN(64, this.e.received_sequence());
+    const attack = this._attack;
+    if (attack && received >= attack.seq) {
+      if (received === attack.seq && this.combatTiming?.pending.get(received) === attack.row) {
+        const path = route(attack.socket);
+        path.attackAt = performance.now();
+        path.attackMs = path.attackAt - attack.row.at;
+        path.receipt = { at:path.attackAt, ms:path.attackMs };
+      }
+      this._clearAttack();
+    }
     if (this.combatTiming?.pending.size) this.combatTiming.confirm(received,performance.now());
     if (received > this.lastAckedServerSeq) this.lastAckedServerSeq = received;
     const state = this.unackedMove;
@@ -641,6 +724,7 @@ export class NativeClient {
     this._unackedMoveTimer = setTimeout(pulse, initialDelayMs);
   }
   resetMap(mapBytes, mode = this.mode) {
+    this._clearAttack();
     this._clearUnackedMove();
     this.mode = mode;
     this.seq = 0n;
@@ -737,6 +821,7 @@ export class NativeClient {
     }
     if ([2, 3, 4, 8].includes(result)) this._observeInputAck();
     if (result === 1) {
+      this._clearAttack();
       this._clearUnackedMove();
       this.seq = 0n;
       this.lastOrderedSeq = 0n;
@@ -772,6 +857,8 @@ export class NativeClient {
     return this.e.catchup_backlog_us ? this.e.catchup_backlog_us() >>> 0 : 0;
   }
   _dispatchInput(socket, seq, kind, packet) {
+    this._clearAttack();
+    let mirrored = false;
     const hybrid = socket.isWebTransport && typeof socket.sendUnreliable === 'function';
     if (hybrid) this.setDatagramMode(true);
     const movement = kind >= 0 && kind <= 4;
@@ -805,10 +892,11 @@ export class NativeClient {
       }
       // Only mirror a cast when all older ordered inputs have been confirmed.
       if (movement) coolDown(socket, performance.now());
-      if (!movement && !route(socket).pause) socket.sendUnreliable(this.sealDatagram(packet));
+      if (!movement && !route(socket).pause) mirrored = socket.sendUnreliable(this.sealDatagram(packet));
     }
     this.lastOrderedSeq = seq;
     socket.send(this.sealWire(packet));
+    if (kind === 5) this._trackAttack(socket, seq, packet, mirrored);
   }
   send(socket, kind, x, y, nowUs) {
     if (!this.ready || socket.readyState !== 1 || socket.bufferedAmount > 4096) return false;
@@ -834,6 +922,7 @@ export class NativeClient {
     return this.sealWire(this.output(this.e.make_ping(BigInt(nowUs))));
   }
   disconnect() {
+    this._clearAttack();
     this.combatTiming?.suspend();
     this._clearUnackedMove();
     this.ready = false;

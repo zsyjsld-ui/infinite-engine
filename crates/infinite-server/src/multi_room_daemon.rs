@@ -3044,6 +3044,7 @@ async fn handle_edge_wt_connection(
     // iterations, including when outbound traffic or datagrams win the race.
     let bi_frames = crate::webtransport_gateway::bistream_frames(bi_rx, 2048);
     tokio::pin!(bi_frames);
+    let mut attack_copies = scheduling::AttackCopies::default();
     let mut datagram_health = crate::datagram_health::DatagramHealth::default();
     let mut sampler = crate::capacity::PathSampler::default();
     let mut consecutive_dgram_bad_mac: u8 = 0;
@@ -3175,15 +3176,13 @@ async fn handle_edge_wt_connection(
                                 continue;
                             }
                         }
-                        match &inbound_route {
-                            InboundRoute::LocalShard { shard_id, token, inbound_tx } => {
-                                if shared.enqueue_input(*shard_id, *token, inbound_tx, plain).is_err() { break End::Queue; }
-                            }
-                            InboundRoute::VpcTrunk { trunk, tunnel_id } => {
-                                if !trunk.send_client_to_authority(*tunnel_id, plain) { break End::Queue; }
-                            }
-                            InboundRoute::None => {}
-                        }
+                        if !attack_copies.forward(plain, |plain| match &inbound_route {
+                            InboundRoute::LocalShard { shard_id, token, inbound_tx } =>
+                                shared.enqueue_input(*shard_id, *token, inbound_tx, plain).is_ok(),
+                            InboundRoute::VpcTrunk { trunk, tunnel_id } =>
+                                trunk.send_client_to_authority(*tunnel_id, plain),
+                            InboundRoute::None => true,
+                        }) { break End::Queue; }
                     }
                     Ok(InboundFrameOutcome::DroppedDecoyTrap) => {}
                     Err(_) => break End::Policy,
@@ -3247,15 +3246,13 @@ async fn handle_edge_wt_connection(
                                 continue;
                             }
                         }
-                        match &inbound_route {
-                            InboundRoute::LocalShard { shard_id, token, inbound_tx } => {
-                                let _ = shared.enqueue_input(*shard_id, *token, inbound_tx, plain);
-                            }
-                            InboundRoute::VpcTrunk { trunk, tunnel_id } => {
-                                let _ = trunk.send_client_to_authority(*tunnel_id, plain);
-                            }
-                            InboundRoute::None => {}
-                        }
+                        let _ = attack_copies.forward(plain, |plain| match &inbound_route {
+                            InboundRoute::LocalShard { shard_id, token, inbound_tx } =>
+                                shared.enqueue_input(*shard_id, *token, inbound_tx, plain).is_ok(),
+                            InboundRoute::VpcTrunk { trunk, tunnel_id } =>
+                                trunk.send_client_to_authority(*tunnel_id, plain),
+                            InboundRoute::None => true,
+                        });
                     }
                     Ok(InboundFrameOutcome::DroppedDecoyTrap) => {
                         consecutive_dgram_bad_mac = 0;
