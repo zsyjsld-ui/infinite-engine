@@ -429,6 +429,13 @@ fn can_advance(pacer: &TickPacer, period: u64) -> bool {
         && health.last_work_us < period * 400
 }
 
+// Wave gathering can move the wall-clock deadline past the nominal
+// tick. The next full step may still use that earlier tick as its sample.
+// Defer a late owner-only pass instead of publishing time in reverse.
+fn early_window(now: u64, next_tick: u64, deadline: u64) -> bool {
+    now <= next_tick && deadline.saturating_sub(now) > 6
+}
+
 fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<Node>>) {
     let mut last = host.now_ms();
     let mut pacer = TickPacer::new(period, last);
@@ -449,7 +456,7 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         // step. Keep the final 6 ms free and fall back on a busy group.
         if !pending.early.is_empty() && passes < 2 && period == 50
             && !pacer.health.under_pressure && pacer.health.last_work_us < 30_000
-            && pacer.health.last_lateness_ms < 20 && delay > 6
+            && pacer.health.last_lateness_ms < 20 && early_window(now, pacer.next_ms, due)
         {
             let at = last.saturating_add(16 * (passes + 1));
             if now >= at {
@@ -633,6 +640,38 @@ mod tests {
         signal.notify(252, 8, Some((3, ControlToken { id: 8, epoch: 3 })));
         assert_eq!(signal.take().first, 252);
         assert!(signal.pending.lock().unwrap().early.is_empty());
+    }
+
+    #[test]
+    fn early_owner_time_is_safe_for_early_late_and_recovered_steps() {
+        // The wake can move after a pass (another arrival, CPU stall,
+        // or a missed period). A recovered step may precede the wake.
+        for now in 180..=208 {
+            for delay in 0..=8 {
+                let deadline = 200 + delay;
+                if !early_window(now, 200, deadline) { continue; }
+                for start in [now, deadline, 249, 250, 299, 350] {
+                    let mut pacer = TickPacer::new(50, 200);
+                    let first = pacer.wake(start).first_ms.min(start);
+                    assert!(first >= now, "pass {now}, deadline {deadline}, start {start}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gathering_never_publishes_an_owner_newer_than_the_next_full_step() {
+        let mut pacer = TickPacer::new(50, 100);
+        let waves = WaveClock { crowded: true, ..Default::default() };
+        let mut arrivals = Arrivals::default();
+        for id in 1..=12 { arrivals.record(97, id); }
+        let due = waves.deadline(&pacer, 50, 50, arrivals);
+        assert_eq!(due, 108);
+        assert!(early_window(99, pacer.next_ms, due));
+        assert!(early_window(100, pacer.next_ms, due));
+        assert!(!early_window(101, pacer.next_ms, due));
+        assert!(!early_window(94, pacer.next_ms, 100));
+        assert_eq!(pacer.wake(due).first_ms, 100);
     }
 
     #[test]

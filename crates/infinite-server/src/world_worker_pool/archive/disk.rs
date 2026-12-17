@@ -222,7 +222,7 @@ impl Disk {
             return Ok(committed);
         }
         if base.sequence != 0 && base.sequence % CHECKPOINT_EVERY == 0 {
-            self.index.checkpoint().map_err(journal)?;
+            self.index.checkpoint_with_paced_prune().map_err(journal)?;
         }
         self.retryable = true;
         let (path, mut file) = self.new_file()?;

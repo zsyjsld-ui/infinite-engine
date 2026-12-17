@@ -2,13 +2,16 @@
 //! Only publication runs on the journal owner. Capture is a snapshot of Arc
 //! references. Neither worker can advance the journal or prune later commits.
 use super::{Journal, JournalError, PreparedCheckpoint};
+use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
 type Task<T> = JoinHandle<Result<T, JournalError>>;
 
 enum Phase {
     Prepare(Task<PreparedCheckpoint>),
-    Prune(Task<()>),
+    // Disconnect the pacing channel before joining. A close, transfer or
+    // forced rollover must wait for the IO, never for the idle timers.
+    Prune(Task<()>, Option<Sender<()>>),
 }
 
 #[derive(Default)]
@@ -22,7 +25,8 @@ impl Drop for Pending {
             Some(Phase::Prepare(job)) => {
                 let _ = job.join();
             }
-            Some(Phase::Prune(job)) => {
+            Some(Phase::Prune(job, pace)) => {
+                drop(pace);
                 let _ = job.join();
             }
             None => {}
@@ -35,6 +39,28 @@ fn join<T>(job: Task<T>) -> Result<T, JournalError> {
 }
 
 impl Journal {
+    /// Publish the current checkpoint synchronously, then spread deletion of
+    /// its obsolete files across future IO slots. The next checkpoint, replica
+    /// install and close all join the previous job before reusing the prefix.
+    /// Commits still perform their normal file and directory synchronization.
+    pub fn checkpoint_with_paced_prune(&mut self) -> Result<(), JournalError> {
+        self.drain_background_checkpoint()?;
+        let Some(job) = self.begin_checkpoint()? else {
+            return Ok(());
+        };
+        let prune = self.finish_checkpoint_publish(job.prepare()?)?;
+        let (pace, wake) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("journal-prune".into())
+            .spawn(move || prune.run_paced(wake))
+            .map_err(|error| {
+                self.fail_stop();
+                JournalError::Io(error)
+            })?;
+        self.background.0 = Some(Phase::Prune(worker, Some(pace)));
+        Ok(())
+    }
+
     /// Start encoding a checkpoint of the current committed prefix. Returns
     /// false if one is already running or there is nothing to checkpoint.
     /// Poll on this owner or drain before transferring to a journal service.
@@ -68,7 +94,7 @@ impl Journal {
     pub fn background_checkpoint_ready(&self) -> bool {
         match &self.background.0 {
             Some(Phase::Prepare(job)) => job.is_finished(),
-            Some(Phase::Prune(job)) => job.is_finished(),
+            Some(Phase::Prune(job, _)) => job.is_finished(),
             None => false,
         }
     }
@@ -99,10 +125,13 @@ impl Journal {
                     let worker = thread::Builder::new()
                         .name("journal-prune".into())
                         .spawn(move || prune.run())?;
-                    self.background.0 = Some(Phase::Prune(worker));
+                    self.background.0 = Some(Phase::Prune(worker, None));
                     Ok(false)
                 }),
-            Phase::Prune(job) => join(job).map(|()| true),
+            Phase::Prune(job, pace) => {
+                drop(pace);
+                join(job).map(|()| true)
+            }
         };
         if result.is_err() {
             self.fail_stop();

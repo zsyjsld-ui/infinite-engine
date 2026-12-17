@@ -262,39 +262,8 @@ fn publish(
 /// alive even if the caller drops the Journal while this job is running.
 pub struct CheckpointJob {directory:PathBuf,lock:Arc<WriterLock>,mark:JournalMark,records:Vec<Change>,limits:Limits}
 pub struct PreparedCheckpoint {temporary:Option<PathBuf>,target:PathBuf,lock:Arc<WriterLock>,mark:JournalMark}
-pub(crate) struct CheckpointPruneJob {directory:PathBuf,lock:Arc<WriterLock>,checkpoint_sequence:u64}
-impl CheckpointPruneJob{
- pub(crate) fn run(self)->Result<(),JournalError>{
-  let res=(||->Result<(),JournalError>{
-   point(&self.lock,FileKind::Checkpoint,self.checkpoint_sequence,IoStage::BeforePrune)?;
-   let mut prune_paths:Vec<(u64,PathBuf)>=Vec::new();
-   for item in fs::read_dir(&self.directory)?{
-    let item=item?;
-    let path=item.path();
-    let Some(name)=path.file_name().and_then(|n|n.to_str())else{continue;};
-    if name=="writer.lock"||name.ends_with(".tmp"){continue;}
-    let Some((seq_s,ext))=name.split_once('.')else{continue;};
-    if seq_s.len()!=20||!seq_s.bytes().all(|c|c.is_ascii_digit()){continue;}
-    let Ok(seq)=seq_s.parse::<u64>()else{continue;};
-    let obsolete=match ext{
-     "txn"=>seq<=self.checkpoint_sequence,
-     "checkpoint"=>seq<self.checkpoint_sequence,
-     _=>false,
-    };
-    if obsolete{prune_paths.push((seq,path));}
-   }
-   prune_paths.sort_unstable_by_key(|(seq,_)|*seq);
-   for (_,path) in prune_paths{
-    fs::remove_file(&path)?;
-    point(&self.lock,FileKind::Checkpoint,self.checkpoint_sequence,IoStage::AfterPrune)?;
-   }
-   sync_directory(&self.directory)?;
-   Ok(())
-  })();
-  if res.is_err(){self.lock.stopped.store(true,Ordering::Release);}
-  res
- }
-}
+mod prune;
+pub(crate) use prune::CheckpointPruneJob;
 impl CheckpointJob {
  pub fn mark(&self)->JournalMark{self.mark}
  /// Encode and fsync on a checkpoint worker. Does not publish or prune logs.
@@ -417,10 +386,14 @@ impl Journal {
   if let Err(e)=point(&self.lock,FileKind::Checkpoint,prepared.mark.sequence,IoStage::BeforePublish).and_then(|_|fs::rename(prepared.temporary.as_ref().unwrap(),&prepared.target)){self.fail_stop();return Err(e.into());}
   prepared.temporary=None;
   if let Err(error)=point(&self.lock,FileKind::Checkpoint,prepared.mark.sequence,IoStage::AfterPublish).and_then(|_|point(&self.lock,FileKind::Checkpoint,prepared.mark.sequence,IoStage::BeforeDirectorySync)).and_then(|_|sync_directory(&self.directory)){self.fail_stop();return Err(JournalError::Published{mark:prepared.mark,error});}
+  // Freeze the exact durable prefix. No directory scan racing new commits
+  // and no assumption that an installed replica has a contiguous old log.
+  let previous = self.checkpoint_sequence;
+  let covered = self.logs.range(..=prepared.mark.sequence).map(|(&seq,_)|seq).collect();
   self.checkpoint_sequence=prepared.mark.sequence;
   self.logs.retain(|&sequence,_|sequence>self.checkpoint_sequence);
   self.log_bytes=self.logs.values().sum();
-  Ok(CheckpointPruneJob{directory:self.directory.clone(),lock:Arc::clone(&self.lock),checkpoint_sequence:self.checkpoint_sequence})
+  Ok(CheckpointPruneJob{directory:self.directory.clone(),lock:Arc::clone(&self.lock),checkpoint_sequence:self.checkpoint_sequence,previous,covered})
  }
  /// Publish on the serialized journal owner. An older captured sequence is
  /// valid: prune only its prefix, never transactions committed during prepare.

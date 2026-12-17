@@ -756,6 +756,10 @@ cargo test --locked --release -p infinite-cluster --features fault-injection --l
 
 独立使用 `Journal` 时可调用 `start_background_checkpoint()` 启动任务，随后由同一日志所有者轮询 `poll_background_checkpoint()`。通过 `background_checkpoint_pending()` 区分空闲和未完成状态。`background_checkpoint_ready()` 表示当前后台阶段已结束，可以推进下一步。发布检查点时仍需同步目录。通过 `status()` 取得只读失败标志，持有它不会延长写锁寿命，也不能据此判断日志是否正常关闭。需要等待任务结束时使用 `drain_background_checkpoint()`。显式关闭日志或移交给 `JournalService` 时会等待已启动的任务结束。
 
+投票副本和离线角色索引使用 `checkpoint_with_paced_prune()`。检查点的编码、文件同步、发布和目录同步仍在日志所有者上完成，只有发布成功后才把上一个检查点和本次覆盖的事务序号交给后台清理。同一进程内的后台清理任务共用删除额度，每 32 ms 预约一个文件。文件删除和最后一次目录同步不占用预约锁。多进程分开计时，系统调度可能使实际执行时间偏离预约时间。
+
+每本日志同一时间最多清理一个已发布的前缀。清理期间仍可按原有确认规则提交新事务。再次调用该方法、安装副本镜像和显式关闭时会先取消限速等待并等前一项清理结束。清理失败会锁停写入，恢复时从最新检查点重放后续事务。中途退出可能留下已覆盖的旧文件，重新打开时按原有规则清理。普通 `checkpoint()` 仍同步完成清理。
+
 后台任务或发布失败时停止写入。从 `submitter.checkpoint_error()` 查看错误，关闭并重新打开原日志，核对恢复结果后再接入。检查点失败不会撤销先前已确认的事务。日志格式与同步检查点一致。
 
 [调度器恢复测试](../crates/infinite-cluster/src/scheduler/durable/tests.rs) 覆盖进程中断、写入失败、清单不匹配和 300 张地图的连续分配。[双节点 WebSocket 测试](../crates/infinite-server/tests/multi_room_edge_daemon_g13.rs) 演示从旧运行时采集角色位置与生命值，在另一台宿主恢复并重新连接。

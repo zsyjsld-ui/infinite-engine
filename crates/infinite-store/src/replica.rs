@@ -180,7 +180,7 @@ impl Voter {
 
     fn persist(&mut self,next:State,mut changes:Vec<Change>) -> Result<(),Error> {
         if self.disk.retained_log_files() >= 512 || self.disk.retained_log_bytes() >= 32*1024*1024 {
-            self.disk.checkpoint()?;
+            self.disk.checkpoint_with_paced_prune()?;
         }
         changes.insert(0,Change { key:META,value:Some(metadata(self.id,next)) });
         self.disk.commit(self.disk.mark(),&changes)?;
