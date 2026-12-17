@@ -150,6 +150,8 @@ class Node:
                 raw = base64.b64decode(pin)
                 if len(raw)==32 and any(raw):
                     result.update(wt=wt, wtCertHashSha256=pin)
+                    if type(data.get("wtCommandAssist")) is int and data["wtCommandAssist"] == 1:
+                        result["wtCommandAssist"] = 1
             result.update(ws=f"{self.public}/line/{slot}/ws", maintenanceCheck=True)
             return 200, {}, result
         except ERRORS:

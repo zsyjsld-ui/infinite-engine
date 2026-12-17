@@ -1,6 +1,7 @@
 // Browser boundary only: sockets (WebTransport QUIC BiStream + UDP Datagrams & WebSocket fallback),
 // buffers and render samples. All authoritative decoding, collision, planning and prediction execute in shared Rust/WASM.
 
+import { CommandAssist } from './command-assist.mjs';
 import { EchoWindow } from './session.mjs';
 
 // Keep transport timing per connection. Only a matching movement receipt
@@ -430,19 +431,21 @@ export class AdaptiveTransport {
       input: !socket.isWebTransport ? 'websocket' :
         now < (socket.preferStreamUntil ?? 0) ? 'stream' : path.pause ? 'probing' : 'datagram',
       inputFallbacks: path.count,
+      ...(path.assist && { assist:path.assist.diagnostics() }),
       attackRetries: path.attackRetries ?? 0,
       attackMs: now - path.attackAt <= 3000 ? Math.round(path.attackMs) : null,
     };
   }
 
-  open({ ws, wt, wtCertHashSha256 }) {
+  open({ ws, wt, wtCertHashSha256, wtCommandAssist }) {
     const now = performance.now();
     for (const [key, expiry] of this.#blocked) {
       if (expiry <= now) this.#blocked.delete(key);
     }
     let origin, wtPath;
     let pin;
-    if (wt && !this.#forceWebSocket && typeof globalThis.WebTransport === 'function') {
+    const forced = this.#forceWebSocket;
+    if (wt && typeof globalThis.WebTransport === 'function') {
       try {
         const url = new URL(wt);
         if (url.protocol === 'https:') {
@@ -474,9 +477,12 @@ export class AdaptiveTransport {
       (preference?.until > now && preference.delay >= threshold) ||
       (proven && combat?.until > now && combat.delay >= threshold)
     );
-    if (!origin || pin?.byteLength !== 32 || this.#blocked.has(origin) || better) {
+    if (forced || !origin || pin?.byteLength !== 32 || this.#blocked.has(origin) || better) {
       const socket = new WebSocket(ws);
       this.#progress.set(socket, { tcp: true, tcpPath });
+      if (tcpPath && origin && wtCommandAssist === 1 && pin?.byteLength === 32) {
+        route(socket).assist = new CommandAssist(socket, () => connectWebTransportSocket(wt, pin));
+      }
       return socket;
     }
     const socket = connectWebTransportSocket(wt, pin);
@@ -676,6 +682,7 @@ export class NativeClient {
       this._clearAttack();
     }
     if (this.combatTiming?.pending.size) this.combatTiming.confirm(received,performance.now());
+    if (received >= this.seq) this._assist?.cancel();
     if (received > this.lastAckedServerSeq) this.lastAckedServerSeq = received;
     const state = this.unackedMove;
     if (!state || received < state.seq) return;
@@ -740,6 +747,8 @@ export class NativeClient {
     this._unackedMoveTimer = setTimeout(pulse, initialDelayMs);
   }
   resetMap(mapBytes, mode = this.mode) {
+    this._assist?.close();
+    this._assist = null;
     this._clearAttack();
     this._clearUnackedMove();
     this.mode = mode;
@@ -919,6 +928,11 @@ export class NativeClient {
     this.lastOrderedSeq = seq;
     socket.send(this.sealWire(packet));
     if (kind === 5) this._trackAttack(socket, seq, packet, mirrored);
+    const path = routes.get(socket);
+    if (!hybrid && path?.assist) {
+      this._assist = path.assist;
+      path.assist.watch(this, path, seq, kind, packet);
+    }
   }
   send(socket, kind, x, y, nowUs) {
     if (!this.ready || socket.readyState !== 1 || socket.bufferedAmount > 4096) return false;
@@ -944,6 +958,8 @@ export class NativeClient {
     return this.sealWire(this.output(this.e.make_ping(BigInt(nowUs))));
   }
   disconnect() {
+    this._assist?.close();
+    this._assist = null;
     this._clearAttack();
     this.combatTiming?.suspend();
     this._clearUnackedMove();

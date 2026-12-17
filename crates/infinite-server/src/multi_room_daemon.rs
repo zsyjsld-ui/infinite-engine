@@ -76,6 +76,8 @@ use crate::{
 pub mod recovery;
 pub(crate) mod admission;
 mod ingress;
+#[cfg(feature = "webtransport")]
+pub(crate) mod assist;
 pub use ingress::IngressStats;
 mod archive;
 mod trunk_opens;
@@ -440,6 +442,8 @@ struct EdgeDaemonShared {
     recovery: Option<Arc<crate::quorum::world::reconnect::Gate>>,
     connections: Arc<Semaphore>,
     ingress: Arc<ingress::Gate>,
+    #[cfg(feature = "webtransport")]
+    assist_offers: assist::Offers,
     reconnect_grace: Duration,
     view_half_width: i32,
     view_half_height: i32,
@@ -856,6 +860,8 @@ impl MultiRoomEdgeServer {
             recovery:world.map(|(_,r)|r),
             connections:Arc::new(Semaphore::new(config.max_connections.max(8))),
             ingress: ingress::Gate::new(config.max_connections),
+            #[cfg(feature = "webtransport")]
+            assist_offers: assist::Offers::new(config.max_connections.max(8)),
             reconnect_grace,
             view_half_width: config.view_half_width,
             view_half_height: config.view_half_height,
@@ -2571,6 +2577,8 @@ async fn handle_edge_ws_connection(
     let mut rate_limiter = shared
         .inbound_rate_limit
         .map(|cfg| TokenBucketLimiter::new(cfg, Instant::now()));
+    #[cfg(feature = "webtransport")]
+    let mut assist = assist::Session::default();
     let mut outbox = crate::edge_outbox::EdgeOutbox::default();
 
     use crate::quorum::world::reconnect::End;
@@ -2632,6 +2640,33 @@ async fn handle_edge_ws_connection(
                 let sent = shared.now_ms();
                 if sent.saturating_sub(now) >= 50 { packing.slow_path(sent); }
             }
+            auxiliary = async {
+                #[cfg(feature = "webtransport")]
+                { assist.next().await }
+                #[cfg(not(feature = "webtransport"))]
+                { std::future::pending::<Option<Vec<u8>>>().await }
+            } => {
+                #[cfg(not(feature = "webtransport"))]
+                let _ = auxiliary;
+                #[cfg(feature = "webtransport")]
+                {
+                    let Some(raw) = auxiliary else { assist.detach(); continue; };
+                    if rate_limiter.as_mut().is_some_and(|limit| !limit.allow(raw.len(), Instant::now())) {
+                        assist.detach();
+                        continue;
+                    }
+                    let Ok(InboundFrameOutcome::Forward(plain)) =
+                        session_guard.open_inbound_datagram(&raw, shared.now_ms()) else {
+                        assist.detach();
+                        continue;
+                    };
+                    if let InboundRoute::LocalShard { shard_id, token, inbound_tx } = &inbound_route {
+                        assist.forward(token.epoch, plain, true, |pkt| {
+                            shared.enqueue_input(*shard_id, *token, inbound_tx, pkt).is_ok()
+                        });
+                    }
+                }
+            }
             maybe_in = ws.next() => {
                 if let Some(Ok(message)) = &maybe_in {
                     shared.bytes_rcvd_delta.fetch_add(message.len() as u64, Ordering::Relaxed);
@@ -2652,6 +2687,10 @@ async fn handle_edge_ws_connection(
                         match session_guard.open_inbound(&bin, shared.now_ms()) {
                             Ok(InboundFrameOutcome::Forward(plain)) => {
                                 if packing.consume(&plain, &shared.packing) { continue; }
+                                #[cfg(feature = "webtransport")]
+                                if matches!(inbound_route, InboundRoute::LocalShard { .. })
+                                    && !session_guard.requires_owner_ack()
+                                    && assist.bind(&shared.assist_offers, &plain) { continue; }
                                 // Microsecond-direct I/O `NM04::Ping -> Pong` fastpath: eliminates
                                 // 50ms simulation-tick queueing jitter and `IVPC` trunk roundtrips!
                                 if plain.starts_with(b"NM04") {
@@ -2677,7 +2716,13 @@ async fn handle_edge_ws_connection(
                                 }
                                 match &inbound_route {
                                     InboundRoute::LocalShard { shard_id, token, inbound_tx } => {
-                                        if shared.enqueue_input(*shard_id, *token, inbound_tx, plain).is_err() { break End::Queue; }
+                                        #[cfg(feature = "webtransport")]
+                                        let ok = assist.forward(token.epoch, plain, false, |pkt| {
+                                            shared.enqueue_input(*shard_id, *token, inbound_tx, pkt).is_ok()
+                                        });
+                                        #[cfg(not(feature = "webtransport"))]
+                                        let ok = shared.enqueue_input(*shard_id, *token, inbound_tx, plain).is_ok();
+                                        if !ok { break End::Queue; }
                                     }
                                     InboundRoute::VpcTrunk { trunk, tunnel_id } => {
                                         if !trunk.send_client_to_authority(*tunnel_id, plain) { break End::Queue; }
@@ -2842,6 +2887,49 @@ async fn handle_edge_wt_connection(
     shared
         .bytes_rcvd_delta
         .fetch_add(hello_bytes.len() as u64, Ordering::Relaxed);
+
+    if hello_bytes == b"WTA1" {
+        // The grant is returned only over this WT stream. Claiming it requires
+        // a live authenticated WS session handled by this exact edge.
+        let _slot = shared.assist_offers.admit(shared.connections.available_permits())?;
+        let mut offer = shared.assist_offers.create()?;
+        let challenge = [b"WTA1".as_slice(), &offer.key].concat();
+        until_shutdown(&mut stop, timeout(WS_SEND_TIMEOUT,
+            write_wt_bistream_frame(&mut bi_tx, &challenge))).await?
+            .map_err(|_| "assist challenge timeout")??;
+        let link = until_shutdown(&mut stop, timeout(Duration::from_secs(4), &mut offer.bound))
+            .await?.map_err(|_| "assist bind timeout")?.map_err(|_| "assist closed")?;
+        drop(offer);
+        let _source = pending.admitted();
+        until_shutdown(&mut stop, timeout(WS_SEND_TIMEOUT,
+            write_wt_bistream_frame(&mut bi_tx, b"WTA2"))).await?
+            .map_err(|_| "assist ready timeout")??;
+        shared.bytes_sent_total.fetch_add(40, Ordering::Relaxed);
+        let mut window = Instant::now();
+        let mut count = 0u8;
+        loop {
+            let packet = tokio::select! {
+                _ = wait_shutdown(&mut stop) => break,
+                _ = link.closed() => break,
+                read = timeout(Duration::from_secs(35), quinn_conn.read_datagram()) => {
+                    let Ok(Ok(packet)) = read else { break };
+                    packet
+                }
+            };
+            shared.bytes_rcvd_delta.fetch_add(packet.len() as u64, Ordering::Relaxed);
+            if window.elapsed() >= Duration::from_secs(1) {
+                window = Instant::now();
+                count = 0;
+            }
+            count += 1;
+            let Some((qid, payload)) = decode_h3_datagram(&packet) else { break };
+            if count > 12 || qid != quarter_stream_id || !matches!(payload.len(), 40 | 68) { break; }
+            // A full input path always leaves the original WS delivery intact.
+            if link.try_send(payload.to_vec()).is_err() { break; }
+        }
+        quinn_conn.close(0u32.into(), b"assist ended");
+        return Ok(());
+    }
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(128);
     let ingress_order = shared.allocate_session_order()?;

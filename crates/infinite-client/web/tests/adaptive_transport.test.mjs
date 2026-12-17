@@ -522,3 +522,19 @@ test('exact attack tails with fast clocks influence only the next matching grant
   advance(31000);
   (await open()).close();
 });
+
+test('temporary command assistance requires WSS and a pinned, explicitly capable WT peer', t => {
+  const { policy } = setup(t);
+  const capable = { ...session, wtCommandAssist:1 };
+  const primary = policy.open(capable);
+  assert.equal(primary.isWebTransport, true);
+  primary._finalizeClose(1006, 'wt-start-timeout');
+  for (const grant of [session, { ...capable, wtCommandAssist:true },
+      { ...capable, ws:'ws://example.test/ws' }, { ...capable, wtCertHashSha256:null }]) {
+    const ws = policy.open(grant);
+    assert.equal(policy.diagnostics(ws)?.assist, undefined);
+  }
+  const ws = policy.open(capable);
+  assert.equal(ws.url, session.ws);
+  assert.deepEqual(policy.diagnostics(ws).assist, { state:'idle', copies:0 });
+});

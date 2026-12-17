@@ -2147,7 +2147,13 @@ class LoginTest(unittest.TestCase):
             node=login.Node(row)
             result=node.request(2,100,login.SESSION)[2]
             self.assertEqual((result["wt"],result["wtCertHashSha256"]),(url,pin))
-            response.read.return_value=json.dumps(dict(data,wtCertHashSha256="broken"))
+            self.assertNotIn("wtCommandAssist",result)
+            for value in [True, "1", 2, 1]:
+                response.read.return_value=json.dumps(dict(data,wtCommandAssist=value))
+                self.assertEqual("wtCommandAssist" in node.request(2,100,login.SESSION)[2],
+                                 type(value) is int and value == 1)
+            response.read.return_value=json.dumps(dict(data,wtCertHashSha256="broken",wtCommandAssist=1))
+            self.assertNotIn("wtCommandAssist",node.request(2,100,login.SESSION)[2])
             self.assertNotIn("wt",node.request(2,100,login.SESSION)[2])
 
     def test_quality_expires_and_cannot_steer_other_clients(self):

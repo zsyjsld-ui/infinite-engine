@@ -230,7 +230,7 @@ impl World {
         #[cfg(feature="webtransport")]
         if let Some(host)=self.host.upgrade().filter(|h|h.ws_endpoint()==self.ws_endpoint()) {
             if let (Some(wt),Some(pin))=(host.webtransport_endpoint(),host.webtransport_cert_hash_sha256()) {
-                fields.push_str(&format!(r#","wt":{},"wtCertHashSha256":"{}""#,
+                fields.push_str(&format!(r#","wt":{},"wtCertHashSha256":"{}","wtCommandAssist":1"#,
                     crate::edge_http::json_quote(wt),Base64::encode_string(&pin)));
             }
         }

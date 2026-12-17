@@ -209,6 +209,55 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "webtransport")]
+    #[test]
+    fn assisted_ws_hits_once_and_late_movement_cannot_restart_after_stop() {
+        use crate::multi_room_daemon::assist::Session;
+        for early in [true, false] {
+            let (mut map, _rx, enemy) = pair(early);
+            let health = |m: &BattleWorldShard| m.runtime.movement().world().health(enemy).unwrap().current;
+            let before = health(&map);
+            let tx = map.peer_inbound_sender(1).unwrap();
+            let mut route = Session::default();
+            let mut send = |sequence, input, auxiliary| {
+                let bytes = battle::command(battle::Command {
+                    epoch: FIRST.epoch, sequence, revision: 0, input,
+                }).unwrap();
+                route.forward(FIRST.epoch, bytes, auxiliary, |b| tx.try_send(b).is_ok())
+            };
+            let attack = BattleInput::Attack(enemy);
+            let movement = BattleInput::Move(Input::Direction { x: 32767, y: 0 });
+            let stop = BattleInput::Move(Input::Stop);
+            assert!(send(1, attack, true));
+            assert!(!send(1, attack, true));
+            if early { map.early_attack(FIRST, 116).unwrap(); }
+            for tick in 3..=7 { map.step_tick(tick, tick * 50, 1024).unwrap(); }
+            assert_eq!(before - health(&map), 10);
+            assert!(send(2, BattleInput::CancelAttack, true));
+            assert!(send(3, movement, true));
+            map.step_tick(8, 400, 1024).unwrap();
+            assert!(send(4, stop, true));
+            map.step_tick(9, 450, 1024).unwrap();
+            let stopped = map.runtime.movement().view(1).unwrap().position;
+            // The entire reliable backlog arrives after the stop.
+            assert!(send(1, attack, false));
+            assert!(send(2, BattleInput::CancelAttack, false));
+            assert!(send(3, movement, false));
+            assert!(send(4, stop, false));
+            assert!(!send(3, movement, true));
+            for tick in 10..=24 {
+                map.step_tick(tick, tick * 50, 1024).unwrap();
+                let view = map.runtime.view(1).unwrap();
+                assert_eq!(view.received_sequence, 4);
+                assert_eq!(view.target, None);
+                let actor = map.runtime.movement().view(1).unwrap();
+                assert_eq!(actor.input, Input::Stop);
+                assert_eq!(actor.position, stopped);
+            }
+            assert_eq!(before - health(&map), 10);
+        }
+    }
+
     #[test]
     fn ordinary_step_can_release_one_new_attack_before_observer_frames() {
         use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
