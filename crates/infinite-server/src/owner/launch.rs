@@ -219,18 +219,24 @@ impl Launch {
     /// After stopping the console, stop standby candidates first and
     /// drain the leader while all voters are still running. Retry on error.
     pub async fn stop_candidate(&self, limit:Duration) -> Result<(),crate::quorum::Error> {
-        let _change=self.0.changes.lock().await;
+        let change=self.0.changes.clone().lock_owned().await;
         let service=self.0.state.lock().unwrap().mounted.as_mut().and_then(|m|{
             let epoch=m.epoch();
             m.service.take().map(|s|(s,epoch))
         });
-        if let Some((mut service,epoch))=service {
-            if let Err(e)=service.retire(&self.0,epoch,limit).await {
-                self.0.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
+        let Some((mut service,epoch))=service else {return Ok(())};
+        // A caller's timeout must not drop the only owner of pending saves.
+        // Keep the station and serialization guard until completion or put
+        // the same supervisors back before allowing another stop attempt.
+        let site=self.0.clone();
+        tokio::spawn(async move {
+            let _change=change;
+            if let Err(e)=service.retire(&site,epoch,limit).await {
+                site.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
                 return Err(e);
             }
-        }
-        Ok(())
+            Ok(())
+        }).await.map_err(|_|crate::quorum::Error::Stopped)?
     }
 
     pub fn active(&self) -> Option<World> {

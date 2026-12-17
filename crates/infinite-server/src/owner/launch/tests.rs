@@ -278,3 +278,24 @@ async fn starter_recovery_checks_every_lane_and_reopens_the_original_history() {
     assert_eq!(first.0.group().unwrap().history_id(),third.0.group().unwrap().history_id());
     third.stop_candidate(LIMIT).await.unwrap();
 }
+
+#[tokio::test]
+async fn cancelling_the_waiter_keeps_the_stop_guard_and_supervisors() {
+    let lab=Lab::new();
+    let (site,node)=lab.enroll(1,2).await.unwrap();
+    let all=[Arc::new(node)];
+    let body=request_list(&all).await;
+    deploy(&all,&body,true).await.unwrap();
+    deploy(&all,&body,false).await.unwrap();
+    let (_,world)=leader(std::slice::from_ref(&site)).await;
+    {
+        let mut wait=Box::pin(site.stop_candidate(LIMIT));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+    }
+    // On this current-thread runtime the drain has not had a turn yet.
+    // Losing its waiter must not make an empty service look like success.
+    assert!(site.0.changes.try_lock().is_err());
+    site.stop_candidate(LIMIT).await.unwrap();
+    assert!(site.active().is_none());
+    assert!(world.checkpoint().await.is_err());
+}

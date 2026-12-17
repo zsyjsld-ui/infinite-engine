@@ -15,13 +15,14 @@ mod stream;
 pub use snapshot::SnapshotTransfers;
 pub(crate) use wire::{read as read_frame, write as write_frame};
 mod fence;
+mod local_write;
 pub(crate) use fence::Fence;
 pub mod world;
 pub(crate) mod players;
 pub use players::{ArchiveRecoveryStats, Archives, ArchiveSpec};
 use wire::*;
 
-type Shared = Arc<Mutex<Voter>>;
+type Shared = Arc<local_write::LocalVoter>;
 const BEAT: Duration = Duration::from_millis(650);
 const RPC: Duration = Duration::from_secs(2);
 pub(crate) const UPLOAD_SAMPLE:usize=12*1024;
@@ -63,7 +64,7 @@ impl Layout {
 struct Tail {
     defer:Mutex<std::time::Instant>,
     // Weak references only. A candidate cannot keep a stopped voter alive.
-    local: [Mutex<std::sync::Weak<Mutex<Voter>>>; 3],
+    local: [Mutex<std::sync::Weak<local_write::LocalVoter>>; 3],
     moved: [std::sync::OnceLock<SocketAddr>;3],
     transfers: Mutex<SnapshotTransfers>,
     flow: Arc<stream::Flow>,
@@ -225,7 +226,7 @@ impl Group {
         self.serve_replica(listener,id,self.members[index].key,voter)
     }
     fn serve_replica(&self,listener:TcpListener,id:Identity,key:[u8;32],voter:Voter) -> Result<Replica,Error> {
-        let shared=Arc::new(Mutex::new(voter));
+        let shared=Arc::new(local_write::LocalVoter::new(voter,self.layout));
         *self.tail.local[id.member as usize].lock().unwrap()=Arc::downgrade(&shared);
         Replica::serve(listener,id,key,shared,self.tail.flow.clone())
     }
@@ -276,9 +277,13 @@ impl Group {
     }
 
     async fn contact(&self,request:Request,send_body:[bool;3]) -> Result<Round,Error> {
-        let mut work=JoinSet::new();
         let limit=if request.kind!=INSTALL { RPC }
             else if request.body.len() >= 128*1024 { BULK_LIMIT } else { RECOVERY };
+        self.contact_until(request,send_body,limit).await
+    }
+
+    async fn contact_until(&self,request:Request,send_body:[bool;3],limit:Duration) -> Result<Round,Error> {
+        let mut work=JoinSet::new();
         let data=matches!(request.kind,PULSE|APPEND);
         let mut may_detach=data;
         let request=Arc::new(request);
@@ -392,8 +397,8 @@ impl Group {
 impl Mirror {
     fn round(&mut self, q:Request) -> Result<Round,TxError> {
         if self.stopped() { return Err(TxError::Stopped); }
-        let start=fence::Start::now();
-        match self.runtime.block_on(self.group.round(q)) {
+        let mut start=fence::Start::now();
+        match self.runtime.block_on(self.group.write_or_round(q,&self.alive,&mut start)) {
             Ok(r) if r.highest<=self.term && self.alive.renew(start) => Ok(r),
             _ => {
                 self.alive.revoke();

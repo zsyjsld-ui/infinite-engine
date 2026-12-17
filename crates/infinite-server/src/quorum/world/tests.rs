@@ -449,3 +449,52 @@ async fn connected_player_can_return_under_load_but_new_grants_wait() {
 }
 
 mod checkpoints;
+
+#[tokio::test]
+async fn slow_local_append_keeps_drain_retryable_without_early_confirmation() {
+    let mut lab=Lab::new(Layout::World).await;
+    let health=Arc::new(Mutex::new(Vec::new()));
+    let mut c=config(1,lab.dir.clone());
+    c.checkpoint_interval=Duration::from_secs(60);
+    let mut first=candidate(&lab.group,c,health.clone());
+    let old=first.wait_active(LIMIT).await.unwrap().client;
+    let ticket=old.grant(PLAYER).await.unwrap();
+    let _live=socket(&old,ticket.token_bytes,true).await;
+    for link in &lab.group.tail.local {
+        *link.lock().unwrap().upgrade().unwrap().pause.lock().unwrap()=Some(Duration::from_secs(5));
+    }
+    // Wait longer than both the usual RPC and the serving window.
+    assert!(first.drain_world(Duration::from_millis(3300)).await.is_err());
+    assert_eq!(first.active().unwrap().client.epoch(),old.epoch());
+    assert!(old.grant(PLAYER).await.is_err());
+    first.drain_world(LIMIT).await.unwrap();
+    let mut second=candidate(&lab.group,config(2,lab.dir.clone()),health.clone());
+    let new=second.wait_active(LIMIT).await.unwrap().client;
+    assert!(new.epoch()>old.epoch());
+    let ticket=new.grant(PLAYER).await.unwrap();
+    let _again=socket(&new,ticket.token_bytes,true).await;
+    assert_eq!(*health.lock().unwrap(),[93,93]);
+    second.drain_world(LIMIT).await.unwrap();
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn prolonged_local_stall_fences_the_old_world_even_if_votes_finish_later() {
+    let mut lab=Lab::new(Layout::World).await;
+    let mut c=config(1,lab.dir.clone());
+    c.checkpoint_interval=Duration::from_secs(60);
+    let mut first=candidate(&lab.group,c,Arc::default());
+    let old=first.wait_active(LIMIT).await.unwrap().client;
+    for link in &lab.group.tail.local {
+        *link.lock().unwrap().upgrade().unwrap().pause.lock().unwrap()=Some(Duration::from_secs(9));
+    }
+    let start=Instant::now();
+    assert!(first.retire(old.epoch(),Duration::from_secs(12)).await.is_err());
+    assert!(start.elapsed()>=Duration::from_secs(7));
+    assert!(!old.fence.valid());
+    assert!(first.active().is_none());
+    sleep(Duration::from_secs(2)).await;
+    assert!(!old.fence.valid());
+    assert!(old.checkpoint().await.is_err());
+    lab.stop().await;
+}

@@ -18,11 +18,20 @@ pub(super) struct Checkpoints {
     due: BTreeSet<(Instant, u64)>,
     coverage: BTreeSet<(Instant, u64)>,
     next_batch: Option<Instant>,
+    origin: Option<Instant>,
     pub unprotected: usize,
     pub written: u64,
     pub unchanged: u64,
     pub capture_errors: u64,
     pub pressured: bool,
+}
+
+// Pull first captures into common slots without delaying any role or
+// changing the 15 s interval after capture. A shard keeps its own phase.
+// Subsequent captures in one batch already share the same deadline.
+fn first_deadline(origin: Instant, now: Instant, original: Instant) -> Instant {
+    let aligned = origin + Duration::from_secs(original.duration_since(origin).as_secs());
+    aligned.max(now + Duration::from_secs(1)).min(original)
 }
 
 impl Checkpoints {
@@ -33,7 +42,9 @@ impl Checkpoints {
         // cannot keep pushing the first deadline into the future.
         let key = id ^ (u64::from(map.0) << 32) ^ (u64::from(channel.0) << 16);
         let spread = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52;
-        let mut due = now + Duration::from_millis(1000 + spread * 4000 / 4096);
+        let original = now + Duration::from_millis(1000 + spread * 4000 / 4096);
+        let origin = *self.origin.get_or_insert(now);
+        let mut due = first_deadline(origin, now, original);
         if let Some(old) = self.remove(id) { due = due.min(old.due); }
         self.tracked.insert(id, Track { epoch: token.epoch, due, covered: now, verified: false });
         self.due.insert((due, id));
@@ -115,5 +126,25 @@ impl BattleWorldShard {
         if a.checkpoints.due.first().is_some_and(|(due, _)| *due <= now) {
             a.checkpoints.next_batch = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_deadlines_merge_without_delaying_the_original_capture() {
+        let origin = Instant::now();
+        let mut slots = BTreeSet::new();
+        for i in 0..4000 {
+            let now = origin + Duration::from_millis(i % 1000);
+            let original = now + Duration::from_millis(1000 + i);
+            let due = first_deadline(origin, now, original);
+            assert!(due >= now + Duration::from_secs(1) && due <= original);
+            assert!(original.duration_since(due) < Duration::from_secs(1));
+            if i >= 1000 { slots.insert(due); }
+        }
+        assert_eq!(slots.len(), 4);
     }
 }

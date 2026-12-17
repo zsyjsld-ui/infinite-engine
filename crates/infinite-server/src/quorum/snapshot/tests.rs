@@ -165,7 +165,7 @@ async fn unsupported_probe_and_empty_peer_fall_back_to_full_images() {
     let listener = TcpListener::bind(g.members[2].address).await.unwrap();
     let identity = g.identity(2).unwrap();
     let key = g.members[2].key;
-    let local = Arc::new(Mutex::new(Voter::open(lab.dir.join("2"), identity).unwrap()));
+    let local = Arc::new(local_write::LocalVoter::new(Voter::open(lab.dir.join("2"), identity).unwrap(),g.layout));
     let target = local.clone();
     let legacy = tokio::spawn(async move {
         for _ in 0..2 { drop(listener.accept().await.unwrap()); }

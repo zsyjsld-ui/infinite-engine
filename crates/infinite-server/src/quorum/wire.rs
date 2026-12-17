@@ -218,7 +218,7 @@ pub(super) fn respond(voter: &Shared, kind: u8, term: u128, head: JournalMark, b
         FETCH => v.fetch(term,head).map(|data| body=data),
         INSTALL => v.install(term,head,bytes),
         PULSE => v.pulse(term,head),
-        APPEND => v.append(term,bytes),
+        APPEND => voter.append(&mut v,term,head,bytes),
         _ => return Err(Error::Transport),
     };
     let code=match result {

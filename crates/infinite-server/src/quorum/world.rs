@@ -429,6 +429,7 @@ async fn drive(host:Arc<UnifiedEdgeHost>,checkpoints:Arc<Checkpoints>,mut images
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut monitor=tokio::time::interval(BEAT);
     let mut draining=false;
+    let mut drained=false;
     loop {
         let command=tokio::select! {
             _=timer.tick(),if !draining=>None,
@@ -439,6 +440,12 @@ async fn drive(host:Arc<UnifiedEdgeHost>,checkpoints:Arc<Checkpoints>,mut images
             request=commands.recv()=>match request { Some(request)=>Some(request),None=>break },
         };
         let reply=match command {
+            Some(Command::Drain(tx)) if drained=>{
+                // The original waiter may have timed out during the final
+                // capture. The simulation is stopped and cannot get dirtier.
+                let _=tx.send(if fence.ready() {Ok(())} else {Err(Error::Stopped)});
+                continue;
+            }
             Some(Command::Drain(tx))=>{
                 draining=true;
                 if let Err(e)=host.flush_world_for_stop().await {
@@ -453,6 +460,7 @@ async fn drive(host:Arc<UnifiedEdgeHost>,checkpoints:Arc<Checkpoints>,mut images
         };
         let result=checkpoints.capture(&host,fence,&mut images).await;
         if let Err(e)=&result { eprintln!("部分地图快照未确认，请检查对应恢复点。{e:?}"); }
+        if draining && result.is_ok() { drained=true; }
         if let Some(tx)=reply { let _=tx.send(result); }
     }
 }
