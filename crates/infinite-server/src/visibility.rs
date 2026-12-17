@@ -418,6 +418,22 @@ impl BattleVisibility{
   }
   true
  }
+ /// Try a single freshly staged owner reply before building the public view.
+ /// The ordinary end-of-step flush still owns the dirty list entry. Do not
+ /// consume the last slot, split older frames, or bypass a blocked stream.
+ pub(crate) fn flush_attack_reply(&mut self,id:ConnectionId)->bool{
+  if !self.worker_coalesce || self.under_pressure || self.link_busy || !self.motion_headroom {
+   return false;
+  }
+  let Some(slot)=self.slot_mut(id) else{return false;};
+  let w=&mut slot.writer;
+  let available=w.tx.capacity();
+  if w.map_pending || w.faulted || w.unsent_bundle.is_some() || w.staged.len()!=1
+   || available<2 || available!=w.tx.max_capacity(){
+   return false;
+  }
+  w.flush_staged()==1
+ }
  /// Flush connections with newly staged or previously blocked bundles.
  pub fn flush_coalesced(&mut self)->usize{
   let mut sent=0usize;
@@ -619,6 +635,55 @@ impl Visibility{
 mod split_tests {
  use super::*;
  use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
+
+ #[test]
+ fn priority_flush_respects_backlog_and_keeps_the_slot_registered() {
+  let mut v=BattleVisibility::new(1,2).unwrap();
+  v.set_worker_coalesce(true);
+  let (tx,mut rx)=mpsc::channel(3);
+  let rect=ViewRect{min:Default::default(),max:Default::default()};
+  let (id,_)=v.attach(rect,tx.clone()).unwrap();
+  tx.try_send(vec![0]).unwrap();
+  assert!(v.stage_frame(id,vec![1]));
+  assert!(!v.flush_attack_reply(id));
+  assert_eq!(rx.try_recv().unwrap(),[0]);
+  v.set_motion_headroom(false);
+  assert!(!v.flush_attack_reply(id));
+  v.set_motion_headroom(true);
+  v.set_coordinate_stride(2);
+  assert!(!v.flush_attack_reply(id));
+  v.set_coordinate_stride(1);
+  v.set_map_pending(id,true);
+  assert!(!v.flush_attack_reply(id));
+  v.set_map_pending(id,false);
+  assert!(v.flush_attack_reply(id));
+  assert_eq!(rx.try_recv().unwrap(),[1]);
+  assert!(v.stage_frame(id,vec![2]));
+  assert!(v.stage_frame(id,vec![3]));
+  assert!(!v.flush_attack_reply(id));
+  assert_eq!(v.dirty_staged.len(),1);
+  assert_eq!(v.flush_coalesced(),1);
+  let mut seen=Vec::new();
+  visit_coalesced_subframes::<BundleError,_>(&rx.try_recv().unwrap(),|s|{
+   seen.extend_from_slice(s);
+   Ok(())
+  }).unwrap();
+  assert_eq!(seen,[2,3]);
+  assert!(v.dirty_staged.is_empty());
+  assert!(rx.try_recv().is_err());
+ }
+
+ #[test]
+ fn priority_never_takes_the_last_channel_slot() {
+  let mut v=BattleVisibility::new(1,2).unwrap();
+  v.set_worker_coalesce(true);
+  let (tx,mut rx)=mpsc::channel(1);
+  let (id,_)=v.attach(ViewRect{min:Default::default(),max:Default::default()},tx).unwrap();
+  assert!(v.stage_frame(id,vec![1]));
+  assert!(!v.flush_attack_reply(id));
+  assert_eq!(v.flush_coalesced(),1);
+  assert_eq!(rx.try_recv().unwrap(),[1]);
+ }
 
  #[test]
  fn adaptive_quality_changes_encoded_outer_traffic_without_thinning_inner_motion() {

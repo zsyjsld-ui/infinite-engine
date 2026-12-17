@@ -107,9 +107,18 @@ const ACTIVE_OWNER_REFRESH_MS: u64 = 250;
 struct ShardOwnerGate {
     last: Option<(ActorView, Owner)>,
     last_sample_ms: u64,
+    last_priority_ms: Option<u64>,
 }
 
 impl ShardOwnerGate {
+    // Only a new attack intent, never an idle refresh, movement or a
+    // replay. Bound extra sealed writes independently for each session.
+    fn priority_attack(&self, owner: Owner, now_ms: u64) -> bool {
+        owner.target.is_some() && owner.intent == owner.received
+            && self.last.is_some_and(|(_, old)| owner.intent > old.received)
+            && self.last_priority_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 250)
+    }
+
     fn due(&self, view: ActorView, owner: Owner, delayed: bool, queued: bool, now_ms: u64) -> bool {
         let Some((old, old_owner)) = self.last else {
             return true;
@@ -1875,8 +1884,16 @@ impl ManagedWorldShard for BattleWorldShard {
                     self.delayed_motion_players += 1;
                 }
                 if peer.owner_gate.due(mv_view, owner_meta, delayed, self.burst_pressure, now_ms) {
-                    peer.publish_owner(&self.runtime, &mut self.visibility, mv_view, owner_meta,
-                        &mut self.owner_inner_scratch, now_ms);
+                    // Datagram peers already separate time-sensitive state.
+                    // Splitting another envelope changes their loss/retry cadence.
+                    let priority = !peer.datagram_mode
+                        && peer.owner_gate.priority_attack(owner_meta, now_ms);
+                    if peer.publish_owner(&self.runtime, &mut self.visibility, mv_view, owner_meta,
+                        &mut self.owner_inner_scratch, now_ms)
+                        && priority && self.visibility.flush_attack_reply(peer.conn_id)
+                    {
+                        peer.owner_gate.last_priority_ms = Some(now_ms);
+                    }
                 }
             }
         }

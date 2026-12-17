@@ -26,11 +26,11 @@ impl ShardPlayerPeer {
         owner: Owner,
         scratch: &mut Vec<u8>,
         now_ms: u64,
-    ) {
-        let Ok(cursor) = runtime.movement().checkpoint(self.token.id) else { return };
+    ) -> bool {
+        let Ok(cursor) = runtime.movement().checkpoint(self.token.id) else { return false };
         let full = wire::state(view, cursor.as_ref(), now_ms.saturating_mul(1000));
         if self.state_encoder.encode_compact_into(&full, scratch).is_err() {
-            return;
+            return false;
         }
         let accepted = if visibility.worker_coalesce() {
             visibility.stage_owner_compact(self.conn_id, owner, scratch)
@@ -42,6 +42,7 @@ impl ShardPlayerPeer {
             let _ = self.state_encoder.commit_sent(full.into());
             self.owner_gate.published(view, owner, now_ms);
         }
+        accepted
     }
 }
 
@@ -142,6 +143,10 @@ mod tests {
 
     const FIRST: ControlToken = ControlToken { id: 1, epoch: 7 };
     fn pair(enabled: bool) -> (BattleWorldShard, mpsc::Receiver<Vec<u8>>, EntityId) {
+        pair_with_transport(enabled, false)
+    }
+
+    fn pair_with_transport(enabled: bool, datagrams: bool) -> (BattleWorldShard, mpsc::Receiver<Vec<u8>>, EntityId) {
         let n = |v| NonZeroU32::new(v).unwrap();
         let spec = WorldShardSpec::new(MapAsset {
             map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
@@ -150,6 +155,7 @@ mod tests {
         let mut map = BattleWorldShard::from_spec(1, "pk", spec, Box::new(App(enabled))).unwrap();
         let (tx, mut rx) = mpsc::channel(64);
         map.attach_default_player(1, FIRST, None, tx.clone()).unwrap();
+        if datagrams { map.set_peer_datagram_mode(1, true).unwrap(); }
         let other = ControlToken { id: 2, epoch: 8 };
         let (entity, ..) = map.attach_default_player(2, other, None, tx).unwrap();
         map.step_tick(1, 50, 1024).unwrap();
@@ -163,6 +169,56 @@ mod tests {
             epoch: FIRST.epoch, sequence, revision: 0, input,
         }).unwrap();
         map.peer_inbound_sender(1).unwrap().try_send(packet).unwrap();
+    }
+
+    #[test]
+    fn ordinary_step_can_release_one_new_attack_before_observer_frames() {
+        use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
+        for (pressured, datagrams) in [(true, false), (false, true), (false, false)] {
+            let (mut map, mut rx, enemy) = pair_with_transport(false, datagrams);
+            map.set_worker_coalesce(true);
+            map.set_tick_pressure(pressured);
+            let priority = !pressured && !datagrams;
+            enqueue(&map, 1, BattleInput::Attack(enemy));
+            map.step_tick(3, 150, 1024).unwrap();
+            let peer = &map.players[&1];
+            assert_eq!(peer.owner_gate.last_priority_ms, priority.then_some(150));
+            let mut found = 0;
+            let mut batches = 0;
+            while let Ok(frame) = rx.try_recv() {
+                visit_coalesced_subframes::<BundleError, _>(&frame, |sub| {
+                    if let Ok(battle::ServerFrame::Owner(owner, _)) = battle::decode_server(sub) {
+                        if owner.received == 1 {
+                            assert_eq!(owner.target, Some(enemy));
+                            if priority { assert_eq!(batches, 0); }
+                            found += 1;
+                        }
+                    }
+                    Ok(())
+                }).unwrap();
+                batches += 1;
+            }
+            assert_eq!(found, 1);
+        }
+    }
+
+    #[test]
+    fn fresh_intent_needs_a_target_and_a_new_priority_window() {
+        let (mut map, _rx, enemy) = pair(true);
+        let gate = &mut map.players.get_mut(&1).unwrap().owner_gate;
+        let (view, old) = gate.last.unwrap();
+        let attack = Owner { received: 1, intent: 1, target: Some(enemy), ..old };
+        assert!(!ShardOwnerGate::default().priority_attack(attack, 100));
+        assert!(gate.priority_attack(attack, 100));
+        assert!(!gate.priority_attack(Owner { target: None, ..attack }, 100));
+        assert!(!gate.priority_attack(Owner { received: 2, ..attack }, 100));
+        gate.published(view, attack, 100);
+        gate.last_priority_ms = Some(100);
+        assert!(!gate.priority_attack(attack, 500));
+        let next = Owner { received: 2, intent: 2, ..attack };
+        assert!(!gate.priority_attack(next, 99));
+        assert!(!gate.priority_attack(next, 349));
+        assert!(gate.priority_attack(next, 350));
     }
 
     #[test]
