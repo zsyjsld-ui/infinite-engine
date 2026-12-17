@@ -1,4 +1,4 @@
-import { NativeClient, uplinkBusy } from './client.mjs';
+import { NativeClient, connectionBusy } from './client.mjs';
 import { CombatTiming } from './combat-timing.mjs';
 export { AdaptiveTransport, HybridWebTransportSocket, connectWebTransportSocket } from './client.mjs';
 // Socket/presentation bridge. Rust owns command validation, state replication,
@@ -525,7 +525,8 @@ export class NativeBattleClient extends NativeClient {
   #yieldApplication(socket) {
     if (socket.bufferedAmount > APPLICATION_WATERMARK) return true;
     const now=performance.now();
-    if (uplinkBusy(socket,now) && (socket.bufferedAmount > 256 || this.combatTiming?.yielding(now))) {
+    const moving = this.lastMovementSeq > this.lastAckedServerSeq && now-this.lastMovementAt < 120;
+    if (connectionBusy(socket,now) && (socket.bufferedAmount > 256 || moving || this.combatTiming?.yielding(now))) {
       // Keep the old hard stop. Even in sustained combat, yield at most
       // one retry interval for the request at the head of the FIFO.
       this.applicationYieldAt ??= now;

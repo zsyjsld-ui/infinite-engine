@@ -153,3 +153,27 @@ fn scarce_observer_slots_preserve_personal_hits_pins_and_low_health() {
         assert_eq!(s.latest[3].health.unwrap().current, if step == 12 { 80 } else { 88 });
     }
 }
+
+#[test]
+fn isolated_queue_spreads_ambient_damage_and_preserves_personal_and_critical_updates() {
+    let mut f = Fixture::new();
+    let mut s = sender();
+    s.spread_observers = true;
+    f.capture(&[]);
+    f.send(&mut s, &[]);
+    let mut done = [false; 4];
+    for _ in 0..20 {
+        f.capture(&[(1,0,91),(2,3,93),(4,5,19),(6,7,0)]);
+        for i in 8..12 { f.hp(i, 89); }
+        f.send(&mut s, &[f.ids[2]]);
+        let hp = |i:usize| s.latest[i].health.unwrap().current;
+        assert_eq!([hp(0),hp(3),hp(5),hp(7)],[91,93,19,0]);
+        let mut new = 0;
+        for (k,seen) in done.iter_mut().enumerate() {
+            if hp(8+k)==89 && !*seen { *seen=true; new+=1; }
+            if *seen { assert_eq!(hp(8+k),89); }
+        }
+        assert!(new<=1);
+    }
+    assert!(done.into_iter().all(|seen|seen));
+}

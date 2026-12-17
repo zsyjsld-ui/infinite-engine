@@ -52,7 +52,7 @@ struct Peer {
     blocked_since:Option<u64>,confirmed:u64,deferred_ack:Option<[u8;20]>,
     window:Option<SendWindow>,
     motion:Option<MotionPeer>,motion_datagram:bool,prefer_motion:bool,
-    components:Option<ComponentPeer>,next_channel:u8,
+    components:Option<ComponentPeer>,next_channel:u8,protect_owner:bool,
 }
 impl Peer {
     fn total(&self)->usize{self.sender.pending_packet().map_or(0,|p|p.len()+4)}
@@ -161,7 +161,7 @@ impl CombatConnections {
         let stream=self.next_stream.ok_or(NetworkError::StreamExhausted)?;
         let sender=self.sender(stream)?;
         let index=if let Some(i)=self.free.pop(){i}else{let i=self.slots.len()as u32;self.slots.push(Slot{generation:0,peer:None});i};
-        self.slots[index as usize].peer=Some(Peer{stream,sender,attached:true,observed:false,dirty:false,offset:0,sent_once:false,first_sent:None,last_sent:None,blocked_since:None,confirmed:0,deferred_ack:None,window:(self.window_packets>1).then(||SendWindow::new(self.window_packets)),motion:None,motion_datagram:false,prefer_motion:false,components:None,next_channel:0});
+        self.slots[index as usize].peer=Some(Peer{stream,sender,attached:true,observed:false,dirty:false,offset:0,sent_once:false,first_sent:None,last_sent:None,blocked_since:None,confirmed:0,deferred_ack:None,window:(self.window_packets>1).then(||SendWindow::new(self.window_packets)),motion:None,motion_datagram:false,prefer_motion:false,components:None,next_channel:0,protect_owner:false});
         self.next_stream=stream.checked_add(1);self.len+=1;Ok(ConnectionId{index,generation:self.slots[index as usize].generation})
     }
     /// Hand ownership of undelivered events to the host; never silently discard.
@@ -200,16 +200,27 @@ impl CombatConnections {
     pub fn observe_targeted(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect,
         owner:Option<crate::EntityId>,samples:&[(crate::EntityId,bool)],crowd:bool,
         pins:Option<&[crate::EntityId]>,target:Option<crate::EntityId>)->Result<(usize,usize),NetworkError>{
+        self.observe_targeted_with_pressure(id,frame,view,owner,samples,crowd,pins,target,false)
+    }
+
+    /// Reduce only unissued bystander detail on this connection. The caller
+    /// must provide an independent owner feed. Explicit sampling opt-outs,
+    /// visible opponents, reliable events and issued baselines still apply.
+    pub fn observe_targeted_with_pressure(&mut self,id:ConnectionId,frame:&CombatFrame,view:ViewRect,
+        owner:Option<crate::EntityId>,samples:&[(crate::EntityId,bool)],crowd:bool,
+        pins:Option<&[crate::EntityId]>,target:Option<crate::EntityId>,protect_owner:bool)->Result<(usize,usize),NetworkError>{
         let prioritize=self.prioritize_motion;
-        let limited=self.conserve_crowd;
+        let limited=self.conserve_crowd || (protect_owner && crowd && owner.is_some());
         let p=self.peer_mut(id)?;
         p.sender.conserve_observers=limited;
+        p.sender.spread_observers=protect_owner && crowd;
         let waiting=p.observed && p.dirty && p.sender.has_unpublished_changes();
         let report=p.sender.observe_interested(frame,view,p.window.as_ref().map_or(0,SendWindow::events),
             owner,samples,pins.filter(|ids|crowd && ids.len()<=17))?;
         // Small parties attacking an explicitly sampled boss can batch
         // public feedback without sacrificing nearby motion detail.
         let dense=owner.filter(|_|crowd && p.sender.observed_entities()>=Self::CROWD_THRESHOLD);
+        p.protect_owner=protect_owner && dense.is_some();
         let grouped=dense.or_else(||owner.filter(|_|crowd &&
             samples.iter().any(|&(id,_)|p.sender.in_view(id))));
         let mut focus=None;
@@ -344,9 +355,10 @@ impl CombatConnections {
             let motion_turn=if p.components.is_some(){selected==Some(1)}else{!combat_partial&&p.motion.as_ref().is_some_and(|m|m.partial()||(m.ready(frame,now,self.config)&&(p.prefer_motion||!combat_ready)))};
             if motion_turn{
                 let sender = &mut p.motion.as_mut().unwrap().sender;
-                sender.set_coordinate_stride(self.coordinate_stride);
+                let stride = if p.protect_owner { self.coordinate_stride.max(6) } else { self.coordinate_stride };
+                sender.set_coordinate_stride(stride);
                 sender.pace_crowd = self.pace_crowd;
-                sender.conserve_crowd = self.conserve_crowd;
+                sender.conserve_crowd = self.conserve_crowd || p.protect_owner;
                 sender.combat_waiting = p.first_sent.is_some_and(|at| now.saturating_sub(at) >= self.config.retry_ms / 2);
                 let before=r.packets;if let Some(kind)=p.motion.as_mut().unwrap().poll(frame,now,self.config,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if r.packets>before{p.prefer_motion=false;}if !p.motion.as_ref().unwrap().partial(){p.next_channel=2;}continue;}
             p.next_channel=1;
@@ -383,4 +395,30 @@ fn poll_window(p:&mut Peer,id:ConnectionId,now:u64,config:NetworkConfig,budget:&
     if p.observed&&(p.dirty||p.sender.queued_events()>0)&&!window.is_full(){r.prepared+=1;match window.stage(&mut p.sender){Ok(_)=>p.dirty=false,Err(error)=>{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind:NetworkNoticeKind::EncodeFailed(error)});return;}}}
     r.retries+=usize::from(window.select(now,config));let Some(packet)=window.packet()else{r.waiting+=usize::from(window.len()>0);return;};let offset=window.offset();let prefix=(packet.len()as u32).to_le_bytes();let part=if offset<4{&prefix[offset..]}else{&packet[offset-4..]};let part=&part[..part.len().min(config.quantum_bytes).min(budget.bytes)];
     match write(id,part){WriteProgress::Written(n)if n>0&&n<=part.len()=>{budget.bytes-=n;r.bytes+=n;r.writes+=1;p.blocked_since=None;r.packets+=usize::from(window.advance(n,now));},WriteProgress::WouldBlock|WriteProgress::Written(0)=>{r.blocked+=1;p.blocked_since.get_or_insert(now);},result=>{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind:if result==WriteProgress::Disconnected{NetworkNoticeKind::Disconnected}else{NetworkNoticeKind::InvalidWriter}});}}
+}
+
+#[test]
+fn owner_protection_is_dense_only_and_does_not_follow_a_reused_slot() {
+    use crate::{GridPosition, World};
+    let mut world = World::default();
+    let owner = world.spawn(GridPosition::default()).unwrap();
+    for x in 1..52 { world.spawn(GridPosition { x, y: 0 }).unwrap(); }
+    let mut frame = CombatFrame::new_milliseconds(std::num::NonZeroU32::new(16).unwrap());
+    let mut net = CombatConnections::new_treatments_milliseconds(1, NetworkConfig::default()).unwrap();
+    let a = net.connect().unwrap();
+    let b = net.connect().unwrap();
+    for (limit, protect) in [(4, true), (52, true), (52, false), (52, true)] {
+        world.advance_tick().unwrap();
+        frame.capture_milliseconds(&world, &[], &[]).unwrap();
+        let view = ViewRect { min: GridPosition::default(), max: GridPosition { x: limit, y: 1 } };
+        net.observe_targeted_with_pressure(a, &frame, view, Some(owner), &[], true, Some(&[]), None, protect).unwrap();
+        net.observe_targeted(b, &frame, view, Some(owner), &[], true, Some(&[]), None).unwrap();
+        assert_eq!(net.peer(a).unwrap().protect_owner, protect && limit == 52);
+        assert!(!net.peer(b).unwrap().protect_owner);
+        assert!(!net.peer(b).unwrap().sender.conserve_observers);
+    }
+    net.remove(a).unwrap();
+    let replacement = net.connect().unwrap();
+    assert!(!net.peer(replacement).unwrap().protect_owner);
+    assert!(net.status(a).is_err());
 }

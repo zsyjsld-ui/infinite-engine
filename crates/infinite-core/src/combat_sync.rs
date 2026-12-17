@@ -198,6 +198,7 @@ pub struct CombatSyncSender {
     encoded:Option<std::sync::Arc<EventBytes>>,
     contacts:interest::Contacts,
     pub(crate) conserve_observers:bool,
+    pub(crate) spread_observers:bool,
     milliseconds:bool,reactions:bool,controls:bool,treatments:bool,
     compact:bool,batched:bool,shielded:bool,
     stream:u64,config:CombatSyncConfig,observed:u64,tick:Tick,last_observed:Option<Tick>,
@@ -216,7 +217,7 @@ impl CombatSyncSender {
     pub fn new(stream:u64,config:CombatSyncConfig)->Result<Self,CombatSyncError>{
         if config.pending_events==0||config.pending_events>MAX_PENDING_COMBAT_EVENTS||config.events_per_packet==0
             ||config.events_per_packet>MAX_COMBAT_EVENTS_PER_PACKET||config.events_per_packet>config.pending_events{return Err(CombatSyncError::InvalidConfig);}
-        Ok(Self{encoded:None,contacts:interest::Contacts::default(),conserve_observers:false,milliseconds:false,reactions:false,controls:false,treatments:false,compact:false,batched:false,shielded:false,stream,config,observed:0,tick:Tick(0),last_observed:None,issued:0,confirmed:0,initialized:false,
+        Ok(Self{encoded:None,contacts:interest::Contacts::default(),conserve_observers:false,spread_observers:false,milliseconds:false,reactions:false,controls:false,treatments:false,compact:false,batched:false,shielded:false,stream,config,observed:0,tick:Tick(0),last_observed:None,issued:0,confirmed:0,initialized:false,
             baseline:Vec::new(),latest:Vec::new(),staged:Vec::new(),visible:VisibleRows::default(),candidate:Vec::new(),feedback:Vec::new(),
             queued:VecDeque::new(),changes:Vec::new(),packet:Vec::new(),baseline_observed:0,pending:None})
     }

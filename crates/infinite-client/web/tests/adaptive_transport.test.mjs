@@ -430,6 +430,7 @@ test('directional estimates remove clock offset and distinguish late WSS replies
   assert.equal(response.returnExtraMs,120);
   assert.equal(response.uplinkExtraMs,0);
   assert.equal(response.uplinkBusy,false);
+  assert.equal(response.connectionBusy,true);
   assert.equal(tick(45).uplinkBusy,false);
   assert.equal(tick().uplinkBusy,false);
   assert.equal(tick(45).uplinkBusy,false);
@@ -442,6 +443,7 @@ test('directional estimates remove clock offset and distinguish late WSS replies
   assert.equal(late.returnExtraMs,0);
   assert.equal(late.uplinkBusy,true);
   assert.equal(tick(80,30,true).uplinkBusy,false);
+  assert.equal(policy.diagnostics(tcp).connectionBusy,false);
   assert.equal(tick().uplinkExtraMs,null);
   tick();tick();
   assert.equal(tick(20,30,false,93220100).uplinkBusy,false);

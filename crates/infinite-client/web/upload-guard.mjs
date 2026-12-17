@@ -58,7 +58,7 @@ export class UploadGuard {
     let stop=waiting || buffered>=4096 || gap>=120 || cpu>=50;
     // Yield even between uploads. Only a fresh sample during a transfer
     // can lower the long-term rate below.
-    if (link?.uplinkBusy) this.holdUntil=Math.max(this.holdUntil,now+500);
+    if (link?.uplinkBusy || link?.connectionBusy) this.holdUntil=Math.max(this.holdUntil,now+500);
     let slow=buffered>=1024;
     if (now-this.window>=1000) {
       this.slowFrames=0;

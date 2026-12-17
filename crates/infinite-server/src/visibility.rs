@@ -229,6 +229,7 @@ struct BattleWriterSlot {
  target: Option<infinite_core::EntityId>,
  priorities: Vec<infinite_core::EntityId>,
  full_detail: bool,
+ protect_owner: bool,
 }
 
 mod raid;
@@ -345,8 +346,9 @@ impl BattleVisibility{
  pub fn set_observer_sampling(&mut self, enabled:bool) {self.sample_observers=enabled;}
  /// Reuse identical public combat views without changing per-player priorities.
  pub fn set_shared_views(&mut self, enabled:bool) {self.share_views=enabled;}
- pub(crate) fn priorities(&mut self,id:ConnectionId,target:Option<infinite_core::EntityId>,pins:&[infinite_core::EntityId]) {
+ pub(crate) fn priorities(&mut self,id:ConnectionId,target:Option<infinite_core::EntityId>,pins:&[infinite_core::EntityId],protect_owner:bool) {
   if let Some(s)=self.slot_mut(id) {
+   s.protect_owner=protect_owner;
    s.target=target;
    s.priorities.clear();
    s.full_detail=pins.len()>16;
@@ -454,7 +456,7 @@ impl BattleVisibility{
   let stream=self.net.status(id)?.stream;
   let idx=id.index as usize;
   if idx>=self.slots.len(){self.slots.resize_with(idx+1,||None);}
-  self.slots[idx]=Some(BattleWriterSlot{id,writer:Writer::new(tx,self.worker_coalesce),view,owner:None,target:None,priorities:Vec::new(),full_detail:false});
+  self.slots[idx]=Some(BattleWriterSlot{id,writer:Writer::new(tx,self.worker_coalesce),view,owner:None,target:None,priorities:Vec::new(),full_detail:false,protect_owner:false});
   if !self.active_indices.contains(&id.index){self.active_indices.push(id.index);}
   Ok((id,stream))
  }
@@ -528,10 +530,11 @@ impl BattleVisibility{
   if let Some(frame)=&mut self.components{battle.publish_components().map_err(|_|NetworkError::InvalidConfig)?;frame.capture_components_only(battle.movement().world())?;}
   for &idx in &self.active_indices{
    if let Some(s)=self.slots[idx as usize].as_ref(){
-    let crowd=self.crowd.unwrap_or_else(||self.recent_combat>0 && (busy ||
+    let protect=s.protect_owner && self.crowd!=Some(false);
+    let crowd=self.crowd.unwrap_or_else(||protect || self.recent_combat>0 && (busy ||
      samples.iter().any(|&(id,_)|battle.movement().world().position(id).is_ok_and(|p|s.view.contains(p)))));
     let pins=(self.sample_observers && !s.full_detail).then_some(s.priorities.as_slice());
-    match self.net.observe_targeted(s.id,combat_frame,s.view,s.owner,samples,crowd,pins,s.target){
+    match self.net.observe_targeted_with_pressure(s.id,combat_frame,s.view,s.owner,samples,crowd,pins,s.target,protect){
      Ok((visible,events))=>{
       self.fanout.0=self.fanout.0.saturating_add(visible);
       self.fanout.1=self.fanout.1.saturating_add(events);

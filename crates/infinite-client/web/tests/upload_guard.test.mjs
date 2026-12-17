@@ -459,3 +459,13 @@ test('directional pressure prevents a new upload without penalizing an idle cont
   assert.equal(tick(400,{uplinkBusy:true,latestMs:57}),0);
   assert.equal(guard.cap,1024);
 });
+
+test('a whole connection backlog pauses new contributions without assigning blame to the uploader',()=>{
+  const {guard,tick}=rig();
+  assert.equal(tick(10),2048);
+  guard.sent();
+  assert.equal(tick(500,{connectionBusy:true,uplinkBusy:false}),0);
+  assert.equal(guard.cap,2048);
+  assert.equal(tick(300),0);
+  assert.equal(tick(200),2048);
+});

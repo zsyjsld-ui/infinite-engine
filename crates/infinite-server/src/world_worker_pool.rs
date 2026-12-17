@@ -103,6 +103,51 @@ const SHARED_ACK_MARGIN_MS: u64 = 150;
 // Five normal 50 ms steps, the longest active-owner sampling interval.
 const ACTIVE_OWNER_REFRESH_MS: u64 = 250;
 
+// Per-session queue estimate from newly confirmed authority snapshots.
+// The times include simulation scheduling and both directions of the link.
+// Do not treat a stable high RTT as congestion or change the tick budget.
+#[derive(Default)]
+struct OwnerPressure {
+    floor: u64,
+    samples: u8,
+    last: u64,
+    drift_at: u64,
+    elevated: u8,
+    first_slow: u64,
+    since: u64,
+    until: u64,
+}
+
+impl OwnerPressure {
+    fn observe(&mut self, now: u64, age: u64) {
+        if age > 3000 { return; }
+        if self.samples == 0 || now.saturating_sub(self.last) > 3000 {
+            *self = Self { floor: age, samples: 1, last: now, drift_at: now, ..Self::default() };
+            return;
+        }
+        // A batch of late ACKs in a single turn is one observation, not a trend.
+        if now <= self.last { return; }
+        self.last = now;
+        let drift = now.saturating_sub(self.drift_at) / 1000;
+        self.drift_at += drift * 1000;
+        self.floor = age.min(self.floor.saturating_add(drift * 3));
+        let extra = age - self.floor;
+        if self.samples >= 3 && extra >= 100 {
+            if self.elevated == 0 { self.first_slow = now; }
+            self.elevated = self.elevated.saturating_add(1);
+            if self.elevated >= 3 && now.saturating_sub(self.first_slow) >= 250 {
+                if !self.active(now) { self.since = now; }
+                self.until = now.saturating_add(2200);
+            }
+        } else {
+            self.elevated = 0;
+        }
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn active(&self, now: u64) -> bool { now < self.until }
+}
+
 #[derive(Default)]
 struct ShardOwnerGate {
     last: Option<(ActorView, Owner)>,
@@ -498,6 +543,7 @@ struct ShardPlayerPeer {
     stream_id: u64,
     state_encoder: StateEncoder,
     owner_gate: ShardOwnerGate,
+    pressure: OwnerPressure,
     app_window: RequestWindow,
     last_view_rect: Option<ViewRect>,
     geometry: MapVersion,
@@ -511,6 +557,7 @@ impl ShardPlayerPeer {
         if epoch != self.token.epoch { return; }
         if let Ok(Some(sent_us)) = self.state_encoder.acknowledge_sample_us(epoch, tick) {
             if let Some(age) = now_ms.checked_sub(sent_us / 1000) {
+                self.pressure.observe(now_ms, age);
                 runtime.observe_owner_rtt(self.token, age);
             }
         }
@@ -1207,6 +1254,7 @@ impl BattleWorldShard {
                 stream_id,
                 state_encoder: StateEncoder::default(),
                 owner_gate: ShardOwnerGate::default(),
+                pressure: OwnerPressure::default(),
                 app_window: RequestWindow::new(token.epoch),
                 last_view_rect: Some(view),
                 geometry: self.initial_geometry.clone(),
@@ -1795,6 +1843,12 @@ impl ManagedWorldShard for BattleWorldShard {
                 self.map_transfers.clear();
             }
         }
+        // Correlated delays belong to the host controller. Let the first
+        // few ACKs of a shared burst arrive before reducing one receiver's
+        // detail, or the resulting drop in egress can hide a capacity alarm.
+        let quorum = self.players.len().div_ceil(8).max(3);
+        let shared_delay = self.players.values().filter(|p| p.pressure.active(now_ms))
+            .nth(quorum - 1).is_some();
         let mut private_overflow_accounts = Vec::new();
         for (&acc_id, peer) in self.players.iter_mut() {
             // Drain & reliably stage/retransmit private `IB01` business deltas (`<= 64 KiB`)
@@ -1873,7 +1927,11 @@ impl ManagedWorldShard for BattleWorldShard {
                 }
 
                 let owner_meta: Owner = b_view.into();
-                self.visibility.priorities(peer.conn_id,owner_meta.target,self.application.combat_priorities(acc_id));
+                if shared_delay { peer.pressure.since = now_ms; }
+                let protect = !shared_delay && peer.pressure.active(now_ms)
+                    && now_ms.saturating_sub(peer.pressure.since) >= 200;
+                self.visibility.priorities(peer.conn_id, owner_meta.target,
+                    self.application.combat_priorities(acc_id), protect);
                 let delayed = self.visibility.motion_delayed(peer.conn_id, now_ms);
                 // A high but steady RTT can be enough to thin an individual
                 // player's samples. Require extra age before counting that
@@ -2601,6 +2659,36 @@ impl Drop for MultiWorldWorkerPool {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+
+    #[test]
+    fn owner_latency_protects_one_receiver_only_after_new_queue_growth() {
+        let mut slow = OwnerPressure::default();
+        let mut distant = OwnerPressure::default();
+        for t in (0..=4000).step_by(200) {
+            slow.observe(t, 60);
+            distant.observe(t, 320);
+            assert!(!distant.active(t));
+        }
+        slow.observe(4200, 160);
+        slow.observe(4200, 200);
+        assert!(!slow.active(4200));
+        slow.observe(4400, 70);
+        slow.observe(4600, 165);
+        assert!(!slow.active(4600));
+        slow.observe(4800, 180);
+        assert!(!slow.active(4800));
+        slow.observe(5000, 210);
+        assert!(slow.active(5000));
+        assert!(!distant.active(5000));
+        for t in (5200..=7200).step_by(200) { slow.observe(t, 65); }
+        assert!(!slow.active(7200));
+        slow.observe(7300, 300);
+        assert!(!slow.active(7300));
+        slow.observe(10_400, 300);
+        assert!(!slow.active(10_400));
+        slow.observe(10_600, 300);
+        assert!(!slow.active(10_600));
+    }
 
     #[test]
     fn stalled_owner_refresh_waits_for_acceptance_and_keeps_idle_cadence() {

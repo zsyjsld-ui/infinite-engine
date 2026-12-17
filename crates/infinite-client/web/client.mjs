@@ -60,6 +60,11 @@ function observeDirections(path, sent, edge, now) {
     const rising = extra >= 20;
     if (extra >= 50 || (rising && d.rising)) d.until = now+1200;
     d.rising = rising;
+    // Shared congestion affects a whole game connection. A slow download
+    // alone is not evidence that this player's upload capacity has shrunk.
+    const queued = rtt - minRtt >= 55;
+    if (rtt - minRtt >= 120 || (queued && d.queued)) d.busyUntil = now + 1500;
+    d.queued = queued;
   }
   if (samples.length === 24) samples.shift();
   samples.push({at:now,up,down,rtt});
@@ -68,6 +73,12 @@ function observeDirections(path, sent, edge, now) {
 export function uplinkBusy(socket, now=performance.now()) {
   const path = routes.get(socket);
   return !!path?.directions && now-path.clockAt <= 1100 && now < path.directions.until;
+}
+
+export function connectionBusy(socket, now=performance.now()) {
+  const path = routes.get(socket);
+  return uplinkBusy(socket,now) ||
+    (!!path?.directions && now-path.clockAt <= 1100 && now < (path.directions.busyUntil ?? 0));
 }
 
 function observeClock(path, now, receipt) {
@@ -406,6 +417,7 @@ export class AdaptiveTransport {
       uplinkExtraMs: now-path.clockAt <= 1100 ? path.directions?.up ?? null : null,
       returnExtraMs: now-path.clockAt <= 1100 ? path.directions?.down ?? null : null,
       uplinkBusy: uplinkBusy(socket, now),
+      connectionBusy: connectionBusy(socket, now),
       clockMs: now - path.clockAt <= 3000 ? Math.round(path.mean) : null,
       jitterMs: now - path.clockAt <= 3000 && path.samples >= 3 ? Math.round(path.jitter) : null,
       samples: now - path.clockAt <= 3000 ? path.samples : 0,
@@ -730,6 +742,7 @@ export class NativeClient {
     this.seq = 0n;
     this.lastOrderedSeq = 0n;
     this.lastAckedServerSeq = 0n;
+    this.lastMovementSeq = 0n;
     this.datagramModeEnabled = false;
     this.ready = false;
     this.wireSealed = false;
@@ -826,6 +839,7 @@ export class NativeClient {
       this.seq = 0n;
       this.lastOrderedSeq = 0n;
       this.lastAckedServerSeq = 0n;
+      this.lastMovementSeq = 0n;
       this.ready = false;
     }
     const sealAck = pkt => (sealAckAsDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
@@ -862,6 +876,10 @@ export class NativeClient {
     const hybrid = socket.isWebTransport && typeof socket.sendUnreliable === 'function';
     if (hybrid) this.setDatagramMode(true);
     const movement = kind >= 0 && kind <= 4;
+    if (movement && kind !== 3) {
+      this.lastMovementAt = performance.now();
+      this.lastMovementSeq = seq;
+    }
     if (!movement && this.combatTiming) {
       const now=performance.now();
       this.combatTiming.sent(seq,kind,now,socket.bufferedAmount ?? 0,uplinkBusy(socket,now));

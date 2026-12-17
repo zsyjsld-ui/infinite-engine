@@ -80,7 +80,8 @@ impl CombatSyncSender {
         // Keep a common release slot across changes in the node budget.
         // Only unrelated, noncritical loss and basic starts reach this gate.
         let period = if self.conserve_observers { PERIOD * 3 } else { PERIOD };
-        let due=step.wrapping_add(self.stream)%period==0;
+        let phase=step.wrapping_add(self.stream);
+        let shared_due=phase%period==0;
         let mut urgent=false;
         let mut immediate=[owner;16];
         let mut used=0;
@@ -107,6 +108,12 @@ impl CombatSyncSender {
             let Some(before)=self.latest.get(old).filter(|b|b.entity==v.entity) else {continue;};
             if *before==*v {continue;}
             if related(v.entity) { urgent=true; continue; }
+            // A single slow connection cannot absorb a whole crowd's HP
+            // delta at once. Give each group its own refresh slot. First
+            // sightings, personal contacts and critical transitions bypass it.
+            let due = if self.spread_observers {
+                phase % 20 == 5 * u64::from(v.entity.index % 4)
+            } else { shared_due };
             if let Some(w)=v.windup {
                 if !frame.states[visible[i].1].basic || important(v.entity,w.target) {
                     urgent=true;

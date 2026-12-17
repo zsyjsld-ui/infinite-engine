@@ -1104,3 +1104,37 @@ test('real Pong timestamps protect combat without starving ordered application t
   assert.equal(client.applicationQueue.length,0);
   assert.equal(client.seq,2n);
 });
+
+test('slow return traffic lets a new goal reach the wire before a queued application request', async t=>{
+  const {AdaptiveTransport}=await import('../battle-client.mjs');
+  const {instance}=await WebAssembly.instantiate(fs.readFileSync(wasmPath),{});
+  const map=buildMapBin(8,8);
+  const client=new NativeBattleClient(instance,map);
+  client.receive(buildWelcome(map,1n),1000);
+  client.receive(buildOwnerState(1n,1n),50_000);
+  const original=globalThis.WebSocket,packets=[];
+  t.after(()=>{if(original===undefined) delete globalThis.WebSocket; else globalThis.WebSocket=original});
+  globalThis.WebSocket=class {
+    readyState=1;
+    bufferedAmount=0;
+    send(packet){packets.push(packet)}
+  };
+  const transport=new AdaptiveTransport(),socket=transport.open({ws:'wss://example.test/play'});
+  let now=100;
+  t.mock.method(performance,'now',()=>now);
+  for (const down of [25,25,25,90,90]) {
+    now+=500;
+    transport.observe(socket,{result:5,echoMs:now-15-down,edgeMs:now-down+8000},true);
+  }
+  assert.equal(transport.diagnostics(socket).connectionBusy,true);
+  assert.equal(transport.diagnostics(socket).uplinkBusy,false);
+  assert.ok(client.send(socket,2,300,300,now*1000));
+  assert.equal(client.sendApplication(socket,7,101,now*1000),1);
+  assert.equal(packets.length,1);
+  now+=119;
+  assert.equal(client.flushApplicationQueue(socket,now*1000),0);
+  now++;
+  assert.ok(client.flushApplicationQueue(socket,now*1000)>1);
+  assert.equal(packets.length,2);
+  assert.equal(client.seq,1n);
+});
