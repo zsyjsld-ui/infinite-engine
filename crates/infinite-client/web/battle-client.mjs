@@ -1,3 +1,4 @@
+import { BattleReceipts } from './battle-ack.mjs';
 import { NativeClient, connectionBusy } from './client.mjs';
 import { CombatTiming } from './combat-timing.mjs';
 export { AdaptiveTransport, HybridWebTransportSocket, connectWebTransportSocket } from './client.mjs';
@@ -94,6 +95,7 @@ const APPLICATION_WATERMARK = 3072;
 export class NativeBattleClient extends NativeClient {
   constructor(instance, map) {
     super(instance, map, 'battle');
+    this.receipts = new BattleReceipts();
     this.applicationSeq = 0n;
     this.applicationPending = false;
     this.applicationSentAt = 0;
@@ -101,6 +103,7 @@ export class NativeBattleClient extends NativeClient {
   }
 
   resetMap(mapBytes) {
+    this.receipts?.reset();
     this.combatTiming?.suspend();
     this.combatTiming = new CombatTiming();
     this.bootstrap = null;
@@ -122,11 +125,13 @@ export class NativeBattleClient extends NativeClient {
   }
 
   configureSecurity(bootstrap) {
+    this.receipts.reset();
     this.bootstrap = bootstrap;
     return super.configureSecurity(bootstrap);
   }
 
   hello(token) {
+    this.receipts.reset();
     if (token.length === 32) {
       this.edgeAccount = this.edgeLease = this.edgeRealm = undefined;
       return super.hello(token);
@@ -158,7 +163,9 @@ export class NativeBattleClient extends NativeClient {
     return { hello, ws: new TextDecoder().decode(data.subarray(end)), mapId };
   }
 
-  receive(bytes, nowUs, { isDatagram = false } = {}) {
+  // With an edge socket, side-channel ACKs may be sent by a bounded timer.
+  // Callers without one retain the synchronous packet.ack contract.
+  receive(bytes, nowUs, { isDatagram = false, ackSocket, onAckSent } = {}) {
     let plain;
     try {
       if (isDatagram) this.setDatagramMode(true);
@@ -167,7 +174,26 @@ export class NativeBattleClient extends NativeClient {
       if (isDatagram) return null;
       throw err;
     }
-    const sealAck = pkt => (isDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
+    const sealAck = pkt => {
+      if (ackSocket && this.edgeAccount !== undefined) {
+        const busy = !isDatagram && connectionBusy(ackSocket);
+        const wait = busy ? (this.seq > this.lastAckedServerSeq ? 90 : 65) : 0;
+        pkt = this.receipts.prepare(pkt, ackSocket, isDatagram, wait, plainAck => {
+          let wire;
+          try {
+            wire = this.sealWire(plainAck);
+            ackSocket.send(wire);
+          } catch {
+            // A sealed sequence cannot be skipped on a live stream.
+            ackSocket.close();
+            return;
+          }
+          onAckSent?.(wire.length);
+        });
+        if (!pkt) return null;
+      }
+      return isDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt);
+    };
     if (
       plain[0] === 73 &&
       plain[1] === 84 &&
@@ -202,7 +228,7 @@ export class NativeBattleClient extends NativeClient {
       return { ...updates.at(-1), updates, ack, ackUnreliable: isDatagram };
     }
     try {
-      const update = this.decorate(super.receivePlain(plain, nowUs, isDatagram), undefined, isDatagram);
+      const update = this.decorate(super.receivePlain(plain, nowUs, isDatagram, sealAck), undefined, isDatagram, sealAck);
       // The multi-room Welcome arrives alone on the reliable stream. Only
       // advertise a decoder that is actually present in the loaded WASM.
       if (update.result === 1 && !isDatagram && this.edgeAccount !== undefined &&
@@ -216,9 +242,10 @@ export class NativeBattleClient extends NativeClient {
     }
   }
 
-  decorate(update, data, isDatagram = false) {
-    const sealAck = pkt => (isDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
+  decorate(update, data, isDatagram = false, receipt = null) {
+    const sealAck = receipt ?? (pkt => (isDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt)));
     if (update.result === 1) {
+      this.receipts.reset();
       this.combatTiming?.suspend();
       this.applicationYieldAt = null;
       this.applicationSeq = 0n;
@@ -252,7 +279,8 @@ export class NativeBattleClient extends NativeClient {
       return {
         ...update,
         events,
-        ack: data ? null : this.sealWire(this.output(this.e.make_combat_ack())),
+        ack: data ? null : sealAck(this.output(this.e.make_combat_ack())),
+        ackUnreliable: isDatagram,
       };
     }
     if (update.result === 10) {
@@ -645,6 +673,7 @@ export class NativeBattleClient extends NativeClient {
   }
 
   disconnect() {
+    this.receipts.reset();
     super.disconnect();
     this.applicationYieldAt = null;
     this.bootstrap = null;

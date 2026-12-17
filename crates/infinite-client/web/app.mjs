@@ -487,6 +487,7 @@ async function connect(handover = null) {
     });
   };
 
+  const onAckSent = length => { metrics.sentBytes += length; };
   ws.onmessage = event => {
     if (generation !== connection) return;
     try {
@@ -496,10 +497,15 @@ async function connect(handover = null) {
       performanceCapture?.count('packets');
 
       const wasReady = client.ready;
-      const packet = client.receive(bytes, us(), { isDatagram: !!event.isDatagram });
+      const packet = client.receive(bytes, us(), { isDatagram: !!event.isDatagram, ackSocket: ws, onAckSent });
       if (!wasReady && client.ready) pacer.reset();
       if (client.combatTiming?.awaitingDraw) pacer.wake();
       if (!packet) return;
+      if (packet.ack) {
+        if (packet.ackUnreliable) ws.sendUnreliable(packet.ack);
+        else ws.send(packet.ack);
+        metrics.sentBytes += packet.ack.length;
+      }
       const stalled = pacer.lastCallback != null && begin-pacer.lastCallback >= 120;
       const gameMs = transport.observe(ws, packet, client.ready, event.isDatagram, stalled);
       if (!handover && gameMs !== undefined) sessions.observePath(session, gameMs);
@@ -555,11 +561,6 @@ async function connect(handover = null) {
       backgroundProgress(updates);
       metrics.receivedBytes += bytes.length;
 
-      if (packet.ack) {
-        if (packet.ackUnreliable) ws.sendUnreliable(packet.ack);
-        else ws.send(packet.ack);
-        metrics.sentBytes += packet.ack.length;
-      }
       if (updates.some(u => u.result === 14)) {
         const next = client.takeRedirect?.();
         if (next) {

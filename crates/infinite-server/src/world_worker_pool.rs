@@ -132,7 +132,11 @@ impl OwnerPressure {
         self.drift_at += drift * 1000;
         self.floor = age.min(self.floor.saturating_add(drift * 3));
         let extra = age - self.floor;
-        if self.samples >= 3 && extra >= 100 {
+        // Compact receipts can briefly reduce the measured round trip while
+        // the path is still queued. Require the same sustained evidence at
+        // a lower renewal threshold to avoid refilling the bottleneck.
+        let threshold = if self.active(now) { 60 } else { 100 };
+        if self.samples >= 3 && extra >= threshold {
             if self.elevated == 0 { self.first_slow = now; }
             self.elevated = self.elevated.saturating_add(1);
             if self.elevated >= 3 && now.saturating_sub(self.first_slow) >= 250 {
@@ -2688,6 +2692,25 @@ mod dispatch_tests {
         assert!(!slow.active(10_400));
         slow.observe(10_600, 300);
         assert!(!slow.active(10_600));
+    }
+
+    #[test]
+    fn moderate_queue_can_renew_but_cannot_start_or_rearm_protection() {
+        let mut pressure = OwnerPressure::default();
+        for t in (0..=600).step_by(200) { pressure.observe(t, 40); }
+        for t in (800..=1600).step_by(200) { pressure.observe(t, 115); }
+        assert!(!pressure.active(1600));
+        for t in (1800..=2200).step_by(200) { pressure.observe(t, 180); }
+        assert!(pressure.active(2200));
+        let start = pressure.since;
+        pressure.observe(2400, 42);
+        for t in (2600..=5000).step_by(200) { pressure.observe(t, 120); }
+        assert!(pressure.active(5000));
+        assert_eq!(pressure.since, start);
+        for t in (5200..=7400).step_by(200) { pressure.observe(t, 55); }
+        assert!(!pressure.active(7400));
+        for t in (7600..=8600).step_by(200) { pressure.observe(t, 120); }
+        assert!(!pressure.active(8600));
     }
 
     #[test]

@@ -1138,3 +1138,54 @@ test('slow return traffic lets a new goal reach the wire before a queued applica
   assert.equal(packets.length,2);
   assert.equal(client.seq,1n);
 });
+
+test('edge receipts defer sealing until after an attack and stop, and never cross a reconnect', async t => {
+  const {AdaptiveTransport} = await import('../battle-client.mjs');
+  const {instance} = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMapBin(), client = new NativeBattleClient(instance, map);
+  const ticket = Buffer.alloc(83);
+  ticket.write('NC01'); ticket[4] = 6;
+  ticket.writeBigUInt64LE(111n,5); ticket.writeBigUInt64LE(42n,17);
+  client.hello(ticket);
+  client.receive(buildWelcome(map),1000);
+  const socket = {readyState:1, bufferedAmount:0, send:bytes => writes.push(bytes)};
+  const original = globalThis.WebSocket;
+  t.after(() => { if (original === undefined) delete globalThis.WebSocket; else globalThis.WebSocket = original; });
+  globalThis.WebSocket = class { constructor() { return socket; } };
+  const transport = new AdaptiveTransport(), writes = [];
+  transport.open({ws:'wss://example.test/play'});
+  let now = 100;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const down of [25,25,25,90,90]) {
+    now += 500;
+    transport.observe(socket,{result:5,echoMs:now-15-down,edgeMs:now-down+8000},true);
+  }
+  let sent = 0;
+  const options = {ackSocket:socket, onAckSent:n => { sent += n; }};
+  const owner = client.receive(buildOwnerState(),50000,options);
+  assert.deepEqual([...owner.ack],[73,65,67,75,8,1,1,0]);
+  const combat = Buffer.alloc(49);
+  combat.write('IC'); combat[2]=9; combat[3]=1;
+  combat.writeBigUInt64LE(1n,4); combat.writeBigUInt64LE(1n,12);
+  combat.writeUInt16LE(1,38); combat.set([2,0,1,1,2,1,7,93],41);
+  // Supply a decoded inbound fixture, keep the actual WASM outbound sealer.
+  client.configureSecurity(new Uint8Array(112).fill(9));
+  client.openWire = bytes => bytes;
+  const update = client.receive(combat,60000,options);
+  assert.equal(update.events.length,1);
+  assert.equal(update.ack,null);
+  assert.ok(client.attack(socket,{index:2,generation:1},now*1000));
+  assert.ok(client.send(socket,0,0,0,now*1000+1));
+  assert.equal(writes.length,2);
+  t.mock.timers.tick(65);
+  assert.equal(writes.length,3);
+  assert.equal(sent,28+7);
+  assert.equal(writes[2].length,sent);
+  const ids = writes.map(b => new DataView(b.buffer,b.byteOffset).getBigUint64(8,true));
+  assert.deepEqual(ids,[ids[0],ids[0]+1n,ids[0]+2n]);
+  assert.equal(client.receive(combat,70000,options).ack,null);
+  client.disconnect();
+  t.mock.timers.tick(100);
+  assert.equal(writes.length,3);
+});

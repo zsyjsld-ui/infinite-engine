@@ -105,7 +105,11 @@ function retryDelay(socket, now, base) {
   const path = route(socket);
   if (path.samples < 3 || now - path.clockAt > 3000) return base;
   // Allow a server tick for the receipt. Never extend the stream deadline.
-  return Math.max(base, Math.min(220, Math.ceil(path.mean + 2 * path.jitter + 25)));
+  const normal = Math.max(base, Math.min(220, Math.ceil(path.mean + 2 * path.jitter + 25)));
+  // A recent upstream queue can exceed the smoothed RTT. Avoid sending a
+  // second move before the first can be acknowledged. Leave the ordered
+  // fallback deadline intact even if the most recent echo was very late.
+  return uplinkBusy(socket, now) ? Math.max(normal, Math.min(260, Math.ceil(path.latest + 50))) : normal;
 }
 
 /**
@@ -823,7 +827,7 @@ export class NativeClient {
   receive(rawBytes, nowUs) {
     return this.receivePlain(this.openWire(rawBytes), nowUs);
   }
-  receivePlain(bytes, nowUs, sealAckAsDatagram = false) {
+  receivePlain(bytes, nowUs, sealAckAsDatagram = false, receipt = null) {
     const payloadLength = bytes.byteLength;
     this.load(bytes);
     const result = this.checked(this.e.receive_frame(payloadLength, BigInt(nowUs)));
@@ -842,7 +846,7 @@ export class NativeClient {
       this.lastMovementSeq = 0n;
       this.ready = false;
     }
-    const sealAck = pkt => (sealAckAsDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt));
+    const sealAck = receipt ?? (pkt => (sealAckAsDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt)));
     if (result === 7) {
       return {
         result,

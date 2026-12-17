@@ -256,3 +256,32 @@ test('a delayed attack copy uses a fresh seal, one commit and the same inner seq
   tick(500);
   assert.equal(late.writes.length,2);
 });
+
+test('a recent upstream stall suppresses premature move copies without delaying ordered fallback', async t => {
+  let now = 2000;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {AdaptiveTransport} = await import('../client.mjs');
+  const original = globalThis.WebSocket;
+  t.after(()=>{ if (original === undefined) delete globalThis.WebSocket; else globalThis.WebSocket = original; });
+  const {client,socket,writes} = createPair();
+  globalThis.WebSocket = class { constructor() { return socket; } };
+  const policy = new AdaptiveTransport();
+  policy.open({ws:'ws://localhost'});
+  for (const up of [20,20,20,245]) {
+    now += 500;
+    policy.observe(socket,{result:5,echoMs:now-up-20,edgeMs:now-20+1000},true);
+  }
+  assert.equal(policy.diagnostics(socket).uplinkBusy,true);
+  function tick(ms) { now += ms; t.mock.timers.tick(ms); }
+  client.send(socket,0,0,0,now*1000);
+  tick(259);
+  assert.deepEqual(writes,[['udp',1,0]]);
+  tick(1);
+  assert.deepEqual(writes.at(-1),['udp',1,0]);
+  assert.equal(writes.length,2);
+  tick(50);
+  assert.deepEqual(writes.at(-1),['stream',1,0]);
+  assert.equal(writes.length,3);
+  client.disconnect();
+});
