@@ -366,6 +366,7 @@ impl BattleVisibility{
   }
  }
  pub fn configure_motion_window(&mut self,packets:usize){self.net.configure_motion_window(packets);}
+ pub fn set_near_radius(&mut self,id:ConnectionId,radius:u32){let _=self.net.set_motion_near_radius(id,radius);}
  /// On disable, flush accepted frames and let subsequent polls retry full queues.
  pub fn set_worker_coalesce(&mut self, enabled: bool) {
   if self.worker_coalesce && !enabled { self.flush_coalesced(); }

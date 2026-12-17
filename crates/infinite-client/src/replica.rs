@@ -8,6 +8,7 @@ use infinite_protocol::state_delta::StateHistory;
 
 pub const PREDICTION_US:u64=200_000;
 pub const CATCHUP_PREDICTION_US:u64=1_150_000;
+const MANUAL_DISPLAY_EXTRA_US:u64=400_000;
 pub const INPUT_HISTORY:usize=64;
 #[derive(Debug)]
 pub enum Error{Protocol(&'static str),World(WorldError),Session,Sequence,Capacity,Clock}
@@ -76,9 +77,23 @@ impl Clock{
     }
 }
 
+/// Display-only continuation after the replay horizon, measured in microseconds.
+/// Zero disables the corresponding continuation. The authority clock is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayPredictionV1 {
+    pub direction_us: u64,
+    pub route_us: u64,
+}
+impl Default for DisplayPredictionV1 {
+    fn default() -> Self {
+        Self { direction_us: MANUAL_DISPLAY_EXTRA_US, route_us: PREDICTION_US }
+    }
+}
+
 /// Two explicitly different client copies: confirmed replica and predicted
 /// replica. Neither can supply positions/checkpoints to the server input API.
 pub struct Client{
+    display_prediction: DisplayPredictionV1,
     world:World,map_hash:[u8;32],initial_blocked_bitset:Vec<u8>,local_geometry_epoch:u64,confirmed:Option<EntityId>,predicted:Option<EntityId>,
     epoch:u64,actor:u64,instance:u64,connected:bool,auth:Option<Authority>,
     sent_seq:u64,history:VecDeque<Sent>,clock:Clock,last_now:u64,
@@ -97,10 +112,20 @@ pub struct Client{
 }
 fn squared(a:GridPosition,b:GridPosition)->u128{let x=i128::from(a.x)-i128::from(b.x);let y=i128::from(a.y)-i128::from(b.y);(x*x+y*y)as u128}
 impl Client{
-    pub fn new(mut map:MapAsset)->Self{let initial_blocked_bitset=map.map.blocked_bitset().to_vec();map.map.prepare_target_selection();Self{world:World::with_motion_map(DEFAULT_TICK_MS,map.map),map_hash:map.hash,initial_blocked_bitset,local_geometry_epoch:1,confirmed:None,predicted:None,
+    pub fn new(mut map:MapAsset)->Self{let initial_blocked_bitset=map.map.blocked_bitset().to_vec();map.map.prepare_target_selection();Self{display_prediction:DisplayPredictionV1::default(),world:World::with_motion_map(DEFAULT_TICK_MS,map.map),map_hash:map.hash,initial_blocked_bitset,local_geometry_epoch:1,confirmed:None,predicted:None,
         epoch:0,actor:0,instance:0,connected:false,auth:None,sent_seq:0,retired_seq:0,history:VecDeque::new(),clock:Clock::default(),last_now:0,
         auth_received:0,auth_age:0,anchor:0,anchor_age:0,advanced:0,waiting_for_walkable_owner:false,input:Input::Stop,phase:Phase::Idle,speed:0,carry:DirectionRemainder::default(),
         budget_slot:None,work_in_slot:0,total_work:0,raw_error:0,replay_error:0,display:DisplayTrack::default(),delivery:DeliveryWindow::default(),catchup_mode:false,datagram_mode:false,state_history:StateHistory::default(),remotes:None,remote_ack:None}}
+    /// Clamp lookahead to the available collision and navigation budgets.
+    pub fn set_display_prediction(&mut self, limits: DisplayPredictionV1) {
+        self.display_prediction = DisplayPredictionV1 {
+            direction_us: limits.direction_us.min(MANUAL_DISPLAY_EXTRA_US),
+            route_us: limits.route_us.min(PREDICTION_US),
+        };
+    }
+
+    pub fn display_prediction(&self) -> DisplayPredictionV1 { self.display_prediction }
+
     pub fn set_catchup_mode(&mut self,enabled:bool){
         self.catchup_mode=enabled;
         self.display.set_damped_mode(enabled);
@@ -263,7 +288,12 @@ impl Client{
             let authority_cancelled=state.input==Input::Stop&&state.phase==Phase::Cancelled;
             if state.intent_seq<last.seq||(state.intent_seq==last.seq&&state.input!=last.input&&!authority_cancelled){return Err(Error::Protocol("intent acknowledgement"));}
         }
-        let previous=if self.predicted.is_some()&&!relocated{self.prediction_sample(now)?.presentation}else{state.position};
+        let (previous, previous_target) = if self.predicted.is_some() && !relocated {
+            let mut sample = self.prediction_sample(now)?;
+            (sample.presentation, self.visual_target(&mut sample, now)?)
+        } else {
+            (state.position, state.position)
+        };
         let pre_accept_rem_us=self.elapsed(now).saturating_sub(self.advanced);
         let confirmed=match self.confirmed{Some(id)=>id,None=>{let id=self.world.spawn(state.position)?;self.confirmed=Some(id);id}};
         self.restore(confirmed,&state)?; // Full geometric/cursor validation before authority commit.
@@ -325,9 +355,12 @@ impl Client{
             }
         }
         self.auth=Some(state);
-        let replayed=self.prediction_sample(now)?.presentation;
-        self.replay_error=squared(previous,replayed);
-        self.display.rebase_prediction(previous,replayed);
+        let mut replayed = self.prediction_sample(now)?;
+        self.replay_error = squared(previous, replayed.presentation);
+        // The display tracks the visual target, including its bounded continuation.
+        // An acknowledgement rebases that reference without taking a backward step.
+        let target = self.visual_target(&mut replayed, now)?;
+        self.display.rebase_prediction(previous_target, target);
         Ok(if relocated{Receipt::Relocated}else if preserve{Receipt::PreservedPending}else{Receipt::Applied})
     }
     fn restart_prediction(&mut self, id: EntityId, position: GridPosition, radius: u32) -> Result<(), Error> {
@@ -442,8 +475,58 @@ impl Client{
             predicted_presentation:presentation,display_work:0,display_waiting:false,display_failures:0,
             motion_from,motion_to,moving:moving&&self.anchor_age.saturating_add(now.saturating_sub(self.anchor))<=elapsed})
     }
+    fn visual_target(&self, sample:&mut Sample, now:u64) -> Result<GridPosition,Error> {
+        let start = sample.presentation;
+        if !self.connected || !sample.frozen || sample.phase != Phase::Running
+            || self.waiting_for_walkable_owner || self.history.is_empty()
+            || !self.history.iter().all(|sent| sent.input == self.input) {
+            return Ok(start);
+        }
+        let extra = self.anchor_age.saturating_add(now.saturating_sub(self.anchor))
+            .saturating_sub(self.elapsed(now));
+        match self.input {
+            Input::Direction{x,y} if x != 0 || y != 0 => {
+                let map = self.world.collision_map().unwrap();
+                let mut target = start;
+                let mut remaining = extra.min(self.display_prediction.direction_us) as u32;
+                let mut carry = DirectionRemainder::default();
+                while remaining > 0 {
+                    let step = remaining.min(infinite_core::MAX_DIRECTION_MICROS);
+                    let delta = carry.displacement(i32::from(x),i32::from(y),self.speed,step)
+                        .map_err(|_|Error::Protocol("manual display direction"))?;
+                    target = slide_integer(target,delta,|a,b|map.segment_is_clear(a,b))
+                        .map_err(|_|Error::Protocol("manual display collision"))?.position;
+                    remaining -= step;
+                }
+                sample.moving = extra < self.display_prediction.direction_us && target != start;
+                Ok(target)
+            }
+            Input::Goal(_) | Input::RouteGoal(_) => {
+                // Sample the existing collision-checked path. This read-only forecast
+                // consumes neither simulation ticks nor the navigation cursor.
+                let Some(id) = self.predicted else { return Ok(start) };
+                let Some(speed) = NonZeroU16::new(self.speed) else { return Ok(start) };
+                let fraction = self.elapsed(now).saturating_sub(self.advanced).min(49_999);
+                let limit = self.display_prediction.route_us;
+                if limit <= fraction { return Ok(start); }
+                let ahead = fraction.saturating_add(extra).min(limit) as u32;
+                match self.world.controlled_presentation(id,ahead,speed) {
+                    Ok(p) => {
+                        sample.motion_from = p.heading_from;
+                        sample.motion_to = p.heading_to;
+                        sample.moving = !p.arrived && fraction.saturating_add(extra) < limit;
+                        Ok(p.position)
+                    }
+                    Err(WorldError::BlockedPosition) => Ok(start),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            _ => Ok(start),
+        }
+    }
     pub fn sample(&mut self,now:u64)->Result<Sample,Error>{
         let mut sample=self.prediction_sample(now)?;
+        let visual_target=self.visual_target(&mut sample,now)?;
         let continuation=self.connected&&self.history.is_empty()&&sample.frozen&&sample.phase==Phase::Running&&sample.authority_phase==Phase::Running;
         let heading=continuation.then_some((i64::from(sample.motion_to.x)-i64::from(sample.motion_from.x),i64::from(sample.motion_to.y)-i64::from(sample.motion_from.y)));
         // A newer movement acknowledgement may place the server at a waiting
@@ -468,7 +551,7 @@ impl Client{
         }else{0};
         let shown=if waiting_stop{
             self.display.settle_stationary(self.world.collision_map().unwrap(),sample.presentation,sample.authoritative,now,self.speed,8192-self.work_in_slot)
-        }else{self.display.update_local_with_hold(self.world.collision_map().unwrap(),sample.presentation,now,self.speed,8192-self.work_in_slot,heading,stationary_hold_radius)};
+        }else{self.display.update_local_with_hold(self.world.collision_map().unwrap(),visual_target,now,self.speed,8192-self.work_in_slot,heading,stationary_hold_radius)};
         if continuation&&shown.normal_motion{sample.moving=sample.motion_from!=sample.motion_to;}
         self.work_in_slot+=shown.work;self.total_work+=u64::from(shown.work);sample.presentation=shown.position;sample.navigation_work=self.work_in_slot;
         sample.display_work=shown.work;sample.display_waiting=shown.waiting;sample.display_failures=shown.failures;Ok(sample)

@@ -46,10 +46,25 @@ impl DirectionRemainder {
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct IntegerSlide {pub position:GridPosition,pub segments:[Option<GridPosition>;2],pub queries:u16}
+pub struct IntegerSlide {pub position:GridPosition,pub segments:[Option<GridPosition>;5],pub queries:u16}
 fn norm(x:i64,y:i64)->i64{((i128::from(x)*i128::from(x)+i128::from(y)*i128::from(y))as u128).isqrt()as i64}
 fn ceil_norm(x:i64,y:i64)->i64{let n=norm(x,y);n+i64::from(i128::from(n)*i128::from(n)<i128::from(x)*i128::from(x)+i128::from(y)*i128::from(y))}
 fn offset(p:GridPosition,x:i64,y:i64)->Option<GridPosition>{Some(GridPosition{x:i32::try_from(i64::from(p.x)+x).ok()?,y:i32::try_from(i64::from(p.y)+y).ok()?})}
+fn difference(a:GridPosition,b:GridPosition)->(i64,i64){
+    (i64::from(b.x)-i64::from(a.x), i64::from(b.y)-i64::from(a.y))
+}
+fn along(p:GridPosition,unit:(i64,i64),distance:i64)->Option<GridPosition>{
+    offset(p,unit.0*distance/DIRECTION_SCALE,unit.1*distance/DIRECTION_SCALE)
+}
+impl IntegerSlide {
+    fn push(&mut self,point:GridPosition) {
+        if point != self.position {
+            let next=self.segments.iter_mut().find(|segment|segment.is_none()).expect("at most five certified segments");
+            *next=Some(point);
+            self.position=point;
+        }
+    }
+}
 struct Oracle<F>{allowed:F,queries:u16}
 impl<F:FnMut(GridPosition,GridPosition)->bool> Oracle<F>{
     fn accepts(&mut self,a:GridPosition,b:Option<GridPosition>)->bool{
@@ -65,16 +80,84 @@ impl<F:FnMut(GridPosition,GridPosition)->bool> Oracle<F>{
         let point=offset(a,dx*ratio/65536,dy*ratio/65536);
         if ratio>0&&self.accepts(a,point){point.unwrap()}else{a}
     }
-    fn candidate(&mut self,base:GridPosition,remaining:(i64,i64),direction:(i64,i64),original:(i64,i64),budget:i64)->Option<(GridPosition,i128)>{
+    fn candidate(&mut self,base:GridPosition,remaining:(i64,i64),direction:(i64,i64),original:(i64,i64),budget:i64,classify:bool)->Option<(GridPosition,i128)>{
         let (mut ux,mut uy)=direction;let length=ceil_norm(ux,uy);if length==0{return None}
         ux=ux*DIRECTION_SCALE/length;uy=uy*DIRECTION_SCALE/length;
         let projection=((remaining.0*ux+remaining.1*uy)/DIRECTION_SCALE).min(budget);
-        if projection<=0||!self.accepts(base,offset(base,ux*PROBE/DIRECTION_SCALE,uy*PROBE/DIRECTION_SCALE)){return None}
-        let desired=offset(base,ux*projection/DIRECTION_SCALE,uy*projection/DIRECTION_SCALE)?;
-        let point=if self.accepts(base,Some(desired)){desired}else{self.clip(base,desired)};
-        let(dx,dy)=(i64::from(point.x)-i64::from(base.x),i64::from(point.y)-i64::from(base.y));
+        if projection<=0 {return None}
+        let unit=(ux,uy);
+        let probe=if classify{PROBE}else{PROBE.min(projection)};
+        let mut length=probe;
+        if !self.accepts(base,along(base,unit,probe)) {
+            if !classify{return None}
+            let(mut lo,mut hi)=(0,probe);
+            for _ in 0..5 {
+                let mid=(lo+hi)/2;
+                if self.accepts(base,along(base,unit,mid)){lo=mid}else{hi=mid}
+            }
+            length=lo;
+        }
+        let desired=along(base,unit,projection)?;
+        let point=if classify{desired}else{
+            if !self.accepts(desired,along(desired,unit,SKIN)){return None}
+            if self.accepts(base,Some(desired)){desired}else{self.clip(base,desired)}
+        };
+        let ranked=if classify{along(base,unit,length)?}else{point};
+        let(dx,dy)=difference(base,ranked);
         let score=i128::from(dx)*i128::from(original.0)+i128::from(dy)*i128::from(original.1);
-        (score>0&&ceil_norm(dx,dy)<=budget).then_some((point,score))
+        (score>0).then_some((point,score))
+    }
+
+    fn resume(&mut self,base:GridPosition,slide:GridPosition,unit:(i64,i64),budget:i64)->Option<(GridPosition,GridPosition)>{
+        let tangent=difference(base,slide);
+        let route=|t:i64|{
+            let corner=offset(base,tangent.0*t/256,tangent.1*t/256)?;
+            let end=along(corner,unit,budget*(256-t)/256)?;
+            Some((corner,end))
+        };
+        let can_resume=|this:&mut Self,t|{
+            route(t).is_some_and(|(c,e)|this.accepts(c,Some(e))&&this.accepts(e,along(e,unit,SKIN)))
+        };
+        if !can_resume(self,256){return None}
+        let(mut lo,mut hi)=(0,256);
+        for _ in 0..8 {
+            if self.queries+4>=QUERIES{break}
+            let mid=(lo+hi)/2;
+            if can_resume(self,mid){hi=mid}else{lo=mid}
+        }
+        let (corner,end)=route(hi)?;
+        (hi<256 && self.accepts(base,Some(corner)) && self.accepts(corner,Some(end))).then_some((corner,end))
+    }
+
+    fn rescue(&mut self,path:&mut IntegerSlide,unit:(i64,i64),available:i64) {
+        let start=path.position;
+        for radius in [64,128,192,256,384,512,768] {
+            if self.queries+8>QUERIES{return}
+            let mut winner=None;
+            for sign in [-1,1] {
+                let side=(-unit.1*sign,unit.0*sign);
+                let Some(corner)=along(start,side,radius) else{continue};
+                let Some(end)=along(corner,unit,192) else{continue};
+                if self.accepts(start,Some(corner))&&self.accepts(corner,Some(end))&&self.accepts(end,along(end,unit,SKIN)) {
+                    // Native map coordinates have positive Y downwards.
+                    let key=(corner.x,-i64::from(corner.y));
+                    if winner.is_none_or(|(best,_)|key>best){winner=Some((key,side))}
+                }
+            }
+            if let Some((_,side))=winner {
+                let Some(corner)=along(start,side,available.min(radius)) else{return};
+                if self.accepts(start,Some(corner)) {
+                    path.push(corner);
+                    let rest=(available-radius).clamp(0,192);
+                    if rest>0 {
+                        if let Some(end)=along(corner,unit,rest) {
+                            if self.accepts(corner,Some(end)){path.push(end)}
+                        }
+                    }
+                }
+                return;
+            }
+        }
     }
 }
 fn better(old:Option<(GridPosition,i128)>,new:Option<(GridPosition,i128)>)->Option<(GridPosition,i128)>{
@@ -87,27 +170,44 @@ pub fn slide_integer<F:FnMut(GridPosition,GridPosition)->bool>(from:GridPosition
     let(dx,dy)=(i64::from(delta.x),i64::from(delta.y));
     if dx.abs()>65536||dy.abs()>65536{return Err(DirectionError::DeltaTooLarge)}
     let target=offset(from,dx,dy).ok_or(DirectionError::CoordinateOverflow)?;
-    let mut oracle=Oracle{allowed,queries:0};let mut segments=[None,None];
-    if (dx==0&&dy==0)||!oracle.accepts(from,Some(from)){return Ok(IntegerSlide{position:from,segments,queries:oracle.queries})}
-    if oracle.accepts(from,Some(target)){return Ok(IntegerSlide{position:target,segments:[Some(target),None],queries:oracle.queries})}
-    let base=oracle.clip(from,target);if base!=from{segments[0]=Some(base)}
+    let mut oracle=Oracle{allowed,queries:0};
+    let mut result=IntegerSlide{position:from,segments:[None;5],queries:0};
+    if (dx==0&&dy==0)||!oracle.accepts(from,Some(from)){result.queries=oracle.queries;return Ok(result)}
+    let length=ceil_norm(dx,dy);
+    let unit=(dx*DIRECTION_SCALE/length,dy*DIRECTION_SCALE/length);
+    if oracle.accepts(from,Some(target))&&oracle.accepts(target,along(target,unit,SKIN)){
+        result.push(target);result.queries=oracle.queries;return Ok(result)
+    }
+    let base=oracle.clip(from,target);result.push(base);
     let remaining=(i64::from(target.x)-i64::from(base.x),i64::from(target.y)-i64::from(base.y));
     let budget=(norm(dx,dy)-ceil_norm(i64::from(base.x)-i64::from(from.x),i64::from(base.y)-i64::from(from.y))).max(0);
     let mut slide=None;
     for d in [(remaining.0.signum()*DIRECTION_SCALE,0),(0,remaining.1.signum()*DIRECTION_SCALE)]{
         if d==(0,0){continue}if oracle.accepts(base,offset(base,-d.0*PROBE/DIRECTION_SCALE,-d.1*PROBE/DIRECTION_SCALE)){
-            slide=better(slide,oracle.candidate(base,remaining,d,(dx,dy),budget));
+            slide=better(slide,oracle.candidate(base,remaining,d,(dx,dy),budget,false));
         }
     }
     if slide.is_none(){
         let(mut left,mut right)=(None,None);
         for (cos,sin) in ROTATIONS {
             if oracle.queries>=QUERIES{break}
-            left=better(left,oracle.candidate(base,remaining,(dx*cos-dy*sin,dx*sin+dy*cos),(dx,dy),budget));
-            right=better(right,oracle.candidate(base,remaining,(dx*cos+dy*sin,-dx*sin+dy*cos),(dx,dy),budget));
+            left=better(left,oracle.candidate(base,remaining,(dx*cos-dy*sin,dx*sin+dy*cos),(dx,dy),budget,true));
+            right=better(right,oracle.candidate(base,remaining,(dx*cos+dy*sin,-dx*sin+dy*cos),(dx,dy),budget,true));
         }
         slide=if matches!((left,right),(Some(a),Some(b))if a.1==b.1){None}else{better(left,right)};
     }
-    if let Some((point,_))=slide{segments[usize::from(segments[0].is_some())]=Some(point)}
-    Ok(IntegerSlide{position:segments[1].or(segments[0]).unwrap_or(from),segments,queries:oracle.queries})
+    if let Some((point,_))=slide {
+        if oracle.accepts(base,Some(point)) {
+            if let Some((corner,end))=oracle.resume(base,point,unit,budget){result.push(corner);result.push(end)}
+            else{result.push(point)}
+        }else{result.push(oracle.clip(base,point))}
+    }
+    let mut previous=from;
+    let mut travelled=0;
+    for point in result.segments.into_iter().flatten(){
+        let d=difference(previous,point);travelled+=ceil_norm(d.0,d.1);previous=point;
+    }
+    if travelled*5<length{oracle.rescue(&mut result,unit,(norm(dx,dy)-travelled).max(0))}
+    result.queries=oracle.queries;
+    Ok(result)
 }

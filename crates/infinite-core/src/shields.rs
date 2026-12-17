@@ -6,12 +6,32 @@ use crate::{EntityId, HealthError, HealthOutcome, ResourceCommand,
 pub const MAX_ACTIVE_SHIELDS: usize = 65_536;
 pub const MAX_SHIELD_WORK: usize = 4096;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShieldBreakFloor {
+    #[default] Disabled,
+    Any,
+    /// Only a depleted mana shield can save the owner. That hit settles the
+    /// remaining spendable mana down to the reserve, including exact exhaustion.
+    ManaOnly,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShieldProfile {
     Absorb { capacity: NonZeroU32 },
     /// Resource cost per damage = numerator / denominator. Credit survives
     /// between hits, so many small integer hits cost the same as one large hit.
     Mana { numerator: NonZeroU16, denominator: NonZeroU16, minimum_resource: NonZeroU32 },
+    /// The resource funds at most half of each incoming hit, rounded down.
+    SplitMana { numerator: NonZeroU16, denominator: NonZeroU16, minimum_resource: NonZeroU32 },
+}
+impl ShieldProfile {
+    pub fn accepts_resource(self, current: u32) -> bool {
+        match self {
+            Self::Absorb { .. } => true,
+            Self::Mana { minimum_resource, .. } => current >= minimum_resource.get(),
+            Self::SplitMana { minimum_resource, .. } => current > minimum_resource.get(),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShieldSpec {
@@ -21,6 +41,8 @@ pub struct ShieldSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShieldState {
     pub source: EntityId, pub profile: ShieldProfile,
+    /// Capacity of the effective fixed shield when granted, before absorption.
+    pub initial_capacity: Option<NonZeroU32>,
     pub expires_at: Option<Tick>, pub prepaid_units: u16,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +64,7 @@ pub struct DamageOutcome {
 struct Record { state: ShieldState, task: Option<TickTaskId> }
 pub(crate) struct ShieldColumns {
     states: Vec<Option<Record>>, deadlines: TickQueue<EntityId>, active: usize, milliseconds: Option<u64>,
-    break_survival_floor: Vec<bool>,
+    break_survival_floor: Vec<ShieldBreakFloor>,
 }
 impl Default for ShieldColumns {
     fn default() -> Self {
@@ -61,13 +83,13 @@ impl ShieldColumns {
     pub(crate) fn spawn(&mut self) {
         self.states.push(None);
         if !self.break_survival_floor.is_empty() {
-            self.break_survival_floor.push(false);
+            self.break_survival_floor.push(ShieldBreakFloor::Disabled);
         }
     }
     pub(crate) fn row_capacity_bytes(&self) -> usize {
         self.states.capacity() * std::mem::size_of::<Option<Record>>()
             + self.deadlines.capacity_bytes()
-            + self.break_survival_floor.capacity() * std::mem::size_of::<bool>()
+            + self.break_survival_floor.capacity() * std::mem::size_of::<ShieldBreakFloor>()
     }
     pub(crate) fn despawn(&mut self, row: usize) {
         self.remove(row);
@@ -84,8 +106,10 @@ impl ShieldColumns {
     /// Latch resource invalidation immediately, before a later restore can
     /// reactivate a shield that already fell below its threshold.
     pub(crate) fn resource_changed(&mut self, row: usize, current: u32) {
-        if self.states[row].is_some_and(|r| matches!(r.state.profile,
-            ShieldProfile::Mana { minimum_resource, .. } if current < minimum_resource.get())) {
+        if self.states[row].is_some_and(|r| !r.state.profile.accepts_resource(current) || matches!(r.state.profile,
+            ShieldProfile::Mana { minimum_resource, .. } if current < minimum_resource.get()
+                || (current == minimum_resource.get() && r.state.prepaid_units == 0
+                    && self.break_survival_floor.get(row) == Some(&ShieldBreakFloor::ManaOnly)))) {
             self.remove(row);
         }
     }
@@ -119,18 +143,24 @@ impl World {
     }
     /// Configure optional `1 HP` survival protection on the exact hit that breaks a live shield.
     pub fn set_shield_break_survival_floor(&mut self, entity: EntityId, survive_at_one_hp: bool) -> Result<(), ShieldError> {
+        self.set_shield_break_floor_mode(entity, if survive_at_one_hp { ShieldBreakFloor::Any } else { ShieldBreakFloor::Disabled })
+    }
+    pub fn set_shield_break_floor_mode(&mut self, entity: EntityId, mode: ShieldBreakFloor) -> Result<(), ShieldError> {
         let row = self.dense_index(entity).map_err(|_| ShieldError::InvalidEntity)?;
-        if survive_at_one_hp && self.shields.break_survival_floor.is_empty() {
-            self.shields.break_survival_floor.resize(self.shields.states.len(), false);
+        if mode != ShieldBreakFloor::Disabled && self.shields.break_survival_floor.is_empty() {
+            self.shields.break_survival_floor.resize(self.shields.states.len(), ShieldBreakFloor::Disabled);
         }
         if let Some(slot) = self.shields.break_survival_floor.get_mut(row) {
-            *slot = survive_at_one_hp;
+            *slot = mode;
         }
         Ok(())
     }
     pub fn shield_break_survival_floor(&self, entity: EntityId) -> Result<bool, ShieldError> {
+        Ok(self.shield_break_floor_mode(entity)? != ShieldBreakFloor::Disabled)
+    }
+    pub fn shield_break_floor_mode(&self, entity: EntityId) -> Result<ShieldBreakFloor, ShieldError> {
         let row = self.dense_index(entity).map_err(|_| ShieldError::InvalidEntity)?;
-        Ok(self.shields.break_survival_floor.get(row).copied().unwrap_or(false))
+        Ok(self.shields.break_survival_floor.get(row).copied().unwrap_or_default())
     }
     fn live_shield(&self, row: usize) -> Option<ShieldState> {
         let state = self.shields.states.get(row).and_then(|v| *v)?.state;
@@ -155,8 +185,8 @@ impl World {
         self.dense_index(spec.source).map_err(|_| ShieldError::InvalidEntity)?;
         let row = self.dense_index(spec.target).map_err(|_| ShieldError::InvalidEntity)?;
         if self.health.read(row).map_err(ShieldError::Health)?.is_depleted() { return Err(ShieldError::Health(HealthError::Depleted)); }
-        if let ShieldProfile::Mana { minimum_resource, .. } = spec.profile {
-            if self.resource.read(row).map_err(ShieldError::Resource)?.current < minimum_resource.get() { return Err(ShieldError::InsufficientResource); }
+        if !matches!(spec.profile, ShieldProfile::Absorb { .. }) {
+            if !spec.profile.accepts_resource(self.resource.read(row).map_err(ShieldError::Resource)?.current) { return Err(ShieldError::InsufficientResource); }
         }
         if !allow_refresh && self.live_shield(row).is_some() { return Err(ShieldError::AlreadyShielded); }
         let expires_at = duration.map(|d| self.shield_now().0.checked_add(u64::from(d)).map(Tick).ok_or(ShieldError::TimeOverflow)).transpose()?;
@@ -179,8 +209,9 @@ impl World {
                 match(existing.profile,spec.profile){
                     (ShieldProfile::Absorb{capacity:old_cap},ShieldProfile::Absorb{capacity:new_cap})=>
                         (ShieldProfile::Absorb{capacity:old_cap.max(new_cap)},merged_expires,0),
-                    (ShieldProfile::Mana{numerator:on,denominator:od,..},ShieldProfile::Mana{numerator:nn,denominator:nd,minimum_resource}) if on==nn&&od==nd=>
-                        (ShieldProfile::Mana{numerator:nn,denominator:nd,minimum_resource},merged_expires,existing.prepaid_units),
+                    (ShieldProfile::Mana{numerator:on,denominator:od,..},ShieldProfile::Mana{numerator:nn,denominator:nd,..}) |
+                    (ShieldProfile::SplitMana{numerator:on,denominator:od,..},ShieldProfile::SplitMana{numerator:nn,denominator:nd,..})
+                        if on==nn&&od==nd => (spec.profile,merged_expires,existing.prepaid_units),
                     (_,new_profile)=>(new_profile,candidate_expires,0),
                 }
             }else{(spec.profile,candidate_expires,0)}
@@ -192,7 +223,15 @@ impl World {
             (None, Some(id)) => { self.shields.deadlines.cancel(id); None },
             (None, None) => None,
         };
-        let state = ShieldState { source: spec.source, profile, expires_at, prepaid_units };
+        let initial_capacity = match spec.profile {
+            ShieldProfile::Absorb { capacity } => match live {
+                Some(existing) if matches!(existing.profile, ShieldProfile::Absorb { capacity: remaining } if remaining >= capacity)
+                    => existing.initial_capacity,
+                _ => Some(capacity),
+            },
+            _ => None,
+        };
+        let state = ShieldState { source: spec.source, profile, initial_capacity, expires_at, prepaid_units };
         self.shields.states[row] = Some(Record { state, task });
         if old.is_none() { self.shields.active += 1; } Ok(state)
     }
@@ -226,6 +265,7 @@ impl World {
         if before.is_depleted() { return Err(HealthError::Depleted); }
         let shield_before = self.shields.states[row].map(|r| r.state);
         let live_before = self.live_shield(row);
+        let floor_mode = self.shields.break_survival_floor.get(row).copied().unwrap_or_default();
         let mut absorbed = 0; let mut resource = None;
         if let Some(mut state) = live_before {
             match state.profile {
@@ -235,22 +275,33 @@ impl World {
                         state.profile = ShieldProfile::Absorb { capacity }; self.shields.states[row].as_mut().unwrap().state = state;
                     } else { self.shields.remove(row); }
                 },
-                ShieldProfile::Mana { numerator, denominator, minimum_resource } => {
+                ShieldProfile::Mana { numerator, denominator, minimum_resource } |
+                ShieldProfile::SplitMana { numerator, denominator, minimum_resource } => {
                     let current = self.resource.read(row).expect("mana shield retains resource").current;
                     let spendable = current.saturating_sub(minimum_resource.get());
                     let n = u64::from(numerator.get()); let d = u64::from(denominator.get()); let credit = u64::from(state.prepaid_units);
-                    absorbed = u64::from(amount).min((u64::from(spendable)*d+credit)/n) as u32;
+                    let split = matches!(state.profile, ShieldProfile::SplitMana { .. });
+                    let target = if split { amount / 2 } else { amount };
+                    let available = u64::from(spendable)*d+credit;
+                    let capacity = available/n;
+                    absorbed = u64::from(target).min(capacity) as u32;
                     let units = u64::from(absorbed)*n;
-                    let cost = units.saturating_sub(credit).div_ceil(d) as u32;
+                    let exhausted = if split { target > 0 && u64::from(target) >= capacity }
+                        else { amount > 0 && u64::from(amount)*n >= available };
+                    let settle_reserve = split || floor_mode == ShieldBreakFloor::ManaOnly;
+                    let cost = if settle_reserve && exhausted {
+                        spendable
+                    } else { units.saturating_sub(credit).div_ceil(d) as u32 };
                     state.prepaid_units = (u64::from(cost)*d+credit-units) as u16;
                     self.shields.states[row].as_mut().unwrap().state = state;
                     if cost != 0 { resource = Some(self.resource_at(row, ResourceCommand::Spend(cost)).expect("bounded mana charge")); }
-                    if amount > 0 && absorbed < amount { self.shields.remove(row); }
+                    if absorbed < target || (settle_reserve && exhausted) { self.shields.remove(row); }
                 },
             }
         } else { self.shields.remove(row); }
         let shield_broke = live_before.is_some() && self.shields.states[row].is_none();
-        let survive_floor = self.shields.break_survival_floor.get(row).copied().unwrap_or(false);
+        let survive_floor = live_before.is_some_and(|s| !matches!(s.profile, ShieldProfile::SplitMana { .. })
+            && (floor_mode == ShieldBreakFloor::Any || (floor_mode == ShieldBreakFloor::ManaOnly && matches!(s.profile, ShieldProfile::Mana { .. }))));
         let mut hp_damage = amount - absorbed;
         if shield_broke && survive_floor && before.current >= 1 && hp_damage >= before.current {
             hp_damage = before.current - 1;

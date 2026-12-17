@@ -22,6 +22,20 @@ impl GuestProfile {
             speed: speed.min(u32::from(u16::MAX)) as u16 }
     }
 }
+/// A private-use WebSocket close code with a bounded, developer-supplied public reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApplicationClose {
+    pub(crate) code: u16,
+    pub(crate) reason: &'static str,
+}
+impl ApplicationClose {
+    pub const fn new(code: u16, reason: &'static str) -> Option<Self> {
+        if code >= 4000 && code <= 4999 && reason.len() <= 123 {
+            Some(Self { code, reason })
+        } else { None }
+    }
+}
+
 pub trait BattleApplication:Send{
     /// Opt in at mount time for dynamic worlds that require an image on
     /// every capture. An unchanged complete image can be returned again.
@@ -69,6 +83,10 @@ pub trait BattleApplication:Send{
     /// Optional starting resource. The host uses the same maximum
     /// in the authoritative base attributes and resource component.
     fn initial_resource(&self,_account:u64)->Option<infinite_core::ResourceState>{None}
+    /// Restore application-owned state after admission has resolved the character's attributes.
+    /// Called only for a newly constructed local player with no retained or offline runtime body.
+    fn restore_cold_player(&self, _runtime: &mut BattleRuntime, _account: u64,
+        _token: infinite_runtime::ControlToken) -> Result<(), String> { Ok(()) }
     /// Optional authoritative spawn override for applications (such as declarative `.toml` packs)
     /// that own their map's walkable `player_spawns` coordinates.
     fn preferred_spawn_position(&self,_account:u64)->Option<infinite_core::GridPosition>{None}
@@ -88,6 +106,14 @@ pub trait BattleApplication:Send{
     /// actor becoming solid exactly now to be targeted by that boundary's input.
     /// Do not perform IO or duplicate world stepping from this hook.
     fn before_commands(&mut self,_runtime:&mut BattleRuntime)->Result<(),String>{Ok(())}
+    /// Each request closes only the current connection matching this token's epoch.
+    fn take_session_close(&mut self)->Option<infinite_runtime::ControlToken>{None}
+    fn take_session_close_with_reason(&mut self) -> Option<(infinite_runtime::ControlToken, Option<ApplicationClose>)> {
+        self.take_session_close().map(|token| (token, None))
+    }
+    fn observe_battle_input(&mut self,_runtime:&BattleRuntime,_account:u64,_sequence:u64,_input:infinite_protocol::battle::ExtendedBattleInput){}
+    /// Optional circular full-frequency area inside the native movement LOD bounds.
+    fn near_motion_radius(&self)->Option<u32>{None}
     /// Simulation-thread admission/adoption only. Expensive searches and IO
     /// belong to bounded workers; this callback must never await their results.
     fn before_step(&mut self,_runtime:&mut BattleRuntime,_players:&[EntityId])->Result<(),String>{Ok(())}
@@ -116,6 +142,11 @@ pub trait BattleApplication:Send{
         self.session_closed(token, entity)
     }
     fn session_closed(&mut self,_token:infinite_runtime::ControlToken,_entity:EntityId)->Result<(),String>{Ok(())}
+    /// Optionally keep a disconnected actor in the simulation with its transport removed.
+    fn retain_disconnected(&mut self,_runtime:&mut BattleRuntime,_token:infinite_runtime::ControlToken,_entity:EntityId)->Option<std::time::Instant>{None}
+    fn disconnected_deadline(&self,_token:infinite_runtime::ControlToken,_entity:EntityId)->Option<std::time::Instant>{None}
+    fn has_disconnected_simulation(&self)->bool{false}
+    fn expire_disconnected(&mut self,_runtime:&mut BattleRuntime,_token:infinite_runtime::ControlToken,_entity:EntityId)->Result<(),String>{Ok(())}
     /// Dispatch any `NA01` request (`kind = 1 | 2` fixed `Request` OR `kind = 3` variable `PayloadRequest`).
     fn account_any_request(
         &mut self,

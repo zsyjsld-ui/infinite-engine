@@ -168,6 +168,10 @@ struct Step {
 
 fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<Node>>) {
     let mut pacer = TickPacer::new(period, host.now_ms());
+    // Sample the engine scheduler itself, including catch-up work. Never run a second tick loop.
+    let mut window = TickPressure::default();
+    let mut window_start = Instant::now();
+    let mut sequence = 0u64;
     while !*host.stopping.borrow() {
         let delay = pacer.next_ms.saturating_sub(host.now_ms());
         if delay != 0 {
@@ -178,6 +182,8 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         let turn = host.simulation_turn.lanes[index].blocking_lock();
         if *host.stopping.borrow() { break; }
         let start = host.now_ms();
+        let late = start.saturating_sub(pacer.next_ms);
+        let succeeded;
         let wake = pacer.wake(start);
         let (stride, headroom, quality) = node.lock().expect("node budget").prepare(&host, index, start, pacer.packing_effort());
         if index == 0 { host.retire_migrations(); }
@@ -188,12 +194,17 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
             let Ok(mut pool) = host.pool.pools[index].lock() else { break };
             pool.set_tick_pressure(pacer.health.under_pressure);
             pool.set_motion_schedule(stride, headroom, quality);
+            let failures = pool.failures().len();
             work_ns = pool.step_isolated(wake.first_ms).sum_shard_cpu_ns;
             peaks = pool.step_peaks;
             (active, delayed) = pool.motion_feedback();
             if let Some(ms) = pacer.recover(wake, started.elapsed().as_micros() as u64) {
                 work_ns = work_ns.saturating_add(pool.step_isolated(ms).sum_shard_cpu_ns);
                 peaks.merge(pool.step_peaks);
+            }
+            succeeded = failures == pool.failures().len();
+            if window_start.elapsed() >= Duration::from_secs(5) {
+                window.battle_phase_ns = pool.take_battle_phase_times();
             }
         }
         host.sim_busy_us_delta.fetch_add(work_ns.div_ceil(1000), Ordering::Relaxed);
@@ -202,6 +213,23 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
             start, health: pacer.health, active, delayed, work_ns, peaks,
         });
         drop(turn);
+        let elapsed = started.elapsed().as_nanos() as u64;
+        sequence += 1;
+        if let Some(tx) = host.tick_samples.get() {
+            let _ = tx.send(TickSample { sequence, elapsed_us: elapsed / 1_000,
+                start_late_us: late * 1_000, succeeded });
+        }
+        window.wall_ns += elapsed;
+        window.max_ns = window.max_ns.max(elapsed);
+        window.over_budget += u64::from(elapsed > period * 1_000_000);
+        window.shard_ns += work_ns;
+        window.ticks += 1;
+        window.errors += u64::from(!succeeded);
+        if window_start.elapsed() >= Duration::from_secs(5) {
+            window.window_ms = window_start.elapsed().as_millis() as u64;
+            host.tick_pressure.lock().expect("tick pressure")[index] = Some(std::mem::take(&mut window));
+            window_start = Instant::now();
+        }
     }
 }
 
@@ -209,6 +237,7 @@ pub(super) fn start(host: &Arc<EdgeDaemonShared>, period: u64, monitor: Monitor,
     -> Result<Vec<std::thread::JoinHandle<()>>, String>
 {
     let count = host.pool.len();
+    host.tick_pressure.lock().expect("tick pressure").resize(count, None);
     let node = Arc::new(Mutex::new(Node {
         lanes: vec![Lane::default(); count], period, monitor, egress,
         work: Default::default(), safe_mcpu,

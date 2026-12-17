@@ -75,6 +75,8 @@ pub struct PackMatchSnapshot {
     pub active_creeps: usize,
     pub vip_core_hp: Option<(u32, u32)>,
     pub towers_built: usize,
+    /// Committed (anchor X, anchor Y, tower template) entries shared by concurrent observers.
+    pub tower_cells: Arc<[(u32, u32, u16)]>,
     pub creeps_slain: u32,
     pub player_gold: BTreeMap<u64, u32>,
 }
@@ -173,6 +175,7 @@ pub struct DeclarativePackApplication {
     creeps_slain: u32,
     player_gold: BTreeMap<u64, u32>,
     gold_changed: bool,
+    towers_changed: bool,
     shared: Arc<Mutex<HandleShared>>,
     projections: Vec<OwnerProjection>,
     spatial_grid: SpatialTargetGrid,
@@ -208,6 +211,7 @@ impl DeclarativePackApplication {
             active_creeps: 0,
             vip_core_hp: vip_core.map(|v| (v.current_hp, v.max_hp)),
             towers_built: 0,
+            tower_cells: Arc::from([]),
             creeps_slain: 0,
             player_gold: BTreeMap::new(),
         };
@@ -236,6 +240,7 @@ impl DeclarativePackApplication {
                 creeps_slain: 0,
                 player_gold: BTreeMap::new(),
                 gold_changed: false,
+                towers_changed: false,
                 shared,
                 projections: Vec::new(),
                 spatial_grid,
@@ -331,6 +336,7 @@ impl DeclarativePackApplication {
             .map_err(TowerBuildError::ObstacleRejected)?;
 
         self.update_gold(account_id, |_| have - spec.cost_gold);
+        self.towers_changed = true;
         self.towers.push(BuiltTower {
             owner_account: account_id,
             spec,
@@ -362,6 +368,7 @@ impl DeclarativePackApplication {
             max_cells,
             true,
         ).map_err(TowerBuildError::ObstacleRejected)?;
+        self.towers_changed = true;
         let removed = self.towers.remove(pos);
         let refund = (u64::from(removed.spec.cost_gold) * 3 / 4) as u32;
         self.update_gold(account_id, |balance| balance.saturating_add(refund));
@@ -418,7 +425,12 @@ impl DeclarativePackApplication {
         snapshot.current_wave = self.current_wave_num;
         snapshot.active_creeps = self.creeps.len();
         snapshot.vip_core_hp = self.vip_core.map(|vip| (vip.current_hp, vip.max_hp));
-        snapshot.towers_built = self.towers.len();
+        if self.towers_changed {
+            snapshot.towers_built = self.towers.len();
+            snapshot.tower_cells = self.towers.iter()
+                .map(|tower| (tower.anchor_cell.0, tower.anchor_cell.1, tower.spec.id)).collect();
+            self.towers_changed = false;
+        }
         snapshot.creeps_slain = self.creeps_slain;
         if self.gold_changed {
             snapshot.player_gold.clone_from(&self.player_gold);

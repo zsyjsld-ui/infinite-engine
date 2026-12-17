@@ -14,6 +14,13 @@ pub enum BattleInput{Move(Input),Attack(EntityId),CancelAttack,Skill(u16),Cancel
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ChargeStage{Start,Cancel,Fire}
 
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct ChargeTiming {
+    pub release_windup_ms:u32,
+    /// Permit preparation during an earlier attack's cooldown. Fire always checks cadence.
+    pub check_cadence_on_fire_only:bool,
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ChargeRule{
     pub min_hold_ms:u32,
@@ -58,6 +65,7 @@ pub struct ChargeState{
     pub started_ms:u64,
     pub aim:GridPosition,
     pub rule:ChargeRule,
+    pub release_windup_ms:u32,
     pub buffered_move:Option<Input>,
 }
 
@@ -66,6 +74,9 @@ pub struct ChargeState{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum CastCommand{
     Legacy(BattleInput),
+    /// Cast the currently bound normal attack once, without installing a chase target.
+    AttackOnce{target:EntityId},
+    AttackOnceWithFlags{target:EntityId,flags:u8},
     CastPoint{skill_id:u16,flags:u8,aim:GridPosition},
     CastDirection{skill_id:u16,flags:u8,dx:i16,dy:i16},
     CastEntity{skill_id:u16,flags:u8,target:EntityId},
@@ -123,13 +134,13 @@ pub struct OfflinePlayer {
     skills: Vec<crate::BattleSkill>,
     status_rules: Box<[(u16, infinite_core::HitStatus)]>,
     control_rules: Box<[(u16, crate::HitControl)]>,
-    charge_rules: Box<[(u16, ChargeRule)]>,
+    charge_rules: Box<[(u16, (ChargeRule, ChargeTiming))]>,
     flight_rule: Option<crate::ProjectileRule>,
     active_skill: Option<AttackSkill>,
     active_area: Option<AreaRule>,
     attributes: Option<(infinite_core::CombatAttributes, infinite_core::AttributeModifiers)>,
     component_scope: Option<infinite_core::ComponentScope>,
-    shield_break_survival_floor: bool,
+    shield_break_survival_floor: infinite_core::ShieldBreakFloor,
     debuff_duration_bps: u16,
 }
 impl OfflinePlayer {
@@ -150,6 +161,7 @@ impl OfflinePlayer {
             + size_of_val(&*self.control_rules)
             + size_of_val(&*self.charge_rules)
             + size_of_val(self.cadence.cooldowns()) + size_of_val(self.cadence.recoveries())
+            + size_of_val(self.cadence.original_deadlines())
     }
 }
 
@@ -159,6 +171,8 @@ struct Fighter{
     reaction_ready:u64,listed:bool,route:Option<(GridPosition,u32,u64)>,route_request:Option<(GridPosition,u32)>,
     retired_sequence:u64,area:Option<AreaRule>,skill:Option<AttackSkill>,capacity_wait_since:Option<u64>,
     charge:Option<ChargeState>,buffered_move:Option<(u64,Input)>,
+    selected_from_book: bool,
+    allow_depleted_movement: bool,
 }
 type TargetKey=(u32,u32);
 fn key(e:EntityId)->TargetKey{(e.index,e.generation)}
@@ -190,7 +204,7 @@ pub struct BattleRuntime{
     policy:ChasePolicy,capacity:usize,route_cursor:usize,cast_wait_policy:Option<CastWaitPolicy>,cast_cursor:usize,
     timeline:Vec<CombatFeedback>,windups:Vec<(EntityId,WindupView)>,timeline_capacity:usize,
     attribute_scratch:Vec<infinite_core::AttributeChange>,shield_expired:Vec<infinite_core::ShieldExpired>,
-    books:BTreeMap<u64,Vec<crate::BattleSkill>>,charge_rules:BTreeMap<(u64,u16),ChargeRule>,component_scopes:BTreeMap<u64,infinite_core::ComponentScope>,component_dirty:std::collections::BTreeSet<u64>,component_work:Vec<u64>,
+    books:BTreeMap<u64,Vec<crate::BattleSkill>>,charge_rules:BTreeMap<(u64,u16),(ChargeRule,ChargeTiming)>,component_scopes:BTreeMap<u64,infinite_core::ComponentScope>,component_dirty:std::collections::BTreeSet<u64>,component_work:Vec<u64>,
 }
 impl BattleRuntime{
     pub fn new(movement:MovementRuntime,capacity:usize,grace:CadenceGrace,policy:ChasePolicy)->Result<Self,BattleError>{
@@ -289,6 +303,12 @@ impl BattleRuntime{
                     .position(other_f.entity)
                     .is_ok_and(|pos| within_attack_range(caller_pos, pos, 6_400))
         })
+    }
+    pub fn reduce_skill_cooldowns(&mut self,token:ControlToken,limits:impl FnMut(u16,u32,u64)->Option<(u64,u32)>)->Result<(),BattleError>{
+        let now=Tick(self.movement.tick().0.saturating_mul(50));
+        self.actions.player_cadence(token)?.reduce_pending(now,limits);
+        self.component_dirty.insert(token.id);
+        Ok(())
     }
     pub fn collision_geometry_epoch(&self) -> u64 {
         self.movement.collision_geometry_epoch()
@@ -443,6 +463,7 @@ impl BattleRuntime{
     pub fn grant_shield(&mut self,token:ControlToken,profile:infinite_core::ShieldProfile,duration:Option<std::num::NonZeroU32>)->Result<infinite_core::ShieldState,BattleError>{let entity=self.bound_entity(token)?;Ok(self.movement.world.grant_shield_milliseconds(infinite_core::ShieldSpec{source:entity,target:entity,duration:None,profile},duration)?)}
     pub fn grant_or_refresh_shield(&mut self,token:ControlToken,profile:infinite_core::ShieldProfile,duration:Option<std::num::NonZeroU32>)->Result<infinite_core::ShieldState,BattleError>{let entity=self.bound_entity(token)?;Ok(self.movement.world.grant_or_refresh_shield_milliseconds(infinite_core::ShieldSpec{source:entity,target:entity,duration:None,profile},duration)?)}
     pub fn set_shield_break_survival_floor(&mut self,token:ControlToken,survive_at_one_hp:bool)->Result<(),BattleError>{let entity=self.bound_entity(token)?;Ok(self.movement.world.set_shield_break_survival_floor(entity,survive_at_one_hp)?)}
+    pub fn set_shield_break_floor_mode(&mut self,token:ControlToken,mode:infinite_core::ShieldBreakFloor)->Result<(),BattleError>{let entity=self.bound_entity(token)?;Ok(self.movement.world.set_shield_break_floor_mode(entity,mode)?)}
     pub fn active_projectiles(&self)->usize{self.actions.flights.len()}
     pub fn projectile_retained_bytes(&self)->usize{self.actions.flights.retained_bytes()}
     fn bound_entity(&mut self,token:ControlToken)->Result<EntityId,BattleError>{let view=self.movement.view(token.id)?;if view.epoch!=token.epoch{return Err(BattleError::Identity);}self.component_dirty.insert(token.id);Ok(view.entity)}
@@ -452,6 +473,49 @@ impl BattleRuntime{
     pub fn resolve_attributes(&mut self)->infinite_core::AttributeReport{let report=self.movement.world.resolve_attributes(&mut self.attribute_scratch);for change in &self.attribute_scratch{if let Some(token)=self.movement.control_for(change.entity){self.component_dirty.insert(token.id);}}report}
     pub fn configure_resource(&mut self,token:ControlToken,current:u32,maximum:u32)->Result<(),BattleError>{let entity=self.bound_entity(token)?;self.movement.world.configure_resource(entity,current,maximum).map_err(AttackActionError::from)?;Ok(())}
     pub fn restore_resource(&mut self,token:ControlToken,amount:u32)->Result<infinite_core::ResourceOutcome,BattleError>{let entity=self.bound_entity(token)?;Ok(self.movement.world.apply_resource(entity,infinite_core::ResourceCommand::Restore(amount)).map_err(AttackActionError::from)?)}
+    /// Debit an application-owned upkeep cost and publish the resulting owner resource component.
+    pub fn spend_resource(&mut self, token: ControlToken, amount: u32) -> Result<infinite_core::ResourceOutcome, BattleError> {
+        let entity = self.bound_entity(token)?;
+        let outcome = self.movement.world.apply_resource(entity, infinite_core::ResourceCommand::Spend(amount))
+            .map_err(AttackActionError::from)?;
+        self.component_dirty.insert(token.id);
+        Ok(outcome)
+    }
+    /// Install a living actor's trusted values on arrival after its current attributes are resolved.
+    pub fn restore_travel_vitals(&mut self, token: ControlToken, hp: std::num::NonZeroU32, mp: u32) -> Result<(), BattleError> {
+        let entity = self.bound_entity(token)?;
+        let health = self.movement.world.health(entity).map_err(RuntimeError::Health)?;
+        let resource = self.movement.world.resource(entity).map_err(AttackActionError::from)?;
+        let current = hp.min(health.maximum);
+        if health.is_depleted() {
+            self.revive(token, current)?;
+        } else {
+            self.restore_existing_health(entity, health, current.get())?;
+        }
+        let mana = mp.min(resource.maximum);
+        let command = if mana >= resource.current {
+            infinite_core::ResourceCommand::Restore(mana - resource.current)
+        } else {
+            infinite_core::ResourceCommand::Spend(resource.current - mana)
+        };
+        self.movement.world.apply_resource(entity, command).map_err(AttackActionError::from)?;
+        Ok(())
+    }
+    fn restore_existing_health(&mut self, entity: EntityId, before: infinite_core::HealthState, current: u32) -> Result<(), BattleError> {
+        if before.current == current { return Ok(()); }
+        let command = if current > before.current {
+            infinite_core::HealthCommand::Heal { entity, amount: current - before.current }
+        } else {
+            infinite_core::HealthCommand::Damage { entity, amount: before.current - current }
+        };
+        // Apply the numeric state without a combat impact, shield consumption or kill attribution.
+        let mut outcome = [Err(infinite_core::HealthError::Unconfigured)];
+        let mut change = [infinite_core::HealthChange { entity, before, after: before }];
+        self.movement.world.apply_health_commands(&[command], &mut outcome, &mut change)
+            .expect("one result and change slot for one command");
+        outcome[0].map_err(RuntimeError::Health)?;
+        Ok(())
+    }
     /// Effect durations/delays/intervals are milliseconds in this owner. Only
     /// trusted application code applies effects; network commands carry no stats.
     pub fn apply_periodic(&mut self,spec:infinite_core::PeriodicEffect)->Result<infinite_core::EffectApplication,BattleError>{
@@ -491,10 +555,10 @@ impl BattleRuntime{
     pub fn bind(&mut self,token:ControlToken,profile:TargetedAttack)->Result<(),BattleError>{
         let view=self.movement.view(token.id)?;if view.epoch!=token.epoch{return Err(BattleError::Identity);}
         self.movement.world().health(view.entity).map_err(ImpactError::from)?;
-        if let Some(f)=self.fighters.get_mut(&token.id){if f.token!=token||f.entity!=view.entity{return Err(BattleError::Identity);}f.profile=profile;f.skill=None;return Ok(());}
+        if let Some(f)=self.fighters.get_mut(&token.id){if f.token!=token||f.entity!=view.entity{return Err(BattleError::Identity);}f.profile=profile;f.skill=None;f.selected_from_book=false;return Ok(());}
         if self.appearances.contains_key(&token.id)||self.pending_appearances.contains_key(&token.id)||self.fighters.len()+self.appearances.len()+self.pending_appearances.len()>=self.capacity{return Err(BattleError::Configuration);}
         self.actions.bind(&self.movement,token)?;
-        self.fighters.insert(token.id,Fighter{token,entity:view.entity,profile,target:None,phase:BattlePhase::Idle,last:None,denial:None,intent_sequence:0,cast_sequence:0,cast_command:0,reaction_ready:0,listed:false,route:None,route_request:None,retired_sequence:0,area:None,skill:None,capacity_wait_since:None,charge:None,buffered_move:None});Ok(())
+        self.fighters.insert(token.id,Fighter{token,entity:view.entity,profile,target:None,phase:BattlePhase::Idle,last:None,denial:None,intent_sequence:0,cast_sequence:0,cast_command:0,reaction_ready:0,listed:false,route:None,route_request:None,retired_sequence:0,area:None,skill:None,selected_from_book:false,capacity_wait_since:None,charge:None,buffered_move:None,allow_depleted_movement:false});Ok(())
     }
     pub fn charge_state(&self,id:u64)->Result<Option<ChargeState>,BattleError>{
         let f=self.fighters.get(&id).ok_or(BattleError::Unknown)?;
@@ -543,16 +607,24 @@ impl BattleRuntime{
         }
     }
     pub fn configure_charge_rule(&mut self,token:ControlToken,skill_id:u16,rule:ChargeRule)->Result<(),BattleError>{
+        self.configure_charge_rule_with_windup(token,skill_id,rule,0)
+    }
+    /// Optionally delay launch after the server accepts release and captures charge.
+    /// With a nonzero windup a charged projectile spends its cost on successful launch.
+    pub fn configure_charge_rule_with_windup(&mut self,token:ControlToken,skill_id:u16,rule:ChargeRule,release_windup_ms:u32)->Result<(),BattleError>{
+        self.configure_charge_timing(token,skill_id,rule,ChargeTiming{release_windup_ms,..Default::default()})
+    }
+    pub fn configure_charge_timing(&mut self,token:ControlToken,skill_id:u16,rule:ChargeRule,timing:ChargeTiming)->Result<(),BattleError>{
         self.bound_entity(token)?;
         if !rule.valid()||!self.books.get(&token.id).is_some_and(|book|book.iter().any(|s|s.id()==skill_id&&matches!(s,crate::BattleSkill::Attack(_)|crate::BattleSkill::Projectile{..}))){
             return Err(BattleError::Configuration);
         }
-        self.charge_rules.insert((token.id,skill_id),rule);
+        self.charge_rules.insert((token.id,skill_id),(rule,timing));
         Ok(())
     }
     pub(super) fn abort_charge_state(&mut self,id:u64){
         if let Some(f)=self.fighters.get_mut(&id){
-            f.charge=None;
+            if f.charge.take().is_some(){self.component_dirty.insert(id);}
             f.buffered_move=None;
         }
         if let Some(a)=self.movement.actors.get_mut(&id){
@@ -582,14 +654,16 @@ impl BattleRuntime{
         &mut self,
         token:ControlToken,
         command_seq:u64,
+        flags:u8,
         aim:crate::attack_actions::CastAim,
         skill:AttackSkill,
         flight:Option<crate::ProjectileRule>,
+        charge_bps:Option<u16>,
         at:Tick,
         policy:&mut P,
     )->Result<AttackReceipt,BattleError>{
         let extra=flight.map_or(if skill.area.is_some(){self.actions.area_reservation()}else{1},|f|f.hit_budget(self.actions.area_reservation()));
-        let extra_cuts=usize::from(skill.area.is_some());
+        let extra_cuts=usize::from(skill.area.is_some() || flight.is_some_and(|f|f.mode==crate::ProjectileMode::Homing));
         let effects=self.actions.check_step(&self.movement,&self.impacts,extra,extra_cuts,policy.may_reflect())?;
         self.timeline_room(self.capacity*3+(2+usize::from(policy.may_reflect()))*(self.actions.pending_hit_reservation()+extra+self.actions.flight_hit_reservation())+effects)?;
         self.resolve_attributes();
@@ -601,7 +675,7 @@ impl BattleRuntime{
             }
         }
         let next_cast_seq=self.fighters[&token.id].cast_sequence.checked_add(1).ok_or(BattleError::Sequence)?;
-        let admission=self.actions.submit_aimed_with_policy(&mut self.movement,token,next_cast_seq,aim,skill.profile,skill.area,Some(skill),flight,false,policy)?;
+        let admission=self.actions.submit_aimed_with_policy(&mut self.movement,token,next_cast_seq,aim,skill.profile,skill.area,Some(skill),flight,false,flags,charge_bps,policy)?;
         let (AttackAdmission::Accepted(receipt)|AttackAdmission::Duplicate(receipt))=admission;
         let f=self.fighters.get_mut(&token.id).unwrap();
         f.cast_sequence=next_cast_seq;
@@ -661,6 +735,11 @@ impl BattleRuntime{
             if sequence==0{return Err(BattleError::Sequence);}
             (f.entity,f.target,f.area,f.charge,f.profile.skill)
         };
+        let cast_flags=match command {
+            CastCommand::AttackOnceWithFlags{flags,..}|CastCommand::CastEntity{flags,..}|CastCommand::CastPoint{flags,..}
+                |CastCommand::CastDirection{flags,..}|CastCommand::Charge{flags,..}=>flags,
+            _=>0,
+        };
         let is_keepalive=matches!(command,CastCommand::Legacy(BattleInput::Move(Input::KeepAlive)));
         if !is_keepalive{self.timeline_room(2)?;}
         let at=Tick(self.movement.tick().0*50);
@@ -669,20 +748,23 @@ impl BattleRuntime{
             CastCommand::Legacy(BattleInput::CancelAttack|BattleInput::CancelBuff(_)|BattleInput::Move(Input::Stop|Input::KeepAlive))
             | CastCommand::Charge{stage:ChargeStage::Cancel,..}
         );
-        let denial=if exempt_denial{None}
+        let depleted_move = self.fighters[&token.id].allow_depleted_movement
+            && matches!(command, CastCommand::Legacy(BattleInput::Move(_)));
+        let denial=if exempt_denial || depleted_move{None}
             else if self.movement.world.health(f_entity).map_err(ImpactError::from)?.is_depleted(){Some(CommandDenial::Dead)}
             else if self.movement.world.control_state_milliseconds(f_entity,at.0)?.hard_until.is_some(){Some(CommandDenial::Controlled)}
-            else if let CastCommand::Legacy(BattleInput::Attack(target))=command{
+            else if policy.blocks_action_input(f_entity,at.0){Some(CommandDenial::PolicyDenied)}
+            else if let CastCommand::Legacy(BattleInput::Attack(target))|CastCommand::AttackOnce{target}|CastCommand::AttackOnceWithFlags{target,..}=command{
                 let kind=if self.actions.flight_requirement(token).is_some(){infinite_core::InteractionKind::Projectile{skill:f_profile_skill}}else{infinite_core::InteractionKind::Direct{skill:f_profile_skill}};
-                (!policy.permits(self.movement.world(),infinite_core::Interaction{source:f_entity,target,time:infinite_core::InteractionTime::Milliseconds(at.0),kind})).then_some(CommandDenial::PolicyDenied)
+                (!policy.permits_cast(self.movement.world(),infinite_core::Interaction{source:f_entity,target,time:infinite_core::InteractionTime::Milliseconds(at.0),kind},cast_flags)).then_some(CommandDenial::PolicyDenied)
             }else if let CastCommand::CastEntity{skill_id,target,..}=command{
                 let selected=self.books.get(&token.id).and_then(|b|b.iter().find(|s|s.id()==skill_id)).copied();
                 match selected{
                     Some(crate::BattleSkill::Attack(_))=>{
-                        (!policy.permits(self.movement.world(),infinite_core::Interaction{source:f_entity,target,time:infinite_core::InteractionTime::Milliseconds(at.0),kind:infinite_core::InteractionKind::Direct{skill:skill_id}})).then_some(CommandDenial::PolicyDenied)
+                        (!policy.permits_cast(self.movement.world(),infinite_core::Interaction{source:f_entity,target,time:infinite_core::InteractionTime::Milliseconds(at.0),kind:infinite_core::InteractionKind::Direct{skill:skill_id}},cast_flags)).then_some(CommandDenial::PolicyDenied)
                     }
                     Some(crate::BattleSkill::Projectile{..})=>{
-                        (!policy.permits(self.movement.world(),infinite_core::Interaction{source:f_entity,target,time:infinite_core::InteractionTime::Milliseconds(at.0),kind:infinite_core::InteractionKind::Projectile{skill:skill_id}})).then_some(CommandDenial::PolicyDenied)
+                        (!policy.permits_cast(self.movement.world(),infinite_core::Interaction{source:f_entity,target,time:infinite_core::InteractionTime::Milliseconds(at.0),kind:infinite_core::InteractionKind::Projectile{skill:skill_id}},cast_flags)).then_some(CommandDenial::PolicyDenied)
                     }
                     _=>None,
                 }
@@ -690,9 +772,15 @@ impl BattleRuntime{
         if let Some(reason)=denial{
             let f=self.fighters.get_mut(&token.id).unwrap();f.last=Some((command,BattleReceipt{sequence,duplicate:false,cancelled_cast:None}));f.denial=Some(reason);f.retired_sequence=sequence;return Err(reason.error());
         }
+        if let CastCommand::Legacy(BattleInput::Attack(target))|CastCommand::AttackOnce{target}|CastCommand::AttackOnceWithFlags{target,..}=command{
+            if target==f_entity{return Err(ImpactError::SelfTarget.into());}
+            if f_area.is_some_and(|rule|!self.actions.area_eligible(target,rule)){return Err(ImpactError::TargetUnavailable.into());}
+            if self.movement.world().health(f_entity).map_err(ImpactError::from)?.is_depleted(){return Err(ImpactError::AttackerUnavailable.into());}
+            if self.movement.control_for(target).is_none()||self.movement.world().health(target).map_err(ImpactError::from)?.is_depleted(){return Err(ImpactError::TargetUnavailable.into());}
+        }
         if self.movement.catchup_enabled(){
             let combat_flush_target=match command{
-                CastCommand::Legacy(BattleInput::Attack(target))=>Some(Some(target)),
+                CastCommand::Legacy(BattleInput::Attack(target)) | CastCommand::AttackOnce{target} | CastCommand::AttackOnceWithFlags{target,..}=>Some(Some(target)),
                 CastCommand::Legacy(BattleInput::Skill(_))=>Some(f_target),
                 CastCommand::CastEntity{target,..}=>Some(Some(target)),
                 CastCommand::CastPoint{..}|CastCommand::CastDirection{..}|CastCommand::Charge{stage:ChargeStage::Start|ChargeStage::Fire,..}=>Some(None),
@@ -751,7 +839,7 @@ impl BattleRuntime{
                         if f_target.is_some(){
                             self.movement.stop_server_motion(token)?;
                         }
-                        let result=self.movement.submit_stamped(token,sequence,motion,stamp16)?;
+                        let result=self.movement.submit_motion(token,sequence,motion,stamp16,depleted_move)?;
                         if motion!=Input::KeepAlive&&result==Admission::Queued{
                             cancelled_cast=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;
                             if cancelled_cast.is_some(){self.component_dirty.insert(token.id);}
@@ -763,10 +851,6 @@ impl BattleRuntime{
                     }
                 }
                 BattleInput::Attack(target)=>{
-                    if target==f_entity{return Err(ImpactError::SelfTarget.into());}
-                    if f_area.is_some_and(|rule|!self.actions.area_eligible(target,rule)){return Err(ImpactError::TargetUnavailable.into());}
-                    if self.movement.world().health(f_entity).map_err(ImpactError::from)?.is_depleted(){return Err(ImpactError::AttackerUnavailable.into());}
-                    if self.movement.control_for(target).is_none()||self.movement.world().health(target).map_err(ImpactError::from)?.is_depleted(){return Err(ImpactError::TargetUnavailable.into());}
                     self.abort_charge_state(token.id);
                     if f_target!=Some(target){
                         cancelled_cast=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;self.movement.revoke(token)?;
@@ -793,8 +877,18 @@ impl BattleRuntime{
                     self.component_dirty.insert(token.id);
                 }
             },
-            CastCommand::CastEntity{skill_id,flags:_,target}=>{
-                let selected=self.books.get(&token.id).and_then(|b|b.iter().find(|s|s.id()==skill_id)).copied().ok_or(BattleError::Configuration)?;
+            CastCommand::AttackOnce{target}|CastCommand::AttackOnceWithFlags{target,..}|CastCommand::CastEntity{target,..}=>{
+                let selected = if let CastCommand::CastEntity{skill_id,..}=command {
+                    self.books.get(&token.id).and_then(|book|book.iter().find(|s|s.id()==skill_id)).copied().ok_or(BattleError::Configuration)?
+                } else {
+                    let fighter=&self.fighters[&token.id];
+                    let attack=fighter.skill.unwrap_or(AttackSkill{profile:fighter.profile,area:fighter.area,resource_cost:0,physical:None});
+                    match self.actions.cast_rule(token) {
+                        Some(flight)=>crate::BattleSkill::Projectile{attack,flight},
+                        None=>crate::BattleSkill::Attack(attack),
+                    }
+                };
+                let skill_id=selected.id();
                 match selected{
                     crate::BattleSkill::Treatment(_)|crate::BattleSkill::Shield(_)|crate::BattleSkill::Buff(_)=>{
                         cancelled_cast=self.activate_skill(token,sequence,skill_id,Some(target),true,at,policy)?;
@@ -803,24 +897,28 @@ impl BattleRuntime{
                     }
                     crate::BattleSkill::Attack(atk)=>{
                         if self.actions.pending_receipt(token).is_some()&&!self.actions.pending_is_auto_attack(token){return Err(AttackActionError::Busy.into());}
-                        if !self.actions.cadence_ready(token,atk.profile,at.0){return Err(AttackActionError::Cooldown.into());}
+                        if !self.actions.cadence_ready(token,atk.profile,at.0,policy){return Err(AttackActionError::Cooldown.into());}
                         if self.actions.pending_is_auto_attack(token){
                             cancelled_cast=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;
                         }
-                        self.execute_explicit_cast(token,sequence,crate::attack_actions::CastAim::Entity(target),atk,None,at,policy)?;
+                        self.execute_explicit_cast(token,sequence,cast_flags,crate::attack_actions::CastAim::Entity(target),atk,None,None,at,policy)?;
                         if let Ok(tp)=self.movement.world.position(target){self.face_entity_towards_point(f_entity,tp);}
                         self.release_charge_state(token.id);
                     }
                     crate::BattleSkill::Projectile{attack,flight}=>{
                         if self.actions.pending_receipt(token).is_some()&&!self.actions.pending_is_auto_attack(token){return Err(AttackActionError::Busy.into());}
-                        if !self.actions.cadence_ready(token,attack.profile,at.0){return Err(AttackActionError::Cooldown.into());}
+                        if !self.actions.cadence_ready(token,attack.profile,at.0,policy){return Err(AttackActionError::Cooldown.into());}
                         if self.actions.pending_is_auto_attack(token){
                             cancelled_cast=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;
                         }
-                        self.execute_explicit_cast(token,sequence,crate::attack_actions::CastAim::Entity(target),attack,Some(flight),at,policy)?;
+                        self.execute_explicit_cast(token,sequence,cast_flags,crate::attack_actions::CastAim::Entity(target),attack,Some(flight),None,at,policy)?;
                         if let Ok(tp)=self.movement.world.position(target){self.face_entity_towards_point(f_entity,tp);}
                         self.release_charge_state(token.id);
                     }
+                }
+                if matches!(command,CastCommand::AttackOnce{..}|CastCommand::AttackOnceWithFlags{..}) && f_target.is_some(){
+                    self.movement.stop_server_motion(token)?;
+                    clear_target(&mut self.fighters,&mut self.followers,token.id,BattlePhase::Windup);
                 }
             }
             CastCommand::CastPoint{skill_id,flags:_,aim}=>{
@@ -831,11 +929,11 @@ impl BattleRuntime{
                     _=>return Err(BattleError::Configuration),
                 };
                 if self.actions.pending_receipt(token).is_some()&&!self.actions.pending_is_auto_attack(token){return Err(AttackActionError::Busy.into());}
-                if !self.actions.cadence_ready(token,atk.profile,at.0){return Err(AttackActionError::Cooldown.into());}
+                if !self.actions.cadence_ready(token,atk.profile,at.0,policy){return Err(AttackActionError::Cooldown.into());}
                 if self.actions.pending_is_auto_attack(token){
                     cancelled_cast=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;
                 }
-                self.execute_explicit_cast(token,sequence,crate::attack_actions::CastAim::Point(aim),atk,flight_opt,at,policy)?;
+                self.execute_explicit_cast(token,sequence,cast_flags,crate::attack_actions::CastAim::Point(aim),atk,flight_opt,None,at,policy)?;
                 self.face_entity_towards_point(f_entity,aim);
                 self.release_charge_state(token.id);
             }
@@ -848,11 +946,11 @@ impl BattleRuntime{
                     _=>return Err(BattleError::Configuration),
                 };
                 if self.actions.pending_receipt(token).is_some()&&!self.actions.pending_is_auto_attack(token){return Err(AttackActionError::Busy.into());}
-                if !self.actions.cadence_ready(token,atk.profile,at.0){return Err(AttackActionError::Cooldown.into());}
+                if !self.actions.cadence_ready(token,atk.profile,at.0,policy){return Err(AttackActionError::Cooldown.into());}
                 if self.actions.pending_is_auto_attack(token){
                     cancelled_cast=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;
                 }
-                self.execute_explicit_cast(token,sequence,crate::attack_actions::CastAim::Direction{dx,dy},atk,flight_opt,at,policy)?;
+                self.execute_explicit_cast(token,sequence,cast_flags,crate::attack_actions::CastAim::Direction{dx,dy},atk,flight_opt,None,at,policy)?;
                 let _=self.movement.world.set_entity_facing_from_delta(f_entity,i32::from(dx),i32::from(dy));
                 self.release_charge_state(token.id);
             }
@@ -866,7 +964,8 @@ impl BattleRuntime{
                     if self.actions.pending_receipt(token).is_some()&&!self.actions.pending_is_auto_attack(token){
                         return Err(AttackActionError::Busy.into());
                     }
-                    if !self.actions.cadence_ready(token,atk.profile,at.0){
+                    let (rule,timing)=self.charge_rules.get(&(token.id,skill_id)).copied().unwrap_or_default();
+                    if !timing.check_cadence_on_fire_only && !self.actions.cadence_ready(token,atk.profile,at.0,policy){
                         return Err(AttackActionError::Cooldown.into());
                     }
                     if atk.resource_cost>0&&self.movement.world.resource(f_entity).map_err(AttackActionError::from)?.current<atk.resource_cost{
@@ -875,7 +974,7 @@ impl BattleRuntime{
                     if self.actions.pending_is_auto_attack(token){
                         cancelled_cast=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;
                     }
-                    let rule=self.charge_rules.get(&(token.id,skill_id)).copied().unwrap_or_default();
+                    let release_windup_ms=timing.release_windup_ms;
                     if f_target.is_some(){
                         self.movement.stop_server_motion(token)?;
                         let f_mut=self.fighters.get_mut(&token.id).unwrap();
@@ -889,7 +988,7 @@ impl BattleRuntime{
                     }
                     self.face_entity_towards_point(f_entity,aim);
                     let f_mut=self.fighters.get_mut(&token.id).unwrap();
-                    f_mut.charge=Some(ChargeState{skill_id,flags,started_ms:at.0,aim,rule,buffered_move:None});
+                    f_mut.charge=Some(ChargeState{skill_id,flags,started_ms:at.0,aim,rule,release_windup_ms,buffered_move:None});
                     f_mut.buffered_move=None;
                     if !f_mut.listed{self.active.push(token.id);f_mut.listed=true;}
                     self.component_dirty.insert(token.id);
@@ -925,13 +1024,15 @@ impl BattleRuntime{
                     let scaled_rng=((u64::from(atk.profile.range)*rng_bps+5_000)/10_000).max(1).min(u64::from(max_axis)) as u32;
                     atk.profile.damage=std::num::NonZeroU32::new(scaled_dmg).unwrap();
                     atk.profile.range=scaled_rng;
-                    atk.profile.windup_ms=0;
+                    atk.profile.windup_ms=active_charge.release_windup_ms;
                     if let Some(mut phys)=atk.physical{
                         phys.multiplier_bps=((u64::from(phys.multiplier_bps)*dmg_bps+5_000)/10_000).min(u64::from(u16::MAX)) as u16;
                         phys.flat_damage=((u64::from(phys.flat_damage)*dmg_bps+5_000)/10_000).min(u64::from(u32::MAX)) as u32;
                         atk.physical=Some(phys);
                     }
-                    self.execute_explicit_cast(token,sequence,crate::attack_actions::CastAim::Point(aim),atk,flight_opt,at,policy)?;
+                    let charge_bps=lerp_bps(0,10_000) as u16;
+                    let flight_opt=flight_opt.map(|flight| flight.for_charge(clamped_ms,full_ms));
+                    self.execute_explicit_cast(token,sequence,cast_flags,crate::attack_actions::CastAim::Point(aim),atk,flight_opt,Some(charge_bps),at,policy)?;
                     self.face_entity_towards_point(f_entity,aim);
                     self.release_charge_state(token.id);
                 }
@@ -985,6 +1086,12 @@ impl BattleRuntime{
     }
     /// Retains the entity, vital state and cadence for a later authenticated
     /// renewal. The application controls offline target eligibility/visibility.
+    pub fn stop_disconnected_motion(&mut self,token:ControlToken)->Result<(),BattleError>{
+        self.disable_autonomy_identity(token)?;
+        self.movement.revoke(token)?;
+        clear_target(&mut self.fighters,&mut self.followers,token.id,BattlePhase::Cancelled);
+        Ok(())
+    }
     pub fn revoke(&mut self,token:ControlToken)->Result<(),BattleError>{
         self.disable_autonomy_identity(token)?;
         self.cancel_owned_hit_statuses(token)?;
@@ -1016,7 +1123,7 @@ impl BattleRuntime{
         let health=self.movement.world.health(entity).map_err(ImpactError::from)?;
         let resource=self.movement.world.resource(entity).ok();
         let attributes=self.movement.world.base_attributes_and_modifiers(entity).ok().flatten();
-        let shield_break_survival_floor=self.movement.world.shield_break_survival_floor(entity).unwrap_or(false);
+        let shield_break_survival_floor=self.movement.world.shield_break_floor_mode(entity).unwrap_or_default();
         let debuff_duration_bps=self.movement.world.debuff_duration_bps(entity).unwrap_or(10_000);
         let status_rules = crate::attack_actions::snapshot_rules(&self.actions.status_rules, token.id);
         let control_rules = crate::attack_actions::snapshot_rules(&self.actions.control_rules, token.id);
@@ -1113,13 +1220,34 @@ impl BattleRuntime{
         if let Some(scope)=saved.component_scope{
             self.enable_components(token,scope)?;
         }
-        if saved.shield_break_survival_floor{
-            self.movement.world.set_shield_break_survival_floor(entity,true)?;
+        if saved.shield_break_survival_floor != infinite_core::ShieldBreakFloor::Disabled {
+            self.movement.world.set_shield_break_floor_mode(entity,saved.shield_break_survival_floor)?;
         }
         if saved.debuff_duration_bps!=10_000{
             self.movement.world.set_debuff_duration_bps(entity,saved.debuff_duration_bps)?;
         }
         self.component_dirty.insert(token.id);
+        Ok(())
+    }
+
+    /// Restore an admitted actor's durable death without issuing a second combat kill.
+    pub fn restore_depleted(&mut self, token: ControlToken) -> Result<(), BattleError> {
+        let entity = self.bound_entity(token)?;
+        let health = self.movement.world.health(entity).map_err(RuntimeError::Health)?;
+        self.restore_existing_health(entity, health, 0)?;
+        self.movement.revoke(token)?;
+        clear_target(&mut self.fighters, &mut self.followers, token.id, BattlePhase::Dead);
+        Ok(())
+    }
+
+    /// Permit movement while depleted until revival. Combat stays disabled.
+    pub fn allow_depleted_movement(&mut self, token: ControlToken) -> Result<(), BattleError> {
+        let fighter = self.fighters.get_mut(&token.id).ok_or(BattleError::Unknown)?;
+        if fighter.token != token { return Err(BattleError::Identity); }
+        if !self.movement.world.health(fighter.entity).map_err(RuntimeError::Health)?.is_depleted() {
+            return Err(BattleError::Configuration);
+        }
+        fighter.allow_depleted_movement = true;
         Ok(())
     }
 
@@ -1132,6 +1260,7 @@ impl BattleRuntime{
         self.movement.world.apply_health_commands(&[infinite_core::HealthCommand::Revive{entity,current}],&mut result,&mut change).expect("fixed one-command buffers");
         let outcome=result[0].map_err(RuntimeError::Health)?;
         f.charge=None;f.buffered_move=None;
+        f.allow_depleted_movement = false;
         if f.phase==BattlePhase::Dead{f.phase=BattlePhase::Idle;}
         if let Some(a)=self.movement.actors.get_mut(&token.id){a.charge_bps=10_000;}
         Ok(outcome)
@@ -1150,6 +1279,19 @@ impl BattleRuntime{
         amount: u32,
         policy: &mut P,
     ) -> Result<infinite_core::DamageOutcome, BattleError> {
+        self.settle_trusted_damage(source,token,skill,amount,false,policy)
+    }
+
+    /// Settles the trusted primary and its optional, nonrecursive policy reaction atomically.
+    pub fn apply_trusted_damage_exchange_with_policy<P: infinite_core::InteractionPolicy + ?Sized>(
+        &mut self, source: EntityId, token: ControlToken, skill:u16, amount:u32, policy:&mut P,
+    )->Result<infinite_core::DamageOutcome,BattleError>{
+        self.settle_trusted_damage(Some(source),token,skill,amount,true,policy)
+    }
+
+    fn settle_trusted_damage<P: infinite_core::InteractionPolicy + ?Sized>(
+        &mut self, source:Option<EntityId>, token:ControlToken, skill:u16, amount:u32, allow_reaction:bool, policy:&mut P,
+    )->Result<infinite_core::DamageOutcome,BattleError>{
         let f = self.fighters.get(&token.id).ok_or(BattleError::Unknown)?;
         if f.token != token {
             return Err(BattleError::Identity);
@@ -1158,9 +1300,6 @@ impl BattleRuntime{
         if let Some(src) = source {
             self.movement.world.position(src).map_err(RuntimeError::from)?;
         }
-        let followers_len = self.followers.get(&key(entity)).map_or(0, Vec::len);
-        self.control_timeline_room(3 + 2 * followers_len)?;
-        let outcome = self.movement.world.apply_damage(entity, amount).map_err(RuntimeError::Health)?;
         let at = Tick(self.movement.tick().0 * 50);
         let attacker = source.unwrap_or(entity);
         let interaction = infinite_core::Interaction {
@@ -1169,43 +1308,71 @@ impl BattleRuntime{
             time: infinite_core::InteractionTime::Milliseconds(at.0),
             kind: infinite_core::InteractionKind::Direct { skill },
         };
-        policy.committed(&self.movement.world, interaction, infinite_core::InteractionOutcome::Damage(outcome));
-        self.timeline.push(CombatFeedback {
-            tick: at,
-            attacker,
-            target: entity,
-            kind: CombatFeedbackKind::Hit {
-                damage: outcome.health.before.current.saturating_sub(outcome.health.after.current),
-                remaining: outcome.health.after.current,
-            },
-        });
+        let react=allow_reaction && attacker!=entity && amount>0 && policy.may_reflect();
+        let source_token=source.and_then(|e|self.movement.control_for(e));
+        let followers_len=self.followers.get(&key(entity)).map_or(0,Vec::len);
+        let extra=if react {3+2*self.followers.get(&key(attacker)).map_or(0,Vec::len)} else {0};
+        self.control_timeline_room(3+2*followers_len+extra)?;
+        let (outcome,reflected)=if react {
+            let exchanged=self.movement.world.apply_damage_exchange(attacker,entity,std::num::NonZeroU32::new(amount).unwrap(),
+                |world,primary|policy.reflected_damage(world,interaction,primary))
+                .map_err(|e|BattleError::Impact(ImpactError::Exchange(e)))?;
+            (exchanged.primary,exchanged.reflected)
+        } else {
+            (self.movement.world.apply_damage(entity,amount).map_err(RuntimeError::Health)?,None)
+        };
+        policy.committed(&self.movement.world,interaction,infinite_core::InteractionOutcome::Damage(outcome));
+        let hit=CombatFeedback{tick:at,attacker,target:entity,kind:CombatFeedbackKind::Hit{
+            damage:outcome.health.before.current.saturating_sub(outcome.health.after.current),remaining:outcome.health.after.current}};
+        self.timeline.push(hit);
+        if let Some(reverse)=reflected {
+            let returned=infinite_core::Interaction{source:entity,target:attacker,..interaction};
+            policy.committed(&self.movement.world,returned,infinite_core::InteractionOutcome::Damage(reverse));
+            self.timeline.push(CombatFeedback{tick:at,attacker:entity,target:attacker,kind:CombatFeedbackKind::ReflectedHit{
+                damage:reverse.health.before.current.saturating_sub(reverse.health.after.current),remaining:reverse.health.after.current}});
+        }
+        if source.is_some() && attacker != entity {
+            if let Some(revoked) = autonomy::react(
+                &mut self.autonomy, &mut self.movement.world, &self.movement.entity_controls,
+                policy, Some(hit), Some(token), &mut self.fighters, &mut self.active,
+                &mut self.followers, &mut self.timeline, &mut self.actions,
+            ) {
+                self.movement.revoke(revoked)?;
+            }
+        }
         self.component_dirty.insert(token.id);
         if let Some(src_tok) = source.and_then(|s| self.movement.control_for(s)) {
             self.component_dirty.insert(src_tok.id);
         }
-        if outcome.health.depleted() {
-            self.abort_charge_state(token.id);
-            let _ = self.movement.world.clear_depleted_hit_statuses(entity);
-            control::sync_speed(&mut self.movement, entity, at.0);
-            let mut revoke_list = Vec::with_capacity(followers_len);
-            finish_death(
-                &mut self.fighters,
-                &mut self.followers,
-                &mut self.timeline,
-                &mut self.actions,
-                Some(token),
-                entity,
-                at,
-                Some(&mut self.movement.world),
-                &mut |tok| revoke_list.push(tok),
-            );
-            for ft in revoke_list {
-                self.component_dirty.insert(ft.id);
-                let _ = self.movement.revoke(ft);
-            }
-            let _ = self.movement.revoke(token);
+        if outcome.health.depleted() {self.finish_trusted_death(token,entity,at);}
+        if let Some(source_token)=source_token.filter(|_|reflected.is_some_and(|r|r.health.depleted())){
+            self.finish_trusted_death(source_token,attacker,at);
         }
         Ok(outcome)
+    }
+
+    fn finish_trusted_death(&mut self,token:ControlToken,entity:EntityId,at:Tick){
+        let followers_len=self.followers.get(&key(entity)).map_or(0,Vec::len);
+        self.abort_charge_state(token.id);
+        let _ = self.movement.world.clear_depleted_hit_statuses(entity);
+        control::sync_speed(&mut self.movement, entity, at.0);
+        let mut revoke_list = Vec::with_capacity(followers_len);
+        finish_death(
+            &mut self.fighters,
+            &mut self.followers,
+            &mut self.timeline,
+            &mut self.actions,
+            Some(token),
+            entity,
+            at,
+            Some(&mut self.movement.world),
+            &mut |tok| revoke_list.push(tok),
+        );
+        for ft in revoke_list {
+            self.component_dirty.insert(ft.id);
+            let _ = self.movement.revoke(ft);
+        }
+        let _ = self.movement.revoke(token);
     }
     fn drain_boundary_effects<P:infinite_core::InteractionPolicy+?Sized>(&mut self,start:u64,policy:&mut P)->Result<(),BattleError>{
         // Zero-delay work at a sealed boundary precedes new cast snapshots/cost.
@@ -1240,7 +1407,7 @@ impl BattleRuntime{
         let(mut slots,mut flight_hits)=self.actions.flight_admission_budget(&self.movement,&self.impacts,extra,extra_cuts,policy.may_reflect())?;
         let cast_count=self.active.len();let cast_first=if self.cast_wait_policy.is_some()&&cast_count>0{self.cast_cursor%cast_count}else{0};
         for offset in 0..cast_count{let id=self.active[(cast_first+offset)%cast_count];let f=&self.fighters[&id];if f.charge.is_some()||f.target.is_none()||self.actions.pending_receipt(f.token).is_some(){continue;}
-            if let Some((need_slots,need_hits))=self.actions.flight_requirement(f.token){if !self.actions.cadence_ready(f.token,f.profile,self.movement.tick().0*50){continue;}
+            if let Some((need_slots,need_hits))=self.actions.flight_requirement(f.token){if !self.actions.cadence_ready(f.token,f.profile,self.movement.tick().0*50,policy){continue;}
                 if need_slots<=slots&&need_hits<=flight_hits{slots-=need_slots;flight_hits-=need_hits;extra+=need_hits;flight_allow[flight_count]=id;flight_count+=1;}}
         }
         flight_allow[..flight_count].sort_unstable();
@@ -1307,15 +1474,25 @@ impl BattleRuntime{
             if f.phase==BattlePhase::Windup{continue;}
             let profile=f.profile;let from=self.movement.world().position(f.entity).map_err(RuntimeError::from)?;let to=self.movement.world().position(target).map_err(RuntimeError::from)?;
             let map=self.movement.world().collision_map().expect("runtime map");
-            let in_range=within_attack_range(from,to,profile.range);
+            let direct_windup = if f.area.is_none() && matches!(kind, infinite_core::InteractionKind::Direct { .. }) {
+                profile.windup_ms
+            } else { 0 };
+            let (retreat_speed, contact) = autonomy::pursuit_aim(&self.autonomy, id, &self.movement, target, from, to, direct_windup, profile.range);
+            // Direct hits still validate the authored reach at impact. Close
+            // enough to finish the windup before a running target leaves it.
+            let windup_travel = (u64::from(retreat_speed) * u64::from(direct_windup)).div_ceil(1000);
+            let start_range = if contact.is_some() { profile.range }
+                else { profile.range - windup_travel.min(u64::from(profile.range / 2)) as u32 };
+            let aim = contact.unwrap_or(to);
+            let in_range=within_attack_range(from,to,start_range) && contact.is_none_or(|point|within_attack_range(from,point,profile.range));
             let sight=!profile.require_sight||map.segment_is_clear(from,to);
-            let rewound_hit=!in_range&&sight&&self.movement.historical_target_matches(token.id,target,start,|hist_pos|{
+            let rewound_hit=retreat_speed==0&&contact.is_none()&&!in_range&&sight&&self.movement.historical_target_matches(token.id,target,start,|hist_pos|{
                 within_attack_range(from,hist_pos,profile.range)&&(!profile.require_sight||map.segment_is_clear(from,hist_pos))
             }).is_some();
             if (in_range&&sight)||rewound_hit{
                 self.movement.revoke(token)?;f.route=None;f.route_request=None;
                 if let Some(wait)=self.cast_wait_policy{
-                    if !self.actions.cadence_ready(token,profile,start){f.phase=BattlePhase::Cooling;continue;}
+                    if !self.actions.cadence_ready(token,profile,start,policy){f.phase=BattlePhase::Cooling;continue;}
                     if attempts>=wait.attempts_per_step||(!bounded&&self.actions.flight_requirement(token).is_some()&&flight_allow[..flight_count].binary_search(&id).is_err()){
                         f.capacity_wait_since.get_or_insert(now);f.phase=BattlePhase::WaitingCapacity;continue;
                     }
@@ -1348,11 +1525,19 @@ impl BattleRuntime{
                     other=>{other?;unreachable!("new internal cast sequence");}
                 }
             }else{
+                let motion=self.movement.actors.get(&id).expect("registered mover").phase;
+                if retreat_speed != 0 || contact.is_some() {
+                // A route ends at a sampled position. Aim inside its perimeter
+                // by the distance the target can cover before the next repath.
+                let route_travel = u64::from(retreat_speed) * u64::from(self.policy.repath_ticks) * u64::from(infinite_core::DEFAULT_TICK_MS.get()) / 1000;
+                let radius = if sight { u64::from(start_range).saturating_sub(route_travel) as u32 } else { 0 };
+                let changed=f.route.is_none_or(|(old,radius_before,issued)|radius_before!=radius||(now.saturating_sub(issued)>=u64::from(self.policy.repath_ticks)&&(!within_attack_range(old,aim,self.policy.retarget_distance)||motion==Phase::Arrived)));
+                if changed { f.route_request=Some((aim,radius)); }
+                } else {
                 let target_vel=self.movement.entity_velocity_per_s(target).filter(|&(vx,vy)|vx!=0||vy!=0);
                 let radius=if sight{
                     if target_vel.is_some(){((u64::from(profile.range)*3)/4) as u32}else{profile.range}
                 }else{0};
-                let motion=self.movement.actors.get(&id).expect("registered mover").phase;
                 let chase_goal=if let Some((vx,vy))=target_vel{
                     let lx=to.x.saturating_add(((i64::from(vx)*120)/1_000)as i32);
                     let ly=to.y.saturating_add(((i64::from(vy)*120)/1_000)as i32);
@@ -1371,6 +1556,8 @@ impl BattleRuntime{
                                 || !within_attack_range(old, chase_goal, self.policy.retarget_distance)))
                 });
                 if changed{f.route_request=Some((chase_goal,radius));f.phase=BattlePhase::WaitingRoute;}
+                }
+                if f.route_request.is_some() { f.phase=BattlePhase::WaitingRoute; }
                 else{f.phase=match motion{Phase::Failed|Phase::Blocked=>BattlePhase::Unreachable,Phase::Waiting=>BattlePhase::WaitingRoute,_=>BattlePhase::Chasing};}
                 route_requests+=usize::from(f.route_request.is_some());
             }
@@ -1518,6 +1705,7 @@ fn observe_action(fighters:&mut BTreeMap<u64,Fighter>,followers:&mut BTreeMap<Ta
 fn finish_death(fighters:&mut BTreeMap<u64,Fighter>,followers:&mut BTreeMap<TargetKey,Vec<u64>>,timeline:&mut Vec<CombatFeedback>,actions:&mut AttackActions,owner:Option<ControlToken>,target:EntityId,at:Tick,mut world:Option<&mut infinite_core::World>,stop:&mut impl FnMut(ControlToken)){
     if let Some(owner)=owner{
         if let Some(f)=fighters.get_mut(&owner.id){
+            f.allow_depleted_movement = false;
             f.charge=None;
             f.buffered_move=None;
         }

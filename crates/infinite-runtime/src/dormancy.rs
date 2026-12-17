@@ -19,7 +19,7 @@ impl BattleRuntime{
         let pending=core.pending||!self.movement.commands.is_empty()||!self.movement.navigation.is_empty()
             ||!self.timeline.is_empty()||!self.impacts.events().is_empty()||!self.actions.resolutions().is_empty()||!self.actions.effect_events().is_empty()
             ||self.life.as_ref().is_some_and(|l|!l.events.is_empty());
-        let continuous=core.continuous||self.actions.pending()!=0||self.actions.flights.len()!=0
+        let continuous=core.continuous||self.actions.pending()!=0||self.actions.flights.len()!=0||self.actions.flights.has_finished()
             ||self.active.iter().any(|id|self.fighters[id].target.is_some())
             ||self.movement.actors.values().any(|a|match a.intent{
                 Input::Stop|Input::KeepAlive=>false,

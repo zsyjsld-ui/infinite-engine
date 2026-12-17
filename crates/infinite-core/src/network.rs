@@ -128,6 +128,10 @@ impl CombatConnections {
         self.motion_window_packets=cap;
         for slot in &mut self.slots{if let Some(peer)=&mut slot.peer{if let Some(m)=&mut peer.motion{m.configure_window(cap);}}}
     }
+    pub fn set_motion_near_radius(&mut self,id:ConnectionId,radius:u32)->Result<(),NetworkError>{
+        if let Some(m)=self.peer_mut(id)?.motion.as_mut(){m.sender.near_radius=Some(radius);}
+        Ok(())
+    }
     /// Explicit IC v6 elapsed-millisecond combat channel. Motion retains IS
     /// ticks; ACKs, fairness, retry and bounded backpressure are unchanged.
     pub fn new_milliseconds(first_stream:u64,config:NetworkConfig)->Result<Self,NetworkError>{let mut net=Self::new(first_stream,config)?;net.milliseconds=true;Ok(net)}

@@ -604,7 +604,37 @@ impl Default for MotionLodPolicy {
     }
 }
 
+#[cfg(test)]
+mod radial_motion_tests {
+    use super::*;
+    #[test]
+    fn edge_observers_keep_the_same_inclusive_circle_on_axes_and_diagonals() {
+        let rule = MotionLodPolicy { inner_half_width: 1800, inner_half_height: 1800, outer_stride_ticks: 20 };
+        for (x,y) in [(48,360),(4356,3300),(2200,1680)] {
+            let observer=GridPosition{x,y};
+            let world_view=ViewRect{min:GridPosition{x:x-4500,y:y-3400},max:GridPosition{x:x+4500,y:y+3400}};
+            let bounds=rule.inner_rect(world_view);
+            for sign in [-1,1] {
+                for (dx,dy,eligible) in [(1800,0,true),(0,1800,true),(1080,1440,true),(1440,1080,true),
+                    (1801,0,false),(1081,1440,false),(1440,1081,false),(1600,1600,false)] {
+                    let target=GridPosition{x:x+dx*sign,y:y+dy*sign};
+                    assert_eq!(MotionLodPolicy::near_point(bounds,observer,Some(1800),target),eligible);
+                }
+            }
+        }
+    }
+}
+
 impl MotionLodPolicy {
+    fn near_point(bounds: ViewRect, center: GridPosition, radius: Option<u32>, point: GridPosition) -> bool {
+        if !bounds.contains(point) { return false; }
+        radius.is_none_or(|radius| {
+            let radius = u64::from(radius);
+            let dx = u64::from(point.x.abs_diff(center.x));
+            let dy = u64::from(point.y.abs_diff(center.y));
+            dx <= radius && dy <= radius && dx * dx <= radius * radius - dy * dy
+        })
+    }
     #[inline]
     fn inner_rect(self, view: ViewRect) -> ViewRect {
         let cx = ((i64::from(view.min.x) + i64::from(view.max.x)) / 2) as i32;
@@ -648,6 +678,7 @@ pub struct SyncSender {
     crowd: Option<(EntityId,Option<EntityId>,u8)>,
     opponents: opponents::Opponents,
     lod: Option<MotionLodPolicy>,
+    pub(crate) near_radius: Option<u32>,
     last_outer_tick: Option<Tick>,
     pending_outer_tick: Option<Tick>,
     window_capacity: usize,
@@ -679,7 +710,7 @@ impl SyncSender {
     pub fn new(stream: u64) -> Self {
         Self { stream,issued:0,confirmed:0,last_tick:Tick(0),initialized:false,
             baseline:Vec::new(),staged:Vec::new(),changes:Vec::new(),packet:Vec::new(),pending:None,visible:VisibleRows::default(),
-            compact_v3:false,coordinate_stride:1,pace_crowd:false,conserve_crowd:false,combat_waiting:false,crowd:None,opponents:Default::default(),lod:None,last_outer_tick:None,pending_outer_tick:None,
+            compact_v3:false,coordinate_stride:1,pace_crowd:false,conserve_crowd:false,combat_waiting:false,crowd:None,opponents:Default::default(),lod:None,near_radius:None,last_outer_tick:None,pending_outer_tick:None,
             window_capacity:1,in_flight:VecDeque::new(),
             datagram_mode:false,datagram_base_seq:0,last_issued_staged:Vec::new(),sent_states:VecDeque::new() }
     }
@@ -906,12 +937,16 @@ impl SyncSender {
                 let rect=MotionLodPolicy{inner_half_width:128,inner_half_height:128,outer_stride_ticks:4}.inner_rect(view);
                 (id,target,rect)
             });
+        let center=GridPosition{x:((i64::from(view.min.x)+i64::from(view.max.x))/2) as i32,
+            y:((i64::from(view.min.y)+i64::from(view.max.y))/2) as i32};
+        let in_radius=|bounds:ViewRect,p:GridPosition| MotionLodPolicy::near_point(bounds,center,self.near_radius,p);
         let mut old = 0; let mut new = 0;
+        let mut replaced_slot = false;
         while old < self.baseline.len() || new < self.staged.len() {
             let a = self.baseline.get(old); let b = self.staged.get(new);
             match (a,b) {
                 (Some(a),Some(b)) if key(a.entity) == key(b.entity) => {
-                    let outer = inner.is_some_and(|rect| !rect.contains(a.position) && !rect.contains(b.position));
+                    let outer = inner.is_some_and(|rect| !in_radius(rect,a.position) && !in_radius(rect,b.position));
                     let distant=near.is_some_and(|(owner,target,r)|owner!=a.entity && target!=Some(a.entity)
                         && !r.contains(a.position) && !r.contains(b.position));
                     let defer = if priority_only || (priority && self.opponents.contains(b.entity)) {
@@ -948,6 +983,20 @@ impl SyncSender {
                         self.changes.push(SyncChange::Update {entity:b.entity,x,y,movement,motion_revision});
                     }
                     old+=1;new+=1;
+                },
+                (Some(a),Some(b)) if a.entity.index == b.entity.index => {
+                    // Both lifetimes must reach the edge with explicit keys. Its per-session
+                    // generation mapping can reverse their order, while IS3 only names Enter.
+                    replaced_slot = true;
+                    if a.entity.generation < b.entity.generation {
+                        self.changes.push(SyncChange::Leave(a.entity));
+                        self.changes.push(SyncChange::Enter(*b));
+                    } else {
+                        self.changes.push(SyncChange::Enter(*b));
+                        self.changes.push(SyncChange::Leave(a.entity));
+                    }
+                    old += 1;
+                    new += 1;
                 },
                 (Some(a),Some(b)) if key(a.entity)<key(b.entity) => { self.changes.push(SyncChange::Leave(a.entity));old+=1; },
                 (Some(a),None) => { self.changes.push(SyncChange::Leave(a.entity));old+=1; },
@@ -989,7 +1038,7 @@ impl SyncSender {
             0
         };
         let header = SyncHeader {stream:self.stream,sequence,base:base_seq,tick,reset:!has_baseline || refresh};
-        if self.compact_v3 {
+        if self.compact_v3 && !replaced_slot {
             crate::sync_wire::encode_v3(header,&self.baseline,&self.changes,&mut self.packet);
         } else {
             crate::sync_wire::encode(header,&self.changes,&mut self.packet);
@@ -1043,20 +1092,11 @@ impl SyncSender {
         }
     }
     pub fn pending_changes(&self) -> &[SyncChange] { if self.pending.is_some() { &self.changes } else { &[] } }
-    /// Re-encode the pending logical message for transports with their own buffer.
+    /// Copy the exact pending frame, including its chosen wire format.
     pub fn encode_pending_into(&self, out: &mut Vec<u8>) -> Result<(),SyncError> {
-        if self.window_capacity > 1 {
-            let (_, pkt) = self.in_flight.front().ok_or(SyncError::NoFrame)?;
-            out.clear();
-            out.extend_from_slice(pkt);
-            return Ok(());
-        }
-        let header=self.pending.ok_or(SyncError::NoFrame)?;
-        if self.compact_v3 {
-            crate::sync_wire::encode_v3(header,&self.baseline,&self.changes,out);
-        } else {
-            crate::sync_wire::encode(header,&self.changes,out);
-        }
+        let packet = self.pending_packet().ok_or(SyncError::NoFrame)?;
+        out.clear();
+        out.extend_from_slice(packet);
         Ok(())
     }
     pub fn acknowledge(&mut self, stream:u64, sequence:u64) -> Result<(),SyncError> {

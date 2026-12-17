@@ -571,6 +571,13 @@ impl DurableSovereignLedger {
                 })
     }
 
+    /// Includes uncommitted issues and visas awaiting durable settlement.
+    pub fn has_active_or_pending_visa(&self, local_account_id: u64) -> bool {
+        self.confirmed_open_visas.values().any(|visa| visa.local_account_id == local_account_id)
+            || self.pending_ops.values().any(|op| matches!(op,
+                PendingOp::VisaIssued { visa, .. } if visa.local_account_id == local_account_id))
+    }
+
     pub fn confirmed_redeemed_count(&self) -> usize {
         self.confirmed_redeemed.len()
     }

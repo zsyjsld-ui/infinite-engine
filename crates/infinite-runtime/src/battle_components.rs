@@ -1,6 +1,7 @@
 //! Runtime projections use the same cadence/effect owners as simulation.
 use super::*;
 use crate::BattleSkill;
+use crate::application_v1::DisplayChannel;
 use infinite_core::{ComponentKind as K,ComponentScope as S,ComponentKey,ComponentRecord,ComponentFields};
 fn record(kind:K,instance:u32,scope:S,words:&[u32])->ComponentRecord{ComponentRecord{key:ComponentKey{kind,instance},scope,fields:ComponentFields::from_words(words).expect("schema bounds")}}
 impl BattleRuntime{
@@ -34,12 +35,60 @@ impl BattleRuntime{
     }
     /// Optional application-defined nearby display fields, independent of the base sprite row.
     pub fn set_player_display_fields(&mut self, token: ControlToken, fields: ComponentFields) -> Result<bool, BattleError> {
+        self.set_display_channel(token,DisplayChannel::Nearby,Some(fields))
+    }
+    /// A second nearby row for optional fields when the main application display row is full.
+    pub fn set_player_display_extension(&mut self, token: ControlToken, fields: Option<ComponentFields>) -> Result<bool, BattleError> {
+        self.set_display_channel(token,DisplayChannel::NearbyExtension,fields)
+    }
+    /// An application may relay its accepted visual preparation independently of a paid attack.
+    pub fn set_player_chant_fields(&mut self,token:ControlToken,fields:Option<ComponentFields>)->Result<bool,BattleError>{
+        self.set_display_channel(token,DisplayChannel::Preparation,fields)
+    }
+    /// Optional nearby locomotion and animation settings. Presence enables the public charge pose.
+    pub fn set_player_motion_profile(&mut self,token:ControlToken,walking:bool,speed_per_mille:u16)->Result<bool,BattleError>{
+        let fields=ComponentFields::from_words(&[u32::from(walking),u32::from(speed_per_mille)]).expect("motion profile");
+        self.set_optional_player_appearance(token,6,S::Nearby,Some(fields))
+    }
+    /// Nearby appearance timing on the simulation clock, also delivered to a late viewer.
+    pub fn set_npc_appearance_window(&mut self,entity:EntityId,start_ms:u64,solid_ms:u64)->Result<bool,BattleError>{
+        if solid_ms<=start_ms || !self.is_npc_appearance(entity){return Err(BattleError::Configuration);}
+        let timing=record(K::Appearance,5,S::Nearby,&[start_ms as u32,(start_ms>>32) as u32,solid_ms as u32,(solid_ms>>32) as u32]);
+        Ok(self.movement.world.set_component(entity,timing)?)
+    }
+    /// Application-assigned presentation key for the current actor lifetime.
+    /// The nearby row binds an application event to the entity as seen by each viewer.
+    pub fn set_actor_presentation_key(&mut self, token: ControlToken, value: u64) -> Result<bool, BattleError> {
+        let entity = self.bound_entity(token)?;
+        let row = record(K::Appearance, 3, S::Nearby, &[value as u32, (value >> 32) as u32]);
+        Ok(self.movement.world.set_component(entity, row)?)
+    }
+
+    /// A transient map marker attached to a player. Its entity reference travels through
+    /// the normal component stream and is translated for each viewer by the edge.
+    pub fn set_player_map_marker(&mut self, token: ControlToken, fields: Option<ComponentFields>) -> Result<bool, BattleError> {
+        self.set_display_channel(token,DisplayChannel::MapMarker,fields)
+    }
+    /// Publish or clear a display row. An absent row removes the previous value.
+    pub fn set_display_channel(&mut self, token: ControlToken, channel: DisplayChannel,
+        fields: Option<ComponentFields>) -> Result<bool, BattleError> {
+        let scope = match channel {
+            DisplayChannel::MapMarker => S::Map,
+            _ => S::Nearby,
+        };
+        self.set_optional_player_appearance(token, channel as u32, scope, fields)
+    }
+
+    fn set_optional_player_appearance(&mut self, token: ControlToken, instance:u32, scope:S, fields: Option<ComponentFields>) -> Result<bool, BattleError> {
         let entity = self.bound_entity(token)?;
         if self.movement.world.ai_state(entity).is_ok() { return Err(BattleError::Configuration); }
-        Ok(self.movement.world.set_component(entity, ComponentRecord {
-            key: ComponentKey { kind: K::Appearance, instance: 1 }, scope: S::Nearby, fields,
-        })?)
+        let key = ComponentKey { kind: K::Appearance, instance };
+        Ok(match fields {
+            Some(fields) => self.movement.world.set_component(entity, ComponentRecord { key, scope, fields })?,
+            None => self.movement.world.remove_component(entity, key)?,
+        })
     }
+
     /// Apply durably committed consumable health/resource restoration to a live actor.
     pub fn apply_committed_consumable(&mut self,token:ControlToken,restore_hp:u32,restore_mp:u32)->Result<(Option<infinite_core::HealthOutcome>,Option<infinite_core::ResourceOutcome>),BattleError>{
         let entity=self.bound_entity(token)?;
@@ -89,10 +138,45 @@ impl BattleRuntime{
         Ok(self.movement.world.set_component(entity,ComponentRecord{key:ComponentKey{kind:K::Application,instance},scope:S::Owner,fields})?)
     }
     pub fn grant_skill(&mut self,token:ControlToken,skill:BattleSkill)->Result<(),BattleError>{
+        self.install_skill(token, skill, false)
+    }
+    /// Replace a learned skill after a progression change. In-flight actions retain their snapshots.
+    pub fn set_learned_skill(&mut self, token: ControlToken, skill: BattleSkill) -> Result<(), BattleError> {
+        self.install_skill(token, skill, true)
+    }
+    fn install_skill(&mut self,token:ControlToken,skill:BattleSkill,replace:bool)->Result<(),BattleError>{
         let f=self.fighters.get(&token.id).ok_or(BattleError::Unknown)?;if f.token!=token{return Err(BattleError::Identity);}
         if let BattleSkill::Attack(s)=skill{if let Some(a)=s.area{a.validate().map_err(AttackActionError::from)?;}if s.physical.is_some_and(|p|p.ignore_defense_bps>10000){return Err(BattleError::Configuration);}}
         if let BattleSkill::Projectile{attack,flight}=skill{if !flight.valid()||attack.area.is_some()||attack.profile.range>infinite_core::MAX_SEGMENT_AXIS||attack.physical.is_some_and(|p|p.ignore_defense_bps>10000){return Err(BattleError::Configuration);}}
-        let book=self.books.entry(token.id).or_default();if book.iter().any(|s|s.id()==skill.id())||book.len()==infinite_core::MAX_CADENCE_SKILLS{return Err(BattleError::Configuration);}book.push(skill);self.component_dirty.insert(token.id);Ok(())
+        let book = self.books.entry(token.id).or_default();
+        if let Some(entry) = book.iter_mut().find(|entry| entry.id() == skill.id()) {
+            if !replace { return Err(BattleError::Configuration); }
+            if *entry == skill { return Ok(()); }
+            *entry = skill;
+            let fighter = self.fighters.get_mut(&token.id).unwrap();
+            if fighter.selected_from_book && fighter.profile.skill == skill.id() {
+                let binding = match skill {
+                    BattleSkill::Attack(attack) => Some((attack,None)),
+                    BattleSkill::Projectile{attack,flight} => Some((attack,Some(flight))),
+                    _ => None,
+                };
+                if let Some((attack,flight)) = binding {
+                    // Future admissions read this binding. Already admitted windups
+                    // and projectiles own their original costs and damage snapshots.
+                    fighter.profile=attack.profile;
+                    fighter.skill=Some(attack);
+                    fighter.area=attack.area;
+                    self.actions.set_flight(token,flight);
+                } else {
+                    fighter.selected_from_book=false;
+                }
+            }
+        } else {
+            if book.len() == infinite_core::MAX_CADENCE_SKILLS { return Err(BattleError::Configuration); }
+            book.push(skill);
+        }
+        self.component_dirty.insert(token.id);
+        Ok(())
     }
     /// Scope is an explicit application disclosure choice, never a client field.
     pub fn enable_components(&mut self,token:ControlToken,effects:S)->Result<(),BattleError>{
@@ -107,8 +191,9 @@ impl BattleRuntime{
             BattleSkill::Attack(skill)|BattleSkill::Projectile{attack:skill,..}=>{
                 let cancelled=cancel_action(&mut self.actions,&self.fighters,&mut self.timeline,token,at)?;
                 let owned=self.fighters[&token.id].target.is_some();if owned{self.movement.revoke(token)?;}
-                clear_target(&mut self.fighters,&mut self.followers,token.id,BattlePhase::Cancelled);self.bind_skill(token,skill)?;if let BattleSkill::Projectile{flight,..}=selected{self.bind_projectile_skill(token,skill,flight)?;}
-                let f=self.fighters.get_mut(&token.id).unwrap();if owned{f.retired_sequence=f.last.map_or(0,|(_,r)|r.sequence);}Ok(cancelled)
+                clear_target(&mut self.fighters,&mut self.followers,token.id,BattlePhase::Cancelled);
+                if let BattleSkill::Projectile{flight,..}=selected{self.bind_projectile_skill(token,skill,flight)?;}else{self.bind_skill(token,skill)?;}
+                let f=self.fighters.get_mut(&token.id).unwrap();f.selected_from_book=true;if owned{f.retired_sequence=f.last.map_or(0,|(_,r)|r.sequence);}Ok(cancelled)
             },
             BattleSkill::Treatment(skill)=>{
                 if self.actions.pending_receipt(token).is_some()&&(!allow_auto_interrupt||!self.actions.pending_is_auto_attack(token)){return Err(AttackActionError::Busy.into());}
@@ -117,7 +202,9 @@ impl BattleRuntime{
                 let work=self.actions.check_step(&self.movement,&self.impacts,0,0,policy.may_reflect())?;self.timeline_room(self.capacity*3+work+cancel_room)?;self.resolve_attributes();self.drain_boundary_effects(at.0,policy)?;
                 let quote=policy.treatment(&self.movement.world,infinite_core::ApplicationTreatmentRequest{source:entity,skill:id,at_ms:at.0,resource_cost:skill.resource_cost,requested_target}).map_err(|_|BattleError::PolicyDenied)?;
                 let recipient=self.movement.control_for(quote.target).ok_or(BattleError::Unknown)?;
-                let spec=infinite_core::Treatment{source:entity,target:quote.target,amount:quote.amount,resource_cost:skill.resource_cost,shield:quote.shield};
+                let cast=infinite_core::ApplicationCastRequest{source:entity,target:quote.target,skill:id,sequence,accepted_ms:at.0};
+                let cost=policy.cast_resource_cost(cast,skill.resource_cost);
+                let spec=infinite_core::Treatment{source:entity,target:quote.target,amount:quote.amount,resource_cost:cost,shield:quote.shield};
                 self.movement.world.check_treatment(spec)?;
                 let will_cancel=allow_auto_interrupt&&self.actions.pending_is_auto_attack(token);
                 let cancel_events=usize::from(will_cancel&&self.actions.pending_entity_windup(token).is_some_and(|(wt,_)|wt!=entity));
@@ -134,6 +221,7 @@ impl BattleRuntime{
                 self.actions.accept_instant(&mut self.movement,token,id,skill.timing_ms,0)?;
                 let outcome=self.movement.world.apply_treatment(spec).expect("exclusive treatment admission");
                 policy.committed_treatment(&self.movement.world,commit);
+                policy.cast_resource_committed(cast,skill.resource_cost,cost);
                 self.treatments.push(crate::TimedTreatment{at_ms:at.0,command_sequence:sequence,source:entity,target:quote.target,skill:id,outcome});
                 debug_assert_eq!(self.timeline.len(),commit.timeline_index);
                 self.timeline.push(infinite_core::CombatFeedback{tick:at,attacker:entity,target:quote.target,kind:infinite_core::CombatFeedbackKind::Treatment{skill:id,amount:outcome.health.after.current-outcome.health.before.current,remaining:outcome.health.after.current}});
@@ -145,7 +233,7 @@ impl BattleRuntime{
                 let work=self.actions.check_step(&self.movement,&self.impacts,0,0,policy.may_reflect())?;self.timeline_room(self.capacity*3+work+cancel_room)?;self.resolve_attributes();self.drain_boundary_effects(at.0,policy)?;
                 let spec=infinite_core::ShieldSpec{source:entity,target:entity,duration:None,profile:skill.profile};
                 self.movement.world.check_shield_refresh_milliseconds(spec,skill.duration_ms)?;
-                if let infinite_core::ShieldProfile::Mana{minimum_resource,..}=skill.profile{if self.movement.world.resource(entity).map_err(AttackActionError::from)?.current.saturating_sub(skill.resource_cost)<minimum_resource.get(){return Err(infinite_core::ShieldError::InsufficientResource.into());}}
+                if !matches!(skill.profile,infinite_core::ShieldProfile::Absorb{..}) && !skill.profile.accepts_resource(self.movement.world.resource(entity).map_err(AttackActionError::from)?.current.saturating_sub(skill.resource_cost)){return Err(infinite_core::ShieldError::InsufficientResource.into());}
                 let will_cancel=allow_auto_interrupt&&self.actions.pending_is_auto_attack(token);
                 if will_cancel{self.control_timeline_room(1)?;}
                 self.actions.check_instant(&self.movement,token,id,skill.timing_ms,skill.resource_cost,allow_auto_interrupt)?;
@@ -180,6 +268,14 @@ impl BattleRuntime{
         self.mark_component_events();self.component_work.clear();self.component_work.extend(self.component_dirty.iter().copied());let mut changed=0;
         for &id in &self.component_work{let Some(&scope)=self.component_scopes.get(&id)else{continue;};
             let f=&self.fighters[&id];let entity=f.entity;
+            if self.movement.world.components(entity)?.iter().any(|r|r.key.kind==K::Appearance && r.key.instance==6){
+                let key=ComponentKey{kind:K::Appearance,instance:7};
+                let updated=if let Some(c)=f.charge{
+                    self.movement.world.set_component(entity,record(K::Appearance,7,S::Nearby,&[
+                        u32::from(c.skill_id),c.started_ms as u32,(c.started_ms>>32) as u32,c.aim.x as u32,c.aim.y as u32]))?
+                }else{self.movement.world.remove_component(entity,key)?};
+                changed+=usize::from(updated);
+            }
             if let Ok(resource)=self.movement.world.resource(entity){changed+=usize::from(self.movement.world.set_component(entity,record(K::Attributes,1,S::Owner,&[1,resource.current,resource.maximum]))?);}
             if self.movement.world.combat_attributes(entity).is_ok(){changed+=usize::from(self.movement.world.publish_attribute_component(entity)?);}
             if let Some(book)=self.books.get(&id){for &skill in book{
@@ -190,9 +286,12 @@ impl BattleRuntime{
             let shield=self.movement.world.shield(entity)?;
             let mut shield_buf=[record(K::Shield,0,scope,&[0]);1];
             let shield_slice:&[ComponentRecord]=if let Some(s)=shield{
-                let (kind,a,b,c)=match s.profile{infinite_core::ShieldProfile::Absorb{capacity}=>(0,capacity.get(),0,0),infinite_core::ShieldProfile::Mana{numerator,denominator,minimum_resource}=>(1,u32::from(numerator.get()),u32::from(denominator.get()),minimum_resource.get())};
+                let (kind,a,b,c)=match s.profile{infinite_core::ShieldProfile::Absorb{capacity}=>(0,capacity.get(),0,0),
+                    infinite_core::ShieldProfile::Mana{numerator,denominator,minimum_resource} |
+                    infinite_core::ShieldProfile::SplitMana{numerator,denominator,minimum_resource}=>(1,u32::from(numerator.get()),u32::from(denominator.get()),minimum_resource.get())};
                 let due=s.expires_at.map_or(0,|t|t.0);
-                shield_buf[0]=record(K::Shield,0,scope,&[1,kind,a,b,c,due as u32,(due>>32)as u32,u32::from(s.expires_at.is_some())]);
+                shield_buf[0]=record(K::Shield,0,scope,&[1,kind,a,b,c,due as u32,(due>>32)as u32,u32::from(s.expires_at.is_some()),
+                    u32::from(s.prepaid_units),u32::from(s.source==entity),s.initial_capacity.map_or(0,|v|v.get())]);
                 &shield_buf
             }else{
                 &[]

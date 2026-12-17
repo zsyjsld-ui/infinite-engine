@@ -476,7 +476,7 @@ impl Default for PlayerSpawnDefaults {
 
 struct ShardPlayerPeer {
     // Dropping this session closes its transport even when other packet senders remain.
-    transport_lifetime: Option<tokio::sync::oneshot::Sender<()>>,
+    transport_lifetime: Option<tokio::sync::oneshot::Sender<Option<crate::battle_application::ApplicationClose>>>,
     peer_inbound_tx: mpsc::Sender<Vec<u8>>,
     peer_inbound_rx: mpsc::Receiver<Vec<u8>>,
     deferred_app_reply: Option<Vec<u8>>,
@@ -556,6 +556,8 @@ pub struct BattleWorldShard {
     spawn_defaults: PlayerSpawnDefaults,
     last_stepped_pool_tick: u64,
     guard_config: Option<Arc<crate::guard_session::ServerGuardConfig>>,
+    /// Successful ticks only: input/preparation, simulation, publication/transport.
+    phase_ns: [u64; 3],
 }
 
 impl BattleWorldShard {
@@ -645,6 +647,7 @@ impl BattleWorldShard {
             spawn_defaults: PlayerSpawnDefaults::default(),
             last_stepped_pool_tick: 0,
             guard_config: None,
+            phase_ns: [0; 3],
         })
     }
 
@@ -785,7 +788,7 @@ impl BattleWorldShard {
     pub(crate) fn watch_session_closed(
         &mut self,
         account: u64,
-    ) -> Result<tokio::sync::oneshot::Receiver<()>, String> {
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<crate::battle_application::ApplicationClose>>, String> {
         let peer = self.players.get_mut(&account).ok_or("session not attached")?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         peer.transport_lifetime = Some(tx);
@@ -847,7 +850,7 @@ impl BattleWorldShard {
     }
 
     fn simulate_when_empty(&self) -> bool {
-        self.keep_awake_when_empty && !self.application.match_finished()
+        (self.keep_awake_when_empty || self.application.has_disconnected_simulation()) && !self.application.match_finished()
     }
 
     pub fn set_reconnect_grace(&mut self, grace: std::time::Duration) {
@@ -903,11 +906,25 @@ impl BattleWorldShard {
         Ok(())
     }
 
+    // Both the bounded worker sweep and immediate reconnect must honour an
+    // extended retention deadline and finish the application session once.
+    fn retire_due(&mut self, account: u64, when: Instant, now: Instant) -> Result<(), String> {
+        let (token, entity) = self.retained_players[&account];
+        if let Some(later) = self.application.disconnected_deadline(token, entity).filter(|t| *t > now) {
+            self.retire_queue.remove(&(when, account));
+            self.retire_at.insert(account, later);
+            self.retire_queue.insert((later, account));
+            return Ok(());
+        }
+        self.application.expire_disconnected(&mut self.runtime, token, entity)?;
+        self.retire_account(account)
+    }
+
     fn retire_expired(&mut self, now: Instant, limit: usize) -> Result<(), String> {
         for _ in 0..limit {
             let Some(&(when, account)) = self.retire_queue.first() else { break };
             if when > now { break; }
-            self.retire_account(account)?;
+            self.retire_due(account, when, now)?;
         }
         Ok(())
     }
@@ -1030,8 +1047,8 @@ impl BattleWorldShard {
         // An expired returning player needs its own image even if placed
         // last in the queue. For a new arrival, free one due controller slot.
         let now = Instant::now();
-        if self.retire_at.get(&account_id).is_some_and(|&when| when <= now) {
-            self.retire_account(account_id)?;
+        if let Some(&when) = self.retire_at.get(&account_id).filter(|&&when| when <= now) {
+            self.retire_due(account_id, when, now)?;
         } else if !self.retained_players.contains_key(&account_id) {
             self.retire_expired(now, 1)?;
         }
@@ -1047,6 +1064,11 @@ impl BattleWorldShard {
         let retained = self.retained_players.get(&account_id).copied();
         if retained.is_some_and(|(old, _)| old.id != token.id || old.epoch >= token.epoch) {
             return Err("stale or mismatched player session".into());
+        }
+        // The old route can close before the replacement finishes its WebSocket handshake.
+        // Explicit delivery distinguishes replacement from ordinary route teardown.
+        if let Some(previous) = self.players.get_mut(&account_id).and_then(|peer| peer.transport_lifetime.take()) {
+            let _ = previous.send(None);
         }
         self.detach_player(account_id)?;
         let spawn_pos = self
@@ -1121,6 +1143,9 @@ impl BattleWorldShard {
                 .admit_with_guest_profile(&mut self.runtime, account_id, token, entity, guest)?
             {
                 return Err("session admission denied".into());
+            }
+            if retained.is_none() && saved.is_none() && guest.is_none() {
+                self.application.restore_cold_player(&mut self.runtime, account_id, token)?;
             }
             self.application.joined(account_id, entity)?;
             let actual_pos = self
@@ -1235,9 +1260,18 @@ impl BattleWorldShard {
             return Ok(false);
         };
         self.account_by_controller.remove(&peer.token.id);
-        let closed = self.application.session_detaching(&mut self.runtime, peer.token, peer.entity);
-        self.runtime.revoke(peer.token).map_err(|e|format!("revoke player: {e:?}"))?;
-        let grace = grace_override.unwrap_or(self.reconnect_grace);
+        let held=if grace_override.is_none() {
+            self.application.retain_disconnected(&mut self.runtime,peer.token,peer.entity)
+        } else {None};
+        let closed=if held.is_some(){
+            self.runtime.stop_disconnected_motion(peer.token).map_err(|e|format!("stop disconnected player: {e:?}"))
+        }else{
+            let closed=self.application.session_detaching(&mut self.runtime,peer.token,peer.entity);
+            self.runtime.revoke(peer.token).map_err(|e|format!("revoke player: {e:?}"))?;
+            closed
+        };
+        let grace=held.map(|end|end.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(||grace_override.unwrap_or(self.reconnect_grace));
         let _ = self.visibility.remove(peer.conn_id);
         if grace_override == Some(std::time::Duration::ZERO) && !self.reconnect_grace.is_zero() {
             self.retire_account(account_id)?;
@@ -1253,7 +1287,7 @@ impl BattleWorldShard {
     pub(crate) fn retire_player_for_cutover(
         &mut self,
         account_id: u64,
-    ) -> Result<Option<tokio::sync::oneshot::Sender<()>>, String> {
+    ) -> Result<Option<tokio::sync::oneshot::Sender<Option<crate::battle_application::ApplicationClose>>>, String> {
         let mut lifetime = None;
         if let Some(mut peer) = self.players.remove(&account_id) {
             lifetime = peer.transport_lifetime.take();
@@ -1370,6 +1404,7 @@ impl BattleWorldShard {
                         }
                         peer.last_hybrid_command = cmd.sequence;
                     }
+                    self.application.observe_battle_input(&self.runtime,account_id,cmd.sequence,cmd.input);
                     match cmd.input {
                         battle::ExtendedBattleInput::Runtime(input) => {
                             let res = if let Some(policy) = self.application.interaction_policy() {
@@ -1667,6 +1702,16 @@ impl ManagedWorldShard for BattleWorldShard {
         // A due map event or a live observer must never see expired bodies.
         self.retire_expired(t0, usize::MAX)?;
         self.application.before_commands(&mut self.runtime)?;
+        while let Some((token,reason))=self.application.take_session_close_with_reason() {
+            if let Some(account)=self.session_account(token) {
+                if let Some(reason) = reason {
+                    if let Some(transport) = self.players.get_mut(&account).and_then(|p| p.transport_lifetime.take()) {
+                        let _ = transport.send(Some(reason));
+                    }
+                }
+                self.detach_player_with_grace(account,Some(self.reconnect_grace))?;
+            }
+        }
 
         // 1) Drain any direct/test packets submitted through `session_rx` or `inbound_rx`.
         let shared_budget = (self.players.len().saturating_mul(8)).max(512);
@@ -1719,12 +1764,14 @@ impl ManagedWorldShard for BattleWorldShard {
             .extend(self.players.values().map(|p| p.entity));
         self.application
             .before_step(&mut self.runtime, &self.player_entities_scratch)?;
+        let simulation_start = Instant::now();
         let step_rep = if let Some(policy) = self.application.interaction_policy() {
             self.runtime.step_with_policy(policy)
         } else {
             self.runtime.step()
         }
         .map_err(|e| format!("battle step: {e:?}"))?;
+        let publication_start = Instant::now();
         let sawtooth_penalized = self.runtime.drain_sawtooth_penalties();
         if !sawtooth_penalized.is_empty() {
             if let Some(ref cfg) = self.guard_config {
@@ -1842,6 +1889,7 @@ impl ManagedWorldShard for BattleWorldShard {
                     let _ = self.visibility.view(peer.conn_id, rect);
                     peer.last_view_rect = Some(rect);
                 }
+                if let Some(radius)=self.application.near_motion_radius(){self.visibility.set_near_radius(peer.conn_id,radius);}
 
                 let owner_meta: Owner = b_view.into();
                 self.visibility.priorities(peer.conn_id,owner_meta.target,self.application.combat_priorities(acc_id));
@@ -1932,9 +1980,13 @@ impl ManagedWorldShard for BattleWorldShard {
             self.runtime.clear_feedback();
         }
 
+        let completed = Instant::now();
+        self.phase_ns[0] += (simulation_start - t0).as_nanos() as u64;
+        self.phase_ns[1] += (publication_start - simulation_start).as_nanos() as u64;
+        self.phase_ns[2] += (completed - publication_start).as_nanos() as u64;
         Ok(ShardStepStats {
             shard_id: self.shard_id,
-            elapsed_ns: t0.elapsed().as_nanos() as u64,
+            elapsed_ns: (completed - t0).as_nanos() as u64,
             active_players: self.players.len(),
             live_entities: self.runtime.movement().world().len(),
             navigation_work: step_rep.navigation_work,
@@ -2322,6 +2374,19 @@ impl MultiWorldWorkerPool {
     }
 
     /// A dirty archived shard stays mounted until every image is confirmed.
+    pub(crate) fn take_battle_phase_times(&self) -> [u64; 3] {
+        let mut total = [0; 3];
+        for slot in self.shards.values() {
+            let mut shard = slot.shard.lock().expect("shard mutex");
+            if let Some(battle) = shard.as_any_mut().downcast_mut::<BattleWorldShard>() {
+                for (sum, time) in total.iter_mut().zip(std::mem::take(&mut battle.phase_ns)) {
+                    *sum += time;
+                }
+            }
+        }
+        total
+    }
+
     pub fn remove_shard(&mut self, shard_id: u64) -> Option<Box<dyn ManagedWorldShard>> {
         self.ensure_removable(shard_id).ok()?;
         let slot = self.shards.remove(&shard_id)?;

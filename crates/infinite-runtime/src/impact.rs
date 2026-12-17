@@ -59,7 +59,7 @@ pub enum ImpactError{
     InvalidCapacity,Full,SequenceExhausted,TimeOrder,SelfTarget,
     AttackerUnavailable,TargetUnavailable,OutOfRange,Occluded,PolicyDenied,
     Runtime(RuntimeError),Health(HealthError),Area(crate::AreaError),Attribute(infinite_core::AttributeError),ZeroDamage,
-    DamageRejected,Exchange(infinite_core::DamageExchangeError),
+    DamageRejected,Exchange(infinite_core::DamageExchangeError),Resource(infinite_core::ResourceError),
 }
 impl From<infinite_core::AttributeError> for ImpactError{fn from(e:infinite_core::AttributeError)->Self{Self::Attribute(e)}}
 impl From<RuntimeError> for ImpactError{fn from(e:RuntimeError)->Self{Self::Runtime(e)}}
@@ -96,12 +96,12 @@ impl ImpactLog{
 impl MovementFrame<'_>{
     /// A committed cast may outlive source death. The flight owner has already
     /// selected the actual first eligible swept target and verified generation.
-    pub(crate) fn apply_committed_cast_impact<P:InteractionPolicy+?Sized>(&mut self,attacker:EntityId,target:EntityId,damage:NonZeroU32,skill:u16,cast:Option<infinite_core::CastImpact<'_>>,log:&mut ImpactLog,policy:&mut P)->Result<TimedImpact,ImpactError>{
+    pub(crate) fn apply_committed_cast_impact<P:InteractionPolicy+?Sized>(&mut self,attacker:EntityId,target:EntityId,damage:NonZeroU32,skill:u16,flags:u8,cast:Option<infinite_core::CastImpact<'_>>,log:&mut ImpactLog,policy:&mut P)->Result<TimedImpact,ImpactError>{
         let tick=self.tick();let offset=self.offset_micros();log.check(tick,offset)?;
         let attacker_pos=self.runtime.world.position(attacker).map_err(RuntimeError::from)?;let token=self.runtime.control_for(target).ok_or(ImpactError::TargetUnavailable)?;
         let target_pos=self.position(token)?;
         let interaction=self.interaction(attacker,target,InteractionKind::Projectile{skill});
-        if !policy.permits(self.runtime.world(),interaction){return Err(ImpactError::PolicyDenied);}
+        if !policy.permits_cast(self.runtime.world(),interaction,flags){return Err(ImpactError::PolicyDenied);}
         let (quote,breakdown)=policy.resolve_hit_damage(self.runtime.world(),interaction,cast,damage).map_err(|_|ImpactError::DamageRejected)?;
         let damage=quote.damage;
         let damage=match cast{Some(c)=>policy.prepare_cast_damage(self.runtime.world(),interaction,c,damage),None=>policy.prepare_damage(self.runtime.world(),interaction,damage)}.map_err(|_|ImpactError::DamageRejected)?;
@@ -109,7 +109,7 @@ impl MovementFrame<'_>{
         if policy.may_reflect(){if let Some(source)=source{self.position(source)?;}}
         let (outcome,reflected)=self.settle_impact(interaction,damage,cast,policy)?;
         let (recovered,burned_resource,displaced,displaced_interrupt)=self.settle_impact_side_effects(interaction,attacker_pos,target_pos,token,cast,outcome,breakdown,policy);
-        policy.committed(self.runtime.world(),interaction,InteractionOutcome::Damage(outcome));
+        policy.committed_cast(self.runtime.world(),interaction,cast,InteractionOutcome::Damage(outcome));
         if let Some(reflected_outcome)=reflected{
             let reflected_interaction=Interaction{source:interaction.target,target:interaction.source,time:interaction.time,kind:interaction.kind};
             policy.committed(self.runtime.world(),reflected_interaction,InteractionOutcome::Damage(reflected_outcome));
@@ -128,9 +128,9 @@ impl MovementFrame<'_>{
         Interaction{source,target,kind,time:InteractionTime::Milliseconds((self.tick().0-1)*50+u64::from(self.offset_micros()/1000))}
     }
     pub fn apply_impact_with_policy<P:InteractionPolicy+?Sized>(&mut self,hit:Impact,skill:u16,log:&mut ImpactLog,policy:&mut P)->Result<TimedImpact,ImpactError>{
-        self.apply_cast_impact(hit,skill,None,log,policy)
+        self.apply_cast_impact(hit,skill,0,None,log,policy)
     }
-    pub(crate) fn apply_cast_impact<P:InteractionPolicy+?Sized>(&mut self,hit:Impact,skill:u16,cast:Option<infinite_core::CastImpact<'_>>,log:&mut ImpactLog,policy:&mut P)->Result<TimedImpact,ImpactError>{
+    pub(crate) fn apply_cast_impact<P:InteractionPolicy+?Sized>(&mut self,hit:Impact,skill:u16,flags:u8,cast:Option<infinite_core::CastImpact<'_>>,log:&mut ImpactLog,policy:&mut P)->Result<TimedImpact,ImpactError>{
         let tick=self.tick();let offset=self.offset_micros();log.check(tick,offset)?;
         if self.report.interval_queries>MAX_FRAME_QUERIES-2{return Err(RuntimeError::IntervalBudget.into());}
         let actor=self.runtime.actors.get(&hit.attacker.id).ok_or(ImpactError::AttackerUnavailable)?;
@@ -156,13 +156,13 @@ impl MovementFrame<'_>{
             }
         }
         let interaction=self.interaction(attacker,hit.target,InteractionKind::Direct{skill});
-        if !policy.permits(self.runtime.world(),interaction){return Err(ImpactError::PolicyDenied);}
+        if !policy.permits_cast(self.runtime.world(),interaction,flags){return Err(ImpactError::PolicyDenied);}
         let (quote,breakdown)=policy.resolve_hit_damage(self.runtime.world(),interaction,cast,hit.damage).map_err(|_|ImpactError::DamageRejected)?;
         let raw=quote.damage;
         let damage=match cast{Some(c)=>policy.prepare_cast_damage(self.runtime.world(),interaction,c,raw),None=>policy.prepare_damage(self.runtime.world(),interaction,raw)}.map_err(|_|ImpactError::DamageRejected)?;
         let (outcome,reflected)=self.settle_impact(interaction,damage,cast,policy)?;
         let (recovered,burned_resource,displaced,displaced_interrupt)=self.settle_impact_side_effects(interaction,from,to,target,cast,outcome,breakdown,policy);
-        policy.committed(self.runtime.world(),interaction,InteractionOutcome::Damage(outcome));
+        policy.committed_cast(self.runtime.world(),interaction,cast,InteractionOutcome::Damage(outcome));
         if let Some(reflected_outcome)=reflected{
             let reflected_interaction=Interaction{source:interaction.target,target:interaction.source,time:interaction.time,kind:interaction.kind};
             policy.committed(self.runtime.world(),reflected_interaction,InteractionOutcome::Damage(reflected_outcome));
