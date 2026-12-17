@@ -10,6 +10,7 @@ use tokio_tungstenite::{client_async,tungstenite::Message};
 
 pub struct Sample;
 impl BattleApplication for Sample {
+    fn allow_early_attack_input(&self)->bool {true}
     fn can_spawn(&self,_:usize)->bool {true}
     fn born(&mut self,_:&[EntityId])->Result<(),String>{Ok(())}
     fn joined(&mut self,_:u64,_:EntityId)->Result<(),String>{Ok(())}

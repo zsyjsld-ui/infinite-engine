@@ -1,0 +1,274 @@
+//! Optional owner feedback between full steps. Never advance the world,
+//! run application requests, or visit a command past an earlier input.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Turn {
+    consumed: usize,
+    head: Option<Vec<u8>>,
+}
+
+impl Turn {
+    pub(super) fn finish(&mut self, packets: &mut Vec<Vec<u8>>) -> usize {
+        if let Some(packet) = self.head.take() {
+            packets.push(packet);
+        }
+        std::mem::take(&mut self.consumed) + packets.len()
+    }
+}
+
+impl ShardPlayerPeer {
+    pub(super) fn publish_owner(
+        &mut self,
+        runtime: &BattleRuntime,
+        visibility: &mut BattleVisibility,
+        view: ActorView,
+        owner: Owner,
+        scratch: &mut Vec<u8>,
+        now_ms: u64,
+    ) {
+        let Ok(cursor) = runtime.movement().checkpoint(self.token.id) else { return };
+        let full = wire::state(view, cursor.as_ref(), now_ms.saturating_mul(1000));
+        if self.state_encoder.encode_compact_into(&full, scratch).is_err() {
+            return;
+        }
+        let accepted = if visibility.worker_coalesce() {
+            visibility.stage_owner_compact(self.conn_id, owner, scratch)
+        } else {
+            battle::owner_compact(owner, scratch)
+                .is_ok_and(|frame| visibility.send_frame(self.conn_id, frame))
+        };
+        if accepted {
+            let _ = self.state_encoder.commit_sent(full.into());
+            self.owner_gate.published(view, owner, now_ms);
+        }
+    }
+}
+
+impl BattleWorldShard {
+    fn early_attack(&mut self, token: ControlToken, now: u64) -> Result<(), String> {
+        if let Some(archive) = &self.archive {
+            archive.check_authority()?;
+            if archive.authority.as_ref().is_some_and(|a| !a.ready()) {
+                return Ok(());
+            }
+        }
+        let Some(id) = self.session_account(token) else { return Ok(()) };
+        let peer = &self.players[&id];
+        // A client must never get two different snapshots for the same tick.
+        let Some((last, _)) = peer.owner_gate.last else { return Ok(()) };
+        if last.tick >= self.runtime.movement().tick() || peer.early.consumed != 0
+            || peer.early.head.is_some() || peer.pending_map.is_some()
+            || peer.geometry.epoch != self.geometry.epoch || peer.deferred_app_reply.is_some()
+            || self.burst_pressure || !self.session_rx.is_empty() || !self.inbound_rx.is_empty()
+            || !self.application.allow_early_attack_input() {
+            return Ok(());
+        }
+        // Acks may precede the command. Charge them to the SAME tick budget.
+        for _ in 0..4 {
+            let peer = self.players.get_mut(&id).unwrap();
+            let Ok(packet) = peer.peer_inbound_rx.try_recv() else { break };
+            let ack = packet.starts_with(b"IACK") || packet.starts_with(b"NB01\x03")
+                || packet.len() == 20 && matches!(&packet[..2], b"IA"|b"CA"|b"IQ");
+            let seq = if ack {
+                None
+            } else if let Some((cmd, _)) = battle::decode_extended_command_stamped(&packet).ok().filter(|(cmd, _)| {
+                cmd.epoch == token.epoch
+                && matches!(cmd.input, battle::ExtendedBattleInput::Runtime(
+                    BattleInput::Attack(_) | BattleInput::CancelAttack))
+                && self.runtime.movement().world().motion_revision(peer.entity).ok() == Some(cmd.revision)
+                && self.runtime.view(token.id).is_ok_and(|v| v.received_sequence < cmd.sequence)
+            }) {
+                Some(cmd.sequence)
+            } else {
+                peer.early.head = Some(packet);
+                break;
+            };
+            peer.early.consumed += 1;
+            self.process_client_packet(id, &packet, now)?;
+            if let Some(seq) = seq {
+                let Some(peer) = self.players.get_mut(&id) else { break };
+                if let (Ok(view), Ok(meta)) = (self.runtime.movement().view(token.id), self.runtime.view(token.id)) {
+                    if meta.received_sequence == seq {
+                        peer.publish_owner(&self.runtime, &mut self.visibility, view, meta.into(),
+                            &mut self.owner_inner_scratch, now);
+                    }
+                }
+                break;
+            }
+        }
+        if self.visibility.worker_coalesce() { self.visibility.flush_coalesced(); }
+        Ok(())
+    }
+}
+
+impl MultiWorldWorkerPool {
+    pub(crate) fn process_early_attacks(&mut self, targets: &[(u64, ControlToken)], now: u64, started: Instant) {
+        if self.under_pressure { return; }
+        for &(id, token) in targets {
+            if started.elapsed().as_micros() >= 1000 { break; }
+            let Some(slot) = self.shards.get(&id) else { continue };
+            if self.failures.contains_key(&id) { continue; }
+            let Ok(mut shard) = slot.shard.try_lock() else { continue };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(world) = shard.as_any_mut().downcast_mut::<BattleWorldShard>() {
+                    return world.early_attack(token, now);
+                }
+                Ok(())
+            })).unwrap_or_else(|_| Err("early attack panicked".into()));
+            drop(shard);
+            if let Err(reason) = result {
+                Self::fence_failure(&mut self.failures, self.tick, slot, reason);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle_application::OwnerProjection;
+    use infinite_core::CollisionMap;
+
+    struct App(bool);
+    impl BattleApplication for App {
+        fn allow_early_attack_input(&self) -> bool { self.0 }
+        fn can_spawn(&self, _: usize) -> bool { true }
+        fn born(&mut self, _: &[EntityId]) -> Result<(), String> { Ok(()) }
+        fn joined(&mut self, _: u64, _: EntityId) -> Result<(), String> { Ok(()) }
+        fn observe(&mut self, _: &BattleRuntime) -> Result<(), String> { Ok(()) }
+        fn projections(&self) -> &[OwnerProjection] { &[] }
+    }
+
+    const FIRST: ControlToken = ControlToken { id: 1, epoch: 7 };
+    fn pair(enabled: bool) -> (BattleWorldShard, mpsc::Receiver<Vec<u8>>, EntityId) {
+        let n = |v| NonZeroU32::new(v).unwrap();
+        let spec = WorldShardSpec::new(MapAsset {
+            map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
+            hash: [3; 32],
+        });
+        let mut map = BattleWorldShard::from_spec(1, "pk", spec, Box::new(App(enabled))).unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        map.attach_default_player(1, FIRST, None, tx.clone()).unwrap();
+        let other = ControlToken { id: 2, epoch: 8 };
+        let (entity, ..) = map.attach_default_player(2, other, None, tx).unwrap();
+        map.step_tick(1, 50, 1024).unwrap();
+        map.step_tick(2, 100, 1024).unwrap();
+        while rx.try_recv().is_ok() {}
+        (map, rx, entity)
+    }
+
+    fn enqueue(map: &BattleWorldShard, sequence: u64, input: BattleInput) {
+        let packet = battle::command(battle::Command {
+            epoch: FIRST.epoch, sequence, revision: 0, input,
+        }).unwrap();
+        map.peer_inbound_sender(1).unwrap().try_send(packet).unwrap();
+    }
+
+    #[test]
+    fn early_owner_is_authoritative_and_does_not_step_or_hit_twice() {
+        let (mut map, mut rx, enemy) = pair(true);
+        let tick = map.runtime.movement().tick();
+        let hp = map.runtime.movement().world().health(enemy).unwrap();
+        enqueue(&map, 1, BattleInput::Attack(enemy));
+        map.early_attack(FIRST, 116).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().target, Some(enemy));
+        assert_eq!(map.runtime.movement().tick(), tick);
+        assert_eq!(map.runtime.movement().world().health(enemy).unwrap(), hp);
+        let frame = rx.try_recv().unwrap();
+        use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
+        let mut replies = 0;
+        visit_coalesced_subframes::<BundleError, _>(&frame, |packet| {
+            if let Ok(battle::ServerFrame::Owner(meta, _)) = battle::decode_server(packet) {
+                assert_eq!(meta.received, 1);
+                assert_eq!(meta.target, Some(enemy));
+                replies += 1;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(replies, 1);
+        enqueue(&map, 2, BattleInput::CancelAttack);
+        map.early_attack(FIRST, 132).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().received_sequence, 1);
+        assert!(rx.try_recv().is_err());
+        map.step_tick(3, 150, 1024).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().received_sequence, 2);
+        assert_eq!(map.runtime.view(1).unwrap().target, None);
+    }
+
+    #[test]
+    fn custom_hooks_stale_sessions_and_earlier_moves_keep_the_full_turn() {
+        for enabled in [false, true] {
+            let (mut map, _rx, enemy) = pair(enabled);
+            if enabled { enqueue(&map, 1, BattleInput::Move(Input::Stop)); }
+            enqueue(&map, 2, BattleInput::Attack(enemy));
+            map.early_attack(ControlToken { epoch: 6, ..FIRST }, 112).unwrap();
+            assert!(map.players[&1].early.head.is_none());
+            map.early_attack(FIRST, 116).unwrap();
+            map.early_attack(FIRST, 132).unwrap();
+            assert_eq!(map.runtime.view(1).unwrap().received_sequence, 0);
+            assert_eq!(map.players[&1].early.head.is_some(), enabled);
+            map.step_tick(3, 150, 1024).unwrap();
+            assert_eq!(map.runtime.view(1).unwrap().received_sequence, 2);
+        }
+    }
+
+    #[test]
+    fn pressure_and_elapsed_budget_leave_commands_for_the_regular_turn() {
+        let (map, _rx, enemy) = pair(true);
+        enqueue(&map, 1, BattleInput::Attack(enemy));
+        let mut pool = MultiWorldWorkerPool::new(NonZeroUsize::new(1).unwrap());
+        pool.tick = 2;
+        pool.insert_shard(Box::new(map), 1024).unwrap();
+        pool.set_tick_pressure(true);
+        pool.process_early_attacks(&[(1, FIRST)], 116, Instant::now());
+        pool.set_tick_pressure(false);
+        pool.process_early_attacks(&[(1, FIRST)], 132, Instant::now() - std::time::Duration::from_millis(2));
+        let received = |pool: &mut MultiWorldWorkerPool| {
+            pool.with_shard_mut(1, |s| {
+                s.as_any().downcast_ref::<BattleWorldShard>().unwrap().runtime.view(1).unwrap().received_sequence
+            }).unwrap()
+        };
+        assert_eq!(received(&mut pool), 0);
+        pool.step_all_once(150).unwrap();
+        assert_eq!(received(&mut pool), 1);
+    }
+
+    #[test]
+    fn a_published_owner_tick_and_skills_wait_for_the_next_step() {
+        let (mut map, _rx, enemy) = pair(true);
+        let tick = map.runtime.movement().tick();
+        map.players.get_mut(&1).unwrap().owner_gate.last.as_mut().unwrap().0.tick = tick;
+        enqueue(&map, 1, BattleInput::Attack(enemy));
+        map.early_attack(FIRST, 116).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().received_sequence, 0);
+        map.step_tick(3, 150, 1024).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().received_sequence, 1);
+        map.step_tick(4, 200, 1024).unwrap();
+        map.step_tick(5, 250, 1024).unwrap();
+        enqueue(&map, 2, BattleInput::Skill(1));
+        enqueue(&map, 3, BattleInput::CancelAttack);
+        map.early_attack(FIRST, 266).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().received_sequence, 1);
+        map.step_tick(6, 300, 1024).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().received_sequence, 3);
+    }
+
+    #[test]
+    fn early_acks_and_deferred_head_do_not_increase_the_packet_cap() {
+        let (mut map, _rx, enemy) = pair(true);
+        let tx = map.peer_inbound_sender(1).unwrap();
+        tx.try_send(battle::acknowledge(7, 1, 0)).unwrap();
+        enqueue(&map, 1, BattleInput::Move(Input::Stop));
+        for seq in 2..=PER_PEER_TICK_PACKET_CAP as u64 {
+            enqueue(&map, seq, BattleInput::Attack(enemy));
+        }
+        enqueue(&map, 17, BattleInput::CancelAttack);
+        map.early_attack(FIRST, 116).unwrap();
+        assert_eq!(map.players[&1].early.consumed, 1);
+        map.step_tick(3, 150, 1024).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().received_sequence, 15);
+        map.step_tick(4, 200, 1024).unwrap();
+        assert_eq!(map.runtime.view(1).unwrap().received_sequence, 17);
+    }
+}

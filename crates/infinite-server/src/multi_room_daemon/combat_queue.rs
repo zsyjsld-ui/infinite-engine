@@ -81,14 +81,16 @@ impl Probe {
         }
     }
 
-    pub(super) fn mark(&self, seq: u64) {
+    pub(super) fn mark(&self, seq: u64) -> bool {
         let mut pending = self.pending.lock().expect("combat queue mark");
         if seq > pending.highest {
             pending.highest = seq;
             if pending.first.is_none() {
                 pending.first = Some((seq, Instant::now()));
+                return true;
             }
         }
+        false
     }
 
     pub(crate) fn visited(&self, seq: u64) {

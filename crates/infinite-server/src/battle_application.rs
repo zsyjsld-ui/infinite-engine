@@ -83,6 +83,10 @@ pub trait BattleApplication:Send{
     fn manages_population(&self)->bool{false}
     /// Called after generic runtime facilities exist, before accepting clients.
     fn initialize(&mut self,_runtime:&mut BattleRuntime)->Result<(),String>{Ok(())}
+    /// Allow basic attack selection and cancellation between world steps.
+    /// Opt in only when these commands may run before the next before_commands
+    /// hook, including the normal policy check. Damage still uses world steps.
+    fn allow_early_attack_input(&self)->bool{false}
     /// Apply bounded application deadlines at the current simulation boundary,
     /// after joins but before validating queued commands. This permits a visible
     /// actor becoming solid exactly now to be targeted by that boundary's input.
@@ -267,5 +271,6 @@ pub trait BattleApplication:Send{
 }
 pub(crate) struct NoApplication;
 impl BattleApplication for NoApplication{
+ fn allow_early_attack_input(&self)->bool{true}
  fn can_spawn(&self,_:usize)->bool{true}fn born(&mut self,_:&[EntityId])->Result<(),String>{Ok(())}fn joined(&mut self,_:u64,_:EntityId)->Result<(),String>{Ok(())}fn observe(&mut self,_:&BattleRuntime)->Result<(),String>{Ok(())}fn projections(&self)->&[OwnerProjection]{&[]}
 }

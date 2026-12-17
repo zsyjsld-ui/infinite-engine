@@ -192,25 +192,42 @@ impl Arrivals {
 }
 
 #[derive(Default)]
+struct InputBatch {
+    arrivals: Arrivals,
+    early: Vec<(u64, ControlToken)>,
+}
+
+#[derive(Default)]
 pub(super) struct CombatWake {
-    pending: Mutex<Arrivals>,
+    pending: Mutex<InputBatch>,
     coordinator: std::sync::OnceLock<std::thread::Thread>,
 }
 
 impl CombatWake {
-    fn notify(&self, now: u64, id: u64) {
-        let first = self.pending.lock().expect("combat wake").record(now, id);
-        if first {
+    fn notify(&self, now: u64, id: u64, early: Option<(u64, ControlToken)>) {
+        let mut batch = self.pending.lock().expect("combat wake");
+        let first = batch.arrivals.record(now, id);
+        let mut wake = first;
+        if let Some(target) = early {
+            if batch.early.len() < 128 {
+                wake |= batch.early.is_empty();
+                batch.early.push(target);
+            }
+        }
+        drop(batch);
+        if wake {
             if let Some(thread) = self.coordinator.get() {
                 thread.unpark();
             }
         }
     }
     fn take(&self) -> Arrivals {
-        std::mem::take(&mut *self.pending.lock().expect("combat wake"))
+        let mut batch = self.pending.lock().expect("combat wake");
+        batch.early.clear();
+        std::mem::take(&mut batch.arrivals)
     }
 }
-fn combat_sequence(bytes: &[u8], epoch: u64) -> Option<u64> {
+fn combat_sequence(bytes: &[u8], epoch: u64) -> Option<(u64, bool)> {
     use infinite_protocol::battle::{decode_extended_command_stamped, ExtendedBattleInput};
     use infinite_runtime::BattleInput;
     if !bytes.starts_with(b"NB01\x02") {
@@ -222,7 +239,8 @@ fn combat_sequence(bytes: &[u8], epoch: u64) -> Option<u64> {
             cmd.input,
             ExtendedBattleInput::Runtime(BattleInput::Move(_))
         ))
-    .then_some(cmd.sequence)
+    .then_some((cmd.sequence, matches!(cmd.input,
+        ExtendedBattleInput::Runtime(BattleInput::Attack(_) | BattleInput::CancelAttack))))
 }
 
 impl EdgeDaemonShared {
@@ -236,7 +254,7 @@ impl EdgeDaemonShared {
         inbox: &combat_queue::Inbox,
         bytes: Vec<u8>,
     ) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
-        let Some(seq) = combat_sequence(&bytes, token.epoch) else {
+        let Some((seq, basic)) = combat_sequence(&bytes, token.epoch) else {
             return inbox.tx.try_send(bytes);
         };
         let permit = match inbox.tx.try_reserve() {
@@ -248,10 +266,11 @@ impl EdgeDaemonShared {
                 return Err(mpsc::error::TrySendError::Closed(bytes))
             }
         };
-        inbox.probe.mark(seq);
+        let fresh = inbox.probe.mark(seq);
         permit.send(bytes);
         if let Some(lane) = self.pool.location(shard) {
-            self.combat_wakes[lane].notify(self.now_ms(), token.id);
+            self.combat_wakes[lane].notify(self.now_ms(), token.id,
+                (fresh && basic).then_some((shard, token)));
         }
         Ok(())
     }
@@ -376,10 +395,41 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
     let signal = &host.combat_wakes[index];
     let mut waves = WaveClock::default();
     let _ = signal.coordinator.set(std::thread::current());
+    let mut early = Vec::new();
+    let mut passes = 0u64;
+    let mut early_ns = 0u64;
     while !*host.stopping.borrow() {
-        let arrivals = *signal.pending.lock().expect("combat wake");
-        let due = waves.deadline(&pacer, period, last, arrivals);
-        let delay = due.saturating_sub(host.now_ms());
+        let now = host.now_ms();
+        let mut pending = signal.pending.lock().expect("combat wake");
+        let due = waves.deadline(&pacer, period, last, pending.arrivals);
+        let mut delay = due.saturating_sub(now);
+        // Two optional visits to the notified sessions only. Never use
+        // them as simulation steps or reset the full turn's arrival window.
+        // An owner-only pass needs less headroom than advancing a full
+        // step. Keep the final 6 ms free and fall back on a busy group.
+        if !pending.early.is_empty() && passes < 2 && period == 50
+            && !pacer.health.under_pressure && pacer.health.last_work_us < 30_000
+            && pacer.health.last_lateness_ms < 20 && delay > 6
+        {
+            let at = last.saturating_add(16 * (passes + 1));
+            if now >= at {
+                std::mem::swap(&mut early, &mut pending.early);
+                drop(pending);
+                passes = if now >= last.saturating_add(32) { 2 } else { 1 };
+                let begin = Instant::now();
+                if let Ok(_turn) = host.simulation_turn.lanes[index].try_lock() {
+                    if *host.stopping.borrow() { break; }
+                    if let Ok(mut pool) = host.pool.pools[index].try_lock() {
+                        pool.process_early_attacks(&early, now, begin);
+                    }
+                }
+                early.clear();
+                early_ns += begin.elapsed().as_nanos() as u64;
+                continue;
+            }
+            delay = delay.min(at - now);
+        }
+        drop(pending);
         if delay != 0 {
             std::thread::park_timeout(Duration::from_millis(delay));
             continue;
@@ -411,8 +461,11 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
                 peaks.merge(pool.step_peaks);
             }
         }
+        work_ns = work_ns.saturating_add(early_ns);
         host.sim_busy_us_delta.fetch_add(work_ns.div_ceil(1000), Ordering::Relaxed);
-        pacer.finish(host.now_ms(), started.elapsed().as_micros() as u64);
+        pacer.finish(host.now_ms(), started.elapsed().as_micros() as u64 + early_ns.div_ceil(1000));
+        early_ns = 0;
+        passes = 0;
         node.lock().expect("node budget").finish(&host, index, Step {
             start, health: pacer.health, active, delayed, work_ns, peaks,
         });
@@ -498,6 +551,23 @@ mod tests {
     }
 
     #[test]
+    fn early_hints_are_bounded_and_consuming_them_preserves_wave_timing() {
+        let signal = CombatWake::default();
+        for id in 1..=160 {
+            signal.notify(100 + id % 5, id, Some((3, ControlToken { id, epoch: id })));
+        }
+        {
+            let mut pending = signal.pending.lock().unwrap();
+            assert_eq!(pending.early.len(), 128);
+            pending.early.clear();
+        }
+        assert!(signal.take().clustered());
+        signal.notify(252, 8, Some((3, ControlToken { id: 8, epoch: 3 })));
+        assert_eq!(signal.take().first, 252);
+        assert!(signal.pending.lock().unwrap().early.is_empty());
+    }
+
+    #[test]
     fn bursts_cannot_multiply_turns_or_accumulate_a_clock_advance() {
         for stride in [1, 2, 3, 5, 9] {
             let mut pacer = TickPacer::new(50, 0);
@@ -507,7 +577,7 @@ mod tests {
             for i in 1..=500 {
                 if (i - 1) % stride == 0 {
                     for _ in 0..100 {
-                        signal.notify(last, 1);
+                        signal.notify(last, 1, None);
                     }
                 }
                 let combat = signal.take().peers != 0;

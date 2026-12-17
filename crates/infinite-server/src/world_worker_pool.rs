@@ -480,6 +480,7 @@ struct ShardPlayerPeer {
     probe: Option<Arc<crate::multi_room_daemon::combat_queue::Probe>>,
     peer_inbound_tx: mpsc::Sender<Vec<u8>>,
     peer_inbound_rx: mpsc::Receiver<Vec<u8>>,
+    early: early_attack::Turn,
     deferred_app_reply: Option<Vec<u8>>,
     private_stream: PeerPrivateStream,
     token: ControlToken,
@@ -510,6 +511,7 @@ impl ShardPlayerPeer {
 pub(crate) const DEFAULT_RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 mod archive;
+mod early_attack;
 pub use archive::{OfflineArchive, OfflineArchiveStats};
 pub(crate) use archive::{ArchiveImage, ArchiveLookup, ArchiveRead};
 
@@ -1187,6 +1189,7 @@ impl BattleWorldShard {
                 probe: None,
                 peer_inbound_tx,
                 peer_inbound_rx,
+                early: Default::default(),
                 deferred_app_reply: None,
                 private_stream: PeerPrivateStream::new(token.epoch, stream_id),
                 token,
@@ -1717,7 +1720,8 @@ impl ManagedWorldShard for BattleWorldShard {
                             peer.deferred_app_reply = Some(pending_reply);
                         }
                     }
-                    for _ in 0..PER_PEER_TICK_PACKET_CAP {
+                    let used = peer.early.finish(&mut self.peer_packets_scratch);
+                    for _ in used..PER_PEER_TICK_PACKET_CAP {
                         match peer.peer_inbound_rx.try_recv() {
                             Ok(pkt) => self.peer_packets_scratch.push(pkt),
                             Err(_) => break,
@@ -1782,7 +1786,6 @@ impl ManagedWorldShard for BattleWorldShard {
                 self.map_transfers.clear();
             }
         }
-        let sample_us = now_ms.saturating_mul(1000);
         let mut private_overflow_accounts = Vec::new();
         for (&acc_id, peer) in self.players.iter_mut() {
             // Drain & reliably stage/retransmit private `IB01` business deltas (`<= 64 KiB`)
@@ -1872,29 +1875,8 @@ impl ManagedWorldShard for BattleWorldShard {
                     self.delayed_motion_players += 1;
                 }
                 if peer.owner_gate.due(mv_view, owner_meta, delayed, self.burst_pressure, now_ms) {
-                    if let Ok(cursor) = self.runtime.movement().checkpoint(peer.token.id) {
-                        let full = wire::state(mv_view, cursor.as_ref(), sample_us);
-                        if peer
-                            .state_encoder
-                            .encode_compact_into(&full, &mut self.owner_inner_scratch)
-                            .is_ok()
-                        {
-                            let accepted = if self.visibility.worker_coalesce() {
-                                self.visibility.stage_owner_compact(
-                                    peer.conn_id,
-                                    owner_meta,
-                                    &self.owner_inner_scratch,
-                                )
-                            } else {
-                                battle::owner_compact(owner_meta, &self.owner_inner_scratch)
-                                    .is_ok_and(|frame| self.visibility.send_frame(peer.conn_id, frame))
-                            };
-                            if accepted {
-                                let _ = peer.state_encoder.commit_sent(full.into());
-                                peer.owner_gate.published(mv_view, owner_meta, now_ms);
-                            }
-                        }
-                    }
+                    peer.publish_owner(&self.runtime, &mut self.visibility, mv_view, owner_meta,
+                        &mut self.owner_inner_scratch, now_ms);
                 }
             }
         }
@@ -2379,6 +2361,22 @@ impl MultiWorldWorkerPool {
         error.map_or(Ok(report), Err)
     }
 
+    fn fence_failure(failures: &mut BTreeMap<u64, ShardFailure>, tick: u64, slot: &ShardSlot, reason: String) {
+        slot.next_wake_tick.store(u64::MAX, Ordering::Release);
+        let mut shard = slot.shard.lock().expect("shard mutex");
+        if let Some(world) = shard.as_any_mut().downcast_mut::<BattleWorldShard>() {
+            for peer in world.players.values_mut() {
+                peer.transport_lifetime.take();
+                peer.peer_inbound_rx.close();
+            }
+        }
+        failures.insert(slot.shard_id, ShardFailure {
+            shard_id: slot.shard_id,
+            tick,
+            reason: reason.chars().take(512).collect(),
+        });
+    }
+
     pub fn failures(&self) -> &BTreeMap<u64, ShardFailure> {
         &self.failures
     }
@@ -2493,19 +2491,7 @@ impl MultiWorldWorkerPool {
             let CompletedStep { stats, delayed, sample } = match res {
                 Ok(stats) => stats,
                 Err(reason) if isolate => {
-                    slot.next_wake_tick.store(u64::MAX, Ordering::Release);
-                    let mut shard = slot.shard.lock().expect("shard mutex");
-                    if let Some(world) = shard.as_any_mut().downcast_mut::<BattleWorldShard>() {
-                        for peer in world.players.values_mut() {
-                            peer.transport_lifetime.take();
-                            peer.peer_inbound_rx.close();
-                        }
-                    }
-                    self.failures.insert(slot.shard_id, ShardFailure {
-                        shard_id: slot.shard_id,
-                        tick,
-                        reason: reason.chars().take(512).collect(),
-                    });
+                    Self::fence_failure(&mut self.failures, self.tick, &slot, reason);
                     continue;
                 }
                 Err(reason) => {
