@@ -82,10 +82,15 @@ fn var(out:&mut Vec<u8>,mut value:u64) { while value>=128 { out.push(value as u8
 fn var_len(mut value:u64)->usize { let mut len=1;while value>=128 { len+=1;value>>=7; }len }
 #[inline]
 pub fn encoded_change_bytes(change:&Change)->Option<usize> {
-    let base=1usize+var_len(u64::from(change.key.table))+var_len(change.key.id);
-    match &change.value {
-        Some(value)=>base.checked_add(var_len(value.len()as u64))?.checked_add(value.len()),
-        None=>Some(base),
+    encoded_row_bytes(change.key, change.value.as_ref().map(|v| v.len()))
+}
+
+#[inline]
+pub(crate) fn encoded_row_bytes(key: RecordKey, value_len: Option<usize>) -> Option<usize> {
+    let base = 1 + var_len(u64::from(key.table)) + var_len(key.id);
+    match value_len {
+        Some(len) => base.checked_add(var_len(len as u64))?.checked_add(len),
+        None => Some(base),
     }
 }
 #[inline]
@@ -104,11 +109,11 @@ fn encode(kind:FrameKind,mark:JournalMark,changes:&[Change],limits:Limits)->Resu
     let mut size=HEADER+DIGEST;let mut prior=None;
     for change in changes {
         if prior.is_some_and(|key|key>=change.key) { return Err(StoreError::UnsortedKeys); }prior=Some(change.key);
-        size=size.checked_add(1+var_len(u64::from(change.key.table))+var_len(change.key.id)).ok_or(StoreError::FrameTooLarge)?;
         if let Some(value)=&change.value {
             if value.len()>limits.max_record_bytes { return Err(StoreError::RecordTooLarge); }
-            size=size.checked_add(var_len(value.len()as u64)+value.len()).ok_or(StoreError::FrameTooLarge)?;
         } else if kind==FrameKind::Checkpoint { return Err(StoreError::Malformed); }
+        let row = encoded_change_bytes(change).ok_or(StoreError::FrameTooLarge)?;
+        size = size.checked_add(row).ok_or(StoreError::FrameTooLarge)?;
     }
     if size>limits.bytes(kind) { return Err(StoreError::FrameTooLarge); }
     let mut out=Vec::with_capacity(size);
