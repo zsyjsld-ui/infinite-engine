@@ -874,7 +874,7 @@ impl BattleWorldShard {
         self.session_tx.clone()
     }
 
-    fn session_account(&self, token: ControlToken) -> Option<u64> {
+    pub(crate) fn session_account(&self, token: ControlToken) -> Option<u64> {
         let account = self.account_by_controller.get(&token.id).copied().unwrap_or(token.id);
         self.players.get(&account).filter(|peer| peer.token == token).map(|_| account)
     }
