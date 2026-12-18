@@ -236,6 +236,12 @@ impl CombatConnections {
             focus=target;
             // An already due packet remains eligible under backpressure.
             p.observed=urgent || waiting || frame.serial()%3==0;
+        } else if !p.motion_datagram && p.components.is_some() && p.next_channel==1
+            && owner.is_some_and(|id|p.sender.personal_feedback(id)) {
+            // Before crowd pacing engages, IS + IP may consume all four
+            // writes. Start with personal IC, then motion. Leave a due IP
+            // turn intact, and never interrupt partial writes or retries.
+            p.next_channel=0;
         }
         if let Some(m)=&mut p.motion {
             m.sender.crowd_focus(dense,focus);

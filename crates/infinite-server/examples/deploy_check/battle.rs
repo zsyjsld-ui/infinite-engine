@@ -72,6 +72,15 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "ordered feedback with and without transport overhead, run in release mode"]
+    fn pressure_transitions_do_not_delay_personal_feedback() {
+        for (players, mbps) in [(96,3.1), (100,3.3), (100,3.4), (104,3.6),
+                                (108,3.7), (108,3.8), (112,3.9), (112,4.0)] {
+            crowd::uplink(players, mbps);
+        }
+    }
+
+    #[test]
     #[ignore = "six dense end-to-end replays, run in release mode"]
     fn five_mbit_dense_budget_preserves_room_for_transport() {
         for n in [96,100,104] {

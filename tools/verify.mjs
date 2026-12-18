@@ -33,6 +33,8 @@ if (process.platform === 'linux') run('python3', '-B', 'tools/fleet/test_fleet.p
 cargo('check', '--workspace', '--all-targets');
 cargo('test', '-p', 'infinite-server', '--lib');
 cargo('test', '-p', 'infinite-server', '--example', 'deploy_check');
+cargo('test', '--release', '-p', 'infinite-server', '--example', 'deploy_check',
+  'battle::', '--', '--ignored', '--test-threads=1');
 cargo('check', '--workspace', '--all-targets', '--features', feature);
 cargo('test', '--workspace', '--features', feature, '--no-fail-fast');
 // Use the same location as the JS fixtures even if CARGO_TARGET_DIR is set.

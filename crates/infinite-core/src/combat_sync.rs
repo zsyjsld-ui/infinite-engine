@@ -348,6 +348,10 @@ impl CombatSyncSender {
         Ok(())
     }
     // The committed observation already excludes sources outside the view.
+    pub(crate) fn personal_feedback(&self, owner: EntityId) -> bool {
+        self.feedback.iter().any(|e| e.attacker == owner || e.target == owner)
+    }
+
     pub(crate) fn incoming_sources(&self, owner: Option<EntityId>) -> impl Iterator<Item = EntityId> + '_ {
         self.feedback.iter().filter_map(move |e| {
             use CombatFeedbackKind::*;

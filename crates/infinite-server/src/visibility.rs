@@ -428,7 +428,14 @@ impl BattleVisibility{
   if !self.worker_coalesce || self.under_pressure || self.link_busy || !self.motion_headroom {
    return false;
   }
-  let Some(slot)=self.slot_mut(id) else{return false;};
+  let Some(Some(slot))=self.slots.get_mut(id.index as usize) else{return false;};
+  if slot.id!=id {return false;}
+  // Use the last validated raid view, not an untrusted target alone. On a
+  // constrained link, coalesce the owner's reply in this same turn. Do not
+  // delay it to the boss sample interval or affect PvP in the same room.
+  if self.motion_quality!=crate::MotionQuality::Detail && self.raid.sampled(slot.target) {
+   return false;
+  }
   let w=&mut slot.writer;
   let available=w.tx.capacity();
   if w.map_pending || w.faulted || w.unsent_bundle.is_some() || w.staged.len()!=1

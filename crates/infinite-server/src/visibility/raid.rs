@@ -29,6 +29,10 @@ pub(super) struct Samples {
 impl Samples {
     pub(super) fn is_empty(&self) -> bool { self.samples.is_empty() }
 
+    pub(super) fn sampled(&self, target: Option<EntityId>) -> bool {
+        target.is_some_and(|id| self.samples.iter().any(|&(entity, _)| entity == id))
+    }
+
     pub fn advance(&mut self, battle: &BattleRuntime, rates: &[(EntityId, BossDamageRate)])
         -> &[(EntityId,bool)] {
         self.samples.clear();
@@ -82,9 +86,11 @@ fn sampling_uses_the_current_non_player_generation_only() {
     let list = [(stale, TwicePerSecond), (id, OncePerSecond), (id, TwicePerSecond)];
     assert_eq!(samples.advance(&battle, &list), &[(id,true)]);
     assert_eq!(samples.advance(&battle, &list), &[(id,false)]);
+    assert!(samples.sampled(Some(id)));
     assert_eq!(samples.advance(&battle, &[(id,TwicePerSecond)]), &[(id,true)]);
     battle.retain_player_controller_id(token.id);
     assert!(samples.advance(&battle, &list).is_empty());
     assert!(samples.advance(&battle, &[]).is_empty());
+    assert!(!samples.sampled(Some(id)));
     assert!(samples.entries.is_empty());
 }
