@@ -7,6 +7,7 @@ export class FramePacer {
     this.drawn=this.skipped=this.fallbacks=0;
     this.nativeUntil=-Infinity;
     this.recovering=false;
+    this.nativeGapMs=this.nativeLagMs=this.timerLateMs=0;
     this.recoveryFrames=this.recoveryEpisodes=this.maxRefreshGap=0;
     this.reset();
   }
@@ -133,11 +134,16 @@ export function startFrameLoop(pacer,draw,host=globalThis,ready=()=>true) {
   let timer=null,raf=null,stopped=false,bridge=0,last=-Infinity;
   let alarm=null,lastFrame=0,lastRefresh=null,suspended=false,checking=false;
   const graceMs=80,recoveryMs=34;
+  // A throttled desktop tab can deliver one native callback per second.
+  // Keep the existing watchdog cadence for one more interval after a
+  // recovery frame. Two timely callbacks restore the normal grace period.
+  let probing=false;
   const visible=()=>!stopped && !suspended && !host.document.hidden;
   const watchable=()=>visible() && raf!=null && timer==null && (!pacer.target || pacer.pending) && ready();
   function disarm() {
     if (alarm!=null) host.clearTimeout(alarm);
     alarm=null;
+    probing=false;
     pacer.recovering=false;
     lastRefresh=null;
   }
@@ -148,12 +154,14 @@ export function startFrameLoop(pacer,draw,host=globalThis,ready=()=>true) {
     alarm=null;
     if (!watchable()) return disarm();
     const now=host.performance.now();
-    const remaining=(pacer.recovering?recoveryMs:graceMs)-(now-lastFrame);
+    const remaining=(pacer.recovering || probing ? recoveryMs : graceMs)-(now-lastFrame);
     if (remaining>0) {
       alarm=host.setTimeout(checkRefresh,Math.ceil(remaining));
       return;
     }
-    if (!pacer.recovering) pacer.recoveryEpisodes++;
+    pacer.timerLateMs=Math.max(pacer.timerLateMs,-remaining);
+    if (!pacer.recovering && !probing) pacer.recoveryEpisodes++;
+    probing=false;
     pacer.recovering=true;
     pacer.recoveryFrames++;
     pacer.maxRefreshGap=Math.max(pacer.maxRefreshGap,now-lastRefresh);
@@ -203,7 +211,10 @@ export function startFrameLoop(pacer,draw,host=globalThis,ready=()=>true) {
     if (stopped) return;
     if (native && visible() && lastRefresh!=null) {
       const wall=host.performance.now();
+      pacer.nativeGapMs=Math.max(pacer.nativeGapMs,wall-lastRefresh);
+      pacer.nativeLagMs=Math.max(pacer.nativeLagMs,wall-now);
       pacer.maxRefreshGap=Math.max(pacer.maxRefreshGap,wall-lastRefresh);
+      probing=pulse && pacer.recovering;
       lastRefresh=wall;
       const duplicate=pacer.recovering && wall-lastFrame<8;
       pacer.recovering=false;

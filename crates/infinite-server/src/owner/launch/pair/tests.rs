@@ -79,6 +79,7 @@ async fn concurrent_redemption_has_one_winner_and_revoke_survives_restart() {
     let (hub,other)=if x.is_ok(){(&a.pair,&b.pair)}else{(&b.pair,&a.pair)};
     let peer=hub.access.lock().unwrap().links[0].clone();
     assert!(peer.call("state","").await.unwrap().contains(r#""id":3"#));
+    assert!(peer.call("log","").await.unwrap().contains(r#""event":"start""#));
     assert!(peer.call("issue","").await.is_err());
     assert!(!fs::read_to_string(hub.site.dir.join("pair-links")).unwrap().contains(&encode(&peer.key)));
     target.pair.change("revoke","").await.unwrap();

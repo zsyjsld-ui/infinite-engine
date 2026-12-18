@@ -200,6 +200,33 @@ async fn connection(stream:TcpStream,n:Arc<Network>)->Result<(),&'static str> {
     }
 }
 
+pub(crate) struct TrafficLog {
+    log: crate::diagnostics::RunLog,
+    next: Instant,
+}
+
+impl TrafficLog {
+    pub(crate) fn new(metrics:&std::path::Path)->Self {
+        let mut folder=metrics.as_os_str().to_owned();
+        folder.push(".runtime");
+        Self { log:crate::diagnostics::RunLog::new(crate::diagnostics::Component::Server,Some(folder.into())),
+            next:Instant::now() }
+    }
+
+    pub(crate) fn poll(&mut self,accepted:&AtomicU64,closed:&AtomicU64,rx:&AtomicU64,tx:&AtomicU64) {
+        if Instant::now()<self.next {return}
+        self.next=Instant::now()+Duration::from_secs(5);
+        self.log.record("traffic",&[("accepted",accepted.load(Ordering::Relaxed)),("closed",closed.load(Ordering::Relaxed)),
+            ("receivedBytes",rx.load(Ordering::Relaxed)),("sentBytes",tx.load(Ordering::Relaxed))]);
+    }
+
+    pub(crate) async fn finish(self,failed:bool) {
+        self.log.record("stop",&[("failed",failed as u64)]);
+        let _=tokio::time::timeout(Duration::from_millis(125),
+            tokio::task::spawn_blocking(move ||self.log.wait_for_writer(Duration::from_millis(100)))).await;
+    }
+}
+
 pub async fn run(options:Options)->Result<(),String> {
     let(handle,inbox)=application_channel();drop(handle);run_with_application(options,inbox).await
 }
@@ -218,10 +245,11 @@ pub async fn run_with_application(options:Options,application:ApplicationInbox)-
     let flag=stop.clone();let simulation=std::thread::Builder::new().name("infinite-simulation".into()).spawn(move||{
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||simulate(runtime,rx,flag.clone(),start,options.instance,application))).unwrap_or_else(|_|Err("simulation panic".into()));flag.store(true,Ordering::Release);result
     }).map_err(|e|e.to_string())?;
-    let slots=Arc::new(Semaphore::new(CONNECTIONS));let mut tasks=tokio::task::JoinSet::new();let mut poll=tokio::time::interval(Duration::from_millis(250));
+    let slots=Arc::new(Semaphore::new(CONNECTIONS));let mut tasks=tokio::task::JoinSet::new();let mut log=crate::service::TrafficLog::new(&options.metrics);
+    let mut poll=tokio::time::interval(Duration::from_millis(250));
     let mut failure=None;
     loop {tokio::select!{
-        _=poll.tick()=>{if stop.load(Ordering::Acquire)||tokio::fs::try_exists(&options.stop).await.unwrap_or(false){break;}},
+        _=poll.tick()=>{log.poll(&counters.accepted,&counters.closed,&counters.received_bytes,&counters.sent_bytes);if stop.load(Ordering::Acquire)||tokio::fs::try_exists(&options.stop).await.unwrap_or(false){break;}},
         result=listener.accept()=>{
             match result {Ok((stream,_))=>{if let Ok(permit)=slots.clone().try_acquire_owned(){let net=n.clone();tasks.spawn(async move{let _permit=permit;if connection(stream,net.clone()).await.is_err(){net.counters.rejected.fetch_add(1,Ordering::Relaxed);}net.counters.closed.fetch_add(1,Ordering::Relaxed);});}else{counters.rejected.fetch_add(1,Ordering::Relaxed);}},Err(e)=>{failure=Some(format!("accept: {e}"));break;} }
         },
@@ -230,5 +258,6 @@ pub async fn run_with_application(options:Options,application:ApplicationInbox)-
     stop.store(true,Ordering::Release);tasks.abort_all();while tasks.join_next().await.is_some(){}
     let metrics=simulation.join().map_err(|_|"simulation join")??;
     tokio::fs::write(options.metrics,metrics.json(&counters)).await.map_err(|e|format!("metrics: {e}"))?;
+    log.finish(failure.is_some()).await;
     if let Some(e)=failure{return Err(e);}Ok(())
 }

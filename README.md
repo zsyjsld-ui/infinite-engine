@@ -90,6 +90,8 @@ cargo run --locked -p infinite-server --example launch -- --bots 12
 
 ## 服主管理台
 
+排查上线后的问题时，服主可在「节点设置」选择节点并导出运行日志。网页玩家可在「诊断信息」里导出同一时段的记录。两端按时间对照，详见[运行日志与问题复现](docs/CORE.md#运行日志与问题复现)。
+
 ~~~sh
 cargo run --locked -p infinite-server --example owner
 ~~~

@@ -1,6 +1,7 @@
 import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
 import { SessionPool, watchSocket } from './session.mjs';
 import { SpriteView, prepareScene } from './renderer.mjs';
+import { RuntimeLog } from './runtime-log.mjs';
 import { attachHealth } from './health-panel.mjs';
 import { FramePacer, personalCombat, playing, startFrameLoop, watchFrameInput } from './frame-pacing.mjs';
 import { inputPoint, viewMove } from './ground-view.mjs';
@@ -26,6 +27,8 @@ let activeModules;
 let applyMapDeltaFn = null;
 let client, view, scene, socket, session, heartbeat, ping, reconnectTimer;
 const pacer = new FramePacer();
+const runtimeLog = new RuntimeLog();
+runtimeLog.watch(pacer);
 watchFrameInput(pacer);
 const transport = new AdaptiveTransport();
 const sessions = SessionPool.fromPage();
@@ -163,6 +166,7 @@ function timing() {
 }
 
 function error(e) {
+  runtimeLog.add('error');
   const message = e instanceof Error ? e.message : String(e);
   metrics.errors.push(message);
   performanceCapture?.count('errors');
@@ -356,6 +360,7 @@ function navigate(point, radiusUnits, trigger = point) {
 }
 
 async function connect(handover = null) {
+  runtimeLog.add('connect',{handover:Number(!!handover)});
   const generation = ++connection;
   scenePreparation?.abort();
   sessions.cancel();
@@ -477,6 +482,7 @@ async function connect(handover = null) {
 
   ws.onopen = () => {
     if (generation !== connection) return;
+    runtimeLog.add('open',{wt:Number(!!ws.isWebTransport)});
     const token =
       handover?.hello ?? Uint8Array.from(atob(session.token), c => c.charCodeAt(0));
     const packet = client.hello(token);
@@ -498,7 +504,10 @@ async function connect(handover = null) {
 
       const wasReady = client.ready;
       const packet = client.receive(bytes, us(), { isDatagram: !!event.isDatagram, ackSocket: ws, onAckSent });
-      if (!wasReady && client.ready) pacer.reset();
+      if (!wasReady && client.ready) {
+        runtimeLog.add('ready',{wt:Number(!!ws.isWebTransport)});
+        pacer.reset();
+      }
       if (client.combatTiming?.awaitingDraw) pacer.wake();
       if (!packet) return;
       if (packet.ack) {
@@ -609,6 +618,7 @@ async function connect(handover = null) {
 
   ws.onclose = event => {
     if (generation !== connection) return;
+    runtimeLog.add('close',{wt:Number(!!ws.isWebTransport),code:event?.code});
     socketWatch?.stop();
     stopMaintenance?.();
     maintenance = false;
@@ -747,6 +757,7 @@ function draw(now) {
         });
       }
       const renderEnd = performance.now();
+      runtimeLog.frame(pacer,renderEnd-begin,link,view.cache?.queuedCount);
       if (!view.contextLost) client.combatTiming?.submitted(renderEnd,
         diagnostics && !view.worldRenderer ? view.gl : null);
       loader.delivery?.gameFrame(link,pacer.callbackGap,renderEnd-begin,pacer.recovering || (s.frozen && s.pending));
@@ -1263,7 +1274,7 @@ $('diagnostics').onclick = () => {
   if (!diagnostics) client?.combatTiming?.cancelFence();
   metricsAt = -Infinity;
   $('metrics').style.display = diagnostics ? 'block' : 'none';
-  $('export').hidden = !diagnostics;
+  $('export').hidden = $('runtime-log').hidden = !diagnostics;
   if (!diagnostics) $('trace').hidden = true;
 };
 $('reconnect').onclick = () => {
@@ -1346,12 +1357,27 @@ globalThis.infiniteDiagnostics = () => ({
     : null,
 });
 
+$('runtime-log').onclick = () => {
+  runtimeLog.sample(pacer);
+  const text=runtimeLog.export();
+  $('trace').value=text;
+  $('trace').hidden=false;
+  try {
+    const link=document.createElement('a');
+    link.href=URL.createObjectURL(new Blob([text],{type:'application/json'}));
+    link.download='infinite-web-'+Date.now()+'.json';
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+  } catch { /* Copy the text in the panel on browsers without downloads. */ }
+};
+
 $('export').onclick = () => {
   $('trace').value = JSON.stringify(globalThis.infiniteDiagnostics());
   $('trace').hidden = false;
 };
 
 async function activateScene(bundle, generation, prepared, request = new AbortController()) {
+  const activationStart=performance.now();
   scenePreparation = request;
   const nextScene = bundle.scene;
   nextScene.targetRadius = targetRadius(nextScene.targetRadius);
@@ -1498,6 +1524,7 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
     globalThis.infiniteBattleDiagnostics = () => battlePanel?.snapshot() ?? null;
   }
   syncViewportLayout();
+  runtimeLog.add('scene',{is3d:Number(!!view.ground),elapsedMs:performance.now()-activationStart});
 }
 
 async function assetOptions() {

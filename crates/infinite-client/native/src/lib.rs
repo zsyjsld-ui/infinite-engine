@@ -6,6 +6,7 @@ mod catalog;
 mod exchange;
 mod ffi;
 mod guard;
+mod logging;
 mod policy;
 mod rtc;
 
@@ -32,6 +33,8 @@ pub struct Options {
     pub token: String,
     pub pack_path: Option<String>,
     pub stun: Option<String>,
+    /// Optional app-private directory supplied by the trusted host.
+    pub diagnostics_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -129,10 +132,21 @@ impl State {
 pub struct Client {
     inner: Arc<State>,
     runtime: Runtime,
+    log: logging::Telemetry,
 }
 impl Client {
     /// Open only with trusted, application-provided URLs. No sharing by default.
     pub fn open(options: Options) -> Result<Self> {
+        let log = logging::Telemetry::new(options.diagnostics_dir.clone());
+        let result = Self::open_logged(options, &log);
+        if result.is_err() {
+            log.events.record("open_failed", &[]);
+            log.finish();
+        }
+        result
+    }
+
+    fn open_logged(options: Options, log: &logging::Telemetry) -> Result<Self> {
         let pin = catalog::endpoint(&options.manifest_url)?;
         let exchange = catalog::endpoint(&options.exchange_url)?;
         if exchange.path() != "/session/assets"
@@ -192,7 +206,8 @@ impl Client {
             options.token,
             options.stun,
         ));
-        Ok(Self { inner, runtime })
+        log.events.record("open", &[]);
+        Ok(Self { inner, runtime, log: log.clone() })
     }
 
     /// Gameplay and lifecycle calls may be made from the game thread.
@@ -211,8 +226,14 @@ impl Client {
         if before != (g.active(now), g.rate(now)) {
             self.inner.wake.notify_one();
         }
+        drop(g);
+        self.log.sample(sample, &self.inner, now);
+    }
+    pub fn diagnostics(&self) -> String {
+        self.log.events.snapshot()
     }
     pub fn map_loaded(&self, ms: u32) {
+        self.log.events.record("scene", &[("elapsedMs", u64::from(ms.min(600000)))]);
         self.inner.map_ms.store(ms.min(600000), Relaxed);
     }
     pub fn status(&self) -> Status {
@@ -243,7 +264,11 @@ impl Client {
     }
     /// Reads a byte range after checking each complete content block.
     pub fn read_range(&self, path: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
-        self.runtime.block_on(self.load(path, offset, len))
+        let result = self.runtime.block_on(self.load(path, offset, len));
+        if result.is_err() {
+            self.log.failure();
+        }
+        result
     }
     pub fn stop(&self) {
         self.inner.stopped.store(true, Relaxed);
@@ -253,6 +278,7 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.stop();
+        self.log.close(&self.inner);
     }
 }
 

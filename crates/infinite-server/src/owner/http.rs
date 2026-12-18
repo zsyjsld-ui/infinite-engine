@@ -81,6 +81,11 @@ impl Console {
         let pair=transport.as_ref().map(|(p,_)|p.clone());
         let task = tokio::spawn(async move {
             let mut samples = JoinSet::new();
+            for node in &nodes {
+                if matches!(node.source,Source::Local(_)) {
+                    samples.spawn(logging::observe(node.clone()));
+                }
+            }
             let pairing=transport.map(|(pair,listener)| {
                 samples.spawn(pair.clone().run(listener));
                 pair
@@ -191,7 +196,7 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
                 let post=r.method=="POST";
                 if post && r.header("origin").is_none() {return Err(403)}
                 let numbered=path.split_once('/').is_some_and(|(i,a)|i.len()<=2 && i.parse::<u8>().is_ok()
-                    && if post {matches!(a,"live"|"preview"|"save")} else {a=="state"});
+                    && if post {matches!(a,"live"|"preview"|"save")} else {matches!(a,"state"|"log")});
                 let allowed=if post { matches!(path,"check"|"deploy"|"pair/extend"|"pair/unlink") }
                     else {r.method=="GET" && matches!(path,"nodes"|"pair/info")};
                 if !allowed && !(numbered && (post || r.method=="GET")) {return Err(403)}
@@ -225,10 +230,10 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
             ("POST","/api/pair/join")=>Ok(Response::text(200,p.join(r.body_utf8().map_err(|_|400u16)?).await?)),
             (method,path)=>{
                 let (id,op)=path.strip_prefix("/api/").and_then(|v|v.split_once('/')).ok_or(403u16)?;
-                if !matches!((method,op),("GET","state")|("POST","live"|"preview"|"save")) {return Err(403)}
+                if !matches!((method,op),("GET","state"|"log")|("POST","live"|"preview"|"save")) {return Err(403)}
                 let index=id.parse::<usize>().map_err(|_|403u16)?;
                 let data=p.request(index,op,r.body_utf8().map_err(|_|400u16)?).await?;
-                Ok(if op=="state" {Response::json(200,data)} else {Response::text(200,data)})
+                Ok(if matches!(op,"state"|"log") {Response::json(200,data)} else {Response::text(200,data)})
             }
         }
     }
@@ -276,7 +281,7 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
     }
     let (index,action) = r.path.strip_prefix("/api/").and_then(|s|s.split_once('/')).ok_or(404u16)?;
     match (r.method.as_str(),action) {
-        ("GET","state") => {},
+        ("GET","state"|"log") => {},
         ("POST","live"|"save"|"preview") => {},
         ("POST","offer"|"validate"|"stage"|"verify"|"activate") if index=="local"=>{
             if pairing.is_some_and(|p|p.installed()) {return Err(409)}
@@ -300,12 +305,12 @@ async fn route(r: &Request, nodes: &[Arc<Node>], digest: &[u8],pairing:Option<&A
             timeout(Duration::from_secs(3),forward(*port,key,action,body)).await.map_err(|_|504u16)??,
         _ => return Err(403),
     };
-    Ok(if action=="state" {Response::json(200,result)} else {Response::text(200,result)})
+    Ok(if matches!(action,"state"|"log") {Response::json(200,result)} else {Response::text(200,result)})
 }
 
 // No redirects, DNS, client-provided targets or peer-to-peer recursion.
 pub(super) async fn forward(port: u16,key: &Key,action: &str,body: &str) -> Result<String,u16> {
-    relay(port,key,if action=="state" {"GET"} else {"POST"},&format!("local/{action}"),body).await
+    relay(port,key,if matches!(action,"state"|"log") {"GET"} else {"POST"},&format!("local/{action}"),body).await
 }
 
 pub(super) async fn relay(port:u16,key:&Key,method:&str,path:&str,body:&str)->Result<String,u16>{

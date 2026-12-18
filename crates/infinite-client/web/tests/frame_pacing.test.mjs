@@ -238,3 +238,33 @@ test('one foreground clock covers missing refresh callbacks and yields on resume
   host.dispatchEvent(new Event('pageshow'));
   assert.equal(callbacks.size+timers.size,0);
 });
+
+test('a single sparse Windows refresh does not impose a second 80 ms stall',()=>{
+  let wall=0,id=0;
+  const callbacks=new Map(),alarms=new Map(),host=new EventTarget(),document=new EventTarget();
+  document.hidden=false;
+  Object.assign(host,{document,navigator:{platform:'Win32'},chrome:{},performance:{now:()=>wall},
+    requestAnimationFrame:fn=>{callbacks.set(++id,fn);return id},
+    cancelAnimationFrame:k=>callbacks.delete(k),
+    setTimeout:(fn,ms)=>{alarms.set(++id,{fn,due:wall+ms});return id},
+    clearTimeout:k=>alarms.delete(k)});
+  const p=new FramePacer(),frames=[];
+  const stop=startFrameLoop(p,t=>{p.due(t,{},true);frames.push(t)},host);
+  function next(list,t){
+    assert.equal(list.size,1);
+    const [key,v]=[...list][0];
+    list.delete(key);wall=t;
+    if(list===alarms){assert.equal(v.due,t);v.fn()}else v(t);
+  }
+  next(alarms,80);
+  next(callbacks,100);
+  next(alarms,114);
+  next(alarms,134);
+  assert.equal(p.recoveryEpisodes,1);
+  next(callbacks,150);next(callbacks,166);
+  next(alarms,168);
+  assert.deepEqual(frames,[80,100,134,150,166]);
+  assert.equal([...alarms.values()][0].due,246);
+  stop();
+  assert.equal(callbacks.size+alarms.size,0);
+});

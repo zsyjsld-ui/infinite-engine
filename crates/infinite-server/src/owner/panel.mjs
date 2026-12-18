@@ -390,6 +390,23 @@ $('profile').onsubmit=async e=>{
   await update('save',draft.version+'\n'+serialize(v),'保存 '+names[current]+' 的部署配置？',[...lines,'当前服务保持运行，重启后生效。']);
 };
 $('restore').onclick=()=>{draft=nodes[current];fill(draft.running);edit=true;details()};
+$('runtime-log').onclick=async()=>{
+  const index=current;
+  const button=$('runtime-log');
+  button.disabled=true;
+  try {
+    const data=await api(index+'/log');
+    if(data?.schema!==1 || !Array.isArray(data.events)) throw Error('此节点未提供运行日志');
+    const link=document.createElement('a');
+    link.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
+    link.download='infinite-server-'+index+'-'+Date.now()+'.json';
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+    hint('已导出本次运行的近期记录 '+data.events.length+' 条'+
+      (data.diskDropped?'，有 '+data.diskDropped+' 条未写入磁盘，请检查磁盘空间和权限。':'。'));
+  } catch(e) { hint(e.message); }
+  finally { button.disabled=false; }
+};
 $('export').onclick=()=>{
   if(!$('profile').reportValidity()) return;
   const link=document.createElement('a');

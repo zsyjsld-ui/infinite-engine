@@ -49,6 +49,11 @@ pub(super) struct Saved {
 }
 
 impl Saved {
+    pub(super) fn runtime_log(&self,id:u32) -> crate::diagnostics::RunLog {
+        let root=self.path.with_file_name(format!("runtime-node-{id}"));
+        crate::diagnostics::RunLog::new(crate::diagnostics::Component::Server,Some(root))
+    }
+
     pub(super) fn launch(&mut self, config: &mut UnifiedEdgeConfig, apply: bool) -> Result<(),u16> {
         if read(&self.path).map_err(|_|500u16)? != self.original {return Err(409)}
         self.pending.apply(config);

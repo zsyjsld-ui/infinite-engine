@@ -188,6 +188,7 @@ fn ranges_check_bounds_and_cross_block_boundaries() {
         inner.catalog.store(Sha256::digest(part).into(), part);
     }
     let c = Client {
+        log: logging::Telemetry::new(None),
         inner,
         runtime: tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -515,4 +516,19 @@ fn receipt_rate_and_local_wake_delays_bound_growth_independently() {
         assert!(w.acknowledge(7 * guard::RECEIPT_BYTES, t + Duration::from_millis(82)));
         assert!(w.limit < 512);
     }
+}
+
+#[test]
+fn runtime_windows_keep_spikes_and_omit_credentials_and_paths() {
+    let inner = state(&[b"test"]);
+    let log = logging::Telemetry::new(None);
+    let at = Instant::now();
+    log.sample(Sample { frame_ms: 115, rtt_ms: 250, ..normal() }, &inner, at);
+    log.sample(normal(), &inner, at + Duration::from_secs(5));
+    let data: serde_json::Value = serde_json::from_str(&log.events.snapshot()).unwrap();
+    let window = &data["events"][1]["data"];
+    assert_eq!(window["worstGapMs"],115);
+    assert_eq!(window["rttMs"],250);
+    assert!(!data.to_string().contains("https"));
+    assert!(!data.to_string().contains("map.bin"));
 }

@@ -299,3 +299,28 @@ async fn cancelling_the_waiter_keeps_the_stop_guard_and_supervisors() {
     assert!(site.active().is_none());
     assert!(world.checkpoint().await.is_err());
 }
+
+#[tokio::test]
+async fn node_log_samples_a_live_lane_then_records_the_confirmed_drain() {
+    let lab=Lab::new();
+    let (site,node)=lab.enroll(1,2).await.unwrap();
+    let all=[Arc::new(node)];
+    deploy(&all,&request_list(&all).await,false).await.unwrap();
+    leader(std::slice::from_ref(&site)).await;
+    let task=tokio::spawn(logging::observe(all[0].clone()));
+    let log=&local(&all[0]).log;
+    tokio::time::timeout(LIMIT,async {
+        while !log.snapshot().contains(r#""event":"lane""#) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    task.abort();
+    let _=task.await;
+    site.stop_candidate(LIMIT).await.unwrap();
+    assert!(log.wait_for_writer(Duration::from_secs(2)));
+    let text=fs::read_to_string(lab.0.join("1/runtime-node-1/current.jsonl")).unwrap();
+    assert!(text.contains("queueP95Us") && text.contains("writeMs"));
+    assert!(!text.contains("127.0.0.1") && !text.contains("secret"));
+    assert!(text.find("drain_begin").unwrap()<text.find("drain_ok").unwrap());
+    assert!(text.lines().all(|line|line.starts_with(r#"{"schema":1,"#) && line.ends_with("}}")));
+}

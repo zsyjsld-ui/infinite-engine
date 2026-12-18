@@ -4,6 +4,7 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinSet};
 use crate::{UnifiedEdgeHost as Host, edge_http::json_quote,
     quorum::{ArchiveRecoveryStats, Failover, Group, world::{World,ReconnectStats,CheckpointHealth}}};
 
+mod logging;
 mod settings;
 mod launch;
 use launch::pair;
@@ -56,6 +57,7 @@ struct Active {
 }
 
 struct Local {
+    log: crate::diagnostics::RunLog,
     id: u32,
     saved: Arc<AsyncMutex<settings::Saved>>,
     live: Box<dyn Fn() -> Result<Option<Active>,()> + Send + Sync>,
@@ -81,6 +83,7 @@ pub struct Node {
 impl Prepared {
     fn node(self, name: &str, group: Option<Group>, live: impl Fn() -> Result<Option<Active>,()> + Send + Sync + 'static) -> Node {
         Node { name: name.into(), source: Source::Local(Local {
+            log: self.saved.runtime_log(self.id),
             id: self.id, world: group.is_some(), group, station:None, live: Box::new(live),
             replicas: Mutex::new(None), edits: Mutex::new(self.saved.revision),
             saved: Arc::new(AsyncMutex::new(self.saved)),
@@ -258,6 +261,7 @@ impl Local {
 
     async fn checked(&self, action:&str, body:&str, valid:impl FnOnce()->bool+Send+'static)->Result<String,u16> {
         match action {
+            "log" if body.is_empty() => Ok(self.log.snapshot()),
             "state" => {
                 // Joining publishes its link before activation. Briefly wait
                 // for configuration commit rather than report a false outage.

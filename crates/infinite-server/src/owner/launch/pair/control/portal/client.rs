@@ -96,7 +96,7 @@ impl Fleet {
             // lost acknowledgement must never cause an automatic replay.
             return gateway.portal(4,&request,Duration::from_secs(6)).await
         }
-        if !matches!(action,"state"|"preview") {return Err(403)}
+        if !matches!(action,"state"|"log"|"preview") {return Err(403)}
         let first=if view.online.contains(&target.id) {target} else {gateway};
         let result=first.portal(4,&request,READ).await;
         if !matches!(result,Err(502|504)) {return result}

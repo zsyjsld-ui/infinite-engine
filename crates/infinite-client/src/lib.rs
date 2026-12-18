@@ -1,6 +1,9 @@
 //! Integer client replica and bounded prediction, shared by native validation
 //! and the browser. Rendering never writes back into authoritative state.
 #[cfg(not(target_arch="wasm32"))]
+pub use infinite_runtime::diagnostics;
+
+#[cfg(not(target_arch="wasm32"))]
 pub mod asset_pack;
 mod playback;
 pub mod replica;

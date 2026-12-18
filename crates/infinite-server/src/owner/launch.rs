@@ -37,6 +37,7 @@ struct State {
 }
 
 pub(super) struct Station {
+    log: std::sync::OnceLock<crate::diagnostics::RunLog>,
     dir: PathBuf,
     split:bool,
     config: Config,
@@ -155,7 +156,7 @@ impl Launch {
         let (load,auth)=(Arc::new(load),Arc::new(auth));
         let ready=ready::Ready::listen(socket,&offer);
         let site=Arc::new(Station {
-            split,dir,config,tag,offer,address,manifest:digest,ticketed:Default::default(),export:Default::default(),exporting:Default::default(),nonce,binding:Default::default(),
+            log:Default::default(),split,dir,config,tag,offer,address,manifest:digest,ticketed:Default::default(),export:Default::default(),exporting:Default::default(),nonce,binding:Default::default(),
             start:Box::new(move |group,config| {
                 let (a,b)=(load.clone(),auth.clone());
                 group.worlds(config,move |m|a(m),move |r|b(r)).map_err(|_|422)
@@ -210,6 +211,7 @@ impl Launch {
         let observer=site.clone();
         let mut node=prepared.node(name,None,move ||observer.observe());
         if let Source::Local(local)=&mut node.source {
+            let _=site.log.set(local.log.clone());
             local.world=true;
             local.station=Some(site.clone());
         }
@@ -231,9 +233,20 @@ impl Launch {
         let site=self.0.clone();
         tokio::spawn(async move {
             let _change=change;
+            let started=Instant::now();
+            if let Some(log)=site.log.get() {log.record("drain_begin",&[])}
             if let Err(e)=service.retire(&site,epoch,limit).await {
                 site.state.lock().unwrap().mounted.as_mut().unwrap().service=Some(service);
+                if let Some(log)=site.log.get() {
+                    log.record("drain_retry",&[("elapsedMs",started.elapsed().as_millis() as u64)]);
+                }
                 return Err(e);
+            }
+            if let Some(log)=site.log.get() {
+                log.record("drain_ok",&[("elapsedMs",started.elapsed().as_millis() as u64)]);
+                let log=log.clone();
+                let _=tokio::time::timeout(Duration::from_millis(125),
+                    tokio::task::spawn_blocking(move ||log.wait_for_writer(Duration::from_millis(100)))).await;
             }
             Ok(())
         }).await.map_err(|_|crate::quorum::Error::Stopped)?
@@ -246,7 +259,13 @@ impl Launch {
     /// Live channel endpoints in stable manifest order. A split host can
     /// serve several while the other channels run on different machines.
     pub fn active_worlds(&self)->Vec<World> {
-        self.0.state.lock().unwrap().mounted.as_ref().and_then(|m|m.service.as_ref())
+        self.0.active_worlds()
+    }
+}
+
+impl Station {
+    pub(super) fn active_worlds(&self)->Vec<World> {
+        self.state.lock().unwrap().mounted.as_ref().and_then(|m|m.service.as_ref())
             .map(|s|s.active()).unwrap_or_default()
     }
 }

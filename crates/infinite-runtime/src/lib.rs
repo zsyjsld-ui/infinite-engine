@@ -2,6 +2,9 @@
 //! client elapsed time, speed, position corrections or authoritative checkpoints.
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch="wasm32"))]
+pub mod diagnostics;
+
 use std::{collections::{BTreeMap, VecDeque}, num::NonZeroU16};
 use infinite_core::{CollisionMap, DEFAULT_TICK_MS, DirectionRemainder, EntityId,
     GridPosition, MovementStatus, NavigationStatus, RouteCheckpoint, Tick, World,

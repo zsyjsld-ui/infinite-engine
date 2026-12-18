@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+#[cfg(not(target_arch="wasm32"))]
+pub use infinite_runtime::diagnostics;
+
 pub mod asset;
 pub mod machine;
 pub mod resources;

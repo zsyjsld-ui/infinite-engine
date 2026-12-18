@@ -223,7 +223,7 @@ impl Pairing {
             return self.legacy(action,input,None).await
         }
         let c=self.available()?;
-        if matches!(action,"state"|"preview") {
+        if matches!(action,"state"|"log"|"preview") {
             return c.peer(target)?.control(c.id,action,input).await
         }
         let t=self.active_control()?.primary().ok_or(503u16)?;
@@ -271,7 +271,7 @@ impl Pairing {
                 };
                 Ok(if ok {"yes"} else {"no"}.into())
             }
-            "state"|"preview"=>self.local().handle(action,input).await,
+            "state"|"log"|"preview"=>self.local().handle(action,input).await,
             "submit"|"apply"=>{
                 let (nonce,data)=input.split_once('/').ok_or(400u16)?;
                 let nonce=nonce.parse().map_err(|_|400u16)?;
