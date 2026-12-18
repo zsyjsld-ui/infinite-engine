@@ -286,6 +286,83 @@ async fn isolated_host_loses_its_public_route_while_majority_recovers() {
 }
 
 #[tokio::test]
+async fn stale_host_reference_does_not_pin_the_next_generations_ports() {
+    let mut lab = Lab::new(Layout::World).await;
+    let mut c = config(1, lab.dir.clone());
+    c.edge.bind_addr = "127.0.0.1:0".parse().unwrap();
+    #[cfg(feature = "webtransport")]
+    { c.edge.webtransport_bind_addr = Some(c.edge.bind_addr); }
+    let mut owner = candidate(&lab.group, c, Default::default());
+    let world = owner.wait_active(LIMIT).await.unwrap().client;
+    let host = world.host().unwrap();
+    let _live = socket(&world, world.grant(PLAYER).await.unwrap().token_bytes, true).await;
+    let addr = host.local_addr();
+    #[cfg(feature = "webtransport")]
+    let udp = host.webtransport_addr().unwrap();
+    assert!(TcpListener::bind(addr).await.is_err());
+    owner.shutdown().await;
+    // A slow management task retains the old host. The next generation must
+    // still be able to bind the same public ports without waiting for it.
+    let released = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(_tcp) = TcpListener::bind(addr).await {
+                #[cfg(feature = "webtransport")]
+                if tokio::net::UdpSocket::bind(udp).await.is_err() {
+                    sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.is_ok();
+    let stopped = host.world_stopping();
+    drop(host);
+    lab.stop().await;
+    assert!(released && stopped, "released={released} stopped={stopped}");
+}
+
+#[tokio::test]
+async fn revoked_world_cannot_report_inventory_or_execute_a_retained_callback() {
+    let mut lab = Lab::new(Layout::World).await;
+    let mut owner = candidate(&lab.group, config(1, lab.dir.clone()), Default::default());
+    let world = owner.wait_active(LIMIT).await.unwrap().client;
+    let host = world.host().unwrap();
+    assert!(host.control_inventory().unwrap().maps.values().any(|&e| e == world.epoch()));
+    let admission = host.with_world_map_shard_mut(MAP, CHANNEL, |s| s.player_count());
+    assert_eq!(admission, Some(0));
+    world.fence.revoke();
+    // A manager can keep its Arc across generation changes.
+    let reported = host.control_inventory().is_some();
+    let ran = host.with_world_map_shard_mut(MAP, CHANNEL, |_| ()).is_some();
+    drop(host);
+    owner.shutdown().await;
+    lab.stop().await;
+    assert_eq!((reported, ran), (false, false));
+}
+
+#[tokio::test]
+async fn revoked_archive_cannot_ack_an_empty_flush_or_a_drain() {
+    let mut lab = Lab::new(Layout::World).await;
+    let mut owner = candidate(&lab.group, config(1, lab.dir.clone()), Default::default());
+    let world = owner.wait_active(LIMIT).await.unwrap().client;
+    let host = world.host().unwrap();
+    let accepted = host.with_world_map_shard_mut(MAP, CHANNEL, |s| {
+        assert_eq!(s.poll_offline_archive(), Ok(true));
+        s.flush_offline_archive().unwrap();
+        // The manager already holds the shard when the proof expires.
+        world.fence.revoke();
+        (s.poll_offline_archive().is_ok(), s.flush_offline_archive().is_ok(),
+         s.drain_archive_step(true).is_ok(), s.ensure_archive_clean().is_ok(),
+         s.begin_archive_unload().is_ok())
+    });
+    drop(host);
+    owner.shutdown().await;
+    lab.stop().await;
+    assert_eq!(accepted, Some((false, false, false, false, false)));
+}
+
+#[tokio::test]
 async fn retained_host_cannot_issue_entries_or_redirects_after_revocation() {
     let mut lab = Lab::new(Layout::World).await;
     let mut owner = candidate(&lab.group, config(1, lab.dir.clone()), Default::default());
@@ -485,6 +562,7 @@ async fn connected_player_can_return_under_load_but_new_grants_wait() {
 }
 
 mod checkpoints;
+mod ownership;
 
 #[tokio::test]
 async fn slow_local_append_keeps_drain_retryable_without_early_confirmation() {

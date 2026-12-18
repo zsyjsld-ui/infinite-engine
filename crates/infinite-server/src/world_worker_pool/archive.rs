@@ -459,6 +459,13 @@ impl OfflineArchive {
             }
         }
         if self.error.is_some() || self.queued.is_empty() { return; }
+        // Reap any in-flight receipt, but never dispatch another batch
+        // after losing authority, including from a retry or Drop.
+        if let Err(error) = self.check_authority() {
+            self.error = Some(error);
+            self.retry_at = None;
+            return;
+        }
         if !wait && self.writer.full() {
             self.queue_full = self.queue_full.saturating_add(1);
             return;
@@ -517,7 +524,8 @@ impl OfflineArchive {
             self.advance(images, true);
             self.publish_backlog();
         }
-        self.error.clone().map_or(Ok(()), Err)
+        // No queued writes is not itself proof of a successful handoff.
+        self.error.clone().map_or_else(|| self.check_authority(), Err)
     }
 }
 
@@ -549,6 +557,7 @@ impl BattleWorldShard {
 
     /// Install on a fresh shard before any player admission.
     pub fn enable_offline_archive(&mut self, archive: OfflineArchive) -> Result<(), String> {
+        archive.check_authority()?;
         if self.archive.is_some() || !self.accounts.ids.is_empty() || !self.retained_players.is_empty()
             || !self.offline.is_empty() || archive.hash != self.map_hash {
             return Err("archive requires a fresh shard with matching map hash".into());
@@ -605,6 +614,7 @@ impl BattleWorldShard {
 
     pub(crate) fn begin_archive_unload(&mut self) -> Result<Arc<()>, String> {
         let a = self.archive.as_mut().ok_or("offline archive not enabled")?;
+        a.check_authority()?;
         if !self.players.is_empty() { return Err("archive still has connected players".into()); }
         if a.drain.strong_count() > 0 { return Err("archive already draining".into()); }
         let lease = Arc::new(());
@@ -616,6 +626,7 @@ impl BattleWorldShard {
     // write yet, and a lost writer may leave images with no in-flight jobs.
     pub(crate) fn ensure_archive_clean(&self) -> Result<(), String> {
         let Some(a) = &self.archive else { return Ok(()) };
+        a.check_authority()?;
         if let Some(error) = &a.error { return Err(error.clone()); }
         if !self.players.is_empty() || !self.retained_players.is_empty()
             || !self.offline.is_empty() || !a.reservations.is_empty()
@@ -630,7 +641,8 @@ impl BattleWorldShard {
     /// During map unload never disconnect live players. During host shutdown
     /// all network tasks have exited, but direct attachments can still exist.
     pub(crate) fn drain_archive_step(&mut self, stopping: bool) -> Result<Option<String>, String> {
-        if self.archive.is_none() { return Ok(None); }
+        let Some(archive) = &self.archive else { return Ok(None) };
+        archive.check_authority()?;
         if !stopping && !self.players.is_empty() {
             return Err("archive still has connected players".into());
         }
@@ -674,6 +686,7 @@ impl BattleWorldShard {
         let archive = self.archive.as_mut().ok_or("offline archive not enabled")?;
         archive.poll(&mut self.offline);
         if let Some(error) = &archive.error { return Err(error.clone()); }
+        archive.check_authority()?;
         Ok(!archive.needs_poll())
     }
 

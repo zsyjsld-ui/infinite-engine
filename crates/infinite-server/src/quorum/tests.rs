@@ -180,14 +180,35 @@ async fn players_rebuild_in_a_fresh_directory_without_source_cache() {
         shard.flush_offline_archive().unwrap();
         shard
     }).await.unwrap();
+    // Leave an unsubmitted retirement at the old owner. The replacement
+    // can legitimately reuse the same controller epoch from the durable floor.
+    let dirty = ControlToken { id: 42, epoch: 79 };
+    shard.attach_default_player(42, dirty, None, tokio::sync::mpsc::channel(2).0).unwrap();
+    shard.runtime_mut().apply_trusted_damage(dirty, 40).unwrap();
+    shard.detach_player_with_grace(42, Some(Duration::ZERO)).unwrap();
+    assert_eq!(shard.offline_archive_stats().unwrap().pending, 1);
+    let cache = lab.dir.join("standby").join(format!("{:032x}-3", restored.term)).join("players");
+    let files = || fs::read_dir(&cache).unwrap().map(|e| e.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+    let before = files();
     backup.shutdown().await;
     assert!(shard.attach_default_player(43,ControlToken{id:43,epoch:79},None,
         tokio::sync::mpsc::channel(2).0).is_err());
-    drop(shard);
+    let mut stale = shard;
+    // Restore the original stale disk with just one current survivor.
+    lab.up(0).await;
+    lab.down(1).await;
     let mut third=lab.group.archives(lab.dir.clone(),vec![spec]).unwrap();
     let session=third.wait_active(LIMIT).await.unwrap();
     let archive=session.client.take(3).unwrap();
     assert_eq!(archive.next_epoch().unwrap(),79);
+    tokio::task::spawn_blocking(move || {
+        assert!(stale.flush_offline_archive().is_err());
+        let stats = stale.offline_archive_stats().unwrap();
+        assert_eq!((stats.pending, stats.resident), (1, 1));
+        assert!(stale.poll_offline_archive().is_err());
+        drop(stale);
+    }).await.unwrap();
+    assert_eq!(files(), before, "revoked retry or drop created a cache batch");
     let mut shard=make(archive);
     let token=ControlToken { id:42,epoch:79 };
     shard.attach_default_player(42,token,None,tokio::sync::mpsc::channel(2).0).unwrap();

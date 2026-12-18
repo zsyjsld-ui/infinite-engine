@@ -178,6 +178,8 @@ impl Disk {
 
     pub fn save(&mut self, jobs: &[Write]) -> Result<Vec<(u64, Entry)>, String> {
         self.retryable = false;
+        // A batch can sit in the shared writer queue past a takeover.
+        if let Some(backup) = &self.backup { backup.check()?; }
         if self.index.stopped() { return Err("offline index stopped, reopen required".into()); }
         let base = self.index.mark();
         let mut fingerprints = Vec::with_capacity(jobs.len());
@@ -262,6 +264,7 @@ impl Disk {
                 rows.push((*id,data));
             }
             backup.save(rows)?;
+            backup.check()?;
         }
         if let Err(error) = self.index.commit(base, &changes) {
             if !matches!(error, infinite_store::JournalError::Published { .. }) {

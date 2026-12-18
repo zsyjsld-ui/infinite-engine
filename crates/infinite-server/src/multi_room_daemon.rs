@@ -845,7 +845,7 @@ pub struct MultiRoomEdgeServer {
     vpc_addr: Option<SocketAddr>,
     shared: Arc<EdgeDaemonShared>,
     #[cfg(feature = "webtransport")]
-    wt_quinn_endpoint: Option<quinn::Endpoint>,
+    wt_quinn_endpoint: Mutex<Option<quinn::Endpoint>>,
     accept_task: Option<JoinHandle<()>>,
     #[cfg(feature = "webtransport")]
     wt_accept_task: Option<JoinHandle<()>>,
@@ -1119,7 +1119,7 @@ impl MultiRoomEdgeServer {
             vpc_addr,
             shared,
             #[cfg(feature = "webtransport")]
-            wt_quinn_endpoint,
+            wt_quinn_endpoint: Mutex::new(wt_quinn_endpoint),
             accept_task: Some(accept_task),
             #[cfg(feature = "webtransport")]
             wt_accept_task,
@@ -1670,6 +1670,11 @@ impl MultiRoomEdgeServer {
             rooms.get(&lease.0).map(|room| &room.shard_id).or_else(|| gateways.get(&lease.0))
                 .is_none_or(|id| !pool.failed(*id))
         });
+        // Bootstrap checks its own inventory before publication. A revoked
+        // generation, however, can no longer attest a running installation.
+        if self.world_stopping() || self.shared.world_fence.as_ref().is_some_and(|f| !f.valid()) {
+            return None;
+        }
         Some(inventory)
     }
 
@@ -1714,10 +1719,31 @@ impl MultiRoomEdgeServer {
         channel_id: ChannelId,
         f: impl FnOnce(&mut BattleWorldShard) -> R,
     ) -> Option<R> {
+        self.with_locked_world_map(map_id, channel_id, |shard| {
+            // Only the final checkpoint may run on a drained quorum world.
+            // A retry of Drain reuses its result and will not save new edits.
+            if self.shared.world_fence.is_some() && self.world_stopping() { return None; }
+            Some(f(shard))
+        })?
+    }
+
+    pub(crate) fn capture_world_checkpoint(
+        &self, map_id: MapId, channel_id: ChannelId,
+    ) -> Option<Result<Option<Vec<u8>>, String>> {
+        self.with_locked_world_map(map_id, channel_id, BattleWorldShard::world_checkpoint)
+    }
+
+    fn with_locked_world_map<R>(
+        &self, map_id: MapId, channel_id: ChannelId,
+        f: impl FnOnce(&mut BattleWorldShard) -> R,
+    ) -> Option<R> {
         let shard_id = self.world_map_shard_id(map_id, channel_id)?;
         let pool = self.shared.pool.lock().ok()?;
         pool.with_shard_mut(shard_id, |s| {
             let bs = s.as_any_mut().downcast_mut::<BattleWorldShard>()?;
+            // Recheck after waiting for both locks. During orderly shutdown
+            // the still-authorized owner needs its final application capture.
+            if self.shared.world_fence.as_ref().is_some_and(|f| !f.ready()) { return None; }
             Some(f(bs))
         })
         .flatten()
@@ -2417,14 +2443,22 @@ impl MultiRoomEdgeServer {
     }
 }
 
-impl Drop for MultiRoomEdgeServer {
-    fn drop(&mut self) {
+impl MultiRoomEdgeServer {
+    // Also used when a revoked world still has outstanding management
+    // references. Stop listeners without running any application save hooks.
+    pub(crate) fn request_stop(&self) {
         self.shared.stopping.send_replace(true);
         for t in &self.tick_tasks { t.thread().unpark(); }
         #[cfg(feature = "webtransport")]
-        if let Some(ep) = self.wt_quinn_endpoint.take() {
-            ep.close(0u32.into(), b"drop");
+        if let Some(ep) = self.wt_quinn_endpoint.lock().expect("endpoint lock").take() {
+            ep.close(0u32.into(), b"shutdown");
         }
+    }
+}
+
+impl Drop for MultiRoomEdgeServer {
+    fn drop(&mut self) {
+        self.request_stop();
         // The last shared owner drops the pool and stops helpers. Never block
         // a socket executor waiting for a slow simulation during implicit drop.
     }

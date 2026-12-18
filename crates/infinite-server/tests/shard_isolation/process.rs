@@ -178,6 +178,10 @@ fn edge(node: NodeId) {
                     reply(proof(started));
                 }
             }
+            "drain" => {
+                runtime.block_on(host.stop_and_drain()).unwrap();
+                reply("drained");
+            }
             "stop" => {
                 runtime.block_on(host.shutdown());
                 return;
@@ -579,6 +583,80 @@ async fn lost_replies_and_host_exit() {
     drop(rejoined);
     replacement.send("stop");
     assert!(replacement.child.wait().unwrap().success());
+    drop(c);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn both_hosts_exit_after_activation_before_the_director_confirms() {
+    let path = std::env::temp_dir().join(format!(
+        "map-both-{}-{}", std::process::id(), getrandom::u64().unwrap()
+    ));
+    let mut a = Host::new("source");
+    let mut b = Host::new("target");
+    let mut c = DurableCluster::create(
+        &path, HISTORY, ClusterDirector::new(1000), WorldMapTopologyController::default(),
+    ).unwrap();
+    let owner = c.register_map(KEY.map, "world", MapScalingMode::default_dynamic_channels(), SOURCE, 0).unwrap();
+    assert_eq!(a.request(&format!("mount {}", owner.epoch)), "mounted");
+    let mut live = Inventory::empty(SOURCE);
+    live.maps.insert(KEY, owner.epoch);
+    register(&mut c, &a.endpoint, &live, &[], 1);
+    register(&mut c, &b.endpoint, &Inventory::empty(TARGET), &[], 1);
+    let hp: u32 = a.request("advance").parse().unwrap();
+    assert_eq!(hp, 100);
+    let saved = c.save_map_image(owner, 9, &hp.to_le_bytes(), 2).unwrap();
+    let stale = a.tickets(100);
+    // Stop the source simulation but leave both management processes alive.
+    assert_eq!(a.request("drain"), "drained");
+    c.fence_map(owner).unwrap();
+    let pending = c.plan_map_recovery(owner, 3, |_, _| true).unwrap();
+    let stamp = pending.stamp;
+    let ready = b.request(&format!("prepare {} {}", proof(stamp), hex(&pending.bytes)));
+    c.authorize_map_activation(stamp, &b.endpoint, 4).unwrap();
+    b.send(&format!("lose-start {ready}"));
+    let old_report = b.live(&pending, 1);
+    // Both processes disappear in the same handoff. Lose the director too.
+    a.child.kill().unwrap();
+    b.child.kill().unwrap();
+    assert!(!a.child.wait().unwrap().success());
+    assert!(!b.child.wait().unwrap().success());
+    drop(c);
+
+    let mut c = reopen(&path);
+    assert!(c.route(KEY.map, None, 0).is_none());
+    assert_eq!(c.map_recoveries().unwrap(), [(stamp.authority, RecoveryPhase::Activating)]);
+    assert!(c.plan_map_recovery(stamp.authority, 0, |_, _| true).is_err());
+    // Only the observed process exits above allow us to fence the lost start.
+    c.fence_map(stamp.authority).unwrap();
+    let mut returned = Host::new("source");
+    register(&mut c, &returned.endpoint, &Inventory::empty(SOURCE), &[], 1);
+    let next = c.plan_map_recovery(stamp.authority, 2, |_, _| true).unwrap();
+    let current = next.stamp;
+    assert_eq!(current.authority.node, SOURCE);
+    assert!(current.authority.epoch > stamp.authority.epoch);
+    assert_eq!((current.digest, current.revision), (saved.digest, saved.revision));
+    assert_eq!(next.bytes, hp.to_le_bytes());
+    let ready = returned.request(&format!("prepare {} {}", proof(current), hex(&next.bytes)));
+    c.authorize_map_activation(current, &returned.endpoint, 3).unwrap();
+    assert_eq!(returned.request(&format!("start {ready}")), ready);
+    let live = returned.live(&next, 1);
+    c.confirm_map_recovery(current, &live, &returned.endpoint, 4).unwrap();
+    assert!(c.confirm_map_recovery(stamp, &old_report, &b.endpoint, 5).is_err());
+    for stale_owner in [owner, stamp.authority] {
+        assert!(c.save_map_image(stale_owner, 10, b"late", 5).is_err());
+    }
+    assert_eq!(c.map_image(KEY).unwrap().stamp, current);
+    assert_eq!(c.route(KEY.map, None, 5).unwrap().map_epoch, current.authority.epoch);
+    let fresh = returned.tickets(100);
+    let (denied, accepted) = tokio::join!(
+        burst(&returned.endpoint, stale, false),
+        burst(&returned.endpoint, fresh, true)
+    );
+    assert_eq!((denied.len(), accepted.len()), (PLAYERS as usize, PLAYERS as usize));
+    drop(accepted);
+    returned.send("stop");
+    assert!(returned.child.wait().unwrap().success());
     drop(c);
     fs::remove_dir_all(path).unwrap();
 }
