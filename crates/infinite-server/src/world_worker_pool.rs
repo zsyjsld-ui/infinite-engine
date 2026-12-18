@@ -662,7 +662,7 @@ impl BattleWorldShard {
             .map(|m| (m.blocked_bitset().to_vec(), m.dimensions().0))
             .unwrap_or_else(|| (Vec::new(), 0));
         let initial_geometry = MapVersion { epoch: runtime.movement().world().collision_map().map_or(1, |m| m.geometry_epoch()), bits: initial_blocked_bitset.into() };
-        let first_stream = 10_000 + shard_id.saturating_mul(10_000);
+        let first_stream = crate::visibility::fresh_wire_counter(1)?;
         let mut visibility = BattleVisibility::for_battle(first_stream, max_connections.max(4), &runtime)
             .map_err(|e| format!("visibility init: {e:?}"))?;
         visibility.configure_bandwidth_v2(true, Some(MotionLodPolicy::default()));

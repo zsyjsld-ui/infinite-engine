@@ -142,3 +142,61 @@ async fn changing_ingress_keeps_the_session_available_for_a_later_map_change() {
     drop(turn);
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn previous_host_packets_cannot_initialize_the_replacement_replica() {
+    use infinite_client::battle::BattleClient;
+    use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
+
+    // Capture real worker packets, then hold them above the transport until
+    // another host has mounted the same map and admitted the same account.
+    async fn capture(damage: u32) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (host, shard, _) = start().await;
+        let turn = host.shared.simulation_turn.lock().await;
+        let (tx, mut rx) = mpsc::channel(128);
+        let join = host.shared.attach_to_shard(shard, PLAYER, None, tx, false, None).unwrap();
+        let token = ControlToken { id: join.internal_account_id, epoch: join.session_epoch };
+        host.with_world_map_shard_mut(SOURCE, ChannelId::PRIMARY, |s| {
+            s.runtime_mut().apply_trusted_damage(token, damage).unwrap();
+        }).unwrap();
+        drop(turn);
+        let mut packets = Vec::new();
+        timeout(Duration::from_secs(3), async {
+            while packets.len() < 3 {
+                let packet = rx.recv().await.unwrap();
+                visit_coalesced_subframes::<BundleError, _>(&packet, |frame| {
+                    if [b"NB", b"IC", b"IP"].iter().any(|prefix| frame.starts_with(*prefix))
+                        && !packets.iter().any(|p: &Vec<u8>| p[..2] == frame[..2]) {
+                        packets.push(frame.to_vec());
+                    }
+                    Ok(())
+                }).unwrap();
+            }
+        }).await.unwrap();
+        host.shutdown().await;
+        (join.welcome, packets)
+    }
+
+    let n = |v| NonZeroU32::new(v).unwrap();
+    let mut client = BattleClient::new(MapAsset {
+        map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
+        hash: [11; 32],
+    });
+    let (welcome, delayed) = capture(30).await;
+    client.receive(&welcome, 0).unwrap();
+    for packet in &delayed { client.receive(packet, 1).unwrap(); }
+    let hp = |c: &BattleClient| c.vital(c.owner().unwrap()).unwrap().health.unwrap().current;
+    assert_eq!(hp(&client), 70);
+    client.disconnect().unwrap();
+    let (welcome, current) = capture(7).await;
+    client.receive(&welcome, 2).unwrap();
+    let accepted: Vec<_> = delayed.iter().filter(|p| client.receive(p, 3).is_ok())
+        .map(|p| std::str::from_utf8(&p[..2]).unwrap()).collect();
+    assert!(accepted.is_empty(), "accepted packets from previous host: {accepted:?}");
+    assert!(client.movement().authority().is_none());
+    assert!(client.vitals().is_empty() && client.components().is_empty());
+    for packet in &current { client.receive(packet, 4).unwrap(); }
+    assert_eq!(hp(&client), 93);
+    assert!(client.movement().authority().is_some());
+    assert!(!client.components().is_empty());
+}

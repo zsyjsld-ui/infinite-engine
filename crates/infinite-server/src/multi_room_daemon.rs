@@ -936,7 +936,7 @@ impl MultiRoomEdgeServer {
             http_handler: RwLock::new(config.http_handler),
             http_max_body_bytes: config.http_max_body_bytes.max(1024),
             next_shard_id: AtomicU64::new(1),
-            next_session_epoch: AtomicU64::new(1),
+            next_session_epoch: AtomicU64::new(crate::visibility::fresh_wire_counter(1)?),
             has_archives: AtomicBool::new(false),
             archive_reads: Arc::new(tokio::sync::Semaphore::new(8)),
             last_redirect_expires_ms: AtomicU64::new(0),
@@ -1473,7 +1473,14 @@ impl MultiRoomEdgeServer {
             if self.shared.assessment.storage.memory.snapshot().budget_bytes == 0 {
                 return Err("offline archive requires memory above the host baseline".into());
             }
+            // Two owners may restore the same checkpoint. Do not restart both
+            // session counters at the identical first unused archive epoch.
             let next = archive.next_epoch()?;
+            let next = if next >= self.shared.next_session_epoch.load(Ordering::Relaxed) {
+                crate::visibility::fresh_wire_counter(next)?
+            } else {
+                next
+            };
             shard.enable_offline_archive(archive)?;
             shard.monitor_archive(&self.shared.assessment.storage);
             self.shared.next_session_epoch.fetch_max(next, Ordering::Relaxed);
