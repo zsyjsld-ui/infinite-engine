@@ -119,7 +119,17 @@ fn reservation_and_event_tail_survive_crash_and_only_matching_proof_reopens() {
         image.stamp
     );
     assert_eq!(c.journal.mark(), mark);
+    // Even a matching inventory must not skip the durable start decision.
     let mut live = Inventory::empty(B);
+    live.maps.insert(KEY, target.epoch);
+    assert!(matches!(
+        c.confirm_map_recovery(image.stamp, &live, "ws://node2", 9),
+        Err(ControlError::StaleOwner)
+    ));
+    assert_eq!(c.journal.mark(), mark);
+    assert!(c.save_map_image(target, 3, b"early", 9).is_err());
+    c.authorize_map_activation(image.stamp, "ws://node2", 9).unwrap();
+    live.maps.clear();
     assert!(
         c.confirm_map_recovery(image.stamp, &live, "ws://node2", 9)
             .is_err()

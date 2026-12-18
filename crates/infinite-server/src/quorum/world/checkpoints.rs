@@ -104,7 +104,7 @@ impl Checkpoints {
             if !fence.ready() { return Err(Error::Stopped); }
             let target = host.clone();
             let result = tokio::task::spawn_blocking(move || {
-                target.with_world_map_shard_mut(a.map, a.channel, |shard| shard.world_checkpoint())
+                target.capture_world_checkpoint(a.map, a.channel)
             }).await;
             if !fence.ready() { return Err(Error::Stopped); }
             // Only skip errors known to precede all writes. In particular a

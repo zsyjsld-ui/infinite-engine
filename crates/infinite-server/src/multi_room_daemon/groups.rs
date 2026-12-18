@@ -162,11 +162,11 @@ impl Locked<'_> {
         self.pools[self.location(id)?].with_shard_mut(id, f)
     }
 
-    pub(super) fn has_attachment(&self, account: ShardAccount) -> bool {
-        self.pools.iter().any(|p| p.has_attachment(account))
+    pub(super) fn attached_shard(&self, account: ShardAccount) -> Option<(u64, u64)> {
+        self.pools.iter().find_map(|p| p.attached_shard(account))
     }
 
-    pub(super) fn record_attachment(&mut self, account: ShardAccount, id: u64) -> Option<u64> {
+    pub(super) fn record_attachment(&mut self, account: ShardAccount, id: u64, epoch: u64) -> Option<u64> {
         let target = self.location(id).expect("attached shard");
         let mut previous = None;
         for (i, pool) in self.pools.iter_mut().enumerate() {
@@ -176,7 +176,7 @@ impl Locked<'_> {
                 }
             }
         }
-        self.pools[target].record_attachment(account, id).or(previous)
+        self.pools[target].record_attachment(account, id, epoch).or(previous)
     }
 
     pub(super) fn failed(&self, id: u64) -> bool {

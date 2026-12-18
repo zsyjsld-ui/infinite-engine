@@ -587,12 +587,16 @@ pub struct BattleWorldShard {
     map_width: u32,
     runtime: BattleRuntime,
     visibility: BattleVisibility,
+    connection_limit: usize,
     application: Box<dyn BattleApplication>,
     players: BTreeMap<u64, ShardPlayerPeer>,
     accounts: RoomAccountHandles,
     // Only live sessions whose public account differs from their runtime controller.
     account_by_controller: BTreeMap<u64, u64>,
     retained_players: BTreeMap<u64, (ControlToken, EntityId)>,
+    // These sessions stopped movement but still own live combat work until
+    // renewal or final retirement, even if the disconnect deadline is bypassed.
+    held_sessions: std::collections::BTreeSet<u64>,
     // Keep the large actor image out of spare B-tree slots and splits.
     offline: BTreeMap<u64, (ControlToken, Arc<infinite_runtime::OfflinePlayer>)>,
     archive: Option<Box<OfflineArchive>>,
@@ -667,7 +671,8 @@ impl BattleWorldShard {
         // by a multiple of the scheduling period. Live counters never wrap here.
         const STREAM_SPAN: u128 = 120 << 28;
         let first_stream = 10_000 + (u128::from(shard_id) * 10_000 % STREAM_SPAN) as u64;
-        let mut visibility = BattleVisibility::for_battle(first_stream, max_connections.max(4), &runtime)
+        let connection_limit = max_connections.max(4);
+        let mut visibility = BattleVisibility::for_battle(first_stream, connection_limit, &runtime)
             .map_err(|e| format!("visibility init: {e:?}"))?;
         visibility.configure_bandwidth_v2(true, Some(MotionLodPolicy::default()));
         visibility.configure_motion_window(infinite_core::MAX_MOTION_WINDOW_PACKETS);
@@ -686,11 +691,13 @@ impl BattleWorldShard {
             map_width,
             runtime,
             visibility,
+            connection_limit,
             application,
             players: BTreeMap::new(),
             accounts: RoomAccountHandles::default(),
             account_by_controller: BTreeMap::new(),
             retained_players: BTreeMap::new(),
+            held_sessions: Default::default(),
             offline: BTreeMap::new(),
             archive: None,
             retire_queue: Default::default(),
@@ -923,6 +930,18 @@ impl BattleWorldShard {
         self.players.len()
     }
 
+    // A redirect cannot reserve a seat across the network. Refuse known
+    // blockers before retiring the source, then recheck on actual admission.
+    pub(crate) fn can_receive_cutover(&self, identity: ShardAccount) -> bool {
+        if self.check_archive_admission(identity).is_err() { return false; }
+        let handle = self.accounts.ids.get(&identity);
+        if handle.is_some_and(|id| self.players.contains_key(id)) { return true; }
+        self.players.len() < self.connection_limit
+            && (handle.is_some_and(|id| self.retained_players.contains_key(id))
+                || self.runtime.npc_birth_room() != 0
+                || self.retire_queue.first().is_some_and(|(when, _)| *when <= Instant::now()))
+    }
+
     /// Handles stay stable across reconnects until the room and its application state retire.
     pub fn account_handle(&mut self, identity: ShardAccount) -> u64 {
         self.accounts.resolve(identity, &mut self.runtime)
@@ -956,8 +975,13 @@ impl BattleWorldShard {
     }
 
     fn retire_account(&mut self, account_id: u64) -> Result<(), String> {
-        let &(token, _) = self.retained_players.get(&account_id)
+        let &(token, entity) = self.retained_players.get(&account_id)
             .ok_or("retiring untracked account")?;
+        if self.held_sessions.contains(&account_id) {
+            self.application.expire_disconnected(&mut self.runtime, token, entity)?;
+            self.runtime.revoke(token).map_err(|e| format!("revoke retained player: {e:?}"))?;
+            self.held_sessions.remove(&account_id);
+        }
         let state = self.runtime.retire_player(token)
             .map_err(|e| format!("retire player: {e:?}"))?;
         let state = Arc::new(state);
@@ -995,7 +1019,9 @@ impl BattleWorldShard {
             self.retire_queue.insert((later, account));
             return Ok(());
         }
-        self.application.expire_disconnected(&mut self.runtime, token, entity)?;
+        if !self.held_sessions.contains(&account) {
+            self.application.expire_disconnected(&mut self.runtime, token, entity)?;
+        }
         self.retire_account(account)
     }
 
@@ -1015,23 +1041,32 @@ impl BattleWorldShard {
         guest: Option<infinite_cluster::NormalizedGuestStats>,
         pkt_tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<(EntityId, ConnectionId, u64), String> {
-        self.attach_from_defaults(account_id, token, guest, pkt_tx, archive::Source::Direct)
+        self.attach_from_defaults(account_id, token, guest, pkt_tx, archive::Source::Direct, &mut || Ok(()))
     }
 
+    #[cfg(test)]
     pub(crate) fn attach_prepared_player(&mut self, token: ControlToken,
         guest: Option<infinite_cluster::NormalizedGuestStats>, pkt_tx: mpsc::Sender<Vec<u8>>,
         image: Option<ArchiveImage>) -> Result<(EntityId, ConnectionId, u64), String> {
-        self.attach_from_defaults(token.id, token, guest, pkt_tx, archive::Source::Host(image))
+        self.attach_with_handoff(token, guest, pkt_tx, image, || Ok(()))
+    }
+
+    pub(crate) fn attach_with_handoff(&mut self, token: ControlToken,
+        guest: Option<infinite_cluster::NormalizedGuestStats>, pkt_tx: mpsc::Sender<Vec<u8>>,
+        image: Option<ArchiveImage>, mut finish: impl FnMut() -> Result<(), String>)
+        -> Result<(EntityId, ConnectionId, u64), String> {
+        self.attach_from_defaults(token.id, token, guest, pkt_tx, archive::Source::Host(image), &mut finish)
     }
 
     fn attach_from_defaults(&mut self, account_id: u64, token: ControlToken,
         guest: Option<infinite_cluster::NormalizedGuestStats>, pkt_tx: mpsc::Sender<Vec<u8>>,
-        source: archive::Source) -> Result<(EntityId, ConnectionId, u64), String> {
+        source: archive::Source, finish: &mut dyn FnMut() -> Result<(), String>)
+        -> Result<(EntityId, ConnectionId, u64), String> {
         let d = self.spawn_defaults;
         if let Some(stats) = guest {
-            self.attach_guest_inner(account_id, token, d.spawn, stats, d.attack, pkt_tx, source)
+            self.attach_guest_inner(account_id, token, d.spawn, stats, d.attack, pkt_tx, source, finish)
         } else {
-            self.attach_player_inner(account_id, token, d.spawn, d.speed, d.max_hp, d.attack, pkt_tx, None, source)
+            self.attach_player_inner(account_id, token, d.spawn, d.speed, d.max_hp, d.attack, pkt_tx, None, source, finish)
         }
     }
 
@@ -1094,27 +1129,29 @@ impl BattleWorldShard {
         attack: infinite_runtime::TargetedAttack,
         pkt_tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<(EntityId, ConnectionId, u64), String> {
-        self.attach_player_inner(account_id, token, pos, speed, hp, attack, pkt_tx, None, archive::Source::Direct)
+        self.attach_player_inner(account_id, token, pos, speed, hp, attack, pkt_tx, None, archive::Source::Direct, &mut || Ok(()))
     }
 
     pub fn attach_guest(&mut self, account_id: u64, token: ControlToken, pos: GridPosition,
         stats: infinite_cluster::NormalizedGuestStats, attack: infinite_runtime::TargetedAttack,
         pkt_tx: mpsc::Sender<Vec<u8>>) -> Result<(EntityId, ConnectionId, u64), String> {
-        self.attach_guest_inner(account_id, token, pos, stats, attack, pkt_tx, archive::Source::Direct)
+        self.attach_guest_inner(account_id, token, pos, stats, attack, pkt_tx, archive::Source::Direct, &mut || Ok(()))
     }
 
     fn attach_guest_inner(&mut self, account_id: u64, token: ControlToken, pos: GridPosition,
         stats: infinite_cluster::NormalizedGuestStats, mut attack: infinite_runtime::TargetedAttack,
-        pkt_tx: mpsc::Sender<Vec<u8>>, source: archive::Source) -> Result<(EntityId, ConnectionId, u64), String> {
+        pkt_tx: mpsc::Sender<Vec<u8>>, source: archive::Source, finish: &mut dyn FnMut() -> Result<(), String>)
+        -> Result<(EntityId, ConnectionId, u64), String> {
         let profile = self.application.guest_profile(stats);
         let hp = std::num::NonZeroU32::new(profile.hp.max(1)).unwrap();
         attack.damage = std::num::NonZeroU32::new(profile.attack.max(1)).unwrap();
-        self.attach_player_inner(account_id, token, pos, profile.speed, hp, attack, pkt_tx, Some(profile), source)
+        self.attach_player_inner(account_id, token, pos, profile.speed, hp, attack, pkt_tx, Some(profile), source, finish)
     }
 
     fn attach_player_inner(&mut self, account_id: u64, token: ControlToken, pos: GridPosition, speed: u16,
         hp: std::num::NonZeroU32, attack: infinite_runtime::TargetedAttack, pkt_tx: mpsc::Sender<Vec<u8>>,
-        guest: Option<crate::battle_application::GuestProfile>, source: archive::Source)
+        guest: Option<crate::battle_application::GuestProfile>, source: archive::Source,
+        finish: &mut dyn FnMut() -> Result<(), String>)
         -> Result<(EntityId, ConnectionId, u64), String> {
         if self.archive.is_some() && account_id != token.id {
             return Err("archived shards require the stable account handle as controller".into());
@@ -1171,6 +1208,7 @@ impl BattleWorldShard {
             self.runtime.retain_player_controller_id(token.id);
             self.accounts.ids.entry(ShardAccount::Local(account_id)).or_insert(token.id);
         }
+        self.held_sessions.remove(&account_id);
         self.retained_players.insert(account_id, (token, entity));
         let _ = self
             .runtime
@@ -1248,6 +1286,13 @@ impl BattleWorldShard {
                 .attach_owner(view, entity, pkt_tx)
                 .map_err(|e| format!("attach visibility: {e:?}"))?;
             self.visibility.set_packed_records(conn_id, self.application.record_packing(account_id, token));
+            // All destination checks, including visibility capacity, passed.
+            // The old shard must release ownership before we consume the
+            // saved image, register a checkpoint or publish this peer.
+            if let Err(error) = finish() {
+                let _ = self.visibility.remove(conn_id);
+                return Err(error);
+            }
             Ok((conn_id, stream_id, view))
         })();
         let (conn_id, stream_id, view) = match admission {
@@ -1255,8 +1300,9 @@ impl BattleWorldShard {
             Err(error) => {
                 let _ = self.application.session_closed(token, entity);
                 let _ = self.runtime.revoke(token);
-                if retained.is_none() && (saved.is_some() || self.archive.is_some()) {
-                    // Never retire a partially admitted player over the rejected image.
+                if retained.is_none() {
+                    // A provisional body was never a session. Do not put it in
+                    // grace or let it overwrite the previous offline image.
                     self.runtime.retire_player(token).map_err(|e| format!("rollback player: {e:?}"))?;
                     self.retained_players.remove(&account_id);
                 } else {
@@ -1346,6 +1392,7 @@ impl BattleWorldShard {
             self.application.retain_disconnected(&mut self.runtime,peer.token,peer.entity)
         } else {None};
         let closed=if held.is_some(){
+            self.held_sessions.insert(account_id);
             self.runtime.stop_disconnected_motion(peer.token).map_err(|e|format!("stop disconnected player: {e:?}"))
         }else{
             let closed=self.application.session_detaching(&mut self.runtime,peer.token,peer.entity);
@@ -1370,20 +1417,23 @@ impl BattleWorldShard {
         &mut self,
         account_id: u64,
     ) -> Result<Option<tokio::sync::oneshot::Sender<Option<crate::battle_application::ApplicationClose>>>, String> {
-        let mut lifetime = None;
-        if let Some(mut peer) = self.players.remove(&account_id) {
-            lifetime = peer.transport_lifetime.take();
-            self.account_by_controller.remove(&peer.token.id);
-            let _ = self.application.session_closed(peer.token, peer.entity);
-            self.runtime
-                .revoke(peer.token)
+        // A failed close must leave the old transport and its exact controller
+        // available for retry. Do not detach into reconnect grace on a cutover.
+        if let Some(peer) = self.players.get(&account_id) {
+            self.application.session_closed(peer.token, peer.entity)?;
+            self.runtime.revoke(peer.token)
                 .map_err(|e| format!("revoke player for cutover: {e:?}"))?;
-            let _ = self.visibility.remove(peer.conn_id);
         }
         if self.retained_players.contains_key(&account_id) {
             self.retire_account(account_id)?;
         }
-        Ok(lifetime)
+        let Some(mut peer) = self.players.remove(&account_id) else { return Ok(None) };
+        self.account_by_controller.remove(&peer.token.id);
+        let _ = self.visibility.remove(peer.conn_id);
+        if self.retained_players.is_empty() {
+            self.visibility.release_idle_frames();
+        }
+        Ok(peer.transport_lifetime.take())
     }
 
     pub fn submit_battle_input(
@@ -2161,7 +2211,9 @@ pub struct MultiWorldWorkerPool {
     tick: u64,
     under_pressure: bool,
     shards: BTreeMap<u64, Arc<ShardSlot>>,
-    last_shard: BTreeMap<ShardAccount, u64>,
+    // (shard, session epoch). A late read from another map must not
+    // supersede a newer attachment even before its welcome is delivered.
+    last_shard: BTreeMap<ShardAccount, (u64, u64)>,
     shard_accounts: BTreeMap<u64, BTreeSet<ShardAccount>>,
     active_scratch: Vec<Arc<ShardSlot>>,
     motion_feedback: (usize, usize),
@@ -2409,8 +2461,8 @@ impl MultiWorldWorkerPool {
             .sum()
     }
 
-    pub(crate) fn has_attachment(&self, account: ShardAccount) -> bool {
-        self.last_shard.contains_key(&account)
+    pub(crate) fn attached_shard(&self, account: ShardAccount) -> Option<(u64, u64)> {
+        self.last_shard.get(&account).copied()
     }
 
     /// Called under the same pool lock as attachment and cutover. Keep an
@@ -2419,9 +2471,10 @@ impl MultiWorldWorkerPool {
         &mut self,
         account: ShardAccount,
         shard_id: u64,
+        epoch: u64,
     ) -> Option<u64> {
         debug_assert!(self.shards.contains_key(&shard_id));
-        let previous = self.last_shard.insert(account, shard_id);
+        let previous = self.last_shard.insert(account, (shard_id, epoch)).map(|(id, _)| id);
         if previous != Some(shard_id) {
             if let Some(old) = previous.and_then(|id| self.shard_accounts.get_mut(&id)) {
                 old.remove(&account);
@@ -2437,7 +2490,7 @@ impl MultiWorldWorkerPool {
     /// Transfer the location index to a different pool under the host's
     /// cross-group transaction. Old-room cleanup must not erase a new visit.
     pub(crate) fn forget_attachment(&mut self, account: ShardAccount) -> Option<u64> {
-        let old = self.last_shard.remove(&account)?;
+        let (old, _) = self.last_shard.remove(&account)?;
         if let Some(accounts) = self.shard_accounts.get_mut(&old) {
             accounts.remove(&account);
         }
@@ -2889,15 +2942,15 @@ mod dispatch_tests {
             pool.insert_shard(shard(id), 1).unwrap();
             for local in 1..=20 {
                 assert_eq!(
-                    pool.record_attachment(ShardAccount::Local(id * 20 + local), id),
+                    pool.record_attachment(ShardAccount::Local(id * 20 + local), id, 1),
                     None
                 );
             }
-            pool.record_attachment(visitor, id);
-            assert_eq!(pool.record_attachment(visitor, 0), Some(id));
+            pool.record_attachment(visitor, id, id * 2);
+            assert_eq!(pool.record_attachment(visitor, 0, id * 2 + 1), Some(id));
             pool.remove_shard(id).unwrap();
             assert_eq!(pool.last_shard.len(), 1);
-            assert_eq!(pool.last_shard[&visitor], 0);
+            assert_eq!(pool.last_shard[&visitor], (0, id * 2 + 1));
             assert_eq!(pool.shard_accounts.len(), 1);
         }
         pool.remove_shard(0).unwrap();

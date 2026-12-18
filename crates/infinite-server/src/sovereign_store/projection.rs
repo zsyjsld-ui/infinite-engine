@@ -5,7 +5,7 @@ use StoreLedgerError::CorruptRecord as Bad;
 
 #[derive(Default)]
 pub(super) struct Projection {
-    pub(super) confirmed_open_visas: HashMap<u64, DurableVisaEntry>,
+    pub(super) confirmed_open_visas: HashMap<u64, OpenVisa>,
     pub(super) confirmed_redeemed: HashMap<u64, (DurableRedeemedRecord, Option<[u8; 32]>)>,
     pub(super) confirmed_balances: HashMap<u64, SovereignPlayerBalance>,
     pub(super) days: HashMap<(u64, u64), DailyHonor>,
@@ -264,6 +264,36 @@ mod tests {
             (DAILY, day.change().value.unwrap()),
             (RECEIPT, r.encode()),
         ])
+    }
+
+    #[test]
+    fn only_legacy_visas_can_omit_the_mode() {
+        let visa = DurableVisaEntry {
+            grant_id: 17,
+            local_account_id: 7,
+            host_realm: RealmId(2),
+            target_lease_id: 42,
+            archetype_code: 1,
+            issued_ms: 1,
+            expires_ms: 1001,
+        };
+        let mode = CrossRealmMode::NormalizedBracket;
+        let bytes = visa.encode(mode);
+        let key = RecordKey {
+            table: TABLE_OPEN_VISA,
+            id: visa.grant_id,
+        };
+        let project = |row: &[u8]| Projection::read(&Records::from([(key, Arc::from(row))]));
+        let new = project(&bytes).unwrap();
+        assert_eq!(new.confirmed_open_visas[&17], (visa, Some(mode)));
+        let old = project(&bytes[..38]).unwrap();
+        assert_eq!(old.confirmed_open_visas[&17], (visa, None));
+        let mut invalid = bytes.to_vec();
+        invalid[38] = 0;
+        assert!(matches!(project(&invalid), Err(Bad)));
+        assert!(matches!(project(&invalid[..37]), Err(Bad)));
+        invalid.push(1);
+        assert!(matches!(project(&invalid), Err(Bad)));
     }
 
     fn reject(rows: &Records) {

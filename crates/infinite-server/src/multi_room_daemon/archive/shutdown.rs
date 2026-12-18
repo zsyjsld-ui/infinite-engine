@@ -8,10 +8,7 @@ impl MultiRoomEdgeServer {
     /// Unlike try_shutdown, retain the stopped shards for the final application
     /// snapshot. The owning world supervisor drops them after confirmation.
     pub(crate) async fn flush_world_for_stop(&self) -> Result<(),String> {
-        self.shared.stopping.send_replace(true);
-        for t in &self.tick_tasks { t.thread().unpark(); }
-        #[cfg(feature = "webtransport")]
-        if let Some(ep) = &self.wt_quinn_endpoint { ep.close(0u32.into(), b"shutdown"); }
+        self.request_stop();
         while self.tick_tasks.iter().any(|t| !t.is_finished()) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -28,12 +25,7 @@ impl MultiRoomEdgeServer {
     /// A timeout or cancellation leaves this host stopped and retryable.
     /// Do not drop it or start a replacement after an error.
     pub async fn try_shutdown(&mut self, limit: Duration) -> Result<(), String> {
-        self.shared.stopping.send_replace(true);
-        for t in &self.tick_tasks { t.thread().unpark(); }
-        #[cfg(feature = "webtransport")]
-        if let Some(ep) = self.wt_quinn_endpoint.take() {
-            ep.close(0u32.into(), b"shutdown");
-        }
+        self.request_stop();
         let mut status = String::from("waiting for transports and simulation");
         let work = async {
             // Keep handles in the host across cancellation, even before an

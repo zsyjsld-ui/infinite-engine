@@ -242,9 +242,17 @@ fn unavailable()->EdgeHttpResponse {
     EdgeHttpResponse::new(503).with_header("Retry-After","1").with_header("Cache-Control","no-store")
 }
 
-struct Owner { task:JoinHandle<()>, pump:JoinHandle<()>, _store:CriticalStore, fence:Arc<Fence> }
+struct Owner {
+    task:JoinHandle<()>, pump:JoinHandle<()>, _store:CriticalStore,
+    fence:Arc<Fence>, host:Arc<UnifiedEdgeHost>,
+}
 impl Drop for Owner {
-    fn drop(&mut self) { self.fence.revoke(); self.task.abort(); self.pump.abort(); }
+    fn drop(&mut self) {
+        self.fence.revoke();
+        self.host.request_stop();
+        self.task.abort();
+        self.pump.abort();
+    }
 }
 
 impl Failover<World> {
@@ -263,11 +271,19 @@ impl Failover<World> {
     // A standby may be restoring its first session when the operator asks
     // it to leave. Let acquisition settle. Never abort a newly live session.
     pub(crate) async fn retire(&mut self, epoch:u64, limit:Duration)->Result<(),Error> {
-        self.retiring.store(true,Ordering::Release);
         if epoch!=0 {
-            if self.active().is_none_or(|s|s.client.epoch()!=epoch) {return Err(Error::Stopped)}
-            return self.drain_world(limit).await;
+            // A stale management request must neither disable re-election
+            // nor drain a replacement published after the epoch check.
+            let session = {
+                let state = self.state.borrow();
+                let session = state.as_ref().filter(|s| s.client.epoch() == epoch && s.alive.valid())
+                    .ok_or(Error::Stopped)?;
+                self.retiring.store(true, Ordering::Release);
+                session.clone()
+            };
+            return self.drain_session(session, limit).await;
         }
+        self.retiring.store(true,Ordering::Release);
         let started=tokio::time::Instant::now();
         while !self.task.is_finished() {
             if self.active().is_some() {
@@ -284,9 +300,22 @@ impl Failover<World> {
     /// Dropping the supervisor or calling shutdown directly simulates a crash.
     pub async fn drain_world(&mut self,limit:Duration)->Result<(),Error> {
         let session=self.active().ok_or(Error::Stopped)?;
+        self.drain_session(session, limit).await
+    }
+
+    async fn drain_session(&mut self, session: Session<World>, limit: Duration) -> Result<(), Error> {
         timeout(limit,session.client.command(Command::Drain)).await.map_err(|_|Error::Stopped)??;
-        if !session.alive.valid() { return Err(Error::Stopped); }
-        self.stop();
+        {
+            // Keep publication serialized with the final check. A delayed
+            // drain acknowledgement cannot authorize stopping a new owner.
+            let state = self.state.borrow();
+            if !state.as_ref().is_some_and(|s| Arc::ptr_eq(&s.alive, &session.alive) && s.alive.valid()) {
+                return Err(Error::Stopped);
+            }
+            self.retiring.store(true, Ordering::Release);
+            session.alive.revoke();
+            self.task.abort();
+        }
         while !self.task.is_finished() { tokio::task::yield_now().await; }
         Ok(())
     }
@@ -409,12 +438,13 @@ async fn start(log:CriticalJournal<Mirror>,mut config:Config,manifest:[u8;32],hi
     fence.publish();
     let (target,proof)=(host.clone(),fence.clone());
     let pump=tokio::spawn(async move { queue.run(&target,&proof,&flow).await; });
+    let owner_host = host.clone();
     let guard=Running(fence.clone());
     let task=tokio::spawn(async move {
         let _stop=guard;
         drive(host,checkpoints,images,rx,config.checkpoint_interval,&_stop.0).await;
     });
-    Ok((Owner {task,pump,_store:store,fence},client))
+    Ok((Owner {task,pump,_store:store,fence,host:owner_host},client))
 }
 
 struct Running(Arc<Fence>);

@@ -215,7 +215,11 @@ impl DurableCluster {
         endpoint: &str,
         now_ms: u64,
     ) -> Result<()> {
-        self.check_installation(stamp, endpoint, now_ms)?;
+        // The stamp also exists while the destination is only reserved. A
+        // matching report cannot substitute for the durable start decision.
+        if self.check_installation(stamp, endpoint, now_ms)? != RecoveryPhase::Activating {
+            return Err(ControlError::StaleOwner);
+        }
         let owner = stamp.authority;
         if live.node != owner.node || live.maps.get(&owner.key) != Some(&owner.epoch) {
             return Err(ControlError::InventoryMismatch);

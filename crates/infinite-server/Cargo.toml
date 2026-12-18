@@ -48,4 +48,5 @@ infinite-cluster = { path = "../infinite-cluster", features = ["persistence"] }
 infinite-store = { path = "../infinite-store" }
 
 [dev-dependencies]
+infinite-store = { path = "../infinite-store", features = ["fault-injection"] }
 infinite-client = { path = "../infinite-client" }

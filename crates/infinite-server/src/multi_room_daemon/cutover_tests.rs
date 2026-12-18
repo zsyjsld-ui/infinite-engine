@@ -10,11 +10,20 @@ use std::num::NonZeroU32;
 const PLAYER: ShardAccount = ShardAccount::Local(71);
 const SOURCE: MapId = MapId(21);
 
+mod transaction;
+
 async fn start() -> (UnifiedEdgeHost, u64, MapEntryRoute) {
+    start_apps(Box::new(NoApplication), Box::new(NoApplication)).await
+}
+
+async fn start_apps(
+    source: Box<dyn crate::battle_application::BattleApplication>,
+    target: Box<dyn crate::battle_application::BattleApplication>,
+) -> (UnifiedEdgeHost, u64, MapEntryRoute) {
     let cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [9; 32]);
     let host = UnifiedEdgeHost::start(cfg).await.unwrap();
     let n = |v| NonZeroU32::new(v).unwrap();
-    for map_id in [SOURCE, MapId(22)] {
+    for (map_id, app) in [(SOURCE, source), (MapId(22), target)] {
         host.mount_application_world_shard(
             HostedWorldMapShard {
                 map_id, channel_id: ChannelId::PRIMARY, map_epoch: 1,
@@ -24,7 +33,7 @@ async fn start() -> (UnifiedEdgeHost, u64, MapEntryRoute) {
                 map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
                 hash: [11; 32],
             }),
-            Box::new(NoApplication),
+            app,
         ).unwrap();
     }
     let source = host.world_map_shard_id(SOURCE, ChannelId::PRIMARY).unwrap();
