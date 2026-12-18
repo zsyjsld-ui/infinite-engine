@@ -14,7 +14,7 @@ struct Slot {
     cancel: Option<oneshot::Sender<()>>,
 }
 
-type Completion = (u64, VpcTrunkFrame, Result<ArchiveImage, EdgeAdmissionError>);
+type Completion = (u64, VpcTrunkFrame, Result<(u64, ArchiveImage), EdgeAdmissionError>);
 
 #[derive(Default)]
 pub(super) struct Pending<'a> {
@@ -29,7 +29,7 @@ impl<'a> Pending<'a> {
     }
 
     pub fn start(&mut self, host: &'a EdgeDaemonShared, tunnel: u64, identity: ShardAccount,
-        map: (MapId, ChannelId), frame: VpcTrunkFrame, read: ArchiveRead) -> bool {
+        map: (MapId, ChannelId), frame: VpcTrunkFrame, read: ArchiveRead, order: u64) -> bool {
         if self.slots.len() >= MAX_PENDING || self.slots.values().filter(|s| s.cancel.is_some() && s.map == map).count() >= PER_MAP {
             return false;
         }
@@ -40,7 +40,7 @@ impl<'a> Pending<'a> {
                 _ = rx => Err(EdgeAdmissionError::UnknownLease),
                 result = host.read_archive(read) => result,
             };
-            (tunnel, frame, result)
+            (tunnel, frame, result.map(|image| (order, image)))
         }));
         true
     }

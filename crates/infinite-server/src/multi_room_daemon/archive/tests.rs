@@ -328,3 +328,118 @@ async fn storage_memory_is_shared_and_checks_cold_reads_tickets_and_map_handoffs
     relay.shutdown().await;
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn late_cold_opens_cannot_move_a_newer_direct_session_back_to_the_old_map() {
+    let tmp = Temp::new();
+    let mut cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [24;32]);
+    cfg.vpc_bind_addr = Some(([127,0,0,1],0).into());
+    let host = UnifiedEdgeHost::start(cfg).await.unwrap();
+    let limit = tmp.mount(&host, MapId(1)).await;
+    tmp.mount(&host, MapId(2)).await;
+    let relay = UnifiedEdgeHost::start(UnifiedEdgeConfig::loopback_2c_5m(NodeId(2), [24;32])).await.unwrap();
+    relay.register_vpc_peer(NodeId(1), host.vpc_addr().unwrap());
+    let trunk = get_or_connect_vpc_trunk(&relay.shared, NodeId(1)).await.unwrap();
+    let ticket = |id, map, nonce| host.issue_direct_map_entry_session(id, nonce, MapId(map), CH, 60_000).unwrap().token_bytes;
+    let shared = &host.shared.clone();
+    let gateway = || GatewayConnection { shared, slot: None, seat: None, control: None };
+    let blocked = limit.clone().acquire_many_owned(2).await.unwrap();
+
+    let (tx, _rx) = mpsc::channel(128);
+    let mut old_guard = gateway();
+    let first = ticket(1, 1, 100);
+    let old = admit_handshake(&mut old_guard, shared, &first, tx.clone(), false);
+    tokio::pin!(old);
+    assert!(futures_util::poll!(&mut old).is_pending());
+    let slow_relay = opening(&trunk, MapId(1), 2);
+    tokio::pin!(slow_relay);
+    assert!(futures_util::poll!(&mut slow_relay).is_pending());
+    // A later ready frame on this trunk proves that the authority received the slow open.
+    let barrier = opening(&trunk, MapId(2), 50).await.unwrap();
+    trunk.close_player_tunnel(barrier, 50).await;
+
+    let mut current = Vec::new();
+    for id in [1,2] {
+        // Before live link publication, the shard already owns the newer session.
+        let joined = admit_handshake(&mut gateway(), shared, &ticket(id, 2, 100 + id), tx.clone(), true).await.unwrap();
+        let AdmittedEdgeSession::ShardPlayer {join,..} = joined else { panic!() };
+        let token = ControlToken {id:join.internal_account_id, epoch:join.session_epoch};
+        host.with_world_map_shard_mut(MapId(2), CH, |s| {
+            s.runtime_mut().apply_trusted_damage(token, 23).unwrap();
+        }).unwrap();
+        current.push((token,join));
+    }
+
+    drop(blocked);
+    let (late, relay_result) = tokio::join!(old, slow_relay);
+    assert!(late.is_err() && relay_result.is_err(), "stale direct accepted={}, stale relay accepted={}",late.is_ok(),relay_result.is_ok());
+    host.with_world_map_shard_mut(MapId(1), CH, |s| {
+        assert_eq!(s.player_count(),0);
+        assert_eq!(s.offline_archive_stats().unwrap().restored,0);
+    }).unwrap();
+    host.with_world_map_shard_mut(MapId(2), CH, |s| {
+        assert_eq!(s.player_count(),2);
+        for (token,_) in &current {
+            assert!(s.session_account(*token).is_some());
+            assert_eq!(s.runtime().snapshot_player(*token).unwrap().health.current,77);
+        }
+    }).unwrap();
+    host.toggle_maintenance(true).unwrap();
+    assert_eq!(opening(&trunk, MapId(1), 3).await, Err("vpc tunnel rejected"));
+    host.toggle_maintenance(false).unwrap();
+    let recovered = opening(&trunk, MapId(1), 3).await.unwrap();
+    trunk.close_player_tunnel(recovered, 3).await;
+    relay.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn draining_destination_leaves_source_online_until_it_reopens() {
+    let tmp = Temp::new();
+    let host = UnifiedEdgeHost::start(UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [31;32])).await.unwrap();
+    tmp.mount(&host, MapId(1)).await;
+    tmp.mount(&host, MapId(2)).await;
+    let ticket = host.issue_direct_map_entry_session(4001, 1, MapId(1), CH, 60_000).unwrap();
+    let ws = join(&host, ticket.token_bytes, true).await;
+    timeout(LIMIT, async {
+        while host.online_sessions() != 1 { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    let lease = host.with_world_map_shard_mut(MapId(2), CH, |s| s.begin_archive_unload().unwrap()).unwrap();
+    let go = || host.push_local_map_cutover(4001, 2, MapId(2), CH, 10_000);
+    assert!(go().is_none());
+    assert_eq!(host.with_world_map_shard_mut(MapId(1), CH, |s| s.player_count()), Some(1));
+    drop(lease);
+    assert!(go().is_some());
+    drop(ws);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_relay_open_releases_the_authority_even_without_a_welcome() {
+    let tmp = Temp::new();
+    let mut cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [24;32]);
+    cfg.vpc_bind_addr = Some(([127,0,0,1],0).into());
+    let host = UnifiedEdgeHost::start(cfg).await.unwrap();
+    let limit = tmp.mount(&host, MapId(1)).await;
+    tmp.mount(&host, MapId(2)).await;
+    let relay = UnifiedEdgeHost::start(UnifiedEdgeConfig::loopback_2c_5m(NodeId(2), [24;32])).await.unwrap();
+    relay.register_vpc_peer(NodeId(1), host.vpc_addr().unwrap());
+    let trunk = get_or_connect_vpc_trunk(&relay.shared, NodeId(1)).await.unwrap();
+    let blocked = limit.clone().acquire_many_owned(2).await.unwrap();
+    {
+        let lost = opening(&trunk, MapId(1), 2);
+        tokio::pin!(lost);
+        assert!(futures_util::poll!(&mut lost).is_pending());
+        let other = opening(&trunk, MapId(2), 51).await.unwrap();
+        trunk.close_player_tunnel(other,51).await;
+    }
+    let barrier = opening(&trunk, MapId(2), 52).await.unwrap();
+    assert!(trunk.pending.lock().unwrap().is_empty());
+    drop(blocked);
+    let retry = opening(&trunk, MapId(1), 2).await.unwrap();
+    assert_eq!(host.with_world_map_shard_mut(MapId(1), CH, |s| s.offline_archive_stats().unwrap().restored),Some(1));
+    trunk.close_player_tunnel(barrier,52).await;
+    trunk.close_player_tunnel(retry,2).await;
+    relay.shutdown().await;
+    host.shutdown().await;
+}
