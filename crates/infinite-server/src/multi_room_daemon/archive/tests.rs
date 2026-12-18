@@ -154,6 +154,58 @@ async fn join(host: &UnifiedEdgeHost, ticket: Vec<u8>, accepted: bool) -> tokio_
 }
 
 #[tokio::test]
+async fn lost_cutover_after_enqueue_restores_the_source_from_disk() {
+    let tmp = Temp::new();
+    let cfg = UnifiedEdgeConfig::loopback_2c_5m(NodeId(1), [31; 32]);
+    let host = UnifiedEdgeHost::start(cfg).await.unwrap();
+    let source = MapId(1);
+    let target = MapId(2);
+    tmp.mount(&host, source).await;
+    tmp.mount(&host, target).await;
+    let player = ShardAccount::Local(4001);
+    let ticket = |nonce| host.issue_direct_map_entry_session(
+        player.account_id(), nonce, source, CH, 60_000,
+    ).unwrap().token_bytes;
+    async fn controller(host: &UnifiedEdgeHost, player: ShardAccount) -> ControlToken {
+        timeout(LIMIT, async {
+            loop {
+                let link = host.shared.live_clients.lock().unwrap().get(&player).and_then(|l| l.local_shard);
+                if let Some((_, id, epoch)) = link { return ControlToken { id, epoch }; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap()
+    }
+
+    let ws = join(&host, ticket(1), true).await;
+    let old = controller(&host, player).await;
+    let remaining = host.with_world_map_shard_mut(source, CH, |s| {
+        let before = s.runtime().snapshot_player(old).unwrap().health.current;
+        s.runtime_mut().apply_trusted_damage(old, 7).unwrap();
+        before - 7
+    }).unwrap();
+    host.push_local_map_cutover(player.account_id(), 2, target, CH, 10_000).unwrap();
+    drop(ws); // Do not read or redeem the redirect.
+    timeout(LIMIT, async {
+        while host.online_sessions() != 0 { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    host.flush_world_map_archive(source, CH, EPOCH, LIMIT).await.unwrap();
+    assert!(matches!(host.shared.lookup_player(source, CH, EPOCH, player).unwrap(),
+        Some(ArchiveLookup::Cold(_))));
+
+    let resumed = join(&host, ticket(3), true).await;
+    let current = controller(&host, player).await;
+    assert!(current.epoch > old.epoch);
+    host.with_world_map_shard_mut(source, CH, |s| {
+        assert_eq!(s.player_count(), 1);
+        assert_eq!(s.runtime().snapshot_player(current).unwrap().health.current, remaining);
+        assert!(s.runtime().snapshot_player(old).is_err());
+    }).unwrap();
+    assert_eq!(host.with_world_map_shard_mut(target, CH, |s| s.player_count()), Some(0));
+    drop(resumed);
+    host.shutdown().await;
+}
+
+#[tokio::test]
 async fn storage_pauses_fresh_ws_and_vpc_entries_but_preserves_reconnect_and_handoff() {
     use crate::StoragePhase;
 

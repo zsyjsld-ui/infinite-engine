@@ -140,13 +140,22 @@ fn simulate<const PLAYERS: usize, const HOSTS: usize>(link: u64, stress: bool, m
 #[cfg(feature = "webtransport")]
 #[test]
 fn rolling_admission_reduces_resident_delay_during_reentry() {
-    let run = |paced| run_link::<128, 2>(2000, true, true, true, &[145, 165, 185, 205, 212, 225], paced);
-    let burst = run(false);
-    let paced = run(true);
-    assert!(paced.rejoin_age < burst.rejoin_age);
-    assert!(paced.rejoin_peak < burst.rejoin_peak);
-    assert!(paced.age <= burst.age && paced.peak <= burst.peak);
-    assert!(paced.next_age <= burst.next_age && paced.next_peak <= burst.next_peak);
+    // Compare identical scheduling phases with both compact local ids and
+    // long host ids. Count the actual variable-width encodings on the link.
+    for (first_shard, first_epoch) in [(1, 1), (1 + 3 * u64::from(u32::MAX), 1 << 41)] {
+        let run = |paced| {
+            run_link_from::<128, 2>(
+                2000, true, true, true, &[145, 165, 185, 205, 212, 225], paced,
+                first_shard, first_epoch,
+            )
+        };
+        let burst = run(false);
+        let paced = run(true);
+        assert!(paced.rejoin_age < burst.rejoin_age);
+        assert!(paced.rejoin_peak < burst.rejoin_peak);
+        assert!(paced.age <= burst.age && paced.peak <= burst.peak);
+        assert!(paced.next_age <= burst.next_age && paced.next_peak <= burst.next_peak);
+    }
 }
 
 #[derive(Default)]
@@ -174,6 +183,13 @@ fn simulate_link<const PLAYERS: usize, const HOSTS: usize>(
 
 fn run_link<const PLAYERS: usize, const HOSTS: usize>(
     link: u64, stress: bool, mixed: bool, auto: bool, casts: &[u64], paced: bool,
+) -> ResultStats {
+    run_link_from::<PLAYERS, HOSTS>(link, stress, mixed, auto, casts, paced, 1, 1)
+}
+
+fn run_link_from<const PLAYERS: usize, const HOSTS: usize>(
+    link: u64, stress: bool, mixed: bool, auto: bool, casts: &[u64], paced: bool,
+    first_shard: u64, first_epoch: u64,
 ) -> ResultStats {
     let mut windows: [admission::Window; HOSTS] = std::array::from_fn(|_| Default::default());
     let mut protect_until = [0; HOSTS];
@@ -209,7 +225,7 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
     let atk = spec().default_attack;
     let mut shards: [_; HOSTS] = std::array::from_fn(|host| {
         let mut shard = BattleWorldShard::from_spec(
-            host as u64 + 1, "link", spec(), Box::new(App { tick: 0, skill_accounts: casters as u64 }),
+            host as u64 + first_shard, "link", spec(), Box::new(App { tick: 0, skill_accounts: casters as u64 }),
         ).unwrap();
         shard.set_worker_coalesce(!stress || mixed);
         shard
@@ -243,7 +259,7 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
         )
     };
     for i in 0..PLAYERS {
-        let (mut peer, welcome) = attach(&mut shards[i % HOSTS], i, 1);
+        let (mut peer, welcome) = attach(&mut shards[i % HOSTS], i, first_epoch);
         if i >= resident {
             shards[i % HOSTS].detach_player(i as u64 + 1).unwrap();
         } else {
@@ -318,7 +334,7 @@ fn run_link<const PLAYERS: usize, const HOSTS: usize>(
                         protect_until[h] = until;
                     }
                 }
-                let (peer, welcome) = attach(&mut shards[i % HOSTS], i, 2);
+                let (peer, welcome) = attach(&mut shards[i % HOSTS], i, first_epoch + 1);
                 peers.push(peer);
                 departure =
                     departure.max(now) + ((welcome.len() as u64 + 28) * 8000).div_ceil(link);

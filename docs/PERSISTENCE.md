@@ -13,6 +13,12 @@ cargo run -p infinite-store --example background
 
 示例与测试使用本地被 Git 忽略的临时目录，`fault-injection` 特性默认关闭。正式玩家存档、密钥与迁移策略由应用层负责。
 
+### 自定义快照容量
+
+`JournalOptions.max_live_bytes` 只统计现存值的字节数。`limits.max_checkpoint_bytes` 还包含帧头、校验和、记录键和长度字段。空值也占用记录空间。若事务会使完整快照超出容量，日志会在写入之前返回 `JournalError::LiveLimit`，保留原提交位置。应用应检查结果并调整容量或减少数据。
+
+旧日志回放后若已超出快照容量，仍可读取并提交使快照严格缩小的事务。恢复到容量以内再执行检查点。若磁盘上已有的检查点本身超出配置，或日志已满而无法提交缩减事务，请使用足以容纳原数据的配置重新打开。
+
 ## 关键状态的即时提交
 
 应用可以把需要先落盘再确认的状态交给 `infinite_server::critical_store::CriticalStore`。每笔事务包含一个操作编号、若干带预期版本的记录和一份可重发的结果。所有记录和防重回执进入同一个 WAL 提交。无需等待地图检查点或角色退场。

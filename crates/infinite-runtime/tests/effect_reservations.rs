@@ -305,3 +305,48 @@ fn lethal_and_fully_absorbed_hits_release_untransferred_effect_promises() {
         assert_eq!(battle.movement().world().health(target).unwrap().current, if shielded { 100 } else { 0 });
     }
 }
+
+#[test]
+fn woven_skill_can_reuse_a_full_effect_budget_without_losing_the_old_hit_on_rejection() {
+    struct Policy { reject: bool }
+    impl InteractionPolicy for Policy {
+        fn permits(&self, _: &World, _: Interaction) -> bool { true }
+        fn snapshot_cast(&self, _: &World, _: ApplicationCastRequest)
+            -> Result<Option<ApplicationCastSnapshot>, DamageRuleRejected> {
+            if self.reject { Err(DamageRuleRejected) } else { Ok(None) }
+        }
+    }
+    for reject in [false, true] {
+        let (mut b, source, first) = setup(2, None, false);
+        let second = add(&mut b, 3, 1600);
+        b.grant_skill(token(1), BattleSkill::Attack(AttackSkill {
+            profile: TargetedAttack { skill: 8, ..profile() }, area: None,
+            resource_cost: 7, physical: None,
+        })).unwrap();
+        b.bind_hit_status(token(1), 8, HitStatus {
+            key: 8, damage: n(2), interval_ms: s(250), duration_ms: n(1000),
+        }).unwrap();
+        b.submit(token(1), 2, BattleInput::Attack(first)).unwrap();
+        step(&mut b);
+        let original = b.view(1).unwrap().windup.unwrap();
+        assert_eq!(held(&b), 2);
+        let result = b.submit_cast_with_policy(token(1), 3,
+            CastCommand::CastEntity { skill_id: 8, target: second, flags: 0 }, &mut Policy { reject });
+        if reject {
+            assert!(matches!(result, Err(BattleError::Action(AttackActionError::Impact(ImpactError::DamageRejected)))));
+            assert_eq!(b.view(1).unwrap().windup, Some(original));
+        } else {
+            assert_eq!(result.unwrap().cancelled_cast, Some(original));
+        }
+        assert_eq!(held(&b), 2);
+        step(&mut b);
+        if !reject { step(&mut b); }
+        let world = b.movement().world();
+        assert_eq!(world.resource(source).unwrap().current, if reject { 91 } else { 84 });
+        assert_eq!(world.health(first).unwrap().current, if reject { 95 } else { 100 });
+        assert_eq!(world.health(second).unwrap().current, if reject { 100 } else { 95 });
+        assert_eq!(world.active_effects(), 1);
+        assert_eq!(held(&b), 0);
+        assert_eq!(world.effect_slot_reservation_counts(), (0, 0));
+    }
+}

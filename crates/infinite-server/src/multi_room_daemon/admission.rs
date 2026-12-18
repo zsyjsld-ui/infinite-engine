@@ -143,7 +143,9 @@ impl Gate {
         }
         // Validate on the admission clock, after all waits. A denied or
         // cancelled hello consumes neither a rolling slot nor future credit.
-        if self.maintenance.load(Ordering::Acquire) { return Err(UnknownLease); }
+        if self.maintenance.load(Ordering::Acquire) || !host.can_route_players() {
+            return Err(UnknownLease);
+        }
         let accepted = admit(now)?;
         if let Some(until) = window.record(host.now_ms(), limit) {
             self.protect_until.store(until, Ordering::Relaxed);

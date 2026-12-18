@@ -15,6 +15,11 @@ pub struct HitStatusFeedback {
 }
 
 pub(crate) fn apply<P:infinite_core::InteractionPolicy+?Sized>(world:&mut World,hit:TimedImpact,status:Option<HitStatus>,lease:Option<infinite_core::EffectWorkLease>,policy:&P,output:&mut Vec<HitStatusFeedback>){
+    // Both sides can die in the same exchange. Clear each target's poison
+    // and hard controls before a revival can reuse that entity generation.
+    if hit.reflected.is_some_and(|r| r.health.depleted()) {
+        world.clear_depleted_hit_statuses(hit.attacker).expect("settled attacker");
+    }
     if hit.outcome.health.depleted(){world.clear_depleted_hit_statuses(hit.target).expect("settled target");return;}
     let Some(mut status)=status else{return;};
     if hit.outcome.health.before.current==hit.outcome.health.after.current{return;}

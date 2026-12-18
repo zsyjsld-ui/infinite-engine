@@ -61,15 +61,52 @@ fn entries(directory:&Path,options:JournalOptions)->Result<Vec<Entry>,JournalErr
  Ok(result)
 }
 fn read_frame(path:&Path,limit:usize)->Result<Vec<u8>,JournalError>{let mut f=File::open(path)?;let mut bytes=Vec::new();Read::by_ref(&mut f).take(limit as u64+1).read_to_end(&mut bytes)?;if bytes.len()>limit{return Err(JournalError::HighWater);}Ok(bytes)}
-fn next_size(records:&Records,live:usize,changes:&[Change],options:JournalOptions)->Result<usize,JournalError>{let mut count=records.len();let mut size=live;for change in changes{if let Some(old)=records.get(&change.key){size-=old.len();count-=1;}if let Some(value)=&change.value{size=size.checked_add(value.len()).ok_or(JournalError::LiveLimit)?;count+=1;}}if count>options.limits.max_records||size>options.max_live_bytes{return Err(JournalError::LiveLimit);}Ok(size)}
+// Count one checkpoint envelope plus the encoded rows, including empty
+// values. Keep both budgets incremental even while replaying a long WAL.
+#[derive(Clone, Copy)]
+struct LiveSize {
+    values: usize,
+    checkpoint: usize,
+}
+
+impl LiveSize {
+    const EMPTY: Self = Self { values: 0, checkpoint: crate::TRANSACTION_ENVELOPE_BYTES };
+
+    fn after(mut self, records: &Records, changes: &[Change], options: JournalOptions) -> Result<Self, JournalError> {
+        let mut count = records.len();
+        for change in changes {
+            if let Some(old) = records.get(&change.key) {
+                let row = crate::codec::encoded_row_bytes(change.key, Some(old.len()))
+                    .ok_or(JournalError::LiveLimit)?;
+                self.values -= old.len();
+                self.checkpoint -= row;
+                count -= 1;
+            }
+            if let Some(value) = &change.value {
+                let row = crate::encoded_change_bytes(change).ok_or(JournalError::LiveLimit)?;
+                self.values = self.values.checked_add(value.len()).ok_or(JournalError::LiveLimit)?;
+                self.checkpoint = self.checkpoint.checked_add(row).ok_or(JournalError::LiveLimit)?;
+                count += 1;
+            }
+        }
+        if count > options.limits.max_records || self.values > options.max_live_bytes {
+            return Err(JournalError::LiveLimit);
+        }
+        Ok(self)
+    }
+}
 fn apply(records:&mut Records,changes:&[Change]){for change in changes{if let Some(value)=&change.value{records.insert(change.key,Arc::clone(value));}else{records.remove(&change.key);}}}
 /// Read-only, all-or-error recovery. A truncated published transaction is
 /// corruption, not an ignorable tail. Only precisely named .tmp files are ignored.
 pub fn recover(directory:impl AsRef<Path>,options:JournalOptions)->Result<Recovered,JournalError>{
- let options=options.validate()?;let list=entries(directory.as_ref(),options)?;let checkpoint=list.iter().filter(|e|e.kind==FileKind::Checkpoint).max_by_key(|e|e.sequence).ok_or(JournalError::MissingCheckpoint)?;
- let bytes=read_frame(&checkpoint.path,options.limits.max_checkpoint_bytes)?;let frame=decode_frame(&bytes,options.limits)?;if frame.kind!=FrameKind::Checkpoint||frame.sequence!=checkpoint.sequence{return Err(JournalError::ForeignEntry);}let mut mark=frame.checkpoint_mark()?;let mut records=Records::new();let mut live=next_size(&records,0,&frame.changes,options)?;apply(&mut records,&frame.changes);let mut replayed=0;
- for e in list.iter().filter(|e|e.kind==FileKind::Transaction&&e.sequence>checkpoint.sequence){let bytes=read_frame(&e.path,options.limits.max_transaction_bytes)?;let frame=decode_frame(&bytes,options.limits)?;if frame.kind!=FrameKind::Transaction||frame.sequence!=e.sequence{return Err(JournalError::ForeignEntry);}let next=frame.successor(mark)?;live=next_size(&records,live,&frame.changes,options)?;apply(&mut records,&frame.changes);mark=next;replayed+=1;}
- Ok(Recovered{mark,records,live_bytes:live,replayed})
+ recover_sized(directory.as_ref(), options).map(|(state, _)| state)
+}
+
+fn recover_sized(directory: &Path, options: JournalOptions) -> Result<(Recovered, LiveSize), JournalError> {
+ let options=options.validate()?;let list=entries(directory,options)?;let checkpoint=list.iter().filter(|e|e.kind==FileKind::Checkpoint).max_by_key(|e|e.sequence).ok_or(JournalError::MissingCheckpoint)?;
+ let bytes=read_frame(&checkpoint.path,options.limits.max_checkpoint_bytes)?;let frame=decode_frame(&bytes,options.limits)?;if frame.kind!=FrameKind::Checkpoint||frame.sequence!=checkpoint.sequence{return Err(JournalError::ForeignEntry);}let mut mark=frame.checkpoint_mark()?;let mut records=Records::new();let mut live=LiveSize::EMPTY.after(&records,&frame.changes,options)?;apply(&mut records,&frame.changes);let mut replayed=0;
+ for e in list.iter().filter(|e|e.kind==FileKind::Transaction&&e.sequence>checkpoint.sequence){let bytes=read_frame(&e.path,options.limits.max_transaction_bytes)?;let frame=decode_frame(&bytes,options.limits)?;if frame.kind!=FrameKind::Transaction||frame.sequence!=e.sequence{return Err(JournalError::ForeignEntry);}let next=frame.successor(mark)?;live=live.after(&records,&frame.changes,options)?;apply(&mut records,&frame.changes);mark=next;replayed+=1;}
+ Ok((Recovered{mark,records,live_bytes:live.values,replayed},live))
 }
 fn sync_directory(path:&Path)->io::Result<Durability>{
  #[cfg(unix)] {File::open(path)?.sync_all()?;Ok(Durability::DirectorySynced)}
@@ -286,7 +323,7 @@ pub struct JournalStatus(Arc<AtomicBool>);
 impl JournalStatus {
     pub fn stopped(&self) -> bool { self.0.load(Ordering::Acquire) }
 }
-pub struct Journal {background:background::Pending,directory:PathBuf,options:JournalOptions,lock:Arc<WriterLock>,mark:JournalMark,records:Records,live_bytes:usize,logs:BTreeMap<u64,u64>,log_bytes:u64,checkpoint_sequence:u64}
+pub struct Journal {background:background::Pending,directory:PathBuf,options:JournalOptions,lock:Arc<WriterLock>,mark:JournalMark,records:Records,size:LiveSize,logs:BTreeMap<u64,u64>,log_bytes:u64,checkpoint_sequence:u64}
 impl Journal {
  #[cfg(feature="fault-injection")]
  pub fn set_fault_hook(&mut self,hook:Option<FaultHook>){*self.lock.hook.lock().unwrap()=hook;}
@@ -299,13 +336,13 @@ impl Journal {
  pub fn create_with_records(directory:impl AsRef<Path>,history:[u8;16],records:Records,options:JournalOptions)->Result<Self,JournalError>{
   let options=options.validate()?;let mark=JournalMark::initial(history)?;
   let changes:Vec<_>=records.iter().map(|(&key,value)|Change{key,value:Some(Arc::clone(value))}).collect();
-  let live_bytes=next_size(&Records::new(),0,&changes,options)?;let bytes=encode_checkpoint(mark,&changes,options.limits)?;
+  let size=LiveSize::EMPTY.after(&Records::new(),&changes,options)?;let bytes=encode_checkpoint(mark,&changes,options.limits)?;
   let directory=directory.as_ref();fs::create_dir(directory)?;let absolute=fs::canonicalize(directory)?;let directory=absolute.as_path();let lock=Arc::new(WriterLock::acquire(directory)?);
   publish(&lock,directory,0,FileKind::Checkpoint,&bytes,mark,None)?;if let Some(parent)=directory.parent(){sync_directory(parent)?;}
-  Ok(Self{background:Default::default(),directory:directory.to_owned(),options,lock,mark,records,live_bytes,logs:BTreeMap::new(),log_bytes:0,checkpoint_sequence:0})
+  Ok(Self{background:Default::default(),directory:directory.to_owned(),options,lock,mark,records,size,logs:BTreeMap::new(),log_bytes:0,checkpoint_sequence:0})
  } /// A stale writer.lock is not automatically stolen. After process failure the
  /// operator must establish that its owner has exited before removing that lock.
- pub fn open(directory:impl AsRef<Path>,options:JournalOptions)->Result<Self,JournalError>{let options=options.validate()?;let directory=directory.as_ref();let metadata=fs::symlink_metadata(directory)?;if !metadata.is_dir()||metadata.file_type().is_symlink(){return Err(JournalError::ForeignEntry);}let absolute=fs::canonicalize(directory)?;let directory=absolute.as_path();let lock=Arc::new(WriterLock::acquire(directory)?);let recovered=recover(directory,options)?;let list=entries(directory,options)?;let checkpoint_sequence=list.iter().filter(|e|e.kind==FileKind::Checkpoint).map(|e|e.sequence).max().unwrap();let mut logs=BTreeMap::new();let mut log_bytes=0;for e in list {if e.kind==FileKind::Temporary||(e.kind==FileKind::Transaction&&e.sequence<=checkpoint_sequence)||(e.kind==FileKind::Checkpoint&&e.sequence<checkpoint_sequence){fs::remove_file(e.path)?;}else if e.kind==FileKind::Transaction{log_bytes+=e.bytes;logs.insert(e.sequence,e.bytes);}}sync_directory(directory)?;Ok(Self{background:Default::default(),directory:directory.to_owned(),options,lock,mark:recovered.mark,records:recovered.records,live_bytes:recovered.live_bytes,logs,log_bytes,checkpoint_sequence})}
+ pub fn open(directory:impl AsRef<Path>,options:JournalOptions)->Result<Self,JournalError>{let options=options.validate()?;let directory=directory.as_ref();let metadata=fs::symlink_metadata(directory)?;if !metadata.is_dir()||metadata.file_type().is_symlink(){return Err(JournalError::ForeignEntry);}let absolute=fs::canonicalize(directory)?;let directory=absolute.as_path();let lock=Arc::new(WriterLock::acquire(directory)?);let (recovered,size)=recover_sized(directory,options)?;let list=entries(directory,options)?;let checkpoint_sequence=list.iter().filter(|e|e.kind==FileKind::Checkpoint).map(|e|e.sequence).max().unwrap();let mut logs=BTreeMap::new();let mut log_bytes=0;for e in list {if e.kind==FileKind::Temporary||(e.kind==FileKind::Transaction&&e.sequence<=checkpoint_sequence)||(e.kind==FileKind::Checkpoint&&e.sequence<checkpoint_sequence){fs::remove_file(e.path)?;}else if e.kind==FileKind::Transaction{log_bytes+=e.bytes;logs.insert(e.sequence,e.bytes);}}sync_directory(directory)?;Ok(Self{background:Default::default(),directory:directory.to_owned(),options,lock,mark:recovered.mark,records:recovered.records,size,logs,log_bytes,checkpoint_sequence})}
  /// Reclaim an unchanged, expired marker only if no live writer holds the
  /// local OS lock. A paused process can miss heartbeats indefinitely.
  pub fn open_with_lease_recovery(
@@ -364,10 +401,17 @@ impl Journal {
 
  fn commit_inner(&mut self,expected:JournalMark,changes:&[Change],timing:Option<&mut CommitTiming>)->Result<CommitReceipt,JournalError>{
   if self.stopped(){return Err(JournalError::Stopped);}if expected!=self.mark{return Err(StoreError::ChainMismatch.into());}
-  let(bytes,next)=encode_transaction(self.mark,changes,self.options.limits)?;let live=next_size(&self.records,self.live_bytes,changes,self.options)?;if self.logs.len()>=self.options.max_log_files||self.log_bytes+bytes.len()as u64>self.options.max_log_bytes{return Err(JournalError::HighWater);}
+  let(bytes,next)=encode_transaction(self.mark,changes,self.options.limits)?;
+  let size = self.size.after(&self.records, changes, self.options)?;
+  // Older journals may have accepted an oversized prefix. Replay it, and
+  // permit strictly shrinking repairs even if multiple transactions are needed.
+  if size.checkpoint > self.options.limits.max_checkpoint_bytes && size.checkpoint >= self.size.checkpoint {
+      return Err(JournalError::LiveLimit);
+  }
+  if self.logs.len()>=self.options.max_log_files||self.log_bytes+bytes.len()as u64>self.options.max_log_bytes{return Err(JournalError::HighWater);}
   let _=self.lock.refresh_heartbeat();
   let result=publish(&self.lock,&self.directory,next.sequence,FileKind::Transaction,&bytes,next,timing);
-  let published=result.is_ok()||matches!(result,Err(JournalError::Published{..}));if published{apply(&mut self.records,changes);self.live_bytes=live;self.mark=next;self.logs.insert(next.sequence,bytes.len()as u64);self.log_bytes+=bytes.len()as u64;}
+  let published=result.is_ok()||matches!(result,Err(JournalError::Published{..}));if published{apply(&mut self.records,changes);self.size=size;self.mark=next;self.logs.insert(next.sequence,bytes.len()as u64);self.log_bytes+=bytes.len()as u64;}
   match result{Ok(durability)=>Ok(CommitReceipt{mark:next,bytes:bytes.len(),durability}),Err(e)=>{self.fail_stop();Err(e)}}
  }
  /// Capture only committed records. There may be one outstanding preparation;
@@ -409,7 +453,7 @@ impl Journal {
     if self.stopped() { return Err(JournalError::Stopped); }
     if Arc::strong_count(&self.lock) != 1 { return Err(JournalError::CheckpointBusy); }
     let rows: Vec<_> = records.iter().map(|(&key,value)| Change { key,value:Some(value.clone()) }).collect();
-    let live = next_size(&Records::new(),0,&rows,self.options)?;
+    let size = LiveSize::EMPTY.after(&Records::new(),&rows,self.options)?;
     let seq = self.mark.sequence.checked_add(1).ok_or(StoreError::SequenceExhausted)?;
     // Include the previous physical mark and every new row in this chain.
     let bytes = encode_checkpoint(self.mark,&rows,self.options.limits)?;
@@ -421,7 +465,7 @@ impl Journal {
     self.mark = mark;
     if let Err(e) = self.finish_checkpoint(prepared) { self.fail_stop(); return Err(e); }
     self.records = records;
-    self.live_bytes = live;
+    self.size = size;
     Ok(())
  }
 

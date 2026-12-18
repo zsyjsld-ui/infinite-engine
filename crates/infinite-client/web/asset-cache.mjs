@@ -2,12 +2,27 @@
 // hits in persistent storage. Keep eviction metadata separate from blobs.
 const MiB = 1024 * 1024;
 const MAX_ENTRIES = 4096;
+const STORAGE_TIMEOUT_MS = 2000;
+class StorageTimeout extends Error {}
+
+// An optional browser cache must not hold the manifest or a verified block
+// indefinitely if the storage process never completes a request.
+function bounded(operation, cancel) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new StorageTimeout('Asset storage timeout'));
+      try { cancel?.(); } catch { /* Transaction may already be complete. */ }
+    }, STORAGE_TIMEOUT_MS);
+  });
+  return Promise.race([operation, deadline]).finally(() => clearTimeout(timer));
+}
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
     const request = globalThis.indexedDB.open('infinite-public-assets-v1', 1);
     let expired = false;
-    const timeout = setTimeout(() => { expired = true; reject(Error('Asset storage timeout')); }, 2000);
+    const timeout = setTimeout(() => { expired = true; reject(Error('Asset storage timeout')); }, STORAGE_TIMEOUT_MS);
     request.onupgradeneeded = () => {
       request.result.createObjectStore('bytes');
       request.result.createObjectStore('meta').createIndex('used', 'used');
@@ -26,8 +41,8 @@ function openDatabase() {
 // A single read-write transaction keeps the byte limit valid across tabs.
 // The totals record has no "used" key, so it cannot enter the LRU index.
 function access(db, key, limit, data, protectedKeys) {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(['bytes','meta'], 'readwrite');
+  const tx = db.transaction(['bytes','meta'], 'readwrite');
+  return bounded(new Promise((resolve, reject) => {
     const meta = tx.objectStore('meta'), bytes = tx.objectStore('bytes');
     const old = meta.get(key);
     let result;
@@ -69,7 +84,7 @@ function access(db, key, limit, data, protectedKeys) {
         else row.continue();
       };
     };
-  });
+  }), () => tx.abort());
 }
 
 export class AssetCache {
@@ -85,7 +100,7 @@ export class AssetCache {
 
   async #start() {
     try {
-      const {quota} = await globalThis.navigator?.storage?.estimate?.() ?? {};
+      const {quota} = await bounded(globalThis.navigator?.storage?.estimate?.()) ?? {};
       if (quota > 0) this.limit = Math.min(this.limit, Math.floor(quota / 8));
     } catch { /* No estimate is required. */ }
     try {
@@ -101,6 +116,16 @@ export class AssetCache {
       ? new Set(keys) : new Set();
   }
 
+  #failed(error) {
+    this.persistent = false;
+    // Quota errors can leave usable entries. Only abandon a hung database.
+    if (error instanceof StorageTimeout && this.db) {
+      const db = this.db;
+      this.db = null;
+      try { db.close(); } catch { /* Already closing. */ }
+    }
+  }
+
   async get(key) {
     await this.ready;
     if (this.memory.has(key)) {
@@ -111,7 +136,7 @@ export class AssetCache {
     }
     if (this.db) {
       try { return await access(this.db, key, this.limit); }
-      catch { this.persistent = false; }
+      catch (error) { this.#failed(error); }
     }
   }
 
@@ -124,7 +149,7 @@ export class AssetCache {
     if (data.byteLength > this.limit) return;
     if (this.db && this.persistent) {
       try { await access(this.db, key, this.limit, data, this.protectedKeys); return; }
-      catch { this.persistent = false; }
+      catch (error) { this.#failed(error); }
     }
     // Quota exhaustion must not prevent reads of older persistent entries.
     const budget = Math.min(this.limit, 16 * MiB);

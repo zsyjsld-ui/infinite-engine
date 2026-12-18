@@ -91,6 +91,19 @@ impl EffectColumns {
         let index = self.targets[row].iter().position(|value| *value == id).expect("owned effect");
         self.targets[row].swap_remove(index);
     }
+    // A damage pulse normally observes a dead target at its deadline. A fast
+    // revive can otherwise hide the entire dead interval from the scheduler.
+    // Leave source-owned buffs and independent resource/healing tasks intact.
+    pub(crate) fn retire_prior_life_damage(&mut self, row: usize) {
+        for index in (0..self.targets[row].len()).rev() {
+            let id = self.targets[row][index];
+            let effect = self.queue.get(id).expect("owned effect").value;
+            if matches!(effect.payload, Payload::Periodic { kind: PeriodicKind::Damage, .. }) {
+                self.remove(row, id);
+            }
+        }
+    }
+
     fn repeat(&mut self, id: TickTaskId, due: Tick, value: Effect) {
         if self.work.is_some() {
             let old = self.queue.get(id).expect("owned effect").value;

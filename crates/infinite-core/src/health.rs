@@ -223,7 +223,11 @@ impl World {
                 Ok((row,outcome)) => {
                     accepted += 1;
                     if outcome.depleted() { self.shields.died(row); self.ai.died(row); self.lifecycle.died(row,self.tick()); self.population.release(row,self.tick()); }
-                    if outcome.revived() { self.ai.revived(row); self.lifecycle.revived(row); }
+                    if outcome.revived() {
+                        self.effects.retire_prior_life_damage(row);
+                        self.ai.revived(row);
+                        self.lifecycle.revived(row);
+                    }
                     *result = Ok(outcome);
                     self.health.record_change(row,entity,outcome,changes,&mut changed);
                 },

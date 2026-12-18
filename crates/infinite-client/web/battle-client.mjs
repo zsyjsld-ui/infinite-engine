@@ -69,6 +69,7 @@ export function applyMapDeltaToScene(scene, bytes = null, resetToBaseline = fals
   }
   if (!bytes) return null;
   const decoded = decodeMapDeltaPayload(bytes);
+  if (decoded.geometryEpoch < nav.geometryEpoch) return null;
   const width = scene.gridWidth;
   const height = scene.gridHeight ?? Math.floor(nav.blocked.length / width);
   for (const c of decoded.changes) {
@@ -216,11 +217,8 @@ export class NativeBattleClient extends NativeClient {
         const result = batch[at];
         const size = view.getUint32(at + 1, true);
         at += 5;
-        if (result === 1) {
-          this.ready = false;
-          this.seq = 0n;
-        }
-        if ([2, 3, 4, 8].includes(result)) this.ready = true;
+        if (result === 1) this._resetSessionInput();
+        if ([2, 3, 8].includes(result)) this.ready = true;
         updates.push(this.decorate({ result, ack: null, ackUnreliable: isDatagram }, batch.slice(at, at + size), isDatagram));
         at += size;
       }
@@ -253,10 +251,8 @@ export class NativeBattleClient extends NativeClient {
       this.applicationSentAt = 0;
       this.applicationQueue.length = 0;
     }
-    if (update.result === 13) {
-      this.applicationPending = false;
-      return update;
-    }
+    // WASM matched the previous reply. A newer request can still be in flight.
+    if (update.result === 13) return update;
     if (update.result === 12) {
       const b = data ?? this.output(this.e.output_len ? this.e.output_len() : update.payloadLength);
       const d = new DataView(b.buffer, b.byteOffset, b.byteLength);
@@ -581,7 +577,9 @@ export class NativeBattleClient extends NativeClient {
     if (!this.ready || socket?.readyState !== 1 || socket.bufferedAmount > 4096) return 0;
     const entry = { variable: false, kind, argument, extra };
     if (this.applicationPending || this.applicationQueue.length || this.#yieldApplication(socket)) {
-      if (kind === 7 && this.applicationQueue.some(q => !q.variable && q.kind === 7 && q.argument === argument)) {
+      if (kind === 7 && this.applicationQueue.some(q =>
+        !q.variable && q.kind === kind && q.argument === argument && q.extra === extra
+      )) {
         return 1;
       }
       if (this.applicationQueue.length >= 32) return 0;
@@ -627,7 +625,8 @@ export class NativeBattleClient extends NativeClient {
       kind,
       flags: flags & 0xff,
       target: parsedTarget,
-      payload: payload.slice(),
+      // Buffer.slice() aliases its source in some hosts. Own the queued bytes.
+      payload: new Uint8Array(payload),
     };
     if (this.applicationPending || this.applicationQueue.length || this.#yieldApplication(socket)) {
       if (this.applicationQueue.length >= 32) return 0;

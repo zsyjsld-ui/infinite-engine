@@ -418,6 +418,171 @@ test('NativeBattleClient queues concurrent sendApplication requests (multi-drop 
   assert.equal(dv3.getUint32(28, true), 103);
 });
 
+test('bundled reconnect resets ordered input and receipt watermarks before the first state', async () => {
+  const {instance} = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMapBin();
+  const client = new NativeBattleClient(instance, map);
+  client.receive(buildWelcome(map), 1000);
+  client.receive(buildOwnerState(), 50_000);
+  client.seq = client.lastOrderedSeq = client.lastMovementSeq = client.lastAckedServerSeq = 45n;
+  client.disconnect();
+  const welcome = buildWelcome(map, 2n);
+  const owner = buildOwnerState(2n);
+  const bundle = Buffer.concat([Buffer.from('ITB2'), Buffer.from([2, 0, welcome.length]),
+    welcome, Buffer.from([0, (owner.length & 127) | 128, owner.length >> 7]), owner]);
+  client.receive(bundle, 60_000);
+  assert.equal(client.ready, true);
+  assert.deepEqual([client.seq,client.lastOrderedSeq,client.lastMovementSeq,client.lastAckedServerSeq],
+    [0n,0n,0n,0n]);
+});
+
+test('delayed geometry cannot roll back newer obstacles or suppress same-version chunks', async () => {
+  const {instance} = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMapBin();
+  const client = new NativeBattleClient(instance, map);
+  const scene = { gridWidth: 8, gridHeight: 8, navigation: {blocked: new Uint8Array(64)} };
+  const delta = (version, cell) => Buffer.from([73,77,1,0,version,8,1,cell]);
+  client.receive(buildWelcome(map), 1000);
+  const earlier = client.receive(delta(2, 26), 1100).mapDelta;
+  for (const cell of [27,29]) {
+    applyMapDeltaToScene(scene, client.receive(delta(3, cell), 1200).mapDelta);
+  }
+  const late = client.receive(delta(2, 26), 1300);
+  applyMapDeltaToScene(scene, late.mapDelta);
+  applyMapDeltaToScene(scene, earlier);
+  assert.equal(scene.navigation.geometryEpoch, 3n);
+  assert.deepEqual([...scene.navigation.blocked.slice(13,15)], [1,1]);
+  client.disconnect();
+  client.receive(buildWelcome(map, 2n), 1400);
+  applyMapDeltaToScene(scene, null, true);
+  applyMapDeltaToScene(scene, client.receive(delta(2, 27), 1500).mapDelta);
+  assert.equal(scene.navigation.geometryEpoch, 2n);
+  assert.equal(scene.navigation.blocked[13], 1);
+});
+
+test('stale redirect cannot detach a replacement session after a regular reconnect', async () => {
+  const {instance} = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const map = buildMapBin();
+  const client = new NativeBattleClient(instance, map);
+  const ticket = Buffer.alloc(83);
+  ticket.write('NC01'); ticket[4] = 6;
+  ticket.writeBigUInt64LE(123n, 5);
+  ticket.writeBigUInt64LE(42n, 17);
+  client.hello(ticket);
+  client.receive(buildWelcome(map), 1000);
+  const redirect = Buffer.alloc(68);
+  redirect.write('NC01'); redirect[4] = 5;
+  redirect.writeUInt32LE(2, 5); redirect.writeUInt16LE(1, 9);
+  redirect.writeBigUInt64LE(9n, 11); redirect.writeUInt32LE(2, 19);
+  redirect.writeUInt32LE(2, 23); redirect.writeBigUInt64LE(777n, 27);
+  client.receive(redirect, 1100);
+  client.disconnect();
+  client.hello(ticket);
+  client.receive(buildWelcome(map, 2n), 1200);
+  assert.equal(client.takeRedirect(), null);
+  client.receive(buildOwnerState(2n), 60_000);
+  assert.equal(client.ready, true);
+});
+
+test('empty redirect polls preserve unread combat events and their acknowledgement', async () => {
+  const {instance} = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const client = new NativeBattleClient(instance, buildMapBin());
+  client.receive(buildWelcome(buildMapBin()), 1000);
+  const combat = Buffer.alloc(49);
+  combat.write('IC'); combat[2] = 9; combat[3] = 1;
+  combat.writeBigUInt64LE(1n, 4); combat.writeBigUInt64LE(1n, 12);
+  combat.writeUInt16LE(1, 38);
+  combat.set([2,0,1,1,2,1,7,93], 41);
+  client.load(combat);
+  const api = instance.exports;
+  assert.equal(api.receive_frame(combat.length, 2000n), 9);
+  assert.equal(api.take_edge_redirect(1n, 2n), 0);
+  assert.equal(api.prepare_seamless_handover(), 0);
+  assert.equal(api.make_combat_ack(), 20);
+  const events = client.output(api.drain_battle_events());
+  assert.equal(new DataView(events.buffer).getUint32(4, true), 1);
+});
+
+for (const bundled of [false, true]) {
+  test(`${bundled ? 'bundled' : 'single'} delta before first owner state cannot mark a reconnect ready`, async () => {
+    const {instance} = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+    const map = buildMapBin();
+    const client = new NativeBattleClient(instance, map);
+    client.receive(buildWelcome(map), 1000);
+    client.receive(buildOwnerState(), 50_000);
+    client.disconnect();
+    client.receive(buildWelcome(map, 2n), 60_000);
+    // A compact delta for tick 2 arrives before the base state for tick 1.
+    const inner = Buffer.from([78,77,48,52,133,0,4,0,2,1,1,116,16,0,0,0,2]);
+    const header = buildOwnerState(2n).subarray(0,48);
+    header.writeUInt32LE(inner.length, 44);
+    const frame = Buffer.concat([header, inner]);
+    const record = Buffer.concat([Buffer.from([0,frame.length]), frame]);
+    const packet = bundled ? Buffer.concat([Buffer.from('ITB2'),Buffer.from([2]),record,record]) : frame;
+    const ignored = client.receive(packet, 61_000, {isDatagram:true});
+    assert.equal(client.ready, false);
+    assert.ok(!ignored?.ack);
+    const accepted = client.receive(buildOwnerState(2n), 62_000);
+    assert.equal(client.ready, true);
+    assert.ok(accepted.ack);
+    const duplicate = client.receive(buildOwnerState(2n), 63_000, {isDatagram:true});
+    assert.equal(duplicate.result, 4);
+    assert.ok(duplicate.ack);
+    assert.equal(client.ready, true);
+  });
+}
+
+function applicationFixture(wasm) {
+  const map = buildMapBin();
+  const client = new NativeBattleClient(new WebAssembly.Instance(wasm, {}), map);
+  client.receive(buildWelcome(map), 1000);
+  client.receive(buildOwnerState(), 50_000);
+  const sent = [];
+  const socket = { readyState: 1, bufferedAmount: 0, send: b => sent.push(Buffer.from(b)) };
+  return { client, sent, socket };
+}
+
+for (const bundled of [false, true]) {
+  test(`late ${bundled ? 'bundled' : 'single'} duplicate never releases the next application request`, async () => {
+    const { client, sent, socket } = applicationFixture(await WebAssembly.compile(fs.readFileSync(wasmPath)));
+    client.sendApplication(socket, 7, 101, 100_000);
+    client.sendApplication(socket, 7, 102, 110_000);
+    client.sendApplication(socket, 7, 103, 120_000);
+    assert.ok(client.retryApplication(socket, 1_150_000) > 0);
+    assert.deepEqual(sent[0], sent[1]);
+    const first = buildAppReply(1n, 1n);
+    assert.equal(client.receive(first, 1_200_000).result, 12);
+    assert.ok(client.flushApplicationQueue(socket, 1_210_000) > 0);
+    const late = bundled ? Buffer.concat([
+      Buffer.from('ITB2'), Buffer.from([2, 0, first.length]), first, Buffer.from([0, first.length]), first,
+    ]) : first;
+    assert.equal(client.receive(late, 1_220_000).result, 13);
+    assert.equal(client.applicationPending, true);
+    assert.equal(client.flushApplicationQueue(socket, 1_230_000), 0);
+    assert.ok(client.retryApplication(socket, 2_300_000) > 0);
+    assert.deepEqual(sent[2], sent[3]);
+    assert.equal(client.receive(buildAppReply(1n, 2n), 2_310_000).result, 12);
+    assert.ok(client.flushApplicationQueue(socket, 2_320_000) > 0);
+    assert.equal(sent[4].readBigUInt64LE(16), 3n);
+    assert.equal(sent[4].readUInt32LE(28), 103);
+  });
+}
+
+test('queued application data is immutable and different extended arguments are preserved', async () => {
+  const { client, sent, socket } = applicationFixture(await WebAssembly.compile(fs.readFileSync(wasmPath)));
+  client.sendApplication(socket, 7, 101, 100_000);
+  const payload = Buffer.from([0, 11, 22, 33]).subarray(1);
+  client.sendVariableApplication(socket, 8, payload, 110_000);
+  payload.fill(99);
+  client.sendApplication(socket, 7, 102, 120_000, 1);
+  client.sendApplication(socket, 7, 102, 130_000, 2);
+  client.sendApplication(socket, 7, 102, 140_000, 2);
+  client.receive(buildAppReply(1n, 1n), 150_000);
+  client.flushApplicationQueue(socket, 160_000);
+  assert.deepEqual([...sent[1].subarray(32)], [11, 22, 33]);
+  assert.deepEqual(client.applicationQueue.map(q => q.extra), [1, 2]);
+});
+
 test('BattlePanel coalesces ITB2 receiveBatch, keeps non-combat NPCs & Appearing summons, arbitrates 5-stage primary click, and renders owner HP/damage', t => {
   const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
   const prevPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');

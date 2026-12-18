@@ -569,7 +569,30 @@ async fn until_shutdown<F: std::future::Future>(stop: &mut watch::Receiver<bool>
     }
 }
 
+// Recreated hosts can mount the same maps in the same order. Give each
+// host a separate local shard range. Each shard advances the initial stream
+// by 10,000, so shifting by triples preserves the original phase modulo 120
+// for movement, combat and component scheduling (2..6, 8, 10, 12, 20).
+fn first_host_shard() -> Result<u64, String> {
+    let salt = getrandom::u32().map_err(|e| format!("shard counter seed: {e}"))?;
+    Ok(1 + 3 * u64::from(salt))
+}
+
+// Keep the session offset within six varint bytes and reserve headroom
+// for subsequent admissions even with a high archived epoch.
+fn first_session_epoch(minimum: u64) -> Result<u64, String> {
+    let span = (1u64 << 42).min(1 + (u64::MAX - minimum) / 2);
+    let salt = getrandom::u64().map_err(|e| format!("wire counter seed: {e}"))?;
+    Ok(minimum + salt % span)
+}
+
 impl EdgeDaemonShared {
+    // A caller can retain the old host while quorum ownership is being revoked.
+    // Checking the transport task on wake alone does not cover synchronous APIs.
+    fn can_route_players(&self) -> bool {
+        !*self.stopping.borrow() && self.world_fence.as_ref().is_none_or(|fence| fence.ready())
+    }
+
     /// Register before spawning so shutdown can also wait for tasks not yet polled.
     fn spawn_transport(&self, task: impl std::future::Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
         let lifetime = self.stopping.subscribe();
@@ -929,8 +952,8 @@ impl MultiRoomEdgeServer {
             account_inbound_policy: config.account_inbound_policy,
             http_handler: RwLock::new(config.http_handler),
             http_max_body_bytes: config.http_max_body_bytes.max(1024),
-            next_shard_id: AtomicU64::new(1),
-            next_session_epoch: AtomicU64::new(1),
+            next_shard_id: AtomicU64::new(first_host_shard()?),
+            next_session_epoch: AtomicU64::new(first_session_epoch(1)?),
             has_archives: AtomicBool::new(false),
             archive_reads: Arc::new(tokio::sync::Semaphore::new(8)),
             last_redirect_expires_ms: AtomicU64::new(0),
@@ -1163,7 +1186,7 @@ impl MultiRoomEdgeServer {
         let effective_ttl = unique_exp.saturating_sub(base_now_unix);
 
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
-        if *self.shared.stopping.borrow() { return Err("edge shutting down".into()); }
+        if !self.shared.can_route_players() { return Err("edge not serving".into()); }
         let map_epoch = {
             let id = self.world_map_shard_id(map_id, channel_id).ok_or("unmounted world map shard")?;
             {
@@ -1467,7 +1490,14 @@ impl MultiRoomEdgeServer {
             if self.shared.assessment.storage.memory.snapshot().budget_bytes == 0 {
                 return Err("offline archive requires memory above the host baseline".into());
             }
+            // Two owners may restore the same checkpoint. Do not restart both
+            // session counters at the identical first unused archive epoch.
             let next = archive.next_epoch()?;
+            let next = if next >= self.shared.next_session_epoch.load(Ordering::Relaxed) {
+                first_session_epoch(next)?
+            } else {
+                next
+            };
             shard.enable_offline_archive(archive)?;
             shard.monitor_archive(&self.shared.assessment.storage);
             self.shared.next_session_epoch.fetch_max(next, Ordering::Relaxed);
@@ -1833,6 +1863,41 @@ impl MultiRoomEdgeServer {
 
     pub fn push_scoped_map_cutover(&self, identity: ShardAccount, transfer_lease_id: u64,
         route: &MapEntryRoute, now_ms: u64, ttl_ms: u64) -> Option<MapCutoverRedirectWire> {
+        let _change = self.shared.topology.lock().ok()?;
+        if !self.shared.can_route_players() {
+            return None;
+        }
+        let edge = self.shared.edge.lock().ok()?;
+        let target = if route.authority_node == self.shared.node_id {
+            let id = self.world_map_shard_id(route.map_id, route.channel_id)?;
+            if edge.world_map_epoch(route.map_id, route.channel_id) != Some(route.map_epoch)
+                || self.shared.pool.lock().ok()?.failed(id)
+            {
+                return None;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        let (pkt_tx, guest, local_shard, order) = {
+            let clients = self.shared.live_clients.lock().ok()?;
+            let link = clients.get(&identity)?;
+            if link._cutover_hold.is_some() {
+                return None;
+            }
+            let guest = match identity {
+                ShardAccount::Local(_) => None,
+                ShardAccount::Guest(id) => Some((id.home_realm.0, link.guest_stats?)),
+            };
+            (link.pkt_tx.clone(), guest, link.local_shard, link.order)
+        };
+
+        // Reserve the bounded writer and finish encoding before changing the source.
+        // A full/closed queue or invalid route must leave the same session retryable.
+        let permit = pkt_tx.try_reserve().ok()?;
+        if route.ws_endpoint.len() > infinite_protocol::cluster::MAX_REDIRECT_ENDPOINT_BYTES {
+            return None;
+        }
         let base_now_unix = self.shared.start_unix_ms.saturating_add(now_ms);
         let desired_exp = base_now_unix.saturating_add(ttl_ms);
         let unique_exp = self
@@ -1844,84 +1909,43 @@ impl MultiRoomEdgeServer {
             .map(|prev| desired_exp.max(prev.saturating_add(1)))
             .unwrap_or(desired_exp);
         let effective_ttl = unique_exp.saturating_sub(base_now_unix);
-
-        let _change = self.shared.topology.lock().ok()?;
-        let edge = self.shared.edge.lock().ok()?;
-        if route.authority_node == self.shared.node_id {
-            let id = self.world_map_shard_id(route.map_id, route.channel_id)?;
-            if edge.world_map_epoch(route.map_id, route.channel_id) != Some(route.map_epoch)
-                || self.shared.pool.lock().ok()?.failed(id)
-            {
-                return None;
-            }
-        }
-        let (pkt_tx, guest, local_shard) = {
-            let mut clients = self.shared.live_clients.lock().ok()?;
-            let link = clients.get_mut(&identity)?;
-            let g = match identity {
-                ShardAccount::Local(_) => None,
-                ShardAccount::Guest(id) => Some((id.home_realm.0, link.guest_stats?)),
-            };
-            (link.pkt_tx.clone(), g, link.local_shard.take())
-        };
         let wire = edge.issue_scoped_map_redirect(
-            identity.account_id(),
-            guest,
-            transfer_lease_id,
-            route,
-            base_now_unix,
-            effective_ttl,
+            identity.account_id(), guest, transfer_lease_id, route, base_now_unix, effective_ttl,
         );
         drop(edge);
-
-        // Decision #3: Immediately retire the player's entity on the source shard (`0s`, bypassing
-        // `reconnect_grace`) when cutting over to a DIFFERENT map/channel/authority shard so
-        // cross-map dual-live characters are impossible, while preserving same-shard `retained_players`
-        // when re-routing ingress to an `IVPC` overflow relay for the exact same authoritative shard!
-        // Keep `transport_lifetime` held in `LiveClientLink._cutover_hold` until the client closes or
-        // supersedes the session so Winsock never sends TCP RST (`10054`) over the in-flight redirect.
-        let target_local_shard = (route.authority_node == self.shared.node_id)
-            .then(|| {
-                self.shared
-                    .world_map_backing_shards
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&(route.map_id, route.channel_id)).copied())
-            })
-            .flatten();
-
-        let mut deferred_close = None;
-        if let Some((shard_id, internal_acc_id, epoch)) = local_shard {
-            if target_local_shard == Some(shard_id) {
-                if let Ok(mut clients) = self.shared.live_clients.lock() {
-                    if let Some(link) = clients.get_mut(&identity) {
-                        if link.pkt_tx.same_channel(&pkt_tx) {
-                            link.local_shard = Some((shard_id, internal_acc_id, epoch));
-                        }
-                    }
-                }
-            } else if let Ok(pool) = self.shared.pool.lock() {
-                let _ = pool.with_shard_mut(shard_id, |s| {
-                    if let Some(bs) = s.as_any_mut().downcast_mut::<BattleWorldShard>() {
-                        if let Ok(lifetime) = bs.retire_player_for_cutover(internal_acc_id) {
-                            deferred_close = lifetime;
-                        }
-                    }
-                });
-            }
-        }
-
         let raw = wire.encode().ok()?;
-        pkt_tx.try_send(raw).ok()?;
-        if let Some(hold) = deferred_close {
-            if let Ok(mut clients) = self.shared.live_clients.lock() {
-                if let Some(link) = clients.get_mut(&identity) {
-                    if link.pkt_tx.same_channel(&pkt_tx) {
-                        link._cutover_hold = Some(hold);
+
+        // A newer login may already own the shard while its welcome is still being
+        // written. Validate the exact controller under the same lock as retirement.
+        // Keep the registry unlocked across application session_closed callbacks.
+        let mut hold = None;
+        if let Some((shard_id, id, epoch)) = local_shard {
+            let pool = self.shared.pool.lock().ok()?;
+            pool.with_shard_mut(shard_id, |s| {
+                let shard = s.as_any_mut().downcast_mut::<BattleWorldShard>()?;
+                let account = shard.session_account(ControlToken { id, epoch })?;
+                if target != Some(shard_id) {
+                    let current = self.shared.live_clients.lock().ok()?.get(&identity)?.order;
+                    if current != order || pkt_tx.is_closed() || !self.shared.can_route_players() {
+                        return None;
                     }
+                    hold = Some(shard.retire_player_for_cutover(account).ok()??);
                 }
-            }
+                Some(())
+            })??;
         }
+
+        let mut clients = self.shared.live_clients.lock().ok()?;
+        let link = clients.get_mut(&identity)?;
+        if link.order != order || !link.pkt_tx.same_channel(&pkt_tx) || !self.shared.can_route_players() {
+            return None;
+        }
+        if let Some(lifetime) = hold {
+            // Let the transport flush the redirect before it closes or is superseded.
+            link.local_shard = None;
+            link._cutover_hold = Some(lifetime);
+        }
+        permit.send(raw);
         Some(wire)
     }
 
@@ -4376,6 +4400,9 @@ async fn handle_authority_vpc_trunk(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod cutover_tests;
 
 #[cfg(test)]
 mod relay_delivery_tests {

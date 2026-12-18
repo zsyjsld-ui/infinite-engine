@@ -113,3 +113,58 @@ fn timed_commit_preserves_bytes_and_never_reuses_previous_timings() {
     fs::remove_dir_all(a).unwrap();
     fs::remove_dir_all(b).unwrap();
 }
+
+#[test]
+fn checkpoint_budget_tracks_replacements_deletes_and_restart() {
+    let path = dir("checkpoint-budget");
+    let first = put(127, &[1; 128]);
+    let budget = encoded_transaction_bytes(std::slice::from_ref(&first)).unwrap();
+    let opts = JournalOptions {
+        limits: Limits { max_checkpoint_bytes: budget, ..Limits::default() },
+        ..JournalOptions::default()
+    };
+    let mut j = Journal::create(&path, [31; 16], opts).unwrap();
+    j.commit(j.mark(), &[first]).unwrap();
+    j.checkpoint().unwrap();
+    j.commit(j.mark(), &[put(127, &[2; 127])]).unwrap();
+    let mark = j.mark();
+    j.close().unwrap();
+
+    let mut j = Journal::open(&path, opts).unwrap();
+    // The empty row still needs metadata. No WAL publication or fail-stop.
+    assert!(matches!(j.commit(mark, &[put(128, b"")]), Err(JournalError::LiveLimit)));
+    assert_eq!(j.mark(), mark);
+    assert!(!j.stopped());
+    assert_eq!(j.retained_log_files(), 1);
+    assert_eq!(recover(&path, opts).unwrap().mark, mark);
+    let delete = Change { key: put(127, b"").key, value: None };
+    j.commit(mark, &[delete, put(128, &[3; 127])]).unwrap();
+    j.checkpoint().unwrap();
+    j.close().unwrap();
+    let state = recover(&path, opts).unwrap();
+    assert_eq!(state.live_bytes, 127);
+    assert_eq!(state.records.len(), 1);
+    assert_eq!(&*state.records[&put(128, b"").key], &[3; 127]);
+}
+
+#[test]
+fn oversized_legacy_log_can_be_reopened_and_reduced() {
+    let path = dir("legacy-checkpoint-budget");
+    let mut j = Journal::create(&path, [32; 16], JournalOptions::default()).unwrap();
+    j.commit(j.mark(), &[put(1, b"old"), put(2, b"data")]).unwrap();
+    j.close().unwrap();
+    let mut opts = JournalOptions::default();
+    opts.limits.max_checkpoint_bytes = encoded_transaction_bytes(&[put(1, b"old")]).unwrap();
+    let mut j = Journal::open(&path, opts).unwrap();
+    assert_eq!(j.records().len(), 2);
+    assert!(matches!(j.commit(j.mark(), &[put(3, b"")]), Err(JournalError::LiveLimit)));
+    // A legacy data set may need several strictly shrinking transactions.
+    j.commit(j.mark(), &[put(2, b"a")]).unwrap();
+    assert!(matches!(j.commit(j.mark(), &[put(2, b"b")]), Err(JournalError::LiveLimit)));
+    j.close().unwrap();
+    let mut j = Journal::open(&path, opts).unwrap();
+    j.commit(j.mark(), &[Change { key: put(2, b"").key, value: None }]).unwrap();
+    j.checkpoint().unwrap();
+    j.close().unwrap();
+    assert_eq!(recover(path, opts).unwrap().live_bytes, 3);
+}
