@@ -162,6 +162,53 @@ async fn inbound_commit_requires_valid_delivery_and_exact_durable_reply() {
 }
 
 #[tokio::test]
+async fn cancelled_delivery_and_lost_reply_do_not_repeat_a_credit() {
+    let tmp = Temp::new();
+    let addr = listen().await.local_addr().unwrap();
+    let outbound = link(7, B, addr);
+    let mut target = TransferStore::create(tmp.dir(B), B, vec![link(7, A, addr)]).unwrap();
+    let db = target.client();
+    let message = wire::Message::new(A, &outbound, &Receipt {
+        operation: op(OUT | 7, 1), revision: 1, fingerprint: [3; 32],
+        result: [B.as_slice(), &[35]].concat().into(),
+    }).unwrap();
+    let bytes = message.encode(&outbound).unwrap();
+    let handler: Arc<network::Planner> = Arc::new(|view, d| Box::pin(credit(view, d)));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let stalled: Arc<network::Planner> = {
+        let started = started.clone();
+        Arc::new(move |_, _| {
+            started.notify_one();
+            Box::pin(std::future::pending())
+        })
+    };
+
+    // A duplicate is already queued when the original planner is cancelled.
+    let mut first = Box::pin(db.receive(frame(&bytes).await, &*stalled));
+    tokio::select! {
+        _ = started.notified() => {}
+        result = &mut first => panic!("stalled request returned: {result:?}"),
+        _ = sleep(WAIT) => panic!("planner not reached"),
+    }
+    let mut retry = Box::pin(db.receive(frame(&bytes).await, &*handler));
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    drop(first);
+    drop(timeout(WAIT, retry).await.unwrap().unwrap()); // lost reply after commit
+    assert_eq!(value(&db, 7).await, (1, 35));
+
+    // The player spends some of the credit before two concurrent retries.
+    // Neither retry may recompute the credit or acknowledge the newer revision.
+    db.commit_local(op(1, 1), vec![set(7, 1, 20)], Arc::from([])).await.unwrap();
+    let (a, b) = (frame(&bytes).await, frame(&message.encode(&outbound).unwrap()).await);
+    let (a, b) = tokio::join!(db.receive(a, &*handler), db.receive(b, &*handler));
+    for reply in [a, b] {
+        assert_eq!(message.verify(&outbound, frame(&reply.unwrap()).await).unwrap(), 1);
+    }
+    assert_eq!(value(&db, 7).await, (2, 20));
+    target.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "two child processes exit without shutdown, then wait for production writer leases"]
 async fn transfer_recovers_after_both_processes_exit() {
     const ROOT: &str = "INFINITE_TRANSFER_TEST_NEW_DIR";
