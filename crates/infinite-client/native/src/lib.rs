@@ -229,6 +229,10 @@ impl Client {
         drop(g);
         self.log.sample(sample, &self.inner, now);
     }
+    /// Bounded, credential-free incident JSON. Call from the feedback UI worker.
+    pub fn incident_bundle(&self) -> String {
+        self.log.events.incident_bundle()
+    }
     pub fn diagnostics(&self) -> String {
         self.log.events.snapshot()
     }

@@ -296,7 +296,7 @@
               <label>出口带宽（Mbps）<input id="net" type="number" required min="0.001" max="1000000" step="0.001"><small>填写本机实际可用额度</small></label>
               <label>CPU 安全水位（%）<input id="margin" type="number" min="0.01" step="0.01" required><small id="limit"></small></label>
             </div>
-            <div class="row"><input type="file" accept=".toml" hidden id="file"><button type="button" class="link" id="import" data-icon="upload">导入体检配置</button><button type="button" class="link" id="runtime-log" data-icon="download" title="仅含本次运行的近期事件和汇总指标">导出运行日志</button><button type="button" class="link" id="export" data-icon="download">导出 TOML</button></div>
+            <div class="row"><input type="file" accept=".toml" hidden id="file"><button type="button" class="link" id="import" data-icon="upload">导入体检配置</button><button type="button" class="link" id="incident-pack" data-icon="download" title="自动保留最近三段故障的前后记录">导出故障包</button><button type="button" class="link" id="runtime-log" data-icon="download" title="仅含本次运行的近期事件和汇总指标">导出运行日志</button><button type="button" class="link" id="export" data-icon="download">导出 TOML</button></div>
             <p class="hint" id="pending"></p>
             <div class="row end"><button type="button" class="btn" id="restore">填入运行值</button><button type="submit" class="primary">检查并保存</button></div>
           </form>

@@ -71,6 +71,9 @@ public final class NativeAssets implements AutoCloseable {
     public byte[] load(String path, int offset, int count) {
         return read(handle.get(),path.getBytes(StandardCharsets.UTF_8),offset,count);
     }
+    /** UTF-8 fault report for the user-initiated support/share action. */
+    public byte[] incidentBundle() { return incidents(handle.get()); }
+    private static native byte[] incidents(long id);
     public byte[] statistics() { return status(handle.get()); }
     @Override public void close() {
         long id = handle.getAndSet(0);

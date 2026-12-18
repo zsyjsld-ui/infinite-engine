@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod incident;
+
 const HISTORY: usize = 24 * 1024;
 const ROTATE: u64 = 1024 * 1024;
 
@@ -29,6 +31,7 @@ struct History {
     lines: VecDeque<Arc<str>>,
     seq: u64,
     removed: u64,
+    incident: incident::Recorder,
 }
 
 #[derive(Default)]
@@ -36,6 +39,8 @@ struct Loss {
     skipped: AtomicU64,
     disk: AtomicU64,
     written: AtomicU64,
+    incidents: AtomicU64,
+    restored: std::sync::atomic::AtomicBool,
 }
 
 enum Message {
@@ -47,7 +52,7 @@ struct Inner {
     role: &'static str,
     start: Instant,
     run: u128,
-    history: Mutex<History>,
+    history: Arc<Mutex<History>>,
     loss: Arc<Loss>,
     sender: Option<mpsc::SyncSender<Message>>,
     enabled: bool,
@@ -69,12 +74,18 @@ impl RunLog {
     pub fn new(role: Component, directory: Option<PathBuf>) -> Self {
         let enabled = directory.is_some();
         let loss = Arc::new(Loss::default());
+        let history = Arc::new(Mutex::new(History::default()));
         let sender = directory.and_then(|dir| {
+            let state = history.clone();
             let (tx, rx) = mpsc::sync_channel(32);
             let counters = loss.clone();
             std::thread::Builder::new()
                 .name("runtime-log".into())
                 .spawn(move || {
+                    incident::restore(&dir, role, &state, &counters);
+                    counters
+                        .restored
+                        .store(true, std::sync::atomic::Ordering::Release);
                     let mut file = None;
                     let mut retry = None;
                     while let Ok(msg) = rx.recv() {
@@ -88,6 +99,7 @@ impl RunLog {
                                 }
                                 if append(&dir, &mut file, &line, ROTATE).is_ok() {
                                     counters.written.fetch_add(1, Relaxed);
+                                    incident::save(&dir, role, &state, &counters);
                                     retry = None;
                                 } else {
                                     file = None;
@@ -113,7 +125,7 @@ impl RunLog {
             enabled,
             start: Instant::now(),
             run: utc(),
-            history: Mutex::default(),
+            history,
             loss,
             sender,
         }));
@@ -146,14 +158,19 @@ impl RunLog {
             return skip();
         };
         h.seq += 1;
+        let seq = h.seq;
+        let at = utc();
+        let up = inner.start.elapsed().as_millis();
+        h.incident
+            .record(inner.run as u64, seq, at as u64, up as u64, event, fields);
         let mut line = format!(
             r#"{{"schema":1,"engine":"{}","side":"{}","run":{},"seq":{},"utcMs":{},"upMs":{},"event":"{}","data":{{"#,
             env!("CARGO_PKG_VERSION"),
             inner.role,
             inner.run,
-            h.seq,
-            utc(),
-            inner.start.elapsed().as_millis(),
+            seq,
+            at,
+            up,
             event
         );
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -256,7 +273,7 @@ fn append(dir: &Path, file: &mut Option<(File, u64)>, line: &str, limit: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn directory() -> PathBuf {
+    pub(super) fn directory() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "runtime-test-{}-{}",
             std::process::id(),
@@ -329,6 +346,7 @@ mod tests {
             "private existing content"
         );
         drop(log);
+        fs::remove_file(dir.join("incidents.v1")).unwrap();
         fs::remove_file(dir.join("previous.jsonl")).unwrap();
         fs::remove_file(dir.join("current.jsonl")).unwrap();
         fs::remove_dir(dir).unwrap();

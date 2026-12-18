@@ -156,3 +156,17 @@ pub unsafe extern "C" fn ie_assets_read_range(
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dest, count) };
     count as i64
 }
+
+/// The callback must copy the borrowed bytes synchronously. The library
+/// never dereferences the opaque context or retains the callback.
+#[unsafe(no_mangle)]
+pub extern "C" fn ie_assets_incidents(
+    id: u64,
+    receive: Option<extern "C" fn(*const u8, usize, *mut std::ffi::c_void)>,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    let (Some(c), Some(receive)) = (get(id), receive) else { return 0 };
+    let data = c.incident_bundle();
+    receive(data.as_ptr(), data.len(), context);
+    1
+}

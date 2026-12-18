@@ -31,13 +31,20 @@ impl Telemetry {
             return;
         };
         let w = &mut *guard;
+        if w.max.connected && w.max.foreground && s.foreground && !s.connected {
+            self.events.record("disconnect", &[]);
+        }
         w.samples += 1;
         w.max.foreground = s.foreground;
         w.max.connected = s.connected;
         w.max.combat |= s.combat;
-        w.max.stalled |= s.stalled;
-        w.max.frame_ms = w.max.frame_ms.max(s.frame_ms);
-        w.max.rtt_ms = w.max.rtt_ms.max(s.rtt_ms);
+        w.max.stalled |= s.foreground && s.stalled;
+        if s.foreground {
+            w.max.frame_ms = w.max.frame_ms.max(s.frame_ms);
+        }
+        if s.foreground && s.connected {
+            w.max.rtt_ms = w.max.rtt_ms.max(s.rtt_ms);
+        }
         w.max.jitter_ms = w.max.jitter_ms.max(s.jitter_ms);
         w.max.queued_bytes = w.max.queued_bytes.max(s.queued_bytes);
         if now.saturating_duration_since(*w.last.get_or_insert(now)) >= Duration::from_secs(5) {
@@ -45,6 +52,11 @@ impl Telemetry {
                 w,
                 Window {
                     last: Some(now),
+                    max: Sample {
+                        foreground: s.foreground,
+                        connected: s.connected,
+                        ..Sample::default()
+                    },
                     ..Default::default()
                 },
             );

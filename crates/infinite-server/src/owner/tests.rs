@@ -44,6 +44,8 @@ async fn local_only_authenticated_and_bounded() {
         ("/api/pair/issue",key.expose(),"localhost",405),
         ("/api/0/state","bad","localhost",401),
         ("/api/0/log","bad","localhost",401),
+        ("/api/0/incidents","bad","localhost",401),
+        ("/api/0/incidents?path=accounts",key.expose(),"localhost",403),
         ("/api/0/log?file=accounts","bad","localhost",403),
         ("/api/0/state",key.expose(),"example.test",403),
         ("/api/0/state",key.expose(),"localhost\r\nOrigin: https://example.test",403),
@@ -60,6 +62,10 @@ async fn local_only_authenticated_and_bounded() {
     }
     let reply=get("/api/nodes",key.expose(),"localhost").await;
     assert!(reply.contains(r#"["zone \"A\""]"#));
+    let report=get("/api/0/incidents",key.expose(),"localhost").await;
+    assert!(report.starts_with("HTTP/1.1 200") && report.contains("infinite-incident"));
+    assert!(!report.contains(key.expose()) && !report.contains("zone"));
+    assert!(request(&console,"POST","/api/0/incidents",key.expose(),"localhost","").await.starts_with("HTTP/1.1 405"));
     let log=get("/api/0/log",key.expose(),"localhost").await;
     assert!(log.starts_with("HTTP/1.1 200") && log.contains(r#""event":"start""#));
     assert!(!log.contains(key.expose()) && !log.contains("zone") && !log.contains("socket"));
@@ -88,6 +94,8 @@ async fn fixed_tunnel_updates_local_switches_once_and_never_exports_credentials(
     let agent=Console::start(0,peer.clone(),vec![p.edge("source",&host)]).await.unwrap();
     let key=Key::generate().unwrap();
     let hub=Console::start(0,key.clone(),vec![Node::tunnel("relay",agent.port(),peer.clone())]).await.unwrap();
+    let pack=request(&hub,"GET","/api/0/incidents",key.expose(),"localhost","").await;
+    assert!(pack.contains("infinite-incident") && !pack.contains(peer.expose()));
     let log=request(&hub,"GET","/api/0/log",key.expose(),"localhost","").await;
     assert!(log.contains(r#""side":"server""#) && !log.contains(peer.expose()));
     let state=request(&hub,"GET","/api/0/state",key.expose(),"localhost","").await;

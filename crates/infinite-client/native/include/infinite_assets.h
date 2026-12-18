@@ -27,6 +27,9 @@ int64_t ie_assets_read(uint64_t id, const char *path, size_t length,
 int64_t ie_assets_read_range(uint64_t id, const char *path, size_t length,
                              size_t offset, void *out, size_t count);
 int64_t ie_assets_status(uint64_t id, void *out, size_t capacity);
+// On success calls receive exactly once. Copy the UTF-8 JSON before returning.
+// Neither the callback nor its context is retained. Returns 1 on success.
+int32_t ie_assets_incidents(uint64_t id, void (*receive)(const uint8_t*, size_t, void*), void *context);
 void ie_assets_close(uint64_t id);
 #ifdef __cplusplus
 }

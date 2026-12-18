@@ -532,3 +532,23 @@ fn runtime_windows_keep_spikes_and_omit_credentials_and_paths() {
     assert!(!data.to_string().contains("https"));
     assert!(!data.to_string().contains("map.bin"));
 }
+
+#[test]
+fn incident_export_catches_live_loss_and_filters_background_samples() {
+    let inner=state(&[b"test"]);
+    let log=logging::Telemetry::new(None);
+    let at=Instant::now();
+    log.sample(Sample{foreground:false,frame_ms:700,rtt_ms:550,..normal()}, &inner,at);
+    log.sample(normal(), &inner,at+Duration::from_secs(5));
+    let raw=||serde_json::from_str::<serde_json::Value>(&log.events.incident_bundle()).unwrap();
+    assert_eq!(raw()["incidents"].as_array().unwrap().len(),0);
+    log.sample(Sample{connected:false,..normal()}, &inner,at+Duration::from_secs(6));
+    log.sample(Sample{combat:true,stalled:true,frame_ms:400,rtt_ms:420,..normal()}, &inner,at+Duration::from_secs(10));
+    let pack=raw();
+    let c=&pack["incidents"][0];
+    let codes=c["signals"].as_array().unwrap().iter().map(|v|v["code"].as_str().unwrap()).collect::<Vec<_>>();
+    for code in ["frame_stall","input_stall","link_delay","disconnect"] {assert!(codes.contains(&code))}
+    assert_eq!(c["complete"],false);
+    assert!(!pack.to_string().contains("127.0.0.1"));
+    assert!(!pack.to_string().contains("map.bin"));
+}

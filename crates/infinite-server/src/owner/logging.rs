@@ -85,7 +85,7 @@ fn sample(log: &RunLog, host: &Host, lane: u64, epoch: u64, maps: &[CheckpointHe
             ("queueSamples", q.samples as u64),
             (
                 "queueAgeMs",
-                q.last_sample_age_ms.unwrap_or_default() as u64,
+                q.last_sample_age_ms.unwrap_or(u32::MAX as u64),
             ),
             ("queueP95Us", q.p95_us as u64),
             ("queueMaxUs", q.max_us as u64),
@@ -100,6 +100,10 @@ fn sample(log: &RunLog, host: &Host, lane: u64, epoch: u64, maps: &[CheckpointHe
             (
                 "unsafeMaps",
                 maps.iter().filter(|m| m.blocks_release()).count() as u64,
+            ),
+            (
+                "checkpointFailures",
+                maps.iter().filter(|m| m.consecutive_failures > 0).count() as u64,
             ),
             ("rejected", ingress.recent_rejections as u64),
             ("bans", ingress.suspensions as u64),

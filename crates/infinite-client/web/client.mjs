@@ -681,7 +681,10 @@ export class NativeClient {
       }
       this._clearAttack();
     }
-    if (this.combatTiming?.pending.size) this.combatTiming.confirm(received,performance.now());
+    if (this.combatTiming?.pending.size) {
+      const exact=this.combatTiming.confirm(received,performance.now());
+      if (exact) this.onCombatConfirm?.(exact);
+    }
     if (received >= this.seq) this._assist?.cancel();
     if (received > this.lastAckedServerSeq) this.lastAckedServerSeq = received;
     const state = this.unackedMove;

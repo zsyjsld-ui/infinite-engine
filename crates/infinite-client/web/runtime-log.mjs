@@ -1,13 +1,16 @@
 // A support export is deliberately independent of the detailed developer
 // snapshot. Never serialize a socket, error, account, URL or renderer object.
+import {Incidents} from './incidents.mjs';
+
 const fields = new Map(Object.entries({
   start:[], hidden:[], visible:[], focus:[], blur:[], pagehide:[], pageshow:[],
   error:[], rejection:[], context_lost:[], context_restored:[],
-  connect:['handover'], open:['wt'], ready:['wt'], close:['wt','code'],
-  scene:['is3d','elapsedMs'], recovery:['active','focused'],
+  connect:['handover'], open:['wt'], ready:['wt'], close:['wt','code','unexpected'],
+  combat:['confirmMs','queuedBytes','uplinkBusy'],
+  loading:['elapsedMs'], scene:['is3d','elapsedMs'], recovery:['active','focused'],
   window:['elapsedMs','frames','longFrames','worstGapMs','submitMaxMs',
     'nativeGapMs','nativeLagMs','timerLateMs','fallbackFrames','rttMs',
-    'jitterMs','bufferedBytes','queue','focused','hidden','skipped'],
+    'jitterMs','bufferedBytes','queue','focused','hidden','skipped','combatCount','confirmMaxMs'],
 }));
 const LIMIT=128;
 const number=x=>Number.isSafeInteger(x) && x>=0 ? x : 0;
@@ -36,6 +39,7 @@ export class RuntimeLog {
     this.run=Date.now();
     this.seq=this.evicted=this.skipped=0;
     this.events=[]; this.previous=[];
+    this.incidents=new Incidents(host,previousEvents);
     this.reset(this.base);
     this.storage='memory';
     this.add('start');
@@ -68,6 +72,7 @@ export class RuntimeLog {
     (this.last??=new Map()).set(event,now);
     const row=entry(event,data,this.run,++this.seq,Date.now(),metric(now-this.base));
     this.events.push(row);
+    this.incidents.record(row,this.events);
     if (this.events.length>LIMIT) {this.events.shift();this.evicted++}
   }
   persist() {
@@ -91,9 +96,18 @@ export class RuntimeLog {
   }
   reset(now) {
     this.at=now;
+    this.confirmMax=this.combatCount=0;
     this.frames=this.long=this.gap=this.submit=this.fallback=0;
     this.rtt=this.jitter=this.buffered=this.queue=undefined;
   }
+  combat(row) {
+    const ms=row.ack-row.at;
+    if (this.host.document?.hidden || !Number.isFinite(ms) || ms<0) return;
+    this.confirmMax=Math.max(this.confirmMax,ms);
+    this.combatCount++;
+    if (ms>=250) this.add('combat',{confirmMs:ms,queuedBytes:row.queuedBytes,uplinkBusy:Number(!!row.uplinkBusy)});
+  }
+  incidentBundle() {return JSON.stringify(this.incidents.bundle(this))}
   focused() {return Number(!!this.host.document?.hasFocus?.())}
   // No per-frame allocations, file calls, additional RAF or GPU queries.
   frame(pacer,submit,link,queue) {
@@ -116,6 +130,7 @@ export class RuntimeLog {
     if (now-this.at<250) return;
     const hidden=Number(!!this.host.document?.hidden);
     if (!hidden || this.frames) this.add('window',{
+      combatCount:this.combatCount,confirmMaxMs:this.confirmMax,
       elapsedMs:now-this.at,frames:this.frames,longFrames:this.long,
       worstGapMs:this.gap,submitMaxMs:this.submit,nativeGapMs:pacer.nativeGapMs,
       nativeLagMs:pacer.nativeLagMs,timerLateMs:pacer.timerLateMs,
@@ -137,6 +152,7 @@ export class RuntimeLog {
       webglcontextlost:'context_lost',webglcontextrestored:'context_restored'})) {
       on(h,name,e=>{
         if ((name==='focus'||name==='blur') && e.target!==h) return;
+        if (name==='pagehide') this.sample(pacer);
         this.add(code);
         if (name==='pagehide' || code==='error' || code==='rejection') this.persist();
       });

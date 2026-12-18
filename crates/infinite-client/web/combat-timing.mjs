@@ -47,6 +47,7 @@ export class CombatTiming {
       this.awaitingDraw=entry;
       if (this.history.length===128) this.history.shift();
       this.history.push(entry);
+      return entry;
     }
   }
 

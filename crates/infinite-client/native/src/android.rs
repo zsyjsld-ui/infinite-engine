@@ -127,3 +127,15 @@ pub extern "system" fn Java_org_infinite_assets_NativeAssets_status(
         .map(|a| a.into_raw())
         .unwrap_or(null_mut())
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_infinite_assets_NativeAssets_incidents(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jbyteArray {
+    let Some(c) = get(id as u64) else { return null_mut() };
+    env.byte_array_from_slice(c.incident_bundle().as_bytes())
+        .map(|a| a.into_raw())
+        .unwrap_or(null_mut())
+}

@@ -161,7 +161,7 @@ impl Pairing {
         if action=="status" && input.is_empty() {
             return Ok(c.primary().map_or(0,|t|t.id).to_string())
         }
-        if !matches!(action,"state"|"log"|"preview"|"live"|"save") {return Err(403)}
+        if !matches!(action,"state"|"log"|"incidents"|"preview"|"live"|"save") {return Err(403)}
         let (id,body)=input.split_once('/').ok_or(400u16)?;
         let target=id.parse::<u32>().map_err(|_|400u16)?;
         if target==c.id {return self.portal_local(action,body).await}
@@ -178,7 +178,7 @@ impl Pairing {
     async fn portal_local(self:&Arc<Self>,action:&str,body:&str)->Result<String,u16> {
         self.active_control()?;
         match action {
-            "state"|"log"|"preview"=>self.local().handle(action,body).await,
+            "state"|"log"|"incidents"|"preview"=>self.local().handle(action,body).await,
             "live"|"save"=>self.manage(self.site.id(),action,body).await,
             _=>Err(403),
         }

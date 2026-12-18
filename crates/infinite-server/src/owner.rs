@@ -262,6 +262,7 @@ impl Local {
     async fn checked(&self, action:&str, body:&str, valid:impl FnOnce()->bool+Send+'static)->Result<String,u16> {
         match action {
             "log" if body.is_empty() => Ok(self.log.snapshot()),
+            "incidents" if body.is_empty() => Ok(self.log.incident_bundle()),
             "state" => {
                 // Joining publishes its link before activation. Briefly wait
                 // for configuration commit rather than report a false outage.

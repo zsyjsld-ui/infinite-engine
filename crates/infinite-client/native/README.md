@@ -8,6 +8,14 @@
 
 启用后，在该目录下的 `infinite-runtime/current.jsonl` 和 `previous.jsonl` 轮转。可把复制这两个文件的操作放在宿主的反馈页，由玩家主动分享。未指定时仅记录内存窗口，Rust 可通过 `Client::diagnostics()` 取 JSON。原有 C 和 Java 调用端需要传入目录才能取文件。Rust 直接构造 `Options` 时新增 `diagnostics_dir: None` 或指定目录。旧版 JSON 可以省略该字段。
 
+在反馈页提供「导出故障包」按钮，在工作线程调用以下任一接口，将 UTF-8 JSON 保存为本地文件，再由玩家主动分享。只要持有有效客户端，未启用磁盘日志也可以导出内存中的记录。
+
+- Rust 使用 `Client::incident_bundle()`。
+- Windows 使用 `ie_assets_incidents(id, receive, context)`。成功时同步回调一次并返回 1。回调内复制长度指定的字节，指针只在本次回调中有效，不含结尾零字节。句柄失效或回调为空时返回 0。
+- Android 使用 `NativeAssets.incidentBundle()` 取得 `byte[]`。请同时更新 Java 包装类与原生库。
+
+配置 `diagnostics_dir` 后，最近三段异常另存为 `infinite-runtime/incidents.v1`。下次成功打开时自动恢复。若 JSON 中 `loading` 为真，稍后再取一次。不要直接分享内部缓存。接入流程与限制见[故障包与自动诊断](../../../docs/CORE.md#故障包与自动诊断)。
+
 记录依赖宿主持续调用采样和切图完成接口。5 秒窗口汇总帧间隔、游戏回执、排队峰值和互传累计字节数。只使用该库时无法记录应用在调用库之前发生的崩溃。字段和诊断步骤见[运行日志与问题复现](../../../docs/CORE.md#运行日志与问题复现)。
 
 ## 接入顺序

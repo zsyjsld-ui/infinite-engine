@@ -2,6 +2,7 @@ import { AdaptiveTransport, NativeClient, targetRadius } from './client.mjs';
 import { SessionPool, watchSocket } from './session.mjs';
 import { SpriteView, prepareScene } from './renderer.mjs';
 import { RuntimeLog } from './runtime-log.mjs';
+import { incidentSummary } from './incidents.mjs';
 import { attachHealth } from './health-panel.mjs';
 import { FramePacer, personalCombat, playing, startFrameLoop, watchFrameInput } from './frame-pacing.mjs';
 import { inputPoint, viewMove } from './ground-view.mjs';
@@ -416,6 +417,7 @@ async function connect(handover = null) {
   const targetMap = handover ? handover.mapId : (session.mapId ?? boot.scene.mapId);
   if ((!handover || targetMap != null) && activeMapId !== targetMap) {
     $('loading').style.display = '';
+    watchLoading();
     $('loading').textContent = '正在加载目标地图…';
     const mapStarted=performance.now();
     try {
@@ -579,7 +581,12 @@ async function connect(handover = null) {
       }
       if (client.ready) {
         capacityRetries = 0;
-        $('loading').style.display = 'none';
+        if ($('loading').style.display !== 'none') {
+          $('loading').style.display = 'none';
+          clearTimeout(loadingTimer);
+          $('loading-incident').hidden=true;
+          if (!diagnostics) $('trace').hidden=true;
+        }
         if (!heartbeat) {
           heartbeat = setInterval(() => {
             metrics.sentBytes += client.retryApplication?.(socket, us()) ?? 0;
@@ -618,7 +625,8 @@ async function connect(handover = null) {
 
   ws.onclose = event => {
     if (generation !== connection) return;
-    runtimeLog.add('close',{wt:Number(!!ws.isWebTransport),code:event?.code});
+    runtimeLog.add('close',{wt:Number(!!ws.isWebTransport),code:event?.code,
+      unexpected:Number(!hidden && !maintenance && ![1000,1001].includes(event?.code))});
     socketWatch?.stop();
     stopMaintenance?.();
     maintenance = false;
@@ -1274,7 +1282,7 @@ $('diagnostics').onclick = () => {
   if (!diagnostics) client?.combatTiming?.cancelFence();
   metricsAt = -Infinity;
   $('metrics').style.display = diagnostics ? 'block' : 'none';
-  $('export').hidden = $('runtime-log').hidden = !diagnostics;
+  $('export').hidden = $('runtime-log').hidden = $('incident-pack').hidden = !diagnostics;
   if (!diagnostics) $('trace').hidden = true;
 };
 $('reconnect').onclick = () => {
@@ -1357,15 +1365,37 @@ globalThis.infiniteDiagnostics = () => ({
     : null,
 });
 
-$('runtime-log').onclick = () => {
+$('runtime-log').onclick = () => downloadSupport(false);
+$('incident-pack').onclick = $('loading-incident').onclick = () => downloadSupport(true);
+let loadingTimer, feedbackTimer;
+function watchLoading() {
+  clearTimeout(loadingTimer);
+  const start=performance.now();
+  $('loading-incident').hidden=true;
+  loadingTimer=setTimeout(()=>{
+    if ($('loading').style.display==='none') return;
+    $('loading-incident').hidden=false;
+    if (!document.hidden) runtimeLog.add('loading',{elapsedMs:performance.now()-start});
+  },8000);
+  loadingTimer?.unref?.();
+}
+function downloadSupport(incident) {
   runtimeLog.sample(pacer);
-  const text=runtimeLog.export();
+  const text=incident?runtimeLog.incidentBundle():runtimeLog.export();
+  if (incident) {
+    const feedback=$('incident-summary');
+    feedback.textContent=incidentSummary(JSON.parse(text));
+    feedback.hidden=false;
+    clearTimeout(feedbackTimer);
+    feedbackTimer=setTimeout(()=>{feedback.hidden=true},7000);
+    feedbackTimer?.unref?.();
+  }
   $('trace').value=text;
   $('trace').hidden=false;
   try {
     const link=document.createElement('a');
     link.href=URL.createObjectURL(new Blob([text],{type:'application/json'}));
-    link.download='infinite-web-'+Date.now()+'.json';
+    link.download=(incident?'infinite-incident-web-':'infinite-web-')+Date.now()+'.json';
     link.click();
     setTimeout(()=>URL.revokeObjectURL(link.href),30000);
   } catch { /* Copy the text in the panel on browsers without downloads. */ }
@@ -1465,6 +1495,7 @@ async function activateScene(bundle, generation, prepared, request = new AbortCo
     void loader.release.prefetch(hints,undefined,view.resourceBudget);
   }
   client = nextClient;
+  if (battle) client.onCombatConfirm=row=>runtimeLog.combat(row);
   worldInteraction.setView(view);
   lastSample = null;
   smartCursor.clear();
@@ -1535,6 +1566,7 @@ async function assetOptions() {
   return {assetPin,delivery};
 }
 
+watchLoading();
 try {
   loader = new StagedResourceLoader({
     ...await assetOptions(),
@@ -1588,6 +1620,8 @@ try {
   startFrameLoop(pacer,draw,globalThis,()=>client?.ready && !hidden && !!view && !view.contextLost);
   await connect();
 } catch (e) {
+  clearTimeout(loadingTimer);
+  $('loading-incident').hidden=false;
   $('loading').textContent = '启动失败：' + e.message;
   error(e);
 }

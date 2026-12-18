@@ -390,18 +390,36 @@ $('profile').onsubmit=async e=>{
   await update('save',draft.version+'\n'+serialize(v),'保存 '+names[current]+' 的部署配置？',[...lines,'当前服务保持运行，重启后生效。']);
 };
 $('restore').onclick=()=>{draft=nodes[current];fill(draft.running);edit=true;details()};
-$('runtime-log').onclick=async()=>{
+$('runtime-log').onclick=()=>downloadLog(false);
+$('incident-pack').onclick=()=>downloadLog(true);
+async function downloadLog(incident){
   const index=current;
-  const button=$('runtime-log');
+  const button=$(incident?'incident-pack':'runtime-log');
   button.disabled=true;
   try {
-    const data=await api(index+'/log');
-    if(data?.schema!==1 || !Array.isArray(data.events)) throw Error('此节点未提供运行日志');
+    const data=await api(index+(incident?'/incidents':'/log'));
+    if(data?.schema!==1 || !Array.isArray(incident?data.incidents:data.events))
+      throw Error('此节点未提供对应诊断数据，请检查节点版本。');
+    if(incident && data.loading) throw Error('正在恢复上次的故障记录，请稍后再导出。');
     const link=document.createElement('a');
     link.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
-    link.download='infinite-server-'+index+'-'+Date.now()+'.json';
+    link.download=(incident?'infinite-incident-server-':'infinite-server-')+index+'-'+Date.now()+'.json';
     link.click();
     setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+    if (incident) {
+      const count=data.incidents.length;
+      const message=count?'已导出 '+count+' 段故障记录。':'未触发自动诊断，已导出近期运行记录。';
+      const labels=new Map(Object.entries({
+        save_wait:'存档等待',save_failed:'归档失败',drain_retry:'重新排空存档',slow_drain:'排空缓慢',
+        combat_queue:'战斗指令排队',tick_delay:'模拟步延迟',checkpoint_failure:'检查点失败',
+        service_error:'服务异常',slow_write:'磁盘慢写',
+      }));
+      const signals=data.incidents[0]?.signals?.map(s=>labels.get(s.code)).filter(Boolean).join('、');
+      const partial=data.incidents.some(c=>!c.complete || c.afterTruncated);
+      hint(message+(signals?'最近记录到'+signals+'。':'')+(partial?'部分故障的后续记录尚不完整。':'')+
+        (data.incidentErrors || data.diskDropped?'请检查日志目录权限和可用空间。':''));
+      return;
+    }
     hint('已导出本次运行的近期记录 '+data.events.length+' 条'+
       (data.diskDropped?'，有 '+data.diskDropped+' 条未写入磁盘，请检查磁盘空间和权限。':'。'));
   } catch(e) { hint(e.message); }

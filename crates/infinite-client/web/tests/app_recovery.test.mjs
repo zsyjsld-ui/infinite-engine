@@ -80,8 +80,9 @@ test('session retries recover without a page reload or another render loop', asy
   await import('../app.mjs');
   assert.equal(frames.length,1);
   for (const delay of [1500,3000,4000]) {
-    assert.equal(timers.size,1);
-    const [id,retry]=[...timers][0];
+    assert.equal(timers.size,2);
+    assert.equal([...timers.values()].filter(t=>t.delay===8000).length,1);
+    const [id,retry]=[...timers].find(([,t])=>t.delay!==8000);
     assert.ok(retry.delay>=delay && retry.delay<delay*1.5);
     if (delay===4000) {
       assert.match(el('status').textContent,/排队中 17 人/);
@@ -93,7 +94,13 @@ test('session retries recover without a page reload or another render loop', asy
     await new Promise(resolve=>setImmediate(resolve));
   }
   assert.equal(sockets.length,1);
-  assert.equal(timers.size,0);
+  assert.equal(timers.size,1);
+  const [watchdog,loading]=[...timers][0];
+  assert.equal(loading.delay,8000);
+  assert.equal(el('loading-incident').hidden,true);
+  timers.delete(watchdog);
+  loading.cb();
+  assert.equal(el('loading-incident').hidden,false);
   el('reconnect').onclick();
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(sockets.length,2);
@@ -101,6 +108,7 @@ test('session retries recover without a page reload or another render loop', asy
   for (const fifthByte of [1,2,129,131]) {
     latest.onmessage({data:Uint8Array.of(73,83,71,49,fifthByte).buffer});
   }
+  assert.equal(el('loading-incident').hidden,true);
   assert.equal(samples,2,'each message with a decoded authority advance is sampled exactly once');
   assert.equal(frames.length,1);
   document.hidden=false;
@@ -280,8 +288,9 @@ test('battle WT failure obtains a fresh grant before the WS hello', async t => {
   await import('../app.mjs?fallback');
   assert.equal(attempts, 1, ui.textContent);
   assert.equal(sockets.length, 0);
-  assert.equal(timers.size, 1, ui.textContent);
-  const retry = [...timers.values()][0];
+  assert.equal(timers.size, 2, ui.textContent);
+  assert.equal([...timers.values()].filter(t=>t.delay===8000).length,1);
+  const retry = [...timers.values()].find(t=>t.delay!==8000);
   assert.ok(retry.delay >= 150 && retry.delay < 500);
   retry.cb();
   await new Promise(resolve => setImmediate(resolve));

@@ -184,7 +184,7 @@ impl Pairing {
                     "unlink-host"=>self.detach_worker(credential,input).await,
                     "control-check"|"control-stage"|"control-probe"|"control-arm"=>
                         self.install(action,input,Some(credential)).await,
-                    "state"|"log"|"preview"=>self.local().handle(action,input).await,
+                    "state"|"log"|"incidents"|"preview"=>self.local().handle(action,input).await,
                     "save"|"live"=>self.legacy(action,input,Some(credential)).await,
                     "offer"|"validate"|"stage"|"verify"|"activate" if !self.installed()=>
                         self.local().setup(action,input).await,
