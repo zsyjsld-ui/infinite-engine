@@ -89,13 +89,22 @@ async fn cutover_cannot_retire_replacement_waiting_for_welcome() {
     assert!(redirect().is_none(), "stale registry entry must not redirect the new player");
     assert_eq!(players(&host), 1);
     assert!(old_rx.try_recv().is_err());
+    assert!(rx.try_recv().is_err());
     publish(&host, shard, &replacement, tx);
     drop(turn);
     host.shared.detach_from_shard(shard, old.internal_account_id, old.session_epoch).await;
+    let turn = host.shared.simulation_turn.lock().await;
     assert_eq!(players(&host), 1, "late disconnect must not evict the replacement");
+    // The worker may have queued ordinary battle updates when detach took
+    // the simulation lock. No control frame may precede the real cutover.
+    while let Ok(update) = rx.try_recv() {
+        assert!(!update.starts_with(b"NC01"), "unexpected early redirect");
+    }
     let wire = redirect().unwrap();
     assert_eq!(rx.try_recv().unwrap(), wire.encode().unwrap());
+    assert!(rx.try_recv().is_err());
     assert_eq!(players(&host), 0);
+    drop(turn);
     host.shutdown().await;
 }
 
