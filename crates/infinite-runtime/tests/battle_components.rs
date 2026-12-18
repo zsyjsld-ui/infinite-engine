@@ -12,3 +12,85 @@ fn setup()->(BattleRuntime,EntityId,EntityId){let r=MovementRuntime::new(Collisi
 
 #[test]fn selecting_skill_preserves_unrelated_manual_movement(){let(mut b,_,_)=setup();b.submit(t(1),1,BattleInput::Move(Input::Direction{x:32767,y:0})).unwrap();b.submit(t(1),2,BattleInput::Skill(2)).unwrap();assert_eq!(b.view(1).unwrap().retired_sequence,0);b.step().unwrap();assert_eq!(b.movement().view(1).unwrap().input,Input::Direction{x:32767,y:0});}
 #[test]fn buff_kind_conflict_rejects_before_resource_or_cooldown(){let(mut b,owner,_)=setup();let id=b.apply_periodic(PeriodicEffect{source:owner,target:owner,key:3,kind:PeriodicKind::Heal,amount:n(1),first_delay:1000,interval:NonZeroU16::new(1000).unwrap(),pulses:NonZeroU16::new(1).unwrap(),refresh:PeriodicRefresh::Replace}).unwrap().id;assert!(b.submit(t(1),1,BattleInput::Skill(3)).is_err());assert_eq!(b.movement().world().resource(owner).unwrap().current,100);b.cancel_effect(id).unwrap();b.submit(t(1),1,BattleInput::Skill(3)).unwrap();assert_eq!(b.movement().world().resource(owner).unwrap().current,85);}
+
+fn project_owner(b: &mut BattleRuntime, owner: EntityId, stream: u64) -> Vec<u8> {
+    b.publish_components().unwrap();
+    let mut frame = ComponentFrame::new(n(256));
+    frame.capture(b.movement().world()).unwrap();
+    let view = ViewRect { min: GridPosition::default(), max: GridPosition { x: 5000, y: 5000 } };
+    let mut sender = ComponentSender::new_with_definitions(stream, Some(owner));
+    sender.prepare(&frame, view).unwrap().unwrap().to_vec()
+}
+
+fn advance_clock(b: &mut BattleRuntime, ticks: usize) {
+    for _ in 0..ticks {
+        b.step().unwrap();
+        b.clear_feedback();
+    }
+}
+
+#[test]
+fn live_renewal_preserves_damage_position_cooldown_and_buff_but_rejects_stale_writes() {
+    let (mut b, owner, _) = setup();
+    let old = t(1);
+    let fresh = ControlToken { epoch: 2, ..old };
+    let cast = BattleInput::Skill(3);
+    b.submit(old, 1, cast).unwrap();
+    let previous = project_owner(&mut b, owner, 11);
+    let position = GridPosition { x: 1850, y: 2000 };
+    b.relocate(old, position).unwrap();
+    b.apply_trusted_damage(old, 11).unwrap();
+    b.restore_resource(old, 5).unwrap();
+    advance_clock(&mut b, 6);
+    b.revoke(old).unwrap();
+    b.renew(fresh).unwrap();
+    let effect = b.movement().world().next_effect_milliseconds().unwrap().unwrap();
+    assert!(b.submit(old, 2, BattleInput::CancelBuff(effect.id)).is_err());
+    assert!(b.relocate(old, GridPosition { x: 50, y: 50 }).is_err());
+    assert!(b.apply_trusted_damage(old, 9).is_err());
+    assert!(b.submit(fresh, 1, cast).is_err());
+    let image = b.snapshot_player(fresh).unwrap();
+    assert_eq!((image.health.current, image.position), (89, position));
+    let mut replica = ComponentReplica::new_with_definitions(12);
+    replica.apply(&project_owner(&mut b, owner, 12)).unwrap();
+    assert!(replica.apply(&previous).is_err());
+    let field = |kind, instance, slot| replica.states().iter().find(|v|
+        v.entity == owner && v.record.key == ComponentKey { kind, instance }
+    ).unwrap().record.fields.get(slot);
+    assert_eq!(field(ComponentKind::Attributes, 1, 1), Some(90));
+    assert_eq!(field(ComponentKind::Skill, 3, 7), Some(1000));
+    assert_eq!(field(ComponentKind::Effect, effect.id.0.index, 4), Some(120_000));
+}
+
+#[test]
+fn restarted_player_uses_remaining_cooldown_for_both_owner_replica_and_next_cast() {
+    let (mut b, _, _) = setup();
+    let cast = BattleInput::Skill(3);
+    b.submit(t(1), 1, cast).unwrap();
+    b.apply_trusted_damage(t(1), 11).unwrap();
+    advance_clock(&mut b, 6);
+    b.revoke(t(1)).unwrap();
+    let bytes = b.retire_player(t(1)).unwrap().encode_snapshot();
+    let saved = OfflinePlayer::decode_snapshot(&bytes, 300).unwrap();
+
+    let (mut restored, _, _) = setup();
+    restored.despawn_attached(t(1)).unwrap();
+    let token = ControlToken { id: 1, epoch: 2 };
+    let profile = TargetedAttack { skill: 1, timing_ms: CadenceTiming { cooldown: 1000, recovery: None },
+        windup_ms: 600, range: 1000, damage: n(10), require_sight: false };
+    let owner = restored.attach(token, saved.position, 0, saved.health.current, saved.health.maximum, profile).unwrap();
+    restored.restore_player(token, &saved).unwrap();
+    let mut replica = ComponentReplica::new_with_definitions(12);
+    replica.apply(&project_owner(&mut restored, owner, 12)).unwrap();
+    let skill = replica.states().iter().find(|v| v.entity == owner
+        && v.record.key == ComponentKey { kind: ComponentKind::Skill, instance: 3 }).unwrap();
+    assert_eq!(skill.record.fields.get(7), Some(700));
+    assert_eq!(restored.snapshot_player(token).unwrap().health.current, 89);
+    advance_clock(&mut restored, 13);
+    assert!(restored.submit(token, 1, cast).is_err());
+    assert_eq!(restored.movement().world().resource(owner).unwrap().current, 85);
+    advance_clock(&mut restored, 1);
+    restored.submit(token, 2, cast).unwrap();
+    assert!(restored.submit(token, 2, cast).unwrap().duplicate);
+    assert_eq!(restored.movement().world().resource(owner).unwrap().current, 70);
+}
