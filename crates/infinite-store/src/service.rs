@@ -88,7 +88,29 @@ pub enum CompletionKind{Commit(Result<CommitReceipt,JournalError>),Checkpoint(Re
 pub struct Completion{pub ticket:u64,pub kind:CompletionKind}
 pub struct Shutdown{pub completions:Vec<Completion>,pub worker:Result<(),ServiceError>}
 enum CommandKind{Commit{expected:Option<JournalMark>,changes:Vec<Change>},Checkpoint}
-struct Command{ticket:Ticket,kind:CommandKind}
+enum Command {
+    Write { ticket: Ticket, kind: CommandKind },
+    CheckTables { tables: Vec<u16>, reply: mpsc::Sender<[u8; 32]> },
+}
+
+// Only shared projections need this check. Hash the ordered rows of the
+// claimed tables on demand, without retaining a second copy of the journal.
+pub(crate) fn table_digest(rows: &crate::Records, tables: &[u16]) -> [u8; 32] {
+    use crate::RecordKey;
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for &table in tables {
+        let start = RecordKey { table, id: 0 };
+        let end = RecordKey { table, id: u64::MAX };
+        for (key, value) in rows.range(start..=end) {
+            digest.update(table.to_le_bytes());
+            digest.update(key.id.to_le_bytes());
+            digest.update((value.len() as u64).to_le_bytes());
+            digest.update(value);
+        }
+    }
+    digest.finalize().into()
+}
 struct Reservation{bytes:usize,ticket:Ticket}
 pub struct JournalService{status:crate::JournalStatus,sender:Option<SyncSender<Command>>,receiver:Receiver<Completion>,worker:Option<JoinHandle<Result<(),JournalError>>>,pending:BTreeMap<u64,Reservation>,bytes:usize,next:u64,options:ServiceOptions,limits:Limits,mark:JournalMark,lost:bool,telemetry:Arc<SharedTelemetry>}
 fn complete(sender:&mpsc::Sender<Completion>,ticket:&Ticket,kind:CompletionKind){ticket.state.store(FINISHED,Ordering::Release);let _=sender.send(Completion{ticket:ticket.id,kind});}
@@ -255,12 +277,21 @@ fn work(mut journal:Journal,receiver:Receiver<Command>,sender:mpsc::Sender<Compl
   }
   if disconnected{if checkpoint.is_none()&&prune.is_none(){break;}thread::sleep(Duration::from_millis(5));continue;}
   let command=match receiver.recv_timeout(Duration::from_millis(5)){Ok(c)=>c,Err(RecvTimeoutError::Timeout)=>continue,Err(RecvTimeoutError::Disconnected)=>{disconnected=true;continue;}};
-  if command.ticket.state.compare_exchange(QUEUED,CLAIMED,Ordering::AcqRel,Ordering::Acquire).is_err(){complete(&sender,&command.ticket,CompletionKind::Cancelled);continue;}
-  match command.kind{
+  let (ticket, kind) = match command {
+      Command::Write { ticket, kind } => (ticket, kind),
+      Command::CheckTables { tables, reply } => {
+          if !journal.stopped() {
+              let _ = reply.send(table_digest(journal.records(), &tables));
+          }
+          continue;
+      }
+  };
+  if ticket.state.compare_exchange(QUEUED,CLAIMED,Ordering::AcqRel,Ordering::Acquire).is_err(){complete(&sender,&ticket,CompletionKind::Cancelled);continue;}
+  match kind{
    CommandKind::Commit{expected,changes}=>{
     let result=journal.commit(expected.unwrap_or_else(||journal.mark()),&changes);
     telemetry.refresh_from_journal(&journal);
-    complete(&sender,&command.ticket,CompletionKind::Commit(result));
+    complete(&sender,&ticket,CompletionKind::Commit(result));
     let backoff_ready=auto_backoff_until.is_none_or(|until|Instant::now()>=until);
     if checkpoint.is_none()&&prune.is_none()&&!journal.stopped()&&backoff_ready&&auto_policy.should_trigger(journal.retained_log_files(),journal.retained_log_bytes()){
      if let Ok(Some(job))=journal.begin_checkpoint(){
@@ -280,14 +311,14 @@ fn work(mut journal:Journal,receiver:Receiver<Command>,sender:mpsc::Sender<Compl
      let p=prune.take().unwrap();
      settle_prune_job(&mut journal,&sender,&telemetry,p,&mut auto_error,&mut auto_failures,&mut auto_backoff_until);
     }
-    if checkpoint.is_some()||prune.is_some(){complete(&sender,&command.ticket,CompletionKind::Checkpoint(Err(JournalError::CheckpointBusy)));continue;}
+    if checkpoint.is_some()||prune.is_some(){complete(&sender,&ticket,CompletionKind::Checkpoint(Err(JournalError::CheckpointBusy)));continue;}
     match journal.begin_checkpoint(){
      Ok(Some(job))=>match thread::Builder::new().name("infinite-checkpoint".into()).spawn(move||job.prepare()){
-      Ok(worker)=>{telemetry.checkpoint_in_progress.store(true,Ordering::Release);checkpoint=Some((Some(command.ticket),worker));}
-      Err(e)=>complete(&sender,&command.ticket,CompletionKind::Checkpoint(Err(e.into())))
+      Ok(worker)=>{telemetry.checkpoint_in_progress.store(true,Ordering::Release);checkpoint=Some((Some(ticket),worker));}
+      Err(e)=>complete(&sender,&ticket,CompletionKind::Checkpoint(Err(e.into())))
      },
-     Ok(None)=>complete(&sender,&command.ticket,CompletionKind::Checkpoint(Ok(journal.mark()))),
-     Err(e)=>complete(&sender,&command.ticket,CompletionKind::Checkpoint(Err(e)))
+     Ok(None)=>complete(&sender,&ticket,CompletionKind::Checkpoint(Ok(journal.mark()))),
+     Err(e)=>complete(&sender,&ticket,CompletionKind::Checkpoint(Err(e)))
     }
    }
   }
@@ -325,9 +356,25 @@ impl JournalService{
  /// Latest commit confirmed by a polled receipt, not a speculative queue head.
  pub fn confirmed_mark(&self)->JournalMark{self.mark}
  pub(crate) fn admit(&self,bytes:usize)->Result<(),SubmitError>{if self.sender.is_none()||self.lost{return Err(SubmitError::Closed);}if self.next==u64::MAX{return Err(SubmitError::TicketExhausted);}if bytes>self.options.retained_bytes{return Err(SubmitError::Oversize);}if self.pending.len()==self.options.outstanding||bytes>self.options.retained_bytes-self.bytes{return Err(SubmitError::Full);}Ok(())}
+ // Startup inspection travels through the same FIFO as writes, but does
+ // not consume a client ticket or interfere with the completion stream.
+ pub(crate) fn inspect_tables(&self, tables: &[u16]) -> Option<Receiver<[u8; 32]>> {
+     let (reply, receiver) = mpsc::channel();
+     self.sender.as_ref()?.try_send(Command::CheckTables {
+         tables: tables.to_vec(), reply,
+     }).ok()?;
+     Some(receiver)
+ }
  fn enqueue(&mut self,kind:CommandKind,bytes:usize)->Result<Ticket,(SubmitError,CommandKind)>{
-  if let Err(e)=self.admit(bytes){return Err((e,kind));}let ticket=Ticket{id:self.next,state:Arc::new(AtomicU8::new(QUEUED))};let command=Command{ticket:ticket.clone(),kind};
-  if let Err(e)=self.sender.as_ref().unwrap().try_send(command){return Err(match e{TrySendError::Full(c)=>(SubmitError::Full,c.kind),TrySendError::Disconnected(c)=>{self.lost=true;(SubmitError::Closed,c.kind)}});}
+  if let Err(e)=self.admit(bytes){return Err((e,kind));}let ticket=Ticket{id:self.next,state:Arc::new(AtomicU8::new(QUEUED))};let command=Command::Write{ticket:ticket.clone(),kind};
+  if let Err(e) = self.sender.as_ref().unwrap().try_send(command) {
+      let (reason, rejected) = match e {
+          TrySendError::Full(c) => (SubmitError::Full, c),
+          TrySendError::Disconnected(c) => { self.lost = true; (SubmitError::Closed, c) }
+      };
+      let Command::Write { kind, .. } = rejected else { unreachable!() };
+      return Err((reason, kind));
+  }
   self.next+=1;self.bytes+=bytes;self.pending.insert(ticket.id,Reservation{bytes,ticket:ticket.clone()});Ok(ticket)
  }
  /// None uses FIFO journal order. Some additionally checks an exact base mark.

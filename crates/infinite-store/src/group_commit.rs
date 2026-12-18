@@ -451,6 +451,9 @@ impl SharedJournalHub {
             }
             Journal::create(dir, history_id, j_opts)?
         };
+        if journal.mark().history != history_id {
+            return Err(JournalError::Codec(crate::StoreError::WrongHistory));
+        }
         let initial_records = journal.records().clone();
         let service = JournalService::start_with_auto_checkpoint(journal, s_opts, auto_checkpoint)
             .map_err(|_| JournalError::Stopped)?;
@@ -560,15 +563,31 @@ impl SharedStoreClient {
     /// Bind a projection built from the opening snapshot to a dedicated client.
     /// The claim lasts until the hub is reopened, even if the client disconnects.
     /// Never let a second projection replay the same snapshot or steal receipts.
-    pub fn claim_initial_tables(&mut self, tables: &[u16]) -> Result<(), StageError> {
+    /// Verify the projection against the recovered journal before granting
+    /// ownership. A stale snapshot must not prevent a later correct mount.
+    pub fn claim_initial_tables(&mut self, tables: &[u16], rows: &Records) -> Result<(), StageError> {
         let registration = Arc::get_mut(&mut self.registration).ok_or(StageError::Closed)?;
         let id = registration.client_id;
+        let available = |inner: &SharedHubInner| {
+            !inner.closing && !inner.preloaded && inner.service.accepting()
+                && tables.iter().all(|table| !inner.tables.contains_key(table))
+                && !inner.owner_by_tx.values().any(|owner| *owner == id)
+                && inner.client_inboxes.get(&id).is_some_and(VecDeque::is_empty)
+        };
+        let reply = {
+            let inner = registration.hub.inner.lock().expect("shared journal hub lock");
+            if !available(&inner) {
+                return Err(StageError::Closed);
+            }
+            inner.service.inspect_tables(tables).ok_or(StageError::Closed)?
+        };
+        // Do not block unrelated clients on recovery or a pending disk write.
+        let expected = crate::service::table_digest(rows, tables);
+        if reply.recv_timeout(std::time::Duration::from_secs(5)).ok() != Some(expected) {
+            return Err(StageError::Closed);
+        }
         let mut inner = registration.hub.inner.lock().expect("shared journal hub lock");
-        if inner.closing || inner.preloaded || !inner.service.accepting()
-            || tables.iter().any(|table| inner.tables.contains_key(table))
-            || inner.owner_by_tx.values().any(|owner| *owner == id)
-            || !inner.client_inboxes.get(&id).is_some_and(VecDeque::is_empty)
-        {
+        if !available(&inner) {
             return Err(StageError::Closed);
         }
         for &table in tables {
@@ -715,6 +734,33 @@ mod tests {
     }
 
     #[test]
+    fn table_claim_checks_the_exact_rows_without_consuming_unrelated_receipts() {
+        let path = temp_dir("table-claim");
+        let key = RecordKey { table: 2, id: u64::MAX };
+        let mut rows = Records::from([(key, Arc::from([3]))]);
+        let journal = Journal::create_with_records(
+            &path, [0x35; 16], rows.clone(), JournalOptions::default(),
+        ).unwrap();
+        let service = JournalService::start(journal, ServiceOptions::default()).unwrap();
+        let hub = SharedJournalHub::from_service(service, GroupCommitCoordinator::default());
+        let writer = hub.register_client();
+        let tx = writer.stage(vec![change(8)]).unwrap();
+        writer.flush_batches().unwrap();
+        let mut reader = hub.register_client();
+        rows.insert(key, Arc::from([4]));
+        assert_eq!(reader.claim_initial_tables(&[2], &rows), Err(StageError::Closed));
+        rows.insert(key, Arc::from([3]));
+        reader.claim_initial_tables(&[2], &rows).unwrap();
+        assert_eq!(writer.stage(vec![Change { key, value: None }]), Err(StageError::Closed));
+        hub.shutdown().unwrap();
+        let outcomes = writer.poll_outcomes().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].tx_id, tx);
+        assert!(outcomes[0].result.is_ok());
+        assert!(reader.poll_outcomes().unwrap().is_empty());
+    }
+
+    #[test]
     fn shutdown_reports_permanently_rejected_preloaded_batch() {
         let path = temp_dir("rejected");
         let journal = Journal::create(&path, [0x32; 16], JournalOptions::default()).unwrap();
@@ -725,7 +771,7 @@ mod tests {
         let mut batcher = GroupCommitCoordinator::default();
         batcher.stage(vec![change(1024)]).unwrap();
         let hub = SharedJournalHub::from_service(service, batcher);
-        assert_eq!(hub.register_client().claim_initial_tables(&[1]), Err(StageError::Closed));
+        assert_eq!(hub.register_client().claim_initial_tables(&[1], &Records::new()), Err(StageError::Closed));
         assert!(matches!(hub.shutdown(), Err(ServiceError::Submission(SubmitError::Oversize))));
     }
 

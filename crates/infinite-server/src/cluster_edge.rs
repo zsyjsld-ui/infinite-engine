@@ -326,6 +326,14 @@ impl HybridEdgeNode {
         if self.lifecycle != NodeLifecycle::Active {
             return Err("node is draining".into());
         }
+        // A later lease must not discard guests before their original
+        // grants reach the settlement outbox. Exact replays returned above.
+        if self.matches.get(&id).is_some_and(|room| {
+            !room.active.federated_guests.is_empty()
+                || room.pending.keys().any(|key| matches!(key, ShardAccount::Guest(_)))
+        }) {
+            return Err("unsettled guest room".into());
+        }
         if !wire.migratable && !self.matches.contains_key(&id) && self.settlement_backlog().at_capacity() {
             return Err("settlement room limit reached".into());
         }
@@ -423,6 +431,9 @@ impl HybridEdgeNode {
             if room.active.lease_epoch != ticket.lease_epoch {
                 return Err(EdgeAdmissionError::EpochMismatch);
             }
+            if room.active.demand.archetype.to_code() != ticket.archetype.to_code() {
+                return Err(EdgeAdmissionError::UnknownLease);
+            }
             let account = ticket.account_id;
             let claim = if room.active.connected_accounts.contains(&account) { None } else {
                 Some(room.reserve(MatchSeat::Local(account))?)
@@ -461,12 +472,20 @@ impl HybridEdgeNode {
             .get_mut(&lease_id)
             .ok_or(EdgeAdmissionError::UnknownLease)?;
 
+        // The host signs the room archetype; the home ledger verifies it
+        // against the original grant. Reject a mismatch before attachment.
+        if room.active.demand.archetype.to_code() != passport.archetype_code {
+            return Err(EdgeAdmissionError::UnknownLease);
+        }
         let stats = clamp_envelope.sanitize(passport.mode, passport.character);
         if let Some(existing) = room.active
             .federated_guests
             .iter()
             .find(|g| g.player == passport.player)
         {
+            if existing.outbound_grant_id != passport.outbound_grant_id || existing.mode != passport.mode {
+                return Err(EdgeAdmissionError::UnknownLease);
+            }
             return Ok((existing.sanitized_stats, None));
         }
         let claim = room.reserve(MatchSeat::Guest(FederatedGuestSlot {
@@ -482,6 +501,17 @@ impl HybridEdgeNode {
     pub(crate) fn finish_seat(&mut self, claim: SeatClaim, accepted: bool) -> bool {
         let Some(room) = self.matches.get_mut(&claim.lease).filter(|r| r.active.lease_epoch == claim.epoch) else { return false; };
         let identity = claim.seat.identity();
+        if accepted && !room.pending.contains_key(&identity) {
+            // Another welcome won the race. Repeated confirmation is safe
+            // only for the same participant and the same reward grant.
+            return match claim.seat {
+                MatchSeat::Local(id) => room.active.connected_accounts.contains(&id),
+                MatchSeat::Guest(guest) => room.active.federated_guests.iter().any(|g| {
+                    g.player == guest.player && g.outbound_grant_id == guest.outbound_grant_id
+                        && g.mode == guest.mode
+                }),
+            };
+        }
         if let Some(attempts) = room.pending.get_mut(&identity) {
             if !accepted && *attempts > 1 {
                 *attempts -= 1;
@@ -511,7 +541,7 @@ impl HybridEdgeNode {
         mut score_fn: impl FnMut(FederatedPlayerId) -> (u16, u16, u32, i16),
     ) -> Option<Vec<FederatedAttestationWire>> {
         if !self.settlements.contains_key(&lease_id) {
-            let count = self.federated_guest_count(lease_id, expected_epoch)?;
+            let count = self.federated_settlement_size(lease_id, expected_epoch)?;
             first_attestation_id.checked_add(count as u64)?;
             let room = self.matches.remove(&lease_id)?.active;
             let epoch=room.lease_epoch;
@@ -556,8 +586,14 @@ impl HybridEdgeNode {
         Some(settlement.receipts.iter().map(|(attestation, _)| attestation.clone()).collect())
     }
 
-    pub(crate) fn federated_guest_count(&self, id: LeaseId, epoch: u64) -> Option<usize> {
-        self.matches.get(&id).filter(|room| room.active.lease_epoch == epoch).map(|room| room.active.federated_guests.len())
+    // Called before allocating attestation IDs or taking a snapshot. A seat
+    // remains provisional until the welcome succeeds or its guard drops.
+    pub(crate) fn federated_settlement_size(&self, id: LeaseId, epoch: u64) -> Option<usize> {
+        let room = self.matches.get(&id)?;
+        if room.active.lease_epoch != epoch || !room.pending.is_empty() { return None; }
+        let guests = room.active.federated_guests.len();
+        if guests == 0 && !room.active.connected_accounts.is_empty() { return None; }
+        Some(guests)
     }
 
     pub(crate) fn has_settlement(&self, id: LeaseId, epoch: u64) -> bool {
@@ -677,7 +713,12 @@ impl HybridEdgeNode {
         if let Some(receipt) = self.local_receipts.get(&key) {
             return Some(receipt.clone());
         }
-        if self.matches.get(&lease_id)?.active.lease_epoch != expected_epoch { return None; }
+        let room = self.matches.get(&lease_id)?;
+        if room.active.lease_epoch != expected_epoch || !room.pending.is_empty()
+            || !room.active.federated_guests.is_empty()
+        {
+            return None;
+        }
         let room = self.matches.remove(&lease_id)?.active;
         let receipt = MatchSettlementReceipt::sign(
             &self.cluster_secret,
@@ -1284,7 +1325,8 @@ mod tests {
         let (_, retry) = edge.prepare_federated_passport(&reg_host, &clamp, &passport, 1200).unwrap();
         edge.finish_seat(first.unwrap(), false);
         assert_eq!(edge.admit_player_ticket(&local, 1200), Err(EdgeAdmissionError::RoomFull));
-        assert_eq!(edge.federated_guest_count(LeaseId(777), 1), Some(0));
+        assert!(edge.matches[&LeaseId(777)].active.federated_guests.is_empty());
+        assert_eq!(edge.federated_settlement_size(LeaseId(777), 1), None);
         edge.finish_seat(retry.unwrap(), false);
         let (_, slot) = edge.prepare_player_ticket(&local, 1200).unwrap();
         edge.finish_seat(slot.unwrap(), false);
@@ -1297,7 +1339,7 @@ mod tests {
             .unwrap();
         edge.finish_seat(abandoned.unwrap(), false);
         assert!(edge.prepare_federated_passport(&reg_host, &clamp, &passport, 1200).unwrap().1.is_none());
-        assert_eq!(edge.federated_guest_count(LeaseId(777), 1), Some(1));
+        assert_eq!(edge.federated_settlement_size(LeaseId(777), 1), Some(1));
         assert_eq!(edge.matches[&LeaseId(777)].active.federated_guests[0].outbound_grant_id, passport.outbound_grant_id);
         assert_eq!(stats.effective_max_hp, 1000);
         assert_eq!(stats.effective_attack, 60);
@@ -1378,3 +1420,6 @@ mod tests {
         assert_eq!(edge.lifecycle(), NodeLifecycle::ReadyToTerminate);
     }
 }
+
+#[cfg(test)]
+mod settlement_tests;

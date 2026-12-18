@@ -397,3 +397,50 @@ fn prior_staged_write_blocks_a_stale_projection_even_before_flush() {
     ));
     hub.shutdown().unwrap();
 }
+
+#[test]
+fn shared_recovery_rejects_the_wrong_history_before_claiming_any_tables() {
+    let temp = Temp::new("wrong-shared-history");
+    temp.open().shutdown().unwrap();
+    let wrong = SharedJournalHub::open_or_create(
+        &temp.0,
+        [5; 16],
+        Default::default(),
+        Default::default(),
+        infinite_store::AutoCheckpointPolicy::disabled(),
+    );
+    assert!(matches!(
+        wrong,
+        Err(JournalError::Codec(infinite_store::StoreError::WrongHistory))
+    ));
+    let (hub, _) = shared(&temp);
+    hub.shutdown().unwrap();
+}
+
+#[test]
+fn shared_recovery_rejects_an_old_unspent_visa_after_a_confirmed_reward() {
+    let temp = Temp::new("old-startup-rows");
+    let mut ledger = temp.open();
+    let r = receipt(&issue(&mut ledger).unwrap(), FAIR);
+    ledger.shutdown().unwrap();
+    let (hub, old) = shared(&temp);
+    let mut ledger = Ledger::attach_shared(&temp.0, HOME, Default::default(), &old, &hub).unwrap();
+    let home = peers(HOME);
+    ledger.stage_redeem_attestation(&home, &r).unwrap();
+    assert!(matches!(
+        ledger.shutdown().unwrap().as_slice(),
+        [ConfirmedSovereignEvent::SettlementCommitted { .. }]
+    ));
+    hub.shutdown().unwrap();
+    drop(hub);
+
+    // Restoring with a cached snapshot would make a committed visa spendable again.
+    let (hub, current) = shared(&temp);
+    assert!(Ledger::attach_shared(&temp.0, HOME, Default::default(), &old, &hub).is_err());
+    let mut ledger = Ledger::attach_shared(&temp.0, HOME, Default::default(), &current, &hub).unwrap();
+    assert!(ledger.confirms_redemption(&home, &r));
+    assert_eq!(ledger.confirmed_balance(7).total_honor, 60);
+    assert!(ledger.stage_redeem_attestation(&home, &r).is_err());
+    assert!(ledger.shutdown().unwrap().is_empty());
+    hub.shutdown().unwrap();
+}

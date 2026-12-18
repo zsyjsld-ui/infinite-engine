@@ -509,7 +509,7 @@ impl DurableSovereignLedger {
         } = Projection::read(initial_records)?;
         client.claim_initial_tables(&[
             TABLE_OPEN_VISA, TABLE_REDEEMED_GRANT, TABLE_SOVEREIGN_ACCOUNT, TABLE_DAILY_HONOR,
-        ]).map_err(|_| StoreLedgerError::Submit(SubmitError::Closed))?;
+        ], initial_records).map_err(|_| StoreLedgerError::Submit(SubmitError::Closed))?;
         if !migration.is_empty() {
             migration.sort_by_key(|c| c.key);
             let mig_tx = client

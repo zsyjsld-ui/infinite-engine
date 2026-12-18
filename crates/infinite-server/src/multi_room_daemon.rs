@@ -2102,7 +2102,7 @@ impl MultiRoomEdgeServer {
                 else {
                     return Ok(None);
                 };
-                let Some(count) = edge.federated_guest_count(lease_id, expected_epoch) else {
+                let Some(count) = edge.federated_settlement_size(lease_id, expected_epoch) else {
                     return Ok(None);
                 };
                 if writer.outbox.is_some() && count > MAX_GUESTS {

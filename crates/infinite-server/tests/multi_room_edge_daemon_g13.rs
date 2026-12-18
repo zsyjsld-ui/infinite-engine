@@ -188,7 +188,30 @@ scaling_mode = "single_world_fanout"
 
 #[tokio::test]
 async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_and_settles_store_ledger() {
-    let store_dir = temp_dir("g13-fed-ledger");
+    settle_victory(false).await;
+}
+
+#[tokio::test]
+async fn guest_cutover_before_settlement_survives_lost_ack_and_both_restarts() {
+    settle_victory(true).await;
+}
+
+async fn settle_victory(cutover: bool) {
+    use infinite_server::{OfflineArchive, WorldShardSpec, battle_application::{BattleApplication, OwnerProjection},
+        cluster_edge::HybridEdgeNode, world_worker_pool::ShardAccount};
+    use infinite_runtime::ControlToken;
+    use infinite_protocol::cluster::{ClusterWireFrame, decode_cluster_frame};
+
+    struct Destination;
+    impl BattleApplication for Destination {
+        fn can_spawn(&self, _: usize) -> bool { true }
+        fn born(&mut self, _: &[infinite_core::EntityId]) -> Result<(), String> { Ok(()) }
+        fn joined(&mut self, _: u64, _: infinite_core::EntityId) -> Result<(), String> { Ok(()) }
+        fn observe(&mut self, _: &infinite_runtime::BattleRuntime) -> Result<(), String> { Ok(()) }
+        fn projections(&self) -> &[OwnerProjection] { &[] }
+    }
+
+    let store_dir = temp_dir(if cutover { "g13-cutover-ledger" } else { "g13-fed-ledger" });
     let cluster_secret = [0x42; 32];
     let pair_secret = [0x99; 32];
     let home_realm = RealmId(10);
@@ -453,9 +476,71 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
     assert_eq!(final_snap.outcome, PackMatchOutcome::Victory);
     assert_eq!(final_snap.creeps_slain, 4);
 
+    // Switch the winner to a persistent map before settling the source.
+    // The target role and the reward receipt have independent journals.
+    let archive_dir = store_dir.with_extension("roles");
+    let guest = ShardAccount::Guest(passport.player);
+    let map = MapId(701);
+    let channel = ChannelId::PRIMARY;
+    let mount = |host: &MultiRoomEdgeServer, restored: bool| {
+        let asset = GamePackManifest::parse_toml(OPEN_MEADOW_TOML).unwrap().build_map_asset().unwrap();
+        let archive = if restored {
+            OfflineArchive::open(&archive_dir, [15; 16], map, channel, asset.hash)
+        } else {
+            OfflineArchive::create(&archive_dir, [15; 16], map, channel, asset.hash)
+        }.unwrap();
+        host.mount_archived_world_shard(HostedWorldMapShard {
+            map_id: map, channel_id: channel, map_epoch: if restored { 2 } else { 1 },
+            demand: WorkloadDemand::dedicated_open_world_map(16, 0, 16),
+        }, WorldShardSpec::new(asset), Box::new(Destination), archive).unwrap();
+    };
+    let route = |host: &MultiRoomEdgeServer, map_epoch| MapEntryRoute {
+        map_id: map, channel_id: channel, map_epoch, authority_node: NodeId(1),
+        ingress_gateway_node: NodeId(1), ws_endpoint: host.ws_endpoint().to_owned(),
+        via_vpc_overflow_relay: false,
+    };
+    let health = |host: &MultiRoomEdgeServer, damage| {
+        host.with_world_map_shard_mut(map, channel, |s| {
+            assert_eq!(s.player_count(), 1);
+            let id = s.account_handle(guest);
+            let epoch = s.runtime().movement().view(id).unwrap().epoch;
+            let token = ControlToken { id, epoch };
+            if damage != 0 { s.runtime_mut().apply_trusted_damage(token, damage).unwrap(); }
+            s.runtime().snapshot_player(token).unwrap().health.current
+        }).unwrap()
+    };
+    let mut destination = None;
+    if cutover {
+        mount(&server, false);
+        server.push_scoped_map_cutover(guest, 9901, &route(&server, 1), server.now_ms(), 15_000).unwrap();
+        let wire = timeout(Duration::from_secs(2), async {
+            loop {
+                let data = ws.next().await.unwrap().unwrap().into_data();
+                if let Ok(ClusterWireFrame::MapCutoverRedirect(wire)) = decode_cluster_frame(&data) {
+                    break wire;
+                }
+            }
+        }).await.unwrap();
+        let profile = wire.guest_stats.unwrap();
+        let hello = RedirectNotice::MapCutover(wire).build_resume_hello(77, 1001)
+            .encode_for_realm(Some(home_realm.0));
+        let mut next = dial_edge_ws(server.ws_endpoint()).await;
+        next.send(Message::Binary(hello.into())).await.unwrap();
+        assert!(matches!(timeout(Duration::from_secs(2), next.next()).await.unwrap(),
+            Some(Ok(Message::Binary(_)))));
+        let hp = health(&server, 37);
+        assert_eq!(hp, profile.effective_max_hp - 37);
+        destination = Some((next, profile, hp));
+        assert!(server.complete_local_room(LeaseId(1001), 1, 59_998, vec![]).is_none());
+        assert!(server.install_pack_room_lease(WorkloadLeaseWire {
+            lease_epoch: 2, ..gem_lease
+        }, "gem_td_fast", 59_999).is_err());
+    }
+
     // 6. Check real telemetry heartbeat, complete federated room -> sign `NF01` attestation -> commit to `DurableSovereignLedger`!
     let hb = server.sample_heartbeat(server.now_ms().max(250));
-    assert_eq!(hb.active_match_rooms, 2);
+    // The heartbeat includes mounted world shards alongside match rooms.
+    assert_eq!(hb.active_match_rooms, 2 + u16::from(cutover));
 
     assert!(server.complete_federated_room(LeaseId(1001), 0, 59_999).is_none());
     assert!(server.room_snapshot(1001).is_some());
@@ -464,6 +549,9 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
         .unwrap();
     assert_eq!(attestations.len(), 1);
     assert_eq!(attestations[0].placement_rank, 1);
+    assert_eq!(attestations[0].outbound_grant_id, passport.outbound_grant_id);
+    assert_eq!(attestations[0].raw_honor_points, 170);
+    if let Some((_, _, hp)) = &destination { assert_eq!(health(&server, 0), *hp); }
     assert!(server.room_snapshot(1001).is_none());
     assert_eq!(server.complete_federated_room(LeaseId(1001), 1, 61_000).unwrap(), attestations);
 
@@ -487,6 +575,23 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
     let balance = reopened.confirmed_balance(77);
     let server = MultiRoomEdgeServer::start_with_federated_outbox(edge_cfg.clone(), grace, reopen()).await.unwrap();
     assert_eq!(server.pending_federated_settlements().unwrap(), [(LeaseId(1001), 1)]);
+    let mut resumed = None;
+    if let Some((old, profile, hp)) = destination {
+        drop(old);
+        mount(&server, true);
+        let issuer = HybridEdgeNode::new(NodeId(1), edge_cfg.capacity, cluster_secret, 0);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let wire = issuer.issue_scoped_map_redirect(77, Some((home_realm.0, profile)),
+            9902, &route(&server, 2), now, 15_000);
+        let hello = RedirectNotice::MapCutover(wire).build_resume_hello(77, 1001)
+            .encode_for_realm(Some(home_realm.0));
+        let mut next = dial_edge_ws(server.ws_endpoint()).await;
+        next.send(Message::Binary(hello.into())).await.unwrap();
+        assert!(matches!(timeout(Duration::from_secs(2), next.next()).await.unwrap(),
+            Some(Ok(Message::Binary(_)))));
+        assert_eq!(health(&server, 0), hp);
+        resumed = Some((next, hp));
+    }
     assert!(!server.retire_lease_history_through(LeaseId(1001)).unwrap());
     assert!(!server.acknowledge_federated_settlement(LeaseId(1001), 2));
     assert!(server.try_configure_federation(
@@ -508,6 +613,7 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
         receipts.iter().all(|r| reopened.confirms_redemption(&home_peers, r))
     }).unwrap(), 1);
     assert_eq!(reopened.confirmed_balance(77), balance);
+    if let Some((_, hp)) = &resumed { assert_eq!(health(&server, 0), *hp); }
     let _ = reopened.shutdown().unwrap();
     server.shutdown().await;
 
@@ -523,6 +629,7 @@ async fn single_port_multi_room_edge_hosts_federated_toml_gem_td_over_live_ws_an
     server.shutdown().await;
     let _ = fs::remove_dir_all(&store_dir);
     let _ = fs::remove_dir_all(&outbox_dir);
+    if cutover { fs::remove_dir_all(&archive_dir).unwrap(); }
 }
 
 #[tokio::test]
