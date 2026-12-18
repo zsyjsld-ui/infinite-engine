@@ -570,6 +570,12 @@ async fn until_shutdown<F: std::future::Future>(stop: &mut watch::Receiver<bool>
 }
 
 impl EdgeDaemonShared {
+    // A caller can retain the old host while quorum ownership is being revoked.
+    // Checking the transport task on wake alone does not cover synchronous APIs.
+    fn can_route_players(&self) -> bool {
+        !*self.stopping.borrow() && self.world_fence.as_ref().is_none_or(|fence| fence.ready())
+    }
+
     /// Register before spawning so shutdown can also wait for tasks not yet polled.
     fn spawn_transport(&self, task: impl std::future::Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
         let lifetime = self.stopping.subscribe();
@@ -1163,7 +1169,7 @@ impl MultiRoomEdgeServer {
         let effective_ttl = unique_exp.saturating_sub(base_now_unix);
 
         let _change = self.shared.topology.lock().map_err(|_| "topology lock")?;
-        if *self.shared.stopping.borrow() { return Err("edge shutting down".into()); }
+        if !self.shared.can_route_players() { return Err("edge not serving".into()); }
         let map_epoch = {
             let id = self.world_map_shard_id(map_id, channel_id).ok_or("unmounted world map shard")?;
             {
@@ -1834,6 +1840,9 @@ impl MultiRoomEdgeServer {
     pub fn push_scoped_map_cutover(&self, identity: ShardAccount, transfer_lease_id: u64,
         route: &MapEntryRoute, now_ms: u64, ttl_ms: u64) -> Option<MapCutoverRedirectWire> {
         let _change = self.shared.topology.lock().ok()?;
+        if !self.shared.can_route_players() {
+            return None;
+        }
         let edge = self.shared.edge.lock().ok()?;
         let target = if route.authority_node == self.shared.node_id {
             let id = self.world_map_shard_id(route.map_id, route.channel_id)?;
@@ -1893,7 +1902,7 @@ impl MultiRoomEdgeServer {
                 let account = shard.session_account(ControlToken { id, epoch })?;
                 if target != Some(shard_id) {
                     let current = self.shared.live_clients.lock().ok()?.get(&identity)?.order;
-                    if current != order || pkt_tx.is_closed() {
+                    if current != order || pkt_tx.is_closed() || !self.shared.can_route_players() {
                         return None;
                     }
                     hold = Some(shard.retire_player_for_cutover(account).ok()??);
@@ -1904,7 +1913,7 @@ impl MultiRoomEdgeServer {
 
         let mut clients = self.shared.live_clients.lock().ok()?;
         let link = clients.get_mut(&identity)?;
-        if link.order != order || !link.pkt_tx.same_channel(&pkt_tx) {
+        if link.order != order || !link.pkt_tx.same_channel(&pkt_tx) || !self.shared.can_route_players() {
             return None;
         }
         if let Some(lifetime) = hold {

@@ -258,6 +258,10 @@ async fn isolated_host_loses_its_public_route_while_majority_recovers() {
     let addr=old.host.upgrade().unwrap().local_addr();
     let token=old.grant(PLAYER).await.unwrap().token_bytes;
     let mut ws=socket(&old,token.clone(),true).await;
+    // Keep an unused ticket alive beyond the election so expiry or single-use
+    // tracking cannot accidentally hide acceptance from the old generation.
+    let delayed = old.host().unwrap()
+        .issue_direct_map_entry_session(PLAYER.account, 110, MAP, CHANNEL, 60_000).unwrap();
     // Split the network in both directions. No replica or world process
     // exits, and clients could still reach the old address.
     a.abort();
@@ -272,11 +276,43 @@ async fn isolated_host_loses_its_public_route_while_majority_recovers() {
     assert!(old.grant(PLAYER).await.is_err());
     assert!(TcpStream::connect(addr).await.is_err());
     timeout(LIMIT,async { while matches!(ws.next().await,Some(Ok(Message::Binary(_)))) {} }).await.unwrap();
-    let _bad=socket(&new,token,false).await;
     let _good=socket(&new,new.grant(PLAYER).await.unwrap().token_bytes,true).await;
+    let _bad=socket(&new,token,false).await;
+    let _late=socket(&new,delayed.token_bytes,false).await;
+    assert_eq!(new.host().unwrap().online_sessions(),1);
     first.shutdown().await;
     standby.shutdown().await;
     lab.stop().await;
+}
+
+#[tokio::test]
+async fn retained_host_cannot_issue_entries_or_redirects_after_revocation() {
+    let mut lab = Lab::new(Layout::World).await;
+    let mut owner = candidate(&lab.group, config(1, lab.dir.clone()), Default::default());
+    let world = owner.wait_active(LIMIT).await.unwrap().client;
+    let host = world.host().unwrap();
+    let ticket = world.grant(PLAYER).await.unwrap();
+    let _live = socket(&world, ticket.token_bytes, true).await;
+    timeout(LIMIT, async {
+        while host.online_sessions() != 1 { tokio::task::yield_now().await; }
+    }).await.unwrap();
+
+    // A worker may still hold the old host after quorum service was revoked.
+    // Do not yield to the normal cleanup tasks until all operations finish.
+    world.fence.revoke();
+    let entry = host.issue_direct_map_entry_session(PLAYER.account, 111, MAP, CHANNEL, ENTRY_TTL_MS);
+    let redirect = host.push_local_map_cutover(PLAYER.account, 112, MAP, CHANNEL, ENTRY_TTL_MS);
+    let remote = infinite_cluster::MapEntryRoute {
+        map_id: MAP, channel_id: CHANNEL, map_epoch: world.epoch() + 1,
+        authority_node: NodeId(2), ingress_gateway_node: NodeId(2),
+        ws_endpoint: "ws://127.0.0.1:8123".into(), via_vpc_overflow_relay: false,
+    };
+    let migration = host.push_map_cutover_redirect(PLAYER.account, 113, &remote, host.now_ms(), ENTRY_TTL_MS);
+    let issued = (entry.is_ok(), redirect.is_some(), migration.is_some());
+    drop(host);
+    owner.shutdown().await;
+    lab.stop().await;
+    assert_eq!(issued, (false, false, false));
 }
 
 async fn request(url:&str,auth:&str)->std::io::Result<String> {
