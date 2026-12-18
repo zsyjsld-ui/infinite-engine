@@ -418,6 +418,57 @@ test('NativeBattleClient queues concurrent sendApplication requests (multi-drop 
   assert.equal(dv3.getUint32(28, true), 103);
 });
 
+function applicationFixture(wasm) {
+  const map = buildMapBin();
+  const client = new NativeBattleClient(new WebAssembly.Instance(wasm, {}), map);
+  client.receive(buildWelcome(map), 1000);
+  client.receive(buildOwnerState(), 50_000);
+  const sent = [];
+  const socket = { readyState: 1, bufferedAmount: 0, send: b => sent.push(Buffer.from(b)) };
+  return { client, sent, socket };
+}
+
+for (const bundled of [false, true]) {
+  test(`late ${bundled ? 'bundled' : 'single'} duplicate never releases the next application request`, async () => {
+    const { client, sent, socket } = applicationFixture(await WebAssembly.compile(fs.readFileSync(wasmPath)));
+    client.sendApplication(socket, 7, 101, 100_000);
+    client.sendApplication(socket, 7, 102, 110_000);
+    client.sendApplication(socket, 7, 103, 120_000);
+    assert.ok(client.retryApplication(socket, 1_150_000) > 0);
+    assert.deepEqual(sent[0], sent[1]);
+    const first = buildAppReply(1n, 1n);
+    assert.equal(client.receive(first, 1_200_000).result, 12);
+    assert.ok(client.flushApplicationQueue(socket, 1_210_000) > 0);
+    const late = bundled ? Buffer.concat([
+      Buffer.from('ITB2'), Buffer.from([2, 0, first.length]), first, Buffer.from([0, first.length]), first,
+    ]) : first;
+    assert.equal(client.receive(late, 1_220_000).result, 13);
+    assert.equal(client.applicationPending, true);
+    assert.equal(client.flushApplicationQueue(socket, 1_230_000), 0);
+    assert.ok(client.retryApplication(socket, 2_300_000) > 0);
+    assert.deepEqual(sent[2], sent[3]);
+    assert.equal(client.receive(buildAppReply(1n, 2n), 2_310_000).result, 12);
+    assert.ok(client.flushApplicationQueue(socket, 2_320_000) > 0);
+    assert.equal(sent[4].readBigUInt64LE(16), 3n);
+    assert.equal(sent[4].readUInt32LE(28), 103);
+  });
+}
+
+test('queued application data is immutable and different extended arguments are preserved', async () => {
+  const { client, sent, socket } = applicationFixture(await WebAssembly.compile(fs.readFileSync(wasmPath)));
+  client.sendApplication(socket, 7, 101, 100_000);
+  const payload = Buffer.from([0, 11, 22, 33]).subarray(1);
+  client.sendVariableApplication(socket, 8, payload, 110_000);
+  payload.fill(99);
+  client.sendApplication(socket, 7, 102, 120_000, 1);
+  client.sendApplication(socket, 7, 102, 130_000, 2);
+  client.sendApplication(socket, 7, 102, 140_000, 2);
+  client.receive(buildAppReply(1n, 1n), 150_000);
+  client.flushApplicationQueue(socket, 160_000);
+  assert.deepEqual([...sent[1].subarray(32)], [11, 22, 33]);
+  assert.deepEqual(client.applicationQueue.map(q => q.extra), [1, 2]);
+});
+
 test('BattlePanel coalesces ITB2 receiveBatch, keeps non-combat NPCs & Appearing summons, arbitrates 5-stage primary click, and renders owner HP/damage', t => {
   const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
   const prevPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
