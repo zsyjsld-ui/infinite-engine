@@ -232,8 +232,13 @@ impl BattleClient{
    return Ok(Update::Redirect(notice));
   }
   if bytes.starts_with(&infinite_protocol::map_delta::MAP_DELTA_MAGIC){
-   let delta=infinite_protocol::map_delta::decode_map_delta(bytes)?;
+   let mut delta=infinite_protocol::map_delta::decode_map_delta(bytes)?;
    self.movement.apply_dynamic_map_delta(&delta)?;
+   // The presentation replica must see the same no-op as prediction.
+   if delta.geometry_epoch < self.movement.local_geometry_epoch() {
+    delta.changes.clear();
+    delta.geometry_epoch = self.movement.local_geometry_epoch();
+   }
    return Ok(Update::MapDelta(delta));
   }
   if bytes.starts_with(&private_delta::PRIVATE_DELTA_MAGIC){
@@ -274,6 +279,8 @@ impl BattleClient{
    ServerFrame::Welcome(w)=>{
     let result=self.movement.receive(&wire::welcome(w.epoch,w.actor,w.instance,&w.map),now)?;
     self.movement.receive(&infinite_protocol::visibility::welcome(w.stream,w.owner),now)?;
+    // A previously queued handoff cannot belong to the newly accepted session.
+    self.pending_redirect=None;
     self.combat=Some(CombatSet::new(w.stream));
     self.components=Some(infinite_core::ComponentReplica::new_with_definitions(w.stream));
     self.component_ms=0;

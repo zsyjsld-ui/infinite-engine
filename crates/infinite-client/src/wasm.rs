@@ -828,14 +828,14 @@ pub extern "C" fn receive_frame(length: u32, now_us: u64) -> i32 {
 pub extern "C" fn prepare_seamless_handover() -> i32 {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        s.events.clear();
-        s.combat_ack = None;
-        s.private_ack = None;
         let Some(Replica::Battle(c)) = s.client.as_mut() else {
             return failure(&mut s, "battle session required");
         };
         match c.prepare_seamless_handover() {
             Ok(Some(r)) => {
+                s.events.clear();
+                s.combat_ack = None;
+                s.private_ack = None;
                 s.output = r.encode_raw();
                 s.output.len() as i32
             }
@@ -1188,9 +1188,6 @@ fn take_redirect(
     lease: u64,
     home_realm: Option<u32>,
 ) -> i32 {
-    state.events.clear();
-    state.combat_ack = None;
-    state.private_ack = None;
     let Some(Replica::Battle(client)) = state.client.as_mut() else {
         return failure(state, "battle session required");
     };
@@ -1202,6 +1199,9 @@ fn take_redirect(
         }
         Err(e) => return failure(state, e),
     };
+    state.events.clear();
+    state.combat_ack = None;
+    state.private_ack = None;
     let resume = notice.build_resume_hello(account, lease);
     let hello = resume.encode_for_realm(home_realm);
     state.output.clear();

@@ -749,18 +749,21 @@ export class NativeClient {
     };
     this._unackedMoveTimer = setTimeout(pulse, initialDelayMs);
   }
-  resetMap(mapBytes, mode = this.mode) {
-    this._assist?.close();
-    this._assist = null;
+  _resetSessionInput() {
     this._clearAttack();
     this._clearUnackedMove();
-    this.mode = mode;
     this.seq = 0n;
     this.lastOrderedSeq = 0n;
     this.lastAckedServerSeq = 0n;
     this.lastMovementSeq = 0n;
-    this.datagramModeEnabled = false;
     this.ready = false;
+  }
+  resetMap(mapBytes, mode = this.mode) {
+    this._assist?.close();
+    this._assist = null;
+    this._resetSessionInput();
+    this.mode = mode;
+    this.datagramModeEnabled = false;
     this.wireSealed = false;
     this.load(mapBytes);
     this.checked(mode === 'battle' ? this.e.init_battle_map(mapBytes.byteLength) : this.e.init_map(mapBytes.byteLength));
@@ -848,15 +851,14 @@ export class NativeClient {
       return { result, payloadLength, ack: null, ackUnreliable: false,
         echoMs: Number(view.getBigUint64(8,true))/1000, edgeMs: Number(view.getBigUint64(16,true))/1000 };
     }
+    // A datagram can precede its baseline. An ignored delta has no
+    // authority to acknowledge until the first owner state was applied.
+    if (result === 4 && !this.ready) {
+      return { result, payloadLength, ack: null, ackUnreliable: false };
+    }
     if ([2, 3, 4, 8].includes(result)) this._observeInputAck();
     if (result === 1) {
-      this._clearAttack();
-      this._clearUnackedMove();
-      this.seq = 0n;
-      this.lastOrderedSeq = 0n;
-      this.lastAckedServerSeq = 0n;
-      this.lastMovementSeq = 0n;
-      this.ready = false;
+      this._resetSessionInput();
     }
     const sealAck = receipt ?? (pkt => (sealAckAsDatagram ? this.sealDatagram(pkt) : this.sealWire(pkt)));
     if (result === 7) {

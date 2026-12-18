@@ -611,6 +611,10 @@ impl Client{
         if !self.connected {
             return Err(Error::Session);
         }
+        // One geometry revision can span several chunks on a crowded map.
+        if delta.geometry_epoch < self.local_geometry_epoch {
+            return Ok(0);
+        }
         let (width, height) = self.world.collision_map().unwrap().dimensions();
         if delta.map_width != width || delta.changes.iter().any(|c| c.cell_x >= width || c.cell_y >= height) {
             return Err(Error::Protocol("dynamic map bounds"));

@@ -354,6 +354,13 @@ fn live_geometry_preserves_pending_input_click_fallback_and_stale_owner_recovery
     assert_eq!(c.is_map_cell_blocked(x,y),Some(true));
     // Terrain can reach both local copies before the owner's new position.
     c.apply_dynamic_map_delta(&delta(3,vec![cell(3,3,true)])).unwrap();
+    c.apply_dynamic_map_delta(&delta(3,vec![cell(1,0,true)])).unwrap();
+    // A late older chunk must not restart prediction or undo either block.
+    let stale = delta(2,vec![cell(3,3,false),cell(1,0,false)]);
+    assert_eq!(c.apply_dynamic_map_delta(&stale).unwrap(),0);
+    assert_eq!(c.local_geometry_epoch(),3);
+    assert_eq!(c.is_map_cell_blocked(3,3),Some(true));
+    assert_eq!(c.is_map_cell_blocked(1,0),Some(true));
     c.commit_sent(2,Input::Direction{x:0,y:32767},125_000).unwrap();
     assert_eq!(c.sample(150_000).unwrap().logical,start);
     server.step().unwrap();

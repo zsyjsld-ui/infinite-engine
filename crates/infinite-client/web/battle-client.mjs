@@ -69,6 +69,7 @@ export function applyMapDeltaToScene(scene, bytes = null, resetToBaseline = fals
   }
   if (!bytes) return null;
   const decoded = decodeMapDeltaPayload(bytes);
+  if (decoded.geometryEpoch < nav.geometryEpoch) return null;
   const width = scene.gridWidth;
   const height = scene.gridHeight ?? Math.floor(nav.blocked.length / width);
   for (const c of decoded.changes) {
@@ -216,11 +217,8 @@ export class NativeBattleClient extends NativeClient {
         const result = batch[at];
         const size = view.getUint32(at + 1, true);
         at += 5;
-        if (result === 1) {
-          this.ready = false;
-          this.seq = 0n;
-        }
-        if ([2, 3, 4, 8].includes(result)) this.ready = true;
+        if (result === 1) this._resetSessionInput();
+        if ([2, 3, 8].includes(result)) this.ready = true;
         updates.push(this.decorate({ result, ack: null, ackUnreliable: isDatagram }, batch.slice(at, at + size), isDatagram));
         at += size;
       }
