@@ -70,7 +70,7 @@ pub(super) struct Gate {
 
 fn budget(host: &EdgeDaemonShared) -> usize {
     let health = host.egress_health.lock().expect("egress health").measured;
-    let busy = host.tick_health.lock().expect("tick health").under_pressure;
+    let busy = host.tick_health.lock().expect("tick health").current.under_pressure;
     host.admission.limit(host.now_ms(), batch_size(health, busy))
 }
 

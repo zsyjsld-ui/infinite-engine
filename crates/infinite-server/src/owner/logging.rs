@@ -64,10 +64,9 @@ pub(super) async fn observe(node: Arc<Node>) {
 }
 
 fn sample(log: &RunLog, host: &Host, lane: u64, epoch: u64, maps: &[CheckpointHealth]) {
-    let tick = host.tick_health();
+    let (tick, disk) = host.take_log_peaks();
     let net = host.egress_health();
     let q = host.combat_queue_stats();
-    let disk = host.storage_health();
     let ingress = host.ingress_stats();
     log.record(
         "lane",

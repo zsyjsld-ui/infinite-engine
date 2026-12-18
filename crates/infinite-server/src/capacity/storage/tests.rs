@@ -138,3 +138,31 @@ fn storage_memory_serializes_reservations_and_keeps_room_for_retirement() {
     drop((held, write));
     assert_eq!(budget.snapshot().charged_bytes(), 0);
 }
+
+#[test]
+fn log_recovers_short_writes_at_all_five_offsets() {
+    use crate::diagnostics::{Component, RunLog};
+    let mut captured = Vec::new();
+    for offset in 1..=5 {
+        let storage = Storage::default();
+        let gauge = storage.register();
+        let now = Instant::now();
+        let log = RunLog::new(Component::Server, None);
+        for second in 1..=10 {
+            if second == offset {
+                gauge.completed(40, 1050);
+            }
+            let measured = storage.sample(now+Duration::from_secs(second), false);
+            if second==offset { assert_eq!(measured.peak_write_ms,1050); }
+            if second % 5 == 0 {
+                let view = storage.take_log_peaks();
+                assert_eq!(view.peak_write_ms, if second == 5 {1050} else {0});
+                assert_eq!(storage.take_log_peaks().peak_write_ms, 0);
+                assert_eq!(storage.health().peak_write_ms, measured.peak_write_ms);
+                log.record("lane", &[("writeMs", view.peak_write_ms)]);
+            }
+        }
+        if log.incident_bundle().contains("slow_write") {captured.push(offset);}
+    }
+    assert_eq!(captured, vec![1,2,3,4,5]);
+}

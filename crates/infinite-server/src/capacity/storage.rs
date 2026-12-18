@@ -182,6 +182,7 @@ impl Gauge {
 #[derive(Default)]
 struct Controller {
     latest: StorageHealth,
+    log_peaks: StorageHealth,
     bad: u8,
     clear: u8,
     admissions: Window,
@@ -257,6 +258,12 @@ impl Storage {
         self.state.lock().expect("storage health").latest
     }
 
+    // Single local recorder. This window is independent of the admission
+    // controller and also includes measurements from a stale scheduling turn.
+    pub(crate) fn take_log_peaks(&self) -> StorageHealth {
+        std::mem::take(&mut self.state.lock().expect("storage health").log_peaks)
+    }
+
     pub fn health(&self) -> StorageHealth {
         let mut h = self.sampled();
         h.memory = self.memory.snapshot();
@@ -282,6 +289,15 @@ impl Storage {
         });
         if s.archives > 0 { s.memory = self.memory.snapshot(); }
         let mut c = self.state.lock().expect("storage health");
+        let peaks = &mut c.log_peaks;
+        peaks.peak_queue_ms = peaks.peak_queue_ms.max(s.peak_queue_ms);
+        peaks.peak_write_ms = peaks.peak_write_ms.max(s.peak_write_ms);
+        peaks.peak_read_ms = peaks.peak_read_ms.max(s.peak_read_ms);
+        peaks.oldest_pending_ms = peaks.oldest_pending_ms.max(s.oldest_pending_ms);
+        peaks.oldest_checkpoint_ms = peaks.oldest_checkpoint_ms.max(s.oldest_checkpoint_ms);
+        peaks.failed_archives = peaks.failed_archives.max(s.failed_archives);
+        peaks.pending = peaks.pending.max(s.pending);
+        peaks.memory.blocked |= s.memory.budget_bytes != 0 && s.memory.blocked;
         if stale {
             // A missing window cannot count as either trouble or recovery.
             c.bad = 0;

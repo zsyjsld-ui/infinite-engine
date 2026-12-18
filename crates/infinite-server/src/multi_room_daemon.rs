@@ -521,7 +521,7 @@ struct EdgeDaemonShared {
     assessment: crate::capacity::Telemetry,
     bytes_rcvd_delta: AtomicU64,
     sim_busy_us_delta: AtomicU64,
-    tick_health: Mutex<crate::TickHealth>,
+    tick_health: Mutex<TickWindow>,
     #[cfg(feature = "webtransport")]
     motion_stream_fallbacks: AtomicU64,
     #[cfg(feature = "webtransport")]
@@ -948,7 +948,7 @@ impl MultiRoomEdgeServer {
             ),
             bytes_rcvd_delta: AtomicU64::new(0),
             sim_busy_us_delta: AtomicU64::new(0),
-            tick_health: Mutex::new(crate::TickHealth::default()),
+            tick_health: Mutex::new(TickWindow::default()),
             #[cfg(feature = "webtransport")]
             motion_stream_fallbacks: AtomicU64::new(0),
             #[cfg(feature = "webtransport")]
@@ -2327,7 +2327,12 @@ impl MultiRoomEdgeServer {
     /// Sums cumulative group counters. Lateness and duration are interval
     /// maxima. Pressure is set if any group's pacer reports pressure.
     pub fn tick_health(&self) -> crate::TickHealth {
-        *self.shared.tick_health.lock().expect("tick health")
+        self.shared.tick_health.lock().expect("tick health").current
+    }
+
+    pub(crate) fn take_log_peaks(&self) -> (crate::TickHealth, crate::StorageHealth) {
+        let tick = self.shared.tick_health.lock().expect("tick health").take_peaks();
+        (tick, self.shared.assessment.storage.take_log_peaks())
     }
 
     /// Preserve measured usage. Temporarily reserve the full node during sustained stalls.
@@ -4439,8 +4444,46 @@ mod tick_clock_tests {
     }
 }
 
+#[derive(Default)]
+struct TickWindow {
+    current: crate::TickHealth,
+    work_us: u64,
+    late_ms: u64,
+    busy: bool,
+}
+
+impl TickWindow {
+    fn publish(&mut self, tick: crate::TickHealth) {
+        self.current = tick;
+        self.work_us = self.work_us.max(tick.last_work_us);
+        self.late_ms = self.late_ms.max(tick.last_lateness_ms);
+        self.busy |= tick.under_pressure;
+    }
+
+    fn take_peaks(&mut self) -> crate::TickHealth {
+        crate::TickHealth {
+            last_work_us: std::mem::take(&mut self.work_us),
+            last_lateness_ms: std::mem::take(&mut self.late_ms),
+            under_pressure: std::mem::take(&mut self.busy),
+            ..self.current
+        }
+    }
+}
+
 #[cfg(test)]
 mod migration_pressure_tests {
+    #[test]
+    fn log_window_cannot_hide_or_repeat_a_short_tick_stall() {
+        let mut window = super::TickWindow::default();
+        window.publish(crate::TickHealth { last_lateness_ms: 400, under_pressure: true, ..Default::default() });
+        window.publish(crate::TickHealth { last_work_us: 90000, ..Default::default() });
+        window.publish(crate::TickHealth { missed_deadlines: 3, ..Default::default() });
+        let peak = window.take_peaks();
+        assert_eq!((peak.last_lateness_ms, peak.last_work_us, peak.missed_deadlines), (400, 90000, 3));
+        assert!(peak.under_pressure);
+        assert!(!window.current.under_pressure);
+        assert_eq!(window.take_peaks(), window.current);
+    }
     use super::*;
     use infinite_cluster::{ClusterPlacementTicket,GameArchetype};
     #[tokio::test]
@@ -4490,7 +4533,7 @@ mod migration_pressure_tests {
         // Keep the live coordinator from publishing another sample between
         // the injected pressure and the heartbeat that is supposed to read it.
         let turn = srv.shared.simulation_turn.lock().await;
-        srv.shared.tick_health.lock().unwrap().under_pressure = true;
+        srv.shared.tick_health.lock().unwrap().current.under_pressure = true;
         let hb = srv.sample_heartbeat(100);
         assert_eq!(hb.reserved_cpu_millicores, cap.total_cpu_millicores);
         let wire = EdgeHeartbeatWire::decode(&hb.encode()).unwrap();
@@ -4503,7 +4546,7 @@ mod migration_pressure_tests {
         assert!(director.schedule_workload(room, 90_130).is_err());
         assert!(director.expire_stale_nodes(90_200).is_empty());
 
-        srv.shared.tick_health.lock().unwrap().under_pressure = false;
+        srv.shared.tick_health.lock().unwrap().current.under_pressure = false;
         assert!(director.ingest_heartbeat_at(srv.sample_heartbeat(200), 90_210));
         assert!(!director.ingest_heartbeat_at(wire, 90_220));
         assert_eq!(director.node_snapshot(a).unwrap().reserved_cpu_millicores, gateway.cpu_millicores);

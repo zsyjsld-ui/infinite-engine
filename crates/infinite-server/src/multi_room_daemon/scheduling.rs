@@ -144,7 +144,7 @@ impl Node {
             tick.pressure_events = tick.pressure_events.saturating_add(l.health.pressure_events);
         }
         host.assessment.set_stalled_groups(stalled);
-        *host.tick_health.lock().expect("tick health") = tick;
+        host.tick_health.lock().expect("tick health").publish(tick);
         // Use measured pressure, never the gate's own refusal counters.
         host.ingress.observe(tick.under_pressure || self.egress.snapshot().measured.saturated);
         self.egress.record_motion(players, delayed);
