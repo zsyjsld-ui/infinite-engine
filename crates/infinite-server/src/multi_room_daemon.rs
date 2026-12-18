@@ -44,6 +44,7 @@ use infinite_protocol::{
     },
 };
 use infinite_runtime::ControlToken;
+use crate::battle_application::ApplicationClose;
 use tokio::{
     net::{
         TcpListener, TcpStream,
@@ -207,6 +208,28 @@ impl TokenBucketLimiter {
     }
 }
 
+/// Resolve the transport address from the socket and every value of one header.
+pub trait ClientAddressPolicy: Send + Sync {
+    fn header(&self) -> &'static str;
+    fn resolve(&self, socket: std::net::SocketAddr, values: &mut dyn Iterator<Item = &str>)
+        -> Option<std::net::SocketAddr>;
+}
+
+/// Optional application policy for locally authenticated accounts. Guest identities use a separate namespace.
+pub trait AccountInboundPolicy: Send + Sync {
+    fn allow_login(&self, account: u64) -> bool;
+    fn allow_login_from(&self,account:u64,_peer:std::net::IpAddr)->bool{self.allow_login(account)}
+    fn connection(self: Arc<Self>, account: u64) -> Box<dyn AccountInboundSession>;
+}
+
+pub trait AccountInboundSession: Send {
+    /// Identifies the accepted transport for the lifetime of this authenticated local session.
+    fn authenticated_peer(&mut self, _peer: std::net::IpAddr) {}
+    fn budget_exceeded(&mut self);
+    /// Runs after transport authentication, before the frame is queued for simulation.
+    fn accept(&mut self, frame: &[u8]) -> bool;
+}
+
 #[derive(Clone)]
 pub struct MultiRoomEdgeConfig {
     pub node_id: NodeId,
@@ -229,8 +252,11 @@ pub struct MultiRoomEdgeConfig {
     pub view_half_height: i32,
     /// Optional WebSocket `Origin` header allowlist (when `Some`, rejects missing/unlisted origins with HTTP 403).
     pub allowed_origins: Option<Vec<String>>,
+    /// Optional application validation of an upgraded connection’s peer.
+    pub client_address: Option<Arc<dyn ClientAddressPolicy>>,
     /// Optional per-connection inbound token-bucket rate limiter (`Some(InboundRateLimitConfig::default())` by default).
     pub inbound_rate_limit: Option<InboundRateLimitConfig>,
+    pub account_inbound_policy: Option<Arc<dyn AccountInboundPolicy>>,
     /// Optional native anti-cheat & `ISG1` stream cipher gateway (`G18`). When enabled on a Relay
     /// Edge Node, 100% of `ISG1` encryption, `EntityId` Feistel scrambling, `HoneypotDecoy` trapping,
     /// and `SimulationWitness` checks are offloaded onto the Relay Node!
@@ -296,7 +322,9 @@ impl MultiRoomEdgeConfig {
             view_half_width: DEFAULT_SHARD_VIEW_HALF_WIDTH,
             view_half_height: DEFAULT_SHARD_VIEW_HALF_HEIGHT,
             allowed_origins: None,
+            client_address: None,
             inbound_rate_limit: Some(InboundRateLimitConfig::default()),
+            account_inbound_policy: None,
             guard_config: None,
             http_handler: None,
             http_max_body_bytes: crate::edge_http::DEFAULT_MAX_HTTP_BODY_BYTES,
@@ -311,13 +339,13 @@ struct LiveClientLink {
     local_shard: Option<(u64, u64, u64)>,
     order: u64,
     _lifetime: oneshot::Sender<()>,
-    _cutover_hold: Option<oneshot::Sender<()>>,
+    _cutover_hold: Option<oneshot::Sender<Option<ApplicationClose>>>,
     pkt_tx: mpsc::Sender<Vec<u8>>,
 }
 
 struct ShardJoinInfo {
     guest_stats: Option<NormalizedGuestStats>,
-    transport_closed: oneshot::Receiver<()>,
+    transport_closed: oneshot::Receiver<Option<ApplicationClose>>,
     internal_account_id: u64,
     welcome: Vec<u8>,
     session_epoch: u64,
@@ -329,7 +357,7 @@ struct ShardJoinInfo {
 struct RelayRoute {
     packets: mpsc::Sender<Vec<u8>>,
     // Dropping this sender wakes the WebSocket even if its output queue is full.
-    _lifetime: oneshot::Sender<()>,
+    _lifetime: oneshot::Sender<Option<ApplicationClose>>,
 }
 
 fn deliver_relay_packet(routes: &mut BTreeMap<u64, RelayRoute>, tunnel: u64, packet: Vec<u8>) {
@@ -425,7 +453,30 @@ struct HostedPackRoom {
     handle: PackInstanceHandle,
 }
 
+/// Completed simulation window. Durations include the parallel workers' elapsed time.
+#[derive(Default, Copy, Clone)]
+pub struct TickPressure {
+    pub window_ms: u64,
+    pub ticks: u64,
+    pub wall_ns: u64,
+    pub shard_ns: u64,
+    pub max_ns: u64,
+    pub over_budget: u64,
+    pub errors: u64,
+    pub battle_phase_ns: [u64; 3],
+}
+
+/// Timings of an actual iteration of the authority loop, including the wait for its worker pool.
+#[derive(Clone, Copy)]
+pub struct TickSample {
+    pub sequence: u64,
+    pub elapsed_us: u64,
+    pub start_late_us: u64,
+    pub succeeded: bool,
+}
+
 struct EdgeDaemonShared {
+    tick_samples: std::sync::OnceLock<tokio::sync::broadcast::Sender<TickSample>>,
     node_id: NodeId,
     instance_id: u64,
     ws_endpoint: String,
@@ -448,7 +499,9 @@ struct EdgeDaemonShared {
     view_half_width: i32,
     view_half_height: i32,
     allowed_origins: Option<Vec<String>>,
+    client_address: Option<Arc<dyn ClientAddressPolicy>>,
     inbound_rate_limit: Option<InboundRateLimitConfig>,
+    account_inbound_policy: Option<Arc<dyn AccountInboundPolicy>>,
     http_handler: RwLock<Option<Arc<dyn crate::edge_http::EdgeHttpHandler>>>,
     http_max_body_bytes: usize,
     next_shard_id: AtomicU64,
@@ -475,6 +528,7 @@ struct EdgeDaemonShared {
     motion_slow_switches: AtomicU64,
     #[cfg(feature = "webtransport")]
     motion_recoveries: AtomicU64,
+    tick_pressure: Mutex<Vec<Option<TickPressure>>>,
     vpc_bytes_sent: AtomicU64,
     vpc_bytes_rcvd: AtomicU64,
     active_relayed_sessions: AtomicU64,
@@ -612,7 +666,11 @@ impl EdgeDaemonShared {
     fn register_live(&self, identity: ShardAccount, link: LiveClientLink) {
         if let Ok(mut live) = self.live_clients.lock() {
             if live.get(&identity).is_none_or(|old| old.order < link.order) {
-                live.insert(identity, link);
+                if let Some(old)=live.insert(identity, link) {
+                    let _=old._lifetime.send(());
+                }
+            }else{
+                let _=link._lifetime.send(());
             }
         }
     }
@@ -866,7 +924,9 @@ impl MultiRoomEdgeServer {
             view_half_width: config.view_half_width,
             view_half_height: config.view_half_height,
             allowed_origins: config.allowed_origins,
+            client_address: config.client_address,
             inbound_rate_limit: config.inbound_rate_limit,
+            account_inbound_policy: config.account_inbound_policy,
             http_handler: RwLock::new(config.http_handler),
             http_max_body_bytes: config.http_max_body_bytes.max(1024),
             next_shard_id: AtomicU64::new(1),
@@ -895,6 +955,8 @@ impl MultiRoomEdgeServer {
             motion_slow_switches: AtomicU64::new(0),
             #[cfg(feature = "webtransport")]
             motion_recoveries: AtomicU64::new(0),
+            tick_pressure: Mutex::default(),
+            tick_samples: std::sync::OnceLock::new(),
             vpc_bytes_sent: AtomicU64::new(0),
             vpc_bytes_rcvd: AtomicU64::new(0),
             active_relayed_sessions: AtomicU64::new(0),
@@ -1603,6 +1665,34 @@ impl MultiRoomEdgeServer {
             Some(f(bs))
         })
         .flatten()
+    }
+
+    /// Drain the engine and confirm archive writes before the host flushes its game journal.
+    pub async fn stop_and_drain(&self) -> Result<(), String> {
+        self.flush_world_for_stop().await
+    }
+
+    pub fn subscribe_tick_samples(&self) -> tokio::sync::broadcast::Receiver<TickSample> {
+        self.shared.tick_samples.get_or_init(|| tokio::sync::broadcast::channel(1024).0).subscribe()
+    }
+
+    /// Last completed five-second window, live WebSocket sessions and pending outbound packets.
+    pub fn runtime_pressure(&self) -> (Option<TickPressure>, usize, usize) {
+        let window = self.shared.tick_pressure.lock().expect("tick pressure")
+            .iter().flatten().copied().reduce(|mut a, b| {
+                a.window_ms = a.window_ms.max(b.window_ms);
+                a.ticks = a.ticks.max(b.ticks);
+                a.wall_ns = a.wall_ns.max(b.wall_ns);
+                a.max_ns = a.max_ns.max(b.max_ns);
+                a.shard_ns += b.shard_ns;
+                a.errors += b.errors;
+                a.over_budget += b.over_budget;
+                for (sum, value) in a.battle_phase_ns.iter_mut().zip(b.battle_phase_ns) { *sum += value; }
+                a
+            });
+        let clients = self.shared.live_clients.lock().expect("live clients");
+        let pending = clients.values().map(|client| client.pkt_tx.max_capacity() - client.pkt_tx.capacity()).sum();
+        (window, clients.len(), pending)
     }
 
     /// Return `(total_shards, dormant_shards, retained_memory_bytes_estimate)` across `MultiWorldWorkerPool`.
@@ -2341,17 +2431,25 @@ async fn handle_edge_tcp_connection(
         drop(permit);
         session
     } else { permit };
-    handle_edge_ws_connection(stream, shared, pending).await
+    handle_edge_ws_connection(stream, peer_addr, shared, pending).await
 }
 
 async fn handle_edge_ws_connection(
     stream: TcpStream,
+    peer_addr: SocketAddr,
     shared: Arc<EdgeDaemonShared>,
     pending: ingress::Pending,
 ) -> Result<(), &'static str> {
     let _ = stream.set_nodelay(true);
     let allowed_origins = shared.allowed_origins.clone();
-    let verify = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+    let mut player = peer_addr;
+    let verify = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        if let Some(policy) = &shared.client_address {
+            let forwarded = req.headers().get_all(policy.header());
+            player = policy.resolve(peer_addr, &mut forwarded.iter().map(|v| v.to_str().unwrap_or("")))
+                .ok_or_else(|| tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(400).body(Some("invalid client address".into())).unwrap())?;
+        }
         let path = req.uri().path();
         if path != "/"
             && path != "/ws"
@@ -2408,7 +2506,7 @@ async fn handle_edge_ws_connection(
     let (control_tx,mut control_rx)=tokio::sync::watch::channel(None);
     let mut gateway = GatewayConnection {shared: &shared, slot: None, seat: None, control:Some(control_tx)};
     let registering=Registering::new(&shared.admitting);
-    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), false).await {
+    let admitted = match admit_from(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), false, player.ip()).await {
         Ok(s) => s,
         Err(err) => {
             drop(gateway);
@@ -2574,11 +2672,23 @@ async fn handle_edge_ws_connection(
 
     drop(registering);
     let owner_ack_deadline = tokio::time::Instant::now() + OWNER_ACK_TIMEOUT;
+    let mut account_guard = match (&shared.account_inbound_policy, pub_acc) {
+        (Some(policy), ShardAccount::Local(account)) => {
+            let mut guard = policy.clone().connection(account);
+            guard.authenticated_peer(player.ip());
+            Some(guard)
+        }
+        _ => None,
+    };
     let mut rate_limiter = shared
         .inbound_rate_limit
         .map(|cfg| TokenBucketLimiter::new(cfg, Instant::now()));
     #[cfg(feature = "webtransport")]
     let mut assist = assist::Session::default();
+    let account_close = || Message::Close(Some(CloseFrame {
+        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+        reason: "request rate exceeded".into(),
+    }));
     let mut outbox = crate::edge_outbox::EdgeOutbox::default();
 
     use crate::quorum::world::reconnect::End;
@@ -2604,8 +2714,17 @@ async fn handle_edge_ws_connection(
                 shared.bytes_sent_total.fetch_add(len,Ordering::Relaxed);
                 shared.ws_excess.fetch_add(crate::egress::ws_excess(len), Ordering::Relaxed);
             }
-            _ = &mut superseded => break End::Replaced,
-            _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
+            replaced = &mut superseded => {
+                if replaced.is_ok(){
+                    let close=CloseFrame {
+                        code:tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                        reason:"account signed in elsewhere".into(),
+                    };
+                    let _=timeout(WS_SEND_TIMEOUT,ws.close(Some(close))).await;
+                }
+                break End::Replaced;
+            }
+            route_result = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
                 while let Some(pending_pkt) = outbox.drain_one(&mut pkt_rx) {
                     if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
                         let out_len = sealed.len() as u64;
@@ -2617,7 +2736,14 @@ async fn handle_edge_ws_connection(
                         }
                     }
                 }
-                let _ = timeout(WS_SEND_TIMEOUT, ws.close(None)).await;
+                let reason = route_result.ok().map(|application| match application {
+                    Some(close) => CloseFrame { code: close.code.into(), reason: close.reason.into() },
+                    None => CloseFrame {
+                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                        reason: "account signed in elsewhere".into(),
+                    },
+                });
+                let _ = timeout(WS_SEND_TIMEOUT, ws.close(reason)).await;
                 break End::Route;
             }
             maybe_out = outbox.recv(&mut pkt_rx) => {
@@ -2651,7 +2777,9 @@ async fn handle_edge_ws_connection(
                 #[cfg(feature = "webtransport")]
                 {
                     let Some(raw) = auxiliary else { assist.detach(); continue; };
+                    shared.bytes_rcvd_delta.fetch_add(raw.len() as u64, Ordering::Relaxed);
                     if rate_limiter.as_mut().is_some_and(|limit| !limit.allow(raw.len(), Instant::now())) {
+                        if let Some(guard) = &mut account_guard { guard.budget_exceeded(); }
                         assist.detach();
                         continue;
                     }
@@ -2661,9 +2789,12 @@ async fn handle_edge_ws_connection(
                         continue;
                     };
                     if let InboundRoute::LocalShard { shard_id, token, inbound_tx } = &inbound_route {
-                        assist.forward(token.epoch, plain, true, |pkt| {
+                        if assist.admit(token.epoch, plain, true, &mut account_guard, |pkt| {
                             shared.enqueue_input(*shard_id, *token, inbound_tx, pkt).is_ok()
-                        });
+                        }).is_err() {
+                            let _ = timeout(WS_SEND_TIMEOUT, ws.send(account_close())).await;
+                            break End::Policy;
+                        }
                     }
                 }
             }
@@ -2671,6 +2802,7 @@ async fn handle_edge_ws_connection(
                 if let Some(Ok(message)) = &maybe_in {
                     shared.bytes_rcvd_delta.fetch_add(message.len() as u64, Ordering::Relaxed);
                     if rate_limiter.as_mut().is_some_and(|limiter| !limiter.allow_ws(message, Instant::now())) {
+                        if let Some(guard) = &mut account_guard { guard.budget_exceeded(); }
                         shared.ingress.rate_disconnect(source_key);
                         let _ = timeout(
                             WS_SEND_TIMEOUT,
@@ -2687,6 +2819,25 @@ async fn handle_edge_ws_connection(
                         match session_guard.open_inbound(&bin, shared.now_ms()) {
                             Ok(InboundFrameOutcome::Forward(plain)) => {
                                 if packing.consume(&plain, &shared.packing) { continue; }
+                                #[cfg(feature = "webtransport")]
+                                if let InboundRoute::LocalShard { shard_id, token, inbound_tx } = &inbound_route {
+                                    if plain.starts_with(b"NB01\x02") {
+                                        match assist.admit(token.epoch, plain, false, &mut account_guard, |pkt| {
+                                            shared.enqueue_input(*shard_id, *token, inbound_tx, pkt).is_ok()
+                                        }) {
+                                            Ok(true) => continue,
+                                            Ok(false) => break End::Queue,
+                                            Err(()) => {
+                                                let _ = timeout(WS_SEND_TIMEOUT, ws.send(account_close())).await;
+                                                break End::Policy;
+                                            }
+                                        }
+                                    }
+                                }
+                                if account_guard.as_mut().is_some_and(|guard| !guard.accept(&plain)) {
+                                    let _ = timeout(WS_SEND_TIMEOUT, ws.send(account_close())).await;
+                                    break End::Policy;
+                                }
                                 #[cfg(feature = "webtransport")]
                                 if matches!(inbound_route, InboundRoute::LocalShard { .. })
                                     && !session_guard.requires_owner_ack()
@@ -2716,11 +2867,6 @@ async fn handle_edge_ws_connection(
                                 }
                                 match &inbound_route {
                                     InboundRoute::LocalShard { shard_id, token, inbound_tx } => {
-                                        #[cfg(feature = "webtransport")]
-                                        let ok = assist.forward(token.epoch, plain, false, |pkt| {
-                                            shared.enqueue_input(*shard_id, *token, inbound_tx, pkt).is_ok()
-                                        });
-                                        #[cfg(not(feature = "webtransport"))]
                                         let ok = shared.enqueue_input(*shard_id, *token, inbound_tx, plain).is_ok();
                                         if !ok { break End::Queue; }
                                     }
@@ -2941,7 +3087,9 @@ async fn handle_edge_wt_connection(
         control: Some(control_tx),
     };
     let registering=Registering::new(&shared.admitting);
-    let admitted = match admit_handshake(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), true).await
+    // Bind the same address to admission and the session, even if a QUIC path migrates.
+    let peer_ip = quinn_conn.remote_address().ip();
+    let admitted = match admit_from(&mut gateway, &shared, &hello_bytes, pkt_tx.clone(), true, peer_ip).await
     {
         Ok(s) => s,
         Err(err) => {
@@ -3124,6 +3272,15 @@ async fn handle_edge_wt_connection(
 
     drop(registering);
     let owner_ack_deadline = tokio::time::Instant::now() + OWNER_ACK_TIMEOUT;
+    // Both the reliable stream and datagrams belong to this one connection.
+    let mut account_guard = match (&shared.account_inbound_policy, pub_acc) {
+        (Some(policy), ShardAccount::Local(account)) => {
+            let mut guard = policy.clone().connection(account);
+            guard.authenticated_peer(peer_ip);
+            Some(guard)
+        }
+        _ => None,
+    };
     let mut rate_limiter = shared
         .inbound_rate_limit
         .map(|cfg| TokenBucketLimiter::new(cfg, Instant::now()));
@@ -3163,7 +3320,7 @@ async fn handle_edge_wt_connection(
                 shared.bytes_sent_total.fetch_add(len, Ordering::Relaxed);
             }
             _ = &mut superseded => break End::Replaced,
-            _ = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
+            route_result = &mut route_closed, if !matches!(&inbound_route, InboundRoute::None) => {
                 while let Some(pending_pkt) = outbox.drain_one(&mut pkt_rx) {
                     if let Ok(sealed) = shared.prepare_outbound(&mut session_guard, pending_pkt) {
                         let out_len = sealed.len() as u64;
@@ -3174,7 +3331,11 @@ async fn handle_edge_wt_connection(
                         }
                     }
                 }
-                quinn_conn.close(0u32.into(), b"route closed");
+                if let Ok(Some(reason)) = route_result {
+                    quinn_conn.close(u32::from(reason.code).into(), reason.reason.as_bytes());
+                } else {
+                    quinn_conn.close(0u32.into(), b"route closed");
+                }
                 break End::Route;
             }
             // Drive HTTP/3 control stream & keep `wt_session.connect_stream` alive!
@@ -3240,6 +3401,7 @@ async fn handle_edge_wt_connection(
                 shared.bytes_rcvd_delta.fetch_add(bin.len() as u64, Ordering::Relaxed);
                 if let Some(limiter) = rate_limiter.as_mut() {
                     if !limiter.allow(bin.len(), Instant::now()) {
+                        if let Some(guard) = &mut account_guard { guard.budget_exceeded(); }
                         shared.ingress.rate_disconnect(source_key);
                         quinn_conn.close(4029u32.into(), b"inbound rate limit exceeded");
                         break End::Policy;
@@ -3248,6 +3410,10 @@ async fn handle_edge_wt_connection(
                 match session_guard.open_inbound(&bin, shared.now_ms()) {
                     Ok(InboundFrameOutcome::Forward(plain)) => {
                         if packing.consume(&plain, &shared.packing) { continue; }
+                        if account_guard.as_mut().is_some_and(|guard| !guard.accept(&plain)) {
+                            quinn_conn.close(4029u32.into(), b"request rate exceeded");
+                            break End::Policy;
+                        }
                         datagram_health.observe(&plain, false, shared.now_ms());
                         if plain.starts_with(b"NM04") {
                             if let Ok(infinite_protocol::wire::ClientFrame::Ping { sent_us }) =
@@ -3305,6 +3471,7 @@ async fn handle_edge_wt_connection(
                 }
                 if let Some(limiter) = rate_limiter.as_mut() {
                     if !limiter.allow(payload.len(), Instant::now()) {
+                        if let Some(guard) = &mut account_guard { guard.budget_exceeded(); }
                         continue;
                     }
                 }
@@ -3312,6 +3479,10 @@ async fn handle_edge_wt_connection(
                     Ok(InboundFrameOutcome::Forward(plain)) => {
                         consecutive_dgram_bad_mac = 0;
                         if plain.starts_with(infinite_protocol::bundle::PACKED_ACK_PREFIX) { continue; }
+                        if account_guard.as_mut().is_some_and(|guard| !guard.accept(&plain)) {
+                            quinn_conn.close(4029u32.into(), b"request rate exceeded");
+                            break End::Policy;
+                        }
                         use crate::datagram_health::Transition;
                         match datagram_health.observe(&plain, true, shared.now_ms()) {
                             Transition::Slower => { shared.motion_slow_switches.fetch_add(1, Ordering::Relaxed); }
@@ -3437,17 +3608,22 @@ impl Drop for Registering<'_> {
     fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}
 }
 
-async fn admit_handshake(
+#[cfg(test)]
+async fn admit_handshake(gateway: &mut GatewayConnection<'_>, shared: &EdgeDaemonShared, hello: &[u8],
+    pkt_tx: mpsc::Sender<Vec<u8>>, datagram_mode: bool) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
+    admit_from(gateway,shared,hello,pkt_tx,datagram_mode,std::net::Ipv4Addr::LOCALHOST.into()).await
+}
+async fn admit_from(
     gateway: &mut GatewayConnection<'_>,
     shared: &EdgeDaemonShared,
     hello: &[u8],
     pkt_tx: mpsc::Sender<Vec<u8>>,
-    datagram_mode: bool,
+    datagram_mode: bool, peer_ip: std::net::IpAddr,
 ) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
     if shared.admission.maintenance.load(Ordering::Acquire) { return Err(EdgeAdmissionError::UnknownLease); }
     let image = shared.prefetch_hello(hello).await?;
     shared.admission.run(shared, |now_ms| {
-        admit_ready(gateway, shared, hello, now_ms, pkt_tx, datagram_mode, image)
+        admit_ready(gateway, shared, hello, now_ms, pkt_tx, datagram_mode, image, peer_ip)
     }).await
 }
 
@@ -3459,6 +3635,7 @@ fn admit_ready(
     pkt_tx: mpsc::Sender<Vec<u8>>,
     datagram_mode: bool,
     image: Option<ArchiveImage>,
+    peer_ip:std::net::IpAddr,
 ) -> Result<AdmittedEdgeSession, EdgeAdmissionError> {
     // Branch 1: Cross-Operator Federation Passport (`NF01`)!
     if hello.starts_with(&FEDERATION_MAGIC) {
@@ -3559,6 +3736,9 @@ fn admit_ready(
                     );
                 }
             };
+            if shared.account_inbound_policy.as_ref().is_some_and(|p| !p.allow_login_from(ticket.account_id,peer_ip)) {
+                return Err(EdgeAdmissionError::UnknownLease);
+            }
             if is_gateway {
                 let opt_backing = shared
                     .gateway_backing_shards
@@ -3618,6 +3798,11 @@ fn admit_ready(
                     .lock()
                     .map_err(|_| EdgeAdmissionError::UnknownLease)?;
                 gateway.track(edge.admit_scoped_identity(&rw, home_realm)?);
+            }
+            if let ShardAccount::Local(account) = identity {
+                if shared.account_inbound_policy.as_ref().is_some_and(|p| !p.allow_login_from(account,peer_ip)) {
+                    return Err(EdgeAdmissionError::UnknownLease);
+                }
             }
             let consume_resume = || {
                 let utc_exp = u64::from_le_bytes(rw.resume_ticket_mac[24..32].try_into().unwrap());
@@ -4206,6 +4391,51 @@ mod relay_delivery_tests {
         assert_eq!(receivers[0].1.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert_eq!(receivers[1].1.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert_eq!(receivers[1].0.try_recv().unwrap(), [3]);
+    }
+}
+
+#[cfg(test)]
+mod tick_clock_tests {
+    use super::*;
+    use crate::world_worker_pool::{ManagedWorldShard, ShardStepStats};
+    use std::any::Any;
+
+    struct ObservedShard(mpsc::UnboundedSender<(u64, u64)>);
+
+    impl ManagedWorldShard for ObservedShard {
+        fn shard_id(&self) -> u64 { 1 }
+        fn label(&self) -> &str { "clock probe" }
+        fn is_dormant(&self) -> bool { false }
+        fn as_any(&self) -> &dyn Any { self }
+        fn as_any_mut(&mut self) -> &mut dyn Any { self }
+        fn step_tick(&mut self, tick: u64, now_ms: u64, _: u32) -> Result<ShardStepStats, String> {
+            self.0.send((tick, now_ms)).unwrap();
+            Ok(ShardStepStats::default())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn skipped_intervals_keep_snapshots_on_the_transport_clock() {
+        let mut config = MultiRoomEdgeConfig::loopback_2c_5m(NodeId(1), [9; 32]);
+        config.tick_interval_ms = 10;
+        let server = MultiRoomEdgeServer::start(config).await.unwrap();
+        let (send, mut frames) = mpsc::unbounded_channel();
+        server.shared.pool.lock().unwrap().insert_shard(Box::new(ObservedShard(send)), 1).unwrap();
+        let mut previous = timeout(Duration::from_secs(5), frames.recv()).await.unwrap().unwrap();
+        // The new scheduler owns a native worker per group. Block that group, not
+        // Tokio. Its first timestamp may recover one slot before the latest due tick.
+        let turn = server.shared.simulation_turn.lock().await;
+        while let Ok(frame) = frames.try_recv() {
+            previous = frame;
+        }
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(frames.try_recv().is_err());
+        let resumed_at = server.now_ms().saturating_sub(19);
+        drop(turn);
+        let (tick, sampled_at) = timeout(Duration::from_secs(5), frames.recv()).await.unwrap().unwrap();
+        assert_eq!(tick, previous.0 + 1);
+        assert!(sampled_at >= resumed_at, "snapshot {sampled_at} ms, clock {resumed_at} ms");
+        server.shutdown().await;
     }
 }
 

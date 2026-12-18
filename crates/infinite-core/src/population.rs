@@ -167,8 +167,17 @@ impl World {
             if let Some(r)=s.reservation{if self.population.check_species(r.species,self.tick()).is_ok(){output.push(r);}}
         }}
     }
+    /// Current zero-based population slot and its group. The slot may host a
+    /// new group after the last member leaves and its cooldown expires.
+    pub fn spawn_membership(&self, entity: EntityId) -> Result<Option<(u16, SpawnGroupId)>, PopulationError> {
+        let row = self.dense_index(entity).map_err(|_| PopulationError::InvalidEntity)?;
+        Ok(self.population.rows.get(row).copied().flatten().and_then(|entry| {
+            let slot = entry.get() - 1;
+            self.population.slots[usize::from(slot)].group.map(|group| (slot, group))
+        }))
+    }
     pub fn spawn_group_of(&self,entity:EntityId)->Result<Option<SpawnGroupId>,PopulationError>{
-        let row=self.dense_index(entity).map_err(|_|PopulationError::InvalidEntity)?;Ok(self.population.rows.get(row).and_then(|v|*v).and_then(|i|self.population.slots[usize::from(i.get()-1)].group))
+        Ok(self.spawn_membership(entity)?.map(|(_, group)| group))
     }
     pub fn set_spawn_group_cooldown(&mut self,group:SpawnGroupId,ticks:u32)->Result<(),PopulationError>{
         let s=self.population.slots.iter_mut().find(|s|s.group==Some(group)&&s.members>0).ok_or(PopulationError::UnknownGroup)?;s.cooldown=ticks;Ok(())

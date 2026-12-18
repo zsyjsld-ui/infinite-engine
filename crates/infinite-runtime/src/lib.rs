@@ -26,7 +26,7 @@ pub use attack_actions::{AttackActions,AttackActionError,AttackAdmission,AttackR
 mod battle;
 mod rewind;
 pub use battle::{OfflinePlayer,BattleRuntime,BattleError,BattleInput,BattleReceipt,BattlePhase,BattleView,ChasePolicy,CastWaitPolicy,
-    CastCommand,ChargeStage,ChargeRule,ChargeState};
+    CastCommand,ChargeStage,ChargeRule,ChargeState,ChargeTiming};
 
 pub type ControllerId = u64;
 pub const CATCHUP_MAX_BANK_US: u32 = 950_000;
@@ -430,6 +430,10 @@ impl MovementRuntime {
         }
     }
     pub fn world(&self)->&World { &self.world }
+    /// Configured arrival radius for player navigation goals, in world position units.
+    pub fn navigation_arrival_radius(&self) -> u32 {
+        self.config.arrival_radius
+    }
     pub fn collision_geometry_epoch(&self) -> u64 {
         self.world.collision_geometry_epoch()
     }
@@ -656,12 +660,15 @@ impl MovementRuntime {
         self.submit_stamped(token,seq,input,0)
     }
     pub fn submit_stamped(&mut self,token:ControlToken,seq:u64,input:Input,stamp16:u16)->Result<Admission,RuntimeError> {
+        self.submit_motion(token,seq,input,stamp16,false)
+    }
+    fn submit_motion(&mut self, token: ControlToken, seq: u64, input: Input, stamp16: u16, allow_depleted: bool) -> Result<Admission, RuntimeError> {
         let now_tick=self.world.tick().0;
         let a=self.actors.get_mut(&token.id).ok_or(RuntimeError::UnknownController)?;
         if token.epoch!=a.epoch { return Err(RuntimeError::Epoch); }
         if seq==0||seq<a.received {return Err(RuntimeError::Sequence);}
         if seq==a.received {return if a.last_input==Some(input){Ok(Admission::Duplicate)}else{Err(RuntimeError::Sequence)};}
-        if !matches!(input,Input::Stop|Input::KeepAlive)&&self.world.health(a.entity).is_ok_and(|h|h.is_depleted()){
+        if !allow_depleted && !matches!(input,Input::Stop|Input::KeepAlive)&&self.world.health(a.entity).is_ok_and(|h|h.is_depleted()){
             return Err(RuntimeError::Health(infinite_core::HealthError::Depleted));
         }
         if let Input::Direction{x,y}=input {
@@ -1213,3 +1220,5 @@ pub use battle::npc_lifecycle::{NpcGroupProfile,TemporaryNpcProfile,NpcAppearanc
 
 pub use battle::dormancy::{RuntimeActivity,RuntimeSleepError};
 pub use battle::control::{ControlInterruption,HitControl,ControlFailure,HitControlFeedback};
+
+pub mod application_v1;

@@ -3,12 +3,12 @@
 //! `IS` (motion), `IC` (compact combat), and `IP` (components).
 //!
 //! Invariants preserved:
-//! 1. `a.index < b.index => scramble(a).index < scramble(b).index` (zero re-sorting!);
+//! 1. Distinct indices keep their order. IS, IC and IP deltas restore wire order within a reused slot.
 //! 2. `1 <= gen < 128 => 1 <= scramble_gen(gen) < 128` (preserves 3-byte `IC` state heads, 0% bloat!);
 //! 3. `index` and `generation` transform independently so `IP` field-level deltas (`op == 2`)
 //!    transform statelessly without needing historical component state!
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use infinite_core::{EntityId, MAX_COMPONENT_PACKET_BYTES};
 use crate::{
     DecoyKind, HoneypotDecoy, SessionKeyMaterial, DEFAULT_DECOY_LOOT_EXCLUSIVE_UNTIL_MS,
@@ -543,7 +543,9 @@ pub fn scramble_is_in_place(
     }
     let count = u16::from_le_bytes([bytes[36], bytes[37]]) as usize;
     let mut at = 40usize;
+    let mut previous: Option<(EntityId, usize)> = None;
     for _ in 0..count {
+        let start = at;
         if at + 9 > bytes.len() {
             return Err(ScrambleError::MalformedPacket);
         }
@@ -553,10 +555,8 @@ pub fn scramble_is_in_place(
         let mask = bytes[at];
         at += 1;
         if mask & 16 != 0 {
-            // LEAVE
-            continue;
-        }
-        if mask & 8 != 0 {
+            // LEAVE has no payload.
+        } else if mask & 8 != 0 {
             // ENTER: x(4) + y(4) + status(1) + optional relocation(4)
             at += 9 + if mask & 128 != 0 { 4 } else { 0 };
         } else {
@@ -576,6 +576,12 @@ pub fn scramble_is_in_place(
         if at > bytes.len() {
             return Err(ScrambleError::MalformedPacket);
         }
+        if let Some((old, old_start)) = previous {
+            if old.index == s.index && old.generation > s.generation {
+                bytes[old_start..at].rotate_left(start - old_start);
+            }
+        }
+        previous = Some((s, start));
     }
     if at != bytes.len() {
         return Err(ScrambleError::MalformedPacket);
@@ -706,6 +712,7 @@ pub fn scramble_ic_packet(
 
     let mut real_index_base = 0u32;
     let mut wire_index_base = 0u32;
+    let mut previous: Option<(EntityId, usize)> = None;
 
     for _ in 0..count {
         let delta_idx = r.var_u32()?;
@@ -726,33 +733,26 @@ pub fn scramble_ic_packet(
             .ok_or(ScrambleError::MalformedPacket)?;
         wire_index_base = scrambled.index;
 
-        put_var_u32(&mut out, wire_delta);
+        let swap_with = previous
+            .filter(|(old, _)| old.index == scrambled.index && old.generation > scrambled.generation)
+            .map(|(_, start)| start);
+        if swap_with.is_none() {
+            put_var_u32(&mut out, wire_delta);
+        }
+        let payload_start = out.len();
         put_var_u32(&mut out, scrambled.generation);
         out.push(mask);
-
-        // LEAVE = 16
-        if mask & 16 != 0 {
-            continue;
-        }
-        // Fast-path ENTER | COMMON_MAX | (FULL_HP | HP)
-        if mask == (8 | 64 | 128) {
-            continue;
-        }
-        if mask == (8 | 64 | 1) {
-            let hp_code = r.var_u64()?;
-            put_var_u64(&mut out, hp_code);
-            continue;
-        }
-        // General fields: HP(1), MAX(2), WINDUP(4)
-        if mask & 1 != 0 {
+        // A leave has no fields. Full health with the common maximum also has no payload.
+        let fields = if mask & 16 == 0 { mask } else { 0 };
+        if fields & 1 != 0 {
             let hp_code = r.var_u64()?;
             put_var_u64(&mut out, hp_code);
         }
-        if mask & 2 != 0 {
+        if fields & 2 != 0 {
             let mx = r.var_u32()?;
             put_var_u32(&mut out, mx);
         }
-        if mask & 4 != 0 {
+        if fields & 4 != 0 {
             let has_w = r.byte()?;
             out.push(has_w);
             if has_w == 1 {
@@ -769,6 +769,15 @@ pub fn scramble_ic_packet(
                 put_var_u64(&mut out, started_ago);
                 put_var_u64(&mut out, hit_later);
             }
+        }
+        if let Some(old_start) = swap_with {
+            // Keep the first record's index delta. After rotation the new first
+            // payload is followed by a zero index delta and the old payload.
+            out.push(0);
+            out[old_start..].rotate_left(payload_start - old_start);
+            previous = None;
+        } else {
+            previous = Some((scrambled, payload_start));
         }
     }
 
@@ -896,6 +905,7 @@ pub struct ComponentScrambleState {
     replicated_decoys: Vec<HoneypotDecoy>,
     last_ip_sequence: u64,
     last_ip_decoy_ops: Vec<(bool, HoneypotDecoy)>,
+    tracking_projectiles: BTreeSet<(u64,u32)>,
 }
 
 impl ComponentScrambleState {
@@ -905,6 +915,7 @@ impl ComponentScrambleState {
         self.replicated_decoys.clear();
         self.last_ip_sequence = 0;
         self.last_ip_decoy_ops.clear();
+        self.tracking_projectiles.clear();
     }
 }
 
@@ -1106,7 +1117,7 @@ pub fn observe_outbound_sightings(
 
 /// Scramble `IP` component stream packets (`IP\x01` & `IP\x02`), including embedded
 /// `EntityId` words in `Effect (Kind=2, words 2..=3)`, `GroundItem (Kind=4, words 6..=7)`,
-/// and `Projectile (Kind=8, words 1..=2)`.
+/// and `Projectile` owners (words 1–2) and v3 locked targets (words 11–12).
 pub fn scramble_ip_packet(
     scrambler: &OrderPreservingScrambler,
     bytes: &[u8],
@@ -1210,6 +1221,9 @@ pub fn scramble_ip_packet_with_honeypots(
     }
 
     let mut max_wire_idx = 0u32;
+    let mut previous_entity: Option<EntityId> = None;
+    let mut generation_start = out.len();
+    let mut reversed_pair: Option<(usize,usize)> = None;
     for _ in 0..count {
         let e_idx = r.var_u32()?;
         let e_gen = r.var_u32()?;
@@ -1220,6 +1234,18 @@ pub fn scramble_ip_packet_with_honeypots(
         let s_ent = scrambler
             .try_scramble(real_ent)
             .ok_or(ScrambleError::MalformedPacket)?;
+        if previous_entity != Some(s_ent) {
+            // A delta compares two snapshots, each with one lifetime per slot.
+            // Collect all components of both lifetimes before exchanging them.
+            if let Some((start, split)) = reversed_pair.take() {
+                out[start..].rotate_left(split - start);
+            }
+            if previous_entity.is_some_and(|old| old.index == s_ent.index && old.generation > s_ent.generation) {
+                reversed_pair = Some((generation_start, out.len()));
+            }
+            generation_start = out.len();
+            previous_entity = Some(s_ent);
+        }
         max_wire_idx = max_wire_idx.max(s_ent.index);
         put_var_u32(&mut out, s_ent.index);
         put_var_u32(&mut out, s_ent.generation);
@@ -1238,6 +1264,8 @@ pub fn scramble_ip_packet_with_honeypots(
                     state.skill_modes.remove(&(real_key, instance));
                 } else if kind == 4 {
                     state.ground_sources.remove(&(real_key, instance));
+                } else if kind == 8 {
+                    state.tracking_projectiles.remove(&(real_key, instance));
                 }
             }
             continue;
@@ -1316,6 +1344,20 @@ pub fn scramble_ip_packet_with_honeypots(
             }
             if (set & (1 << gen_f)) != 0 {
                 field_vals[gen_f] = scrambler.scramble_generation(field_vals[gen_f]);
+            }
+            if kind == 8 {
+                let key = (real_key,instance);
+                if op == 1 || (set | unset) & 1 != 0 {
+                    if set & 1 != 0 && field_vals[0] == 3 {state.tracking_projectiles.insert(key);}
+                    else {state.tracking_projectiles.remove(&key);}
+                }
+                if state.tracking_projectiles.contains(&key) {
+                    // Unlike optional targets, (0,0) is a valid locked actor here.
+                    if set & (1<<11) != 0 {
+                        field_vals[11] = scrambler.try_scramble_index(field_vals[11]).ok_or(ScrambleError::MalformedPacket)?;
+                    }
+                    if set & (1<<12) != 0 {field_vals[12] = scrambler.scramble_generation(field_vals[12]);}
+                }
             }
         } else if kind == 4 {
             let (prev_fm, prev_idx, prev_gen) = if op == 1 {
@@ -1404,6 +1446,9 @@ pub fn scramble_ip_packet_with_honeypots(
         return Err(ScrambleError::MalformedPacket);
     }
 
+    if let Some((start, split)) = reversed_pair {
+        out[start..].rotate_left(split - start);
+    }
     // Build deterministic, strictly-ordered phantom decoy operations for this IP packet.
     let mut planned_ops: Vec<(bool, HoneypotDecoy)> = if is_retransmit {
         state.last_ip_decoy_ops.clone()
@@ -1665,7 +1710,7 @@ mod tests {
     use infinite_core::{
         CollisionMap, ComponentFields, ComponentFrame, ComponentKey, ComponentKind,
         ComponentRecord, ComponentReplica, ComponentScope, ComponentSender, GroundItemComponent,
-        GridPosition, Tick, ViewRect, World,
+        GridPosition, Replica, SpatialFrame, SyncSender, Tick, ViewRect, World,
     };
     use infinite_protocol::battle::{
         ExtendedBattleInput, ExtendedCommand, decode_extended_command, extended_command,
@@ -1719,6 +1764,208 @@ mod tests {
         let sg70 = pathological.scramble_generation(70);
         assert_ne!(sg70, 0);
         assert_eq!(pathological.unscramble_generation(sg70), 70);
+    }
+
+    #[test]
+    fn replacement_vitals_keep_their_health_and_the_index_delta() {
+        use infinite_core::{CombatFeedback, CombatFeedbackKind, CombatFrame, CombatReplica, CombatSyncConfig, CombatSyncSender};
+        let keys = SessionKeyMaterial::derive(&[0x77; 32], [0x12; 16], 9, 1, &[0xAB; 16]);
+        let projection = OrderPreservingScrambler::from_session_keys(&keys);
+        let nz = |n| NonZeroU32::new(n).unwrap();
+        for version in [2, 9] {
+            let mut world = World::default();
+            let position = GridPosition { x: 100, y: 100 };
+            let view = ViewRect { min: GridPosition::default(), max: GridPosition { x: 256, y: 256 } };
+            let mut actor = world.spawn(position).unwrap();
+            let neighbor = world.spawn(position).unwrap();
+            let config = CombatSyncConfig::default();
+            let (mut frame, mut sender, mut client) = if version == 2 {
+                (CombatFrame::new(nz(64)), CombatSyncSender::new_compact(17, config).unwrap(), CombatReplica::new(17))
+            } else {
+                (CombatFrame::new_milliseconds(nz(64)), CombatSyncSender::new_treatments_milliseconds(17, config).unwrap(),
+                 CombatReplica::new_treatments_milliseconds(17))
+            };
+            let mut reversed = false;
+            world.configure_health(neighbor, 750, nz(65535)).unwrap();
+            for sequence in 1..=12 {
+                world.advance_tick().unwrap();
+                let hp = if sequence % 2 == 0 { 65535 } else { 100 + sequence };
+                world.configure_health(actor, hp, nz(65535)).unwrap();
+                world.recover_living(neighbor, infinite_core::HitRecovery { health: 1, resource: 0 }).unwrap();
+                let event = CombatFeedback {
+                    tick: Tick(world.tick().0 * 50), attacker: neighbor, target: actor,
+                    kind: CombatFeedbackKind::Treatment { skill: 13, amount: 1, remaining: hp },
+                };
+                if version == 2 { frame.capture(&world, &[]).unwrap(); }
+                else { frame.capture_milliseconds(&world, &[], &[event]).unwrap(); }
+                sender.observe(&frame, view).unwrap();
+                let plain = sender.prepare().unwrap().unwrap();
+                assert_eq!(plain[2], version);
+                let wire = scramble_ic_packet(&projection, plain).unwrap();
+                let receipt = client.apply(&wire).unwrap();
+                assert!(!receipt.duplicate);
+                assert!(client.apply(&wire).unwrap().duplicate);
+                if version == 9 {
+                    let mut feedback = client.drain_feedback();
+                    assert_eq!(feedback.next(), Some(CombatFeedback {
+                        attacker: projection.scramble(neighbor), target: projection.scramble(actor), ..event
+                    }));
+                    assert_eq!(feedback.next(), None);
+                }
+                assert_eq!(client.states().len(), 2);
+                for (id, expected) in [(actor, hp), (neighbor, 750 + sequence)] {
+                    let row = client.states().iter().find(|row| row.entity == projection.scramble(id)).unwrap();
+                    assert_eq!(row.health.unwrap().current, expected);
+                }
+                sender.acknowledge_packet(&receipt.acknowledgement()).unwrap();
+                let old = actor;
+                world.despawn(old).unwrap();
+                actor = world.spawn(position).unwrap();
+                assert_eq!(actor.index, old.index);
+                reversed |= projection.scramble(actor).generation < projection.scramble(old).generation;
+            }
+            assert!(reversed);
+        }
+    }
+
+    #[test]
+    fn motion_deltas_deliver_a_replacement_and_resume_compact_updates() {
+        let keys = SessionKeyMaterial::derive(&[0x77; 32], [0x12; 16], 9, 1, &[0xAB; 16]);
+        let projection = OrderPreservingScrambler::from_session_keys(&keys);
+        for compact in [false, true] {
+            let mut world = World::default();
+            let position = GridPosition { x: 16, y: 16 };
+            let view = ViewRect { min: GridPosition { x: 0, y: 0 }, max: GridPosition { x: 256, y: 256 } };
+            let mut actor = world.spawn(position).unwrap();
+            let neighbor = world.spawn(position).unwrap();
+            let mut sender = SyncSender::new(9);
+            sender.configure_bandwidth_v2(compact, None);
+            let mut client = Replica::new(9);
+            let mut frame = SpatialFrame::new(NonZeroU32::new(64).unwrap());
+            let mut reversed = false;
+            for sequence in 1..=15 {
+                let replacement = sequence % 2 == 0;
+                if replacement {
+                    let retired = actor;
+                    world.despawn(retired).unwrap();
+                    actor = world.spawn(position).unwrap();
+                    assert_eq!(retired.index, actor.index);
+                    reversed |= projection.scramble(retired).generation > projection.scramble(actor).generation;
+                }
+                let neighbor_position = GridPosition { x: 32 + sequence as i32, y: 16 };
+                world.relocate(neighbor, neighbor_position).unwrap();
+                world.advance_tick().unwrap();
+                frame.capture(&world).unwrap();
+                let bytes = sender.prepare(&frame, view).unwrap().unwrap().to_vec();
+                assert_eq!(bytes[2], if compact && !replacement { 3 } else { 2 });
+                let mut resend = Vec::new();
+                sender.encode_pending_into(&mut resend).unwrap();
+                assert_eq!(resend, bytes);
+                let wire = scramble_outbound_packet(&projection, bytes).unwrap();
+                assert!(!client.apply(&wire).unwrap().duplicate);
+                assert!(client.apply(&wire).unwrap().duplicate);
+                assert_eq!(client.states().len(), 2);
+                for (entity, expected) in [(actor, position), (neighbor, neighbor_position)] {
+                    assert!(client.states().iter().any(|row| row.entity == projection.scramble(entity) && row.position == expected));
+                }
+                sender.acknowledge(9, sequence).unwrap();
+            }
+            assert!(reversed);
+        }
+    }
+
+    #[test]
+    fn component_deltas_keep_wire_order_when_a_slot_changes_lifetime() {
+        let keys=SessionKeyMaterial::derive(&[0x77;32],[0x12;16],9,1,&[0xAB;16]);
+        let scrambler=OrderPreservingScrambler::from_session_keys(&keys);
+        let nz=|value| NonZeroU32::new(value).unwrap();
+        let position=GridPosition{x:256,y:256};
+        let view=ViewRect{min:GridPosition{x:0,y:0},max:GridPosition{x:1024,y:1024}};
+        for version in [1,2] {
+            let map=CollisionMap::new(view.min,nz(16),nz(16),nz(128)).unwrap();
+            let mut world=World::with_map(nz(50),map);
+            let mut actor=world.spawn(position).unwrap();
+            let neighbor=world.spawn(position).unwrap();
+            let equip=|world:&mut World,entity:EntityId| {
+                for instance in [1,3] {
+                    world.set_component(entity,ComponentRecord{
+                        key:ComponentKey{kind:ComponentKind::Appearance,instance},scope:ComponentScope::Nearby,
+                        fields:ComponentFields::from_words(&[entity.generation,instance]).unwrap(),
+                    }).unwrap();
+                }
+            };
+            equip(&mut world,neighbor);
+            let mut sender=if version==1 {ComponentSender::new(55,None)} else {ComponentSender::new_with_definitions(55,None)};
+            let mut replica=if version==1 {ComponentReplica::new(55)} else {ComponentReplica::new_with_definitions(55)};
+            let mut frame=ComponentFrame::new(nz(512));
+            let mut cache=ComponentScrambleState::default();
+            let mut reversed=false;
+            let mut applied_reversal=false;
+            for _ in 0..128 {
+                equip(&mut world,actor);
+                world.step(&[],&mut [],&[],&mut []).unwrap();
+                frame.capture(&world).unwrap();
+                let plain=sender.prepare(&frame,view).unwrap().unwrap();
+                let packet=scramble_ip_packet_with_state(&scrambler,plain,&[],&mut cache).unwrap();
+                let ack=replica.apply(&packet).unwrap().acknowledgement();
+                assert!(replica.apply(&packet).unwrap().duplicate);
+                sender.acknowledge_packet(&ack).unwrap();
+                assert_eq!(replica.states().len(),4);
+                assert_eq!(replica.states().iter().filter(|row|row.entity==scrambler.scramble(actor)
+                    && row.record.fields.get(0)==Some(actor.generation)).count(),2);
+                if reversed { applied_reversal=true; break; }
+                world.despawn(actor).unwrap();
+                let next=world.spawn(position).unwrap();
+                assert_eq!(next.index,actor.index);
+                reversed=scrambler.scramble(next).generation<scrambler.scramble(actor).generation;
+                actor=next;
+            }
+            assert!(applied_reversal,"fixture must exercise both generations in reversed wire order");
+        }
+    }
+
+    #[test]
+    fn tracking_target_and_owner_use_each_receivers_actor_ids_in_full_and_delta_records() {
+        let nz=|v|NonZeroU32::new(v).unwrap();
+        let pos=GridPosition{x:256,y:256};
+        let view=ViewRect{min:GridPosition{x:0,y:0},max:GridPosition{x:1024,y:1024}};
+        for (version,salt) in [(1,11),(2,57)] {
+            let keys=SessionKeyMaterial::derive(&[salt;32],[salt;16],9,1,&[0xab;16]);
+            let sc=OrderPreservingScrambler::from_session_keys(&keys);
+            let mut state=ComponentScrambleState::default();
+            let mut sender=if version==1 {ComponentSender::new(55,None)} else {ComponentSender::new_with_definitions(55,None)};
+            let mut replica=if version==1 {ComponentReplica::new(55)} else {ComponentReplica::new_with_definitions(55)};
+            let map=CollisionMap::new(view.min,nz(16),nz(16),nz(128)).unwrap();
+            let mut world=World::with_map(nz(50),map);
+            let target=world.spawn(pos).unwrap();
+            let caster=world.spawn(pos).unwrap();
+            let arrow=world.spawn(pos).unwrap();
+            let mut frame=ComponentFrame::new(nz(512));
+            for (index,generation) in [(target.index,target.generation),(caster.index,target.generation),(caster.index,17)] {
+                for (schema,instance) in [(2,13),(3,19)] {
+                    let mut fields=[0;16];
+                    fields[0]=schema;fields[1]=caster.index;fields[2]=caster.generation;
+                    fields[11]=index;fields[12]=generation;
+                    let record=ComponentRecord{key:ComponentKey{kind:ComponentKind::Projectile,instance},
+                        scope:ComponentScope::Nearby,fields:ComponentFields::from_words(&fields).unwrap()};
+                    world.set_component(arrow,record).unwrap();
+                }
+                world.advance_tick().unwrap();
+                frame.capture(&world).unwrap();
+                let plain=sender.prepare(&frame,view).unwrap().unwrap();
+                let msg=scramble_ip_packet_with_state(&sc,plain,&[],&mut state).unwrap();
+                let ack=replica.apply(&msg).unwrap().acknowledgement();
+                sender.acknowledge_packet(&ack).unwrap();
+                assert_eq!(replica.states().len(),2);
+                for row in replica.states() {
+                    let w=row.record.fields;
+                    assert_eq!(w.get(1),Some(sc.scramble(caster).index));
+                    let target=EntityId{index,generation};
+                    let projected=if w.get(0)==Some(3) {sc.scramble(target)} else {target};
+                    assert_eq!((w.get(11),w.get(12)),(Some(projected.index),Some(projected.generation)));
+                }
+            }
+        }
     }
 
     #[test]

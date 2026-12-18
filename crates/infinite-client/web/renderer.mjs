@@ -37,6 +37,110 @@ import { ActorBudget, FrameBudget, SceneResidency } from './scene-residency.mjs'
 import { GroundView } from './ground-view.mjs';
 import { BoundedTextureCache } from './texture-cache.mjs';
 
+// Optional application policies, shared by prepare(), construction and
+// context restoration. A subclass never changes another view's defaults.
+const policies = Symbol('renderer-v1');
+const defaults = Object.freeze({});
+
+/** Create a SpriteView class with application rendering policies. See renderer-v1.md. */
+export function defineSpriteViewV1(options = {}) {
+  const hooks = Object.freeze({...options});
+  return class extends SpriteView {
+    static [policies] = hooks;
+  };
+}
+
+// First pass of a separable Euclidean distance transform on the existing body texture.
+// The sprite shader reads these horizontal distances vertically when blending the halo.
+function createOutlinePass(gl) {
+  const program = linked(gl, link(gl, `#version 300 es
+      void main(){
+        vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+        gl_Position=vec4(p*2.0-1.0,0.0,1.0);
+      }`, `#version 300 es
+      precision highp float;
+      uniform sampler2D body;
+      uniform vec2 sourceSize;
+      uniform vec4 sourceRect;
+      uniform int radius;
+      uniform vec4 excluded;
+      out vec4 mask;
+      vec4 pixel(vec2 p){
+        if(any(lessThan(p,vec2(0))) || any(greaterThanEqual(p,sourceSize)))return vec4(0);
+        return texture(body,sourceRect.xy+sourceRect.zw*(p+0.5)/sourceSize);
+      }
+      void main(){
+        vec2 p=floor(gl_FragCoord.xy)-float(radius+2);
+        float nearest=float(radius);
+        for(int dx=-9;dx<=9;dx++){
+          if(abs(dx)>=radius)continue;
+          vec4 s=pixel(p+vec2(dx,0));
+          bool excludedPixel=all(equal(round(s*255.0),excluded));
+          if(s.a>0.0 && !excludedPixel)nearest=min(nearest,float(abs(dx)));
+        }
+        mask=vec4(nearest/255.0,pixel(p).a>0.0?1.0:0.0,0.0,1.0);
+      }`));
+  return {
+    program, fbo:gl.createFramebuffer(),
+    excluded:gl.getUniformLocation(program,'excluded'),
+    size:gl.getUniformLocation(program,'sourceSize'),
+    rect:gl.getUniformLocation(program,'sourceRect'),
+    radius:gl.getUniformLocation(program,'radius'),
+  };
+}
+
+function updateOutlineMask(view,id,body,outline,surface) {
+  const radius=outline.range, pad=radius+2;
+  if (!Number.isInteger(radius) || radius < 1 || radius > 10) throw RangeError('Outline radius must be 1..10');
+  const gl=view.gl, pass=view.outlinePass ??= createOutlinePass(gl);
+  const key='mask/'+id;
+  const w=outline.maskWidth+2*pad,h=outline.maskHeight+2*pad;
+  let entry=view.actorSurfaceTextures.get(key);
+  const sourceX=surface.atlas?.x ?? 0, sourceY=surface.atlas?.y ?? 0;
+  if(entry && entry.sourceW===surface.width && entry.sourceH===surface.height && entry.width===w && entry.height===h && entry.revision===body.revision && entry.radius===radius &&
+      entry.sourceTexture===body.texture && entry.sourceX===sourceX && entry.sourceY===sourceY){
+    entry.lastFrame=view.frame;
+    return entry;
+  }
+  view.flush();
+  gl.activeTexture(gl.TEXTURE0);
+  if(!entry){
+    entry={texture:gl.createTexture(),width:0,height:0,indexed:false};
+    view.actorSurfaceTextures.set(key,entry);
+  }
+  gl.bindTexture(gl.TEXTURE_2D,entry.texture);
+  if(entry.width!==w || entry.height!==h){
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+    view.cache.surfaceBytes += w*h*4 - (entry.bytes ?? 0);
+    entry.bytes = w*h*4;
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER,pass.fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,entry.texture,0);
+  gl.useProgram(pass.program);
+  gl.viewport(0,0,w,h);
+  gl.disable(gl.BLEND);
+  gl.bindTexture(gl.TEXTURE_2D,body.texture);
+  gl.uniform2f(pass.size,outline.maskWidth,outline.maskHeight);
+  gl.uniform4f(pass.rect,sourceX/body.width,sourceY/body.height,
+    surface.atlas ? surface.width/body.width : 1,surface.atlas ? surface.height/body.height : 1);
+  gl.uniform1i(pass.radius,radius);
+  gl.uniform4f(pass.excluded,...(view.hooks.excludeOutlinePixel ?? [-1,-1,-1,-1]));
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,null,0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
+  gl.useProgram(view.program);
+  gl.enable(gl.BLEND);
+  gl.bindTexture(gl.TEXTURE_2D,view.bound?.texture??null);
+  Object.assign(entry,{width:w,height:h,revision:body.revision,radius,lastFrame:view.frame,
+    sourceTexture:body.texture,sourceX,sourceY,sourceW:surface.width,sourceH:surface.height});
+  return entry;
+}
+
 // WebGL2 guarantees 16 fragment texture units. Reserve unit 1 for the LUT.
 // Slot zero preserves the original vertex encoding for solids and rings.
 // Eight paperdoll sheets can now interleave with ground, decor and labels
@@ -47,6 +151,11 @@ const QUAD_FLOATS = VERTEX_FLOATS * 6; // 54 floats per quad
 const MODE_RGBA = -1.0;
 const MODE_SOLID = -2.0;
 const MODE_RING = -3.0;
+const MODE_EFFECT = -4.0;
+
+function decorFrameAt(entry, now) {
+  return entry.isStatic ? entry.staticFrame : entry.frames[Math.floor(now / entry.decor.frameMs) % entry.frames.length];
+}
 
 // Compact 5x7 bitmap font for zero-DOM crisp combat numbers, ratios & ASCII tags in pure WebGL2.
 const GLYPH_5X7 = {
@@ -260,11 +369,11 @@ function* primeLabels(sheet,labels,view) {
 
 // A new sheet can be filled during shader compilation. A live view must
 // still publish each entry before yielding to the next frame.
-function rasterLabel(sheet,text,view) {
+function rasterLabel(sheet,text,view,style,key=text) {
   const { ctx } = sheet.labelSurface;
-  ctx.font = 'bold 12px system-ui, sans-serif';
+  ctx.font = style?.font ?? 'bold 12px system-ui, sans-serif';
   const measuredW = Math.min(240, Math.max(8, Math.ceil(ctx.measureText(text).width) + 6));
-  const lineH = 18;
+  const lineH = style?.height ?? 18;
   if (sheet.labelShelfX + measuredW + 2 > 512) {
     sheet.labelShelfX = 2;
     sheet.labelShelfY += sheet.labelShelfH + 2;
@@ -283,9 +392,9 @@ function rasterLabel(sheet,text,view) {
   const y = sheet.labelShelfY;
   ctx.clearRect(x, y, measuredW, lineH);
   ctx.lineJoin = 'round';
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = 'rgba(10,16,12,0.92)';
-  ctx.fillStyle = '#ffffff';
+  ctx.lineWidth = style?.lineWidth ?? 3;
+  if (style?.stroke !== false) ctx.strokeStyle = style?.stroke ?? 'rgba(10,16,12,0.92)';
+  ctx.fillStyle = style?.fill ?? '#ffffff';
   ctx.textBaseline = 'middle';
   // A full sheet upload must respect the same crop as a live tile.
   if (!view) {
@@ -294,7 +403,7 @@ function rasterLabel(sheet,text,view) {
     ctx.rect(x, y, measuredW, lineH);
     ctx.clip();
   }
-  ctx.strokeText(text, x + 3, y + lineH / 2);
+  if (style?.stroke !== false) ctx.strokeText(text, x + 3, y + lineH / 2);
   ctx.fillText(text, x + 3, y + lineH / 2);
   if (!view) ctx.restore();
 
@@ -305,6 +414,7 @@ function rasterLabel(sheet,text,view) {
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, view.labelTexture.texture);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, measuredW, lineH, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
+      if (view.bound) gl.bindTexture(gl.TEXTURE_2D, view.bound.texture);
     }
   }
 
@@ -318,7 +428,7 @@ function rasterLabel(sheet,text,view) {
   };
   sheet.labelShelfX += measuredW + 2;
   sheet.labelShelfH = Math.max(sheet.labelShelfH, lineH);
-  sheet.labelEntries.set(text, entry);
+  sheet.labelEntries.set(key, entry);
   return entry;
 }
 
@@ -329,7 +439,7 @@ function spriteContext(canvas) {
   return gl;
 }
 
-function spriteProgram(gl) {
+function spriteProgram(gl, hooks) {
   return link(gl, `#version 300 es
 in vec2 aPosition;
 in vec2 aUv;
@@ -368,6 +478,25 @@ vec4 readImage() {
 void main() {
   float flash = clamp(max(0.0, max(vColor.r, max(vColor.g, vColor.b)) - 1.0), 0.0, 1.0);
   vec3 baseTint = min(vColor.rgb, vec3(1.0));
+  ${hooks.actorOutlines ? `  if (vPalette < -10.0) {
+    int radius=int(round(-vPalette-10.0));
+    ivec2 size=textureSize(uImage[0],0),p=clamp(ivec2(vUv*vec2(size)),ivec2(0),size-1);
+    if(texelFetch(uImage[0],p,0).g>0.5)discard;
+    float squared=float(radius*radius);
+    for(int dy=-9;dy<=9;dy++){
+      int y=p.y+dy;
+      if(abs(dy)>=radius || y<0 || y>=size.y)continue;
+      float dx=round(texelFetch(uImage[0],ivec2(p.x,y),0).r*255.0);
+      squared=min(squared,dx*dx+float(dy*dy));
+    }
+    color=vec4(vColor.rgb,vColor.a*max(0.0,1.0-sqrt(squared)/float(radius)));
+    return;
+  }
+` : ''}
+  ${hooks.effectFragment ? `if (vPalette <= -3.5) {
+    ${hooks.effectFragment}
+    return;
+  }` : ''}
   // One sampler dispatch for all texture formats. Keeping it outside the
   // format branches avoids inlining the entire sampler array three times.
   if (vPalette <= -1.5) {
@@ -487,11 +616,12 @@ export class SpriteView {
       gl.clearColor(.08,.13,.1,1);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
-    const pending=prepareProgram(gl, () => spriteProgram(gl), signal);
-    if (!labels?.length || !gl.texSubImage2D) return {gl,program:await pending};
+    const hooks=this[policies] ?? defaults;
+    const pending=prepareProgram(gl, () => spriteProgram(gl,hooks), signal);
+    if (!labels?.length || !gl.texSubImage2D) return {gl,hooks,program:await pending};
     const sheet={labelSurface:createCanvas2D(512,512),labelEntries:new Map(),
       labelShelfX:2,labelShelfY:2,labelShelfH:0};
-    if (!sheet.labelSurface) return {gl,program:await pending};
+    if (!sheet.labelSurface) return {gl,hooks,program:await pending};
     const [link,ink]=await Promise.allSettled([pending,stage(primeLabels(sheet,labels),{signal})]);
     if (link.status==='rejected') throw link.reason;
     if (ink.status==='rejected' || signal?.aborted) {
@@ -499,10 +629,12 @@ export class SpriteView {
       signal?.throwIfAborted();
       throw ink.reason;
     }
-    return {gl,program:link.value,sheet};
+    return {gl,hooks,program:link.value,sheet};
   }
 
   constructor(canvas, scene, onUpload = null, cacheOptions = {}, {prepared, geometry} = {}) {
+    this.hooks = new.target[policies] ?? defaults;
+    if (prepared && (prepared.hooks ?? defaults) !== this.hooks) throw Error('Different sprite policies');
     this.onUpload = onUpload;
     this.canvas = canvas;
     this.scene = scene;
@@ -547,6 +679,7 @@ export class SpriteView {
     this.actorBudget = new ActorBudget();
     this.worldRenderer = null;
     this.ground = null;
+    const decode = this.hooks.bitmapLoader?.(cacheOptions, onUpload) ?? cacheOptions.fetchBitmap;
     this.cache = new BoundedTextureCache({
       uploadTexture: (bitmap, w, h, raw) => raw
         ? this.upload(bitmap.bytes, w, h, bitmap.format ?? 'actor-rgba')
@@ -554,10 +687,26 @@ export class SpriteView {
       uploadRows: gl.texStorage2D && gl.texSubImage2D
         ? (entry, y, rows) => this.#uploadRows(entry, y, rows) : null,
       deleteTexture: tex => gl.deleteTexture(tex),
-      fetchBitmap: cacheOptions.fetchBitmap ?? null,
+      fetchBitmap: decode ?? null,
       readAsset: cacheOptions.readAsset,
       onUpload,
     });
+    if (cacheOptions.onBitmap) {
+      const load = this.cache.fetchBitmap.bind(this.cache);
+      this.cache.fetchBitmap = async (key, signal) => {
+        const bitmap = await load(key, signal);
+        try {
+          const page = this.cache.textures.get(key);
+          if (page && !signal?.aborted) cacheOptions.onBitmap(this, key, page, bitmap);
+          return bitmap;
+        } catch (error) {
+          bitmap.close?.();
+          throw error;
+        }
+      };
+    }
+    this.textureKeys = new Map();
+    this.preparedGroundDecor = [];
     this.#configureBudget();
 
     this.vertices = new Float32Array(QUAD_FLOATS * 16384);
@@ -602,6 +751,8 @@ export class SpriteView {
       this.cache.retirePending();
       for (const key of this.cache.textures.keys()) this.cache.discard(key);
       this.actorSurfaceTextures.clear();
+      this.outlinePass = null;
+      this.drawnSceneryCount = 0;
       this.spareSurfaces.length=0;
       this.cache.surfaceBytes=0;
       this.palettes.clear();
@@ -624,8 +775,9 @@ export class SpriteView {
 
   #initSprites(gl,prepared) {
     if (prepared && prepared.gl !== gl) throw Error('Different WebGL context');
-    const program = this.program = prepared?.program ?? linked(gl,spriteProgram(gl));
+    const program = this.program = prepared?.program ?? linked(gl,spriteProgram(gl,this.hooks));
     gl.useProgram(program);
+    this.supportsActorOutline = !!this.hooks.actorOutlines;
     this.viewUniform = gl.getUniformLocation(program, 'uView');
     this.images = [];
     this.batchLimit = gl.activeTexture ? IMAGE_UNITS.length : 1;
@@ -763,8 +915,8 @@ export class SpriteView {
   }
 
   #resize(target) {
-    const w = Math.max(1, Math.round(this.width * this.renderScale));
-    const h = Math.max(1, Math.round(this.height * this.renderScale));
+    const w = Math.max(1, Math.round(this.width * this.renderScale * (this.gameResolution ?? 1)));
+    const h = Math.max(1, Math.round(this.height * this.renderScale * (this.gameResolution ?? 1)));
     if (target.width === w && target.height === h) return;
     if (target.width !== w) target.width = w;
     if (target.height !== h) target.height = h;
@@ -1002,6 +1154,7 @@ export class SpriteView {
     for (const item of this.drawPool) {
       item.frame=item.surfaceTex=item.foot=item.ringFoot=null;
       item.paletteId=item.tint=item.drop=null;
+      item.outline=item.outlineTexture=item.customDraw=null;
     }
     this.bound = this.whiteTexture;
     if (this.activeItems) this.activeItems.length = 0;
@@ -1087,6 +1240,7 @@ export class SpriteView {
     this.groundCache = null;
     this.cameraBounds = geometry.cameraBounds;
     this.decorGrid = geometry.decorGrid;
+    this.#prepareSceneDecor(this.scene);
     this.groundGrid = geometry.groundGrid;
     this.chunkGrid = geometry.chunkGrid;
     this.firstChunks = true;
@@ -1164,6 +1318,56 @@ export class SpriteView {
       }
     }
     this.stream.start(ahead,path,now);
+  }
+
+  #prepareSceneDecor(scene) {
+    this.sceneryRequest?.abort();
+    this.drawnStalls?.clear();
+    this.drawnSceneryCount = 0;
+    this.preparedGroundDecor.length = 0;
+    this.textureKeys.clear();
+    const {groundDecor, loadDecorFrames} = this.hooks;
+    this.groundItems = null;
+    if (!scene.decorAssets) return;
+    if (groundDecor) {
+      // Preserve lazy foreground geometry. Only ground entries need a second list.
+      this.groundItems = new WeakSet();
+      for (const original of scene.decor ?? []) {
+        const frames = scene.decorAssets[original.asset];
+        if (!frames?.length) continue;
+        const layer = groundDecor(scene, original, frames, this.textureKeys);
+        if (layer == null) continue;
+        this.groundItems.add(original);
+        if (layer === false) continue;
+        const decor = layer.decor ?? original;
+        const isStatic = decor.frameIndex != null || !(decor.frameMs > 0 && frames.length > 1);
+        this.preparedGroundDecor.push({decor, groundDepth:layer.depth, frames, isStatic,
+          staticFrame:isStatic ? frames[decor.frameIndex ?? 0] : null});
+      }
+      this.preparedGroundDecor.sort((a,b) => a.groundDepth - b.groundDepth);
+    }
+    if (loadDecorFrames) {
+      const request = this.sceneryRequest = new AbortController();
+      this.#loadDecorFrames(scene, request.signal);
+    }
+  }
+
+  async #loadDecorFrames(scene, signal) {
+    try {
+      const resolve = await this.hooks.loadDecorFrames(scene, signal);
+      if (!resolve || signal.aborted || this.scene !== scene) return;
+      const resolved = new Map();
+      for (const entry of this.preparedDecor) {
+        const key = entry.decor.asset;
+        if (!resolved.has(key)) resolved.set(key, resolve(key, entry.frames));
+        entry.hdFrames = resolved.get(key);
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        if (this.hooks.onDecorError) this.hooks.onDecorError(scene, error);
+        else console.warn('Cannot load scenery frames', error);
+      }
+    }
   }
 
   get preparedDecor() { return this.decorGrid.all(); }
@@ -1330,10 +1534,14 @@ export class SpriteView {
     return entry;
   }
 
+  textureKey(url) {
+    return this.textureKeys.get(url) ?? url;
+  }
+
   texture(url, highPriority = false, viewOnly = false) {
     if (this.contextLost) return null;
     const raw = this.scene.rawTextures?.[url];
-    return this.cache.request(url, highPriority,
+    return this.cache.request(this.textureKey(url), highPriority,
       raw?.bytes instanceof Uint8Array && raw.width > 0 && raw.height > 0 ? raw : null, viewOnly);
   }
 
@@ -1351,6 +1559,23 @@ export class SpriteView {
       this.#bindPaletteForFlush(palette);
     }
     return slot;
+  }
+
+  // Test the actual crop and pivot submitted in the last sprite pass.
+  // Applications can reject transparent texels without a GPU readback.
+  sceneryCoversPoint(x, y, depth, test = this.cacheOptions.testScenery) {
+    for (let i = 0; i < this.drawnSceneryCount; i++) {
+      const item = this.drawPool[i];
+      if (item.depth <= depth || item.alpha <= 0) continue;
+      const f = item.frame, u = (x - item.x) / drawWidth(f), v = (y - item.y) / drawHeight(f);
+      if (!(u >= 0 && u < 1 && v >= 0 && v < 1)) continue;
+      if (!test || test(this, f, u, v, item.paletteId ?? f.paletteId, item.paletteRow ?? f.paletteRow)) return true;
+    }
+    return false;
+  }
+
+  decodeTexture(url, signal) {
+    return this.cache.fetchBitmap(this.textureKey(url), signal);
   }
 
   #ensureCapacity(extraFloats) {
@@ -1434,6 +1659,13 @@ export class SpriteView {
     this.#emitQuad(cx - rx, cy - ry, cx + rx, cy + ry, -1, -1, 1, 1, r, g, b, a, MODE_RING);
   }
 
+  effectQuad(x0, y0, x1, y1, u0, v0, u1, v1, r, g, b, a) {
+    if (!this.hooks.effectFragment) throw Error('Missing effect fragment');
+    if (!this.bound) this.bound = this.whiteTexture;
+    this.#ensureCapacity(QUAD_FLOATS);
+    this.#emitQuad(x0, y0, x1, y1, u0, v0, u1, v1, r, g, b, a, MODE_EFFECT);
+  }
+
   quad(
     texture,
     x,
@@ -1458,11 +1690,13 @@ export class SpriteView {
     }
     const isIndexed = Boolean(texture.indexed);
     const targetPal = isIndexed ? (paletteEntry ?? this.defaultPalette) : null;
+    // Distance masks use sampler zero for texelFetch. Start a new batch only for this effect.
+    if (texture.radius) this.flush();
     const slot = this.#imageSlot(texture, targetPal);
     const vRow = isIndexed
       ? (Math.max(0, Math.min(targetPal.rows - 1, paletteRow | 0)) + 0.5) / targetPal.rows
       : 0;
-    const mode = 4 * slot + (isIndexed ? (texture.indexedSemantic ? 2.0 + vRow : vRow) : slot ? 3 : MODE_RGBA);
+    const mode = texture.radius ? -10-texture.radius : 4 * slot + (isIndexed ? (texture.indexedSemantic ? 2.0 + vRow : vRow) : slot ? 3 : MODE_RGBA);
     this.#emitQuad(x, y, x + w, y + h, u0, v0, u1, v1, r, g, b, alpha, mode);
   }
 
@@ -1520,7 +1754,24 @@ export class SpriteView {
     this.used = o + QUAD_FLOATS;
   }
 
-  spriteRotated(
+  spriteRotated(frame, ...args) {
+    const style = this.hooks.rotatedStyle?.(frame);
+    if (!style) return this.#rotated(frame, ...args);
+    if (style.additive) {
+      this.flush();
+      this.gl.blendFunc(this.gl.SRC_ALPHA, this.gl.ONE);
+    }
+    try {
+      const drawn = this.#rotated(frame, ...args);
+      if (style.additive) this.flush();
+      if (drawn) style.onPresented?.();
+      return drawn;
+    } finally {
+      if (style.additive) this.gl.blendFunc(this.gl.SRC_ALPHA, this.gl.ONE_MINUS_SRC_ALPHA);
+    }
+  }
+
+  #rotated(
     frame,
     originX,
     originY,
@@ -1595,6 +1846,7 @@ export class SpriteView {
   }
 
   drawGroundDrop(drop, now, serverNowMs = now) {
+    if (this.hooks.drawDrop) return this.hooks.drawDrop(this, drop, now, serverNowMs);
     const customFrame =
       this.scene.groundSprites?.[drop.definition] ??
       (drop.definition === 0 ? this.scene.groundSprites?.gold : this.scene.groundSprites?.item);
@@ -1658,12 +1910,18 @@ export class SpriteView {
       };
       this.drawPool.push(item);
     }
+    item.entryOwner = false;
     return item;
   }
 
   #clearActorSurfaceTextures() {
     if (!this.actorSurfaceTextures) return;
     const gl = this.gl;
+    if(this.outlinePass){
+      gl.deleteFramebuffer(this.outlinePass.fbo);
+      gl.deleteProgram(this.outlinePass.program);
+      this.outlinePass=null;
+    }
     for (const entry of this.actorSurfaceTextures.values()) {
       if (entry?.texture && typeof gl.deleteTexture === 'function') {
         gl.deleteTexture(entry.texture);
@@ -1682,18 +1940,23 @@ export class SpriteView {
     this.spareSurfaces.length=0;
   }
 
-  #syncActorSurfaceTexture(entityId, surface, update) {
-    const key = String(entityId ?? '__owner__');
+  prewarmActorSurface(entityId, surface) {
+    return this.#syncActorSurfaceTexture(entityId, surface);
+  }
+
+  #syncActorSurfaceTexture(entityId, surface, update = true) {
+    const atlas = surface.atlas;
+    const canvas = atlas?.canvas ?? surface.canvas;
+    const key = atlas?.canvas ?? this.hooks.surfaceKey?.(canvas, entityId) ?? String(entityId ?? '__owner__');
     const gl = this.gl;
-    const rev = surface.revision ?? 0;
-    // texImage2D takes the source backing dimensions, not its CSS size.
-    const w = Math.max(1, surface.canvas.width ?? surface.width ?? 1);
-    const h = Math.max(1, surface.canvas.height ?? surface.height ?? 1);
+    const rev = atlas?.revision ?? surface.revision ?? 0;
+    const w = Math.max(1, canvas.width ?? surface.width ?? 1);
+    const h = Math.max(1, canvas.height ?? surface.height ?? 1);
     let entry = this.actorSurfaceTextures.get(key);
     // Reuse only retired storage of exactly the same size. A change of
     // owner always replaces the entire image, even at the same revision.
     let spareIndex=-1;
-    if (!entry && this.spareSurfaces.length && w===surface.canvas.width && h===surface.canvas.height) {
+    if (!entry && this.spareSurfaces.length && w===canvas.width && h===canvas.height) {
       for (let i=this.spareSurfaces.length-1;i>=0;i--) {
         const spare=this.spareSurfaces[i];
         if (spare.width!==w || spare.height!==h) continue;
@@ -1706,7 +1969,7 @@ export class SpriteView {
       const started = performance.now();
       const texture = this.#newTexture('rgba-linear');
       try {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
       } catch (error) {
         gl.deleteTexture?.(texture);
         throw error;
@@ -1728,15 +1991,15 @@ export class SpriteView {
       return entry;
     }
     entry.lastFrame = this.frame;
-    if (spareIndex>=0 || (update && entry.revision !== rev) || entry.width !== w || entry.height !== h) {
+    if (spareIndex>=0 || ((update || atlas) && entry.revision !== rev) || entry.width !== w || entry.height !== h) {
       const started = performance.now();
       gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
       gl.bindTexture(gl.TEXTURE_2D, entry.texture);
       if (gl.texSubImage2D && entry.width === w && entry.height === h &&
-          w === surface.canvas.width && h === surface.canvas.height) {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+          w === canvas.width && h === canvas.height) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
       } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, surface.canvas);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
       }
       if (spareIndex>=0) {
         this.spareSurfaces[spareIndex]=this.spareSurfaces[this.spareSurfaces.length-1];
@@ -1768,7 +2031,7 @@ export class SpriteView {
     for (const [key, entry] of this.actorSurfaceTextures.entries()) {
       if (this.frame-entry.lastFrame>age) {
         this.actorSurfaceTextures.delete(key);
-        if (spareBytes+entry.bytes<=allowance && this.spareSurfaces.length<4) {
+        if (!entry.radius && spareBytes+entry.bytes<=allowance && this.spareSurfaces.length<4) {
           this.spareSurfaces.push(entry);
           spareBytes+=entry.bytes;
           continue;
@@ -1791,9 +2054,10 @@ export class SpriteView {
           this.culledCount++;
           continue;
         }
-        const tex = this.texture(sheet.texture, true, true);
+        const primary = this.texture(sheet.texture, true, true);
+        const tex = primary || (sheet.fallbackTexture && this.texture(sheet.fallbackTexture, true, true));
         if (tex) {
-          if (sheet.linear !== false && !tex._linearApplied && tex.texture && !tex.indexed) {
+          if ((primary ? sheet.linear : sheet.fallbackLinear) !== false && !tex._linearApplied && tex.texture && !tex.indexed) {
             const gl = this.gl;
             gl.activeTexture?.(gl.TEXTURE0 ?? 0x84c0);
             gl.bindTexture(gl.TEXTURE_2D, tex.texture);
@@ -1889,9 +2153,11 @@ export class SpriteView {
     await stage(primeLabels(this,labels,this),options);
   }
 
-  #getOrRasterizeCjkLabel(text) {
+  labelRegion(text, style) {
     if (!this.labelSurface || !this.labelTexture) return null;
-    return this.labelEntries.get(text) ?? rasterLabel(this,text,this);
+    const key = style ? '\0' + JSON.stringify([style.font, style.height, style.lineWidth,
+      style.stroke, style.fill, text]) : text;
+    return this.labelEntries.get(key) ?? rasterLabel(this, text, this, style, key);
   }
 
   #drawBakedString(text, centerX, topY, scale, r, g, b, a) {
@@ -2016,6 +2282,8 @@ export class SpriteView {
   }
 
   #drawWorldStall(stall) {
+    const drawn = this.hooks.drawStall?.(this, stall);
+    if (drawn !== undefined) return drawn;
     const dir = normalizeStallDirection(stall.direction ?? 0);
     const frame = stall.frame ?? this.scene.stallClips?.[dir] ?? null;
     this.quad(this.colors.get('shadow'), stall.x - 28, stall.y - 4, 56, 8);
@@ -2142,18 +2410,20 @@ export class SpriteView {
         }
       }
 
-      if (!asciiOnly && this.labelTexture && typeof this.gl.texSubImage2D === 'function') {
+      const style = this.hooks.labelStyle?.(lbl);
+      if ((!asciiOnly || style) && this.labelTexture && typeof this.gl.texSubImage2D === 'function') {
         const lines = lbl.text.split('\n');
         let lineY = lbl.y - ((lines.length - 1) * 14 * invZoom) * 0.5;
         for (const line of lines) {
-          const entry = this.#getOrRasterizeCjkLabel(line);
+          const entry = this.labelRegion(line, style);
           if (entry) {
-            const w = entry.w * invZoom * (lbl.scale ?? 1);
-            const h = entry.h * invZoom * (lbl.scale ?? 1);
+            const pixelScale = style?.pixelScale ?? invZoom * (lbl.scale ?? 1);
+            const w = entry.w * pixelScale;
+            const h = entry.h * pixelScale;
             this.quad(
               this.labelTexture,
               lbl.x - w * 0.5,
-              lineY - h * 0.5,
+              style?.alignTop ? lineY : lineY - h * 0.5,
               w,
               h,
               entry.u0,
@@ -2332,6 +2602,11 @@ export class SpriteView {
   }
 
   #draw(position, now, options, gap) {
+    const drawnStalls = this.hooks.stallLabel ? (this.drawnStalls ??= new Set()) : null;
+    drawnStalls?.clear();
+    this.drawnSceneryCount = 0;
+    const entryFrame = options.entryFrame;
+    if (entryFrame) entryFrame.ground = entryFrame.owner = false;
     const scene = this.scene;
     const gl = this.gl;
     this.frame++;
@@ -2349,6 +2624,8 @@ export class SpriteView {
       this.lastDrawNow = null;
       return;
     }
+    const resolution = options.resolutionFor?.(this.width, this.height);
+    this.gameResolution = Number.isFinite(resolution) && resolution > 0 ? resolution : 1;
 
     const dtSeconds =
       this.lastDrawNow !== null && Number.isFinite(now)
@@ -2366,7 +2643,9 @@ export class SpriteView {
       this.lastCameraEpoch = options.epoch;
       this.cameraFollow.reset();
     }
-    const smoothed = this.cameraFollow.update(position, dtSeconds);
+    // Keep sampling the current target with smoothing off so enabling it resumes at the displayed position.
+    if (options.cameraSmoothing === false) this.cameraFollow.reset();
+    const smoothed = options.trackOwnerExactly ? position : this.cameraFollow.update(position, options.cameraDeltaSeconds ?? dtSeconds);
     const bottomInset =
       options.bottomInsetPx ??
       options.bottomInset ??
@@ -2374,7 +2653,7 @@ export class SpriteView {
       scene.bottomInset ??
       0;
     if (this.cameraBounds && this.width > 0 && this.height > 0) {
-      const bounded = boundedCamera(
+      const bounded = (options.boundCamera ?? boundedCamera)(
         smoothed,
         this.cameraBounds,
         this.width,
@@ -2401,7 +2680,8 @@ export class SpriteView {
     const ownerClipSet = resolveClipSet(scene, ownerInfo, ownerApp);
     this.cache.beginFrame(this.frame, ownerClipSet);
     // Reserve foreground work before ground sheets and crowd layers.
-    const ownerLayers = options.actorSurfaces?.get?.(options.owner)?.canvas
+    const ownerSurface = options.actorSurfaces?.get?.(options.owner);
+    const ownerLayers = ownerSurface?.canvas || ownerSurface?.atlas
       ? null : resolvePaperdollLayers(scene, ownerInfo, ownerApp, this.animation.layers);
     for (const layer of ownerLayers ?? []) {
       const clip = layer.clipSet?.idle;
@@ -2414,7 +2694,7 @@ export class SpriteView {
     const right = this.left + viewW;
     const bottom = this.top + viewH;
 
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.viewport(0, 0, gl.drawingBufferWidth ?? this.canvas.width, gl.drawingBufferHeight ?? this.canvas.height);
     gl.clearColor(0.08, 0.13, 0.1, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.uniform4f(this.viewUniform, this.left, this.top, viewW, viewH);
@@ -2423,7 +2703,24 @@ export class SpriteView {
 
     const cw = scene.navigation.columnWidth;
     const rh = scene.navigation.rowHeight;
+    const beforeGround = this.drawnSprites;
     this.#drawGroundTilesCached(scene, cw, rh, right, bottom);
+    if (entryFrame) {
+      entryFrame.ground = this.drawnSprites > beforeGround || (!scene.groundImages?.length && !scene.tileIds?.length);
+    }
+    // Ground decorations sit above the map sheets and below actors and effects.
+    for (const entry of this.preparedGroundDecor) {
+      if (this.hooks.hideGroundDecor?.(entry, options)) continue;
+      const f = decorFrameAt(entry, now);
+      if (!f) continue;
+      const x = entry.decor.x + (f.offX ?? 0);
+      const y = entry.decor.y + (f.offY ?? 0);
+      if (inViewport(x, y, drawWidth(f), drawHeight(f), this.left, this.top, right, bottom)) {
+        this.sprite(f, x, y, 1, false, entry.decor.paletteId ?? null, entry.decor.paletteRow ?? 0);
+      } else {
+        this.culledCount++;
+      }
+    }
 
     if (options.blocked) {
       for (
@@ -2479,6 +2776,15 @@ export class SpriteView {
       allStalls.push(s);
     }
 
+    const bounds = {left:this.left, top:this.top, right, bottom};
+    const serverNowMs = options.serverNowMs ?? now;
+    if (this.hooks.underlayDrops) {
+      for (const drop of options.groundDrops ?? []) {
+        if (this.hooks.dropVisible?.(drop, bounds) === false) this.culledCount++;
+        else this.drawGroundDrop(drop, now, serverNowMs);
+      }
+    }
+
     // Ground-underlay VFX (e.g. `ice-wave`, `medusa-petrify` stone circle) draw beneath actors!
     for (const v of allVfx) {
       if (v?.layer === 'ground') {
@@ -2494,9 +2800,8 @@ export class SpriteView {
     this.culledCount += this.decorGrid.count - nearby.length;
     for (const entry of nearby) {
       const decor = entry.decor;
-      const f = entry.isStatic
-        ? entry.staticFrame
-        : entry.frames[Math.floor(now / decor.frameMs) % entry.frames.length];
+      if (this.groundItems?.has(decor)) continue;
+      const f = decorFrameAt(entry, now);
       const fw = entry.isStatic ? entry.staticW : drawWidth(f);
       const fh = entry.isStatic ? entry.staticH : drawHeight(f);
       const x = decor.x + (f.offX ?? 0);
@@ -2505,7 +2810,6 @@ export class SpriteView {
         this.culledCount++;
         continue;
       }
-      const covers = occludesActor(decor.depth, x, y, fw, fh, position);
       const item = this.#allocDrawItem(poolCount++);
       item.kind = 'sprite';
       item.depth = decor.depth;
@@ -2513,7 +2817,20 @@ export class SpriteView {
       item.frame = f;
       item.x = x;
       item.y = y;
-      item.alpha = covers ? 0.55 : 1;
+      if (entry.hdFrames) {
+        const index = entry.isStatic ? (decor.frameIndex ?? 0) : Math.floor(now / decor.frameMs) % entry.frames.length;
+        const hd = entry.hdFrames[index];
+        const frame = !entry.isStatic && hd?.mid && now % decor.frameMs >= decor.frameMs / 2 ? hd.mid : hd?.key;
+        // Keep drawing native art while its authored replacement is loading.
+        // The larger HD crop has its own pivot; it does not change occlusion or sorting.
+        if (frame && this.texture(f.texture) && this.texture(frame.texture)) {
+          item.frame = frame;
+          item.x = decor.x + frame.offX;
+          item.y = decor.y + frame.offY;
+        }
+      }
+      item.alpha = this.hooks.decorAlpha?.(entry, position, x, y, fw, fh, this.frame)
+        ?? (occludesActor(decor.depth, x, y, fw, fh, position) ? 0.55 : 1);
       item.foot = item.ringFoot = null;
       item.priority = false;
       item.paletteId = decor.paletteId ?? null;
@@ -2523,18 +2840,30 @@ export class SpriteView {
       item.selectedRing = false;
     }
 
-    for (const drop of options.groundDrops ?? []) {
-      if (!inViewport(drop.x - 16, drop.y - 24, 32, 32, this.left, this.top, right, bottom)) {
-        this.culledCount++;
-        continue;
+    // These first pool entries are precisely the foreground scenery submitted
+    // this frame, including the actual animated / HD crop. Picking reuses them.
+    this.drawnSceneryCount = poolCount;
+    if (!this.hooks.underlayDrops) {
+      for (const drop of options.groundDrops ?? []) {
+        if (!inViewport(drop.x - 16, drop.y - 24, 32, 32, this.left, this.top, right, bottom)) {
+          this.culledCount++;
+          continue;
+        }
+        const item = this.#allocDrawItem(poolCount++);
+        item.kind = 'drop';
+        item.depth = drop.y;
+        item.order = orderSeq++;
+        item.drop = drop;
       }
-      const item = this.#allocDrawItem(poolCount++);
-      item.kind = 'drop';
-      item.depth = drop.y;
-      item.order = orderSeq++;
-      item.drop = drop;
     }
-
+    this.hooks.collectSorted?.(options, bounds, (depth, data, draw) => {
+      const item = this.#allocDrawItem(poolCount++);
+      item.kind = 'custom';
+      item.depth = depth;
+      item.order = orderSeq++;
+      item.drop = data;
+      item.customDraw = draw;
+    });
     for (const stall of allStalls) {
       if (!Number.isFinite(stall?.x) || !Number.isFinite(stall?.y)) continue;
       if (!inViewport(stall.x - 64, stall.y - 60, 128, 76, this.left, this.top, right, bottom)) {
@@ -2571,6 +2900,7 @@ export class SpriteView {
     };
 
     const pushActorLayers = (entityId, anim, pos, info, app, alpha, isSelected, explicitFlash = 0) => {
+      const actorDepth = this.hooks.actorDepth?.(pos, entityId, this.cacheOptions) ?? pos.y;
       const detail = actorDetails.get(entityId);
       const pose = detail.pose;
       const aim = pose && actorDetails.get(pose.target)?.point;
@@ -2579,12 +2909,13 @@ export class SpriteView {
       }
       // Each layer sees the same flash sample and opacity at this time.
       const sampled = entityId ? this.hitFlashes.sample(entityId, now) : null;
-      const flash = Math.max(explicitFlash || 0, sampled?.flash ?? 0);
-      if (sampled && alpha >= 0.99) alpha = sampled.opacity;
+      const style = this.hooks.actorStyle?.(options, entityId, alpha, explicitFlash, sampled);
+      const flash = style?.flash ?? Math.max(explicitFlash || 0, sampled?.flash ?? 0);
+      alpha = style?.alpha ?? (sampled && alpha >= 0.99 ? sampled.opacity : alpha);
       const tint = flash > 0 ? [1 + flash, 1 + flash, 1 + flash] : null;
       const shieldKind = shieldByEntity?.get?.(entityId) ?? -1;
       const customSurface = options.actorSurfaces?.get?.(entityId) ?? null;
-      if (customSurface?.canvas && customSurface.w > 0 && customSurface.h > 0) {
+      if ((customSurface?.atlas || customSurface?.canvas) && customSurface.w > 0 && customSurface.h > 0) {
         if (
           entityId !== options.owner &&
           !inViewport(customSurface.x, customSurface.y, customSurface.w, customSurface.h, this.left, this.top, right, bottom)
@@ -2592,12 +2923,22 @@ export class SpriteView {
           this.culledCount++;
           return;
         }
+
         const surfaceTex = this.#syncActorSurfaceTexture(entityId, customSurface, detail.update);
         const item = this.#allocDrawItem(poolCount++);
         item.kind = 'surface';
-        item.depth = pos.y;
+        item.entryOwner = !!entryFrame && entityId === options.owner;
+        item.depth = actorDepth;
         item.order = orderSeq++;
         item.surfaceTex = surfaceTex;
+        item.surfaceU0 = (customSurface.atlas?.x ?? 0)/surfaceTex.width;
+        item.surfaceV0 = (customSurface.atlas?.y ?? 0)/surfaceTex.height;
+        item.surfaceU1 = customSurface.atlas ? item.surfaceU0 + customSurface.width/surfaceTex.width : 1;
+        item.surfaceV1 = customSurface.atlas ? item.surfaceV0 + customSurface.height/surfaceTex.height : 1;
+        const outline = this.supportsActorOutline && options.actorOutlines?.get(entityId);
+        item.outline = outline;
+        item.outlineTexture = outline?.gpu ? updateOutlineMask(this,entityId,surfaceTex,outline,customSurface)
+          : outline ? this.#syncActorSurfaceTexture('outline/' + entityId, outline) : null;
         item.x = customSurface.x;
         item.y = customSurface.y;
         item.w = customSurface.w;
@@ -2621,7 +2962,8 @@ export class SpriteView {
           if (!lf) continue;
           const item = this.#allocDrawItem(poolCount++);
           item.kind = 'sprite';
-          item.depth = pos.y;
+          item.entryOwner = !!entryFrame && entityId === options.owner;
+          item.depth = actorDepth;
           item.order = orderSeq++;
           item.frame = lf;
           item.x = pos.x + (lf.offX ?? 0);
@@ -2657,7 +2999,7 @@ export class SpriteView {
         }
         const item = this.#allocDrawItem(poolCount++);
         item.kind = 'actorFallback';
-        item.depth = pos.y;
+        item.depth = actorDepth;
         item.order = orderSeq++;
         item.x = pos.x;
         item.y = pos.y;
@@ -2679,7 +3021,8 @@ export class SpriteView {
       }
       const item = this.#allocDrawItem(poolCount++);
       item.kind = 'sprite';
-      item.depth = pos.y;
+      item.entryOwner = !!entryFrame && entityId === options.owner;
+      item.depth = actorDepth;
       item.order = orderSeq++;
       item.frame = f;
       item.x = ax;
@@ -2733,22 +3076,31 @@ export class SpriteView {
     }
     activeSlice.length = cursor;
 
-    const serverNowMs = options.serverNowMs ?? now;
     for (let i = 0; i < activeSlice.length; i++) {
       const item = activeSlice[i];
-      if (item.kind === 'drop') {
+      if (item.kind === 'custom') {
+        item.customDraw(this, item.drop, now);
+        item.customDraw = item.drop = null;
+      } else if (item.kind === 'drop') {
         this.drawGroundDrop(item.drop, now, serverNowMs);
       } else if (item.kind === 'stall') {
-        this.#drawWorldStall(item.drop);
+        if (this.#drawWorldStall(item.drop) !== false) drawnStalls?.add(item.drop);
       } else if (item.kind === 'vfx') {
         this.#drawSkillVfxItem(item.drop, now, this.left, this.top, right, bottom);
       } else if (item.kind === 'surface') {
         const ringPos = item.ringFoot ?? item.foot;
         if (item.foot) {
-          this.quad(this.colors.get('shadow'), item.foot.x - 10, item.foot.y, 20, 3);
+          this.quad(this.colors.get('shadow'), item.foot.x - 10, item.foot.y, 20, 3, 0, 0, 1, 1, this.hooks.fadeShadow ? item.alpha : 1);
         }
         if (item.selectedRing && ringPos) {
           this.quadRing(ringPos.x, ringPos.y + 1, 16, 7, 1.0, 0.94, 0.47, 0.92);
+        }
+        if (item.outlineTexture) {
+          const outline = item.outline;
+          if(outline.gpu) {
+            this.quad(item.outlineTexture,outline.x,outline.y,outline.w,outline.h,0,0,1,1,
+              item.alpha * (outline.opacity ?? 1), ...outline.tint);
+          } else this.quad(item.outlineTexture, outline.x, outline.y, outline.w, outline.h, 0, 0, 1, 1, item.alpha);
         }
         this.quad(
           item.surfaceTex,
@@ -2756,16 +3108,17 @@ export class SpriteView {
           item.y,
           item.w,
           item.h,
-          0,
-          0,
-          1,
-          1,
+          item.surfaceU0,
+          item.surfaceV0,
+          item.surfaceU1,
+          item.surfaceV1,
           item.alpha,
           item.tint ? item.tint[0] : 1,
           item.tint ? item.tint[1] : 1,
           item.tint ? item.tint[2] : 1,
         );
         this.drawnSprites++;
+        if (item.entryOwner && item.surfaceTex && item.alpha > 0) entryFrame.owner = true;
         if (item.shieldKind >= 0 && ringPos) {
           const sr = item.shieldKind === 0 ? 0.42 : item.shieldKind === 1 ? 0.58 : 1.0;
           const sg = item.shieldKind === 0 ? 0.85 : item.shieldKind === 1 ? 0.52 : 0.79;
@@ -2795,6 +3148,7 @@ export class SpriteView {
             this.quadRing(item.foot.x, item.foot.y + 1, 16, 7, 1.0, 0.94, 0.47, 0.92);
           }
         }
+        const beforeSprite = this.drawnSprites;
         this.sprite(
           item.frame,
           item.x,
@@ -2805,6 +3159,7 @@ export class SpriteView {
           item.paletteRow,
           item.tint,
         );
+        if (item.entryOwner && item.alpha > 0 && this.drawnSprites > beforeSprite) entryFrame.owner = true;
         if (item.shieldKind >= 0 && item.foot) {
           // 3-color shield aura (`0` = cyan absorb, `1` = violet-blue mana shield, `2` = gold reflect)
           const sr = item.shieldKind === 0 ? 0.42 : item.shieldKind === 1 ? 0.58 : 1.0;
@@ -2833,6 +3188,8 @@ export class SpriteView {
         if (!stall?.title || !Number.isFinite(stall.x) || !Number.isFinite(stall.y)) continue;
         const sid = stall.id ?? stall.ownerPlayerId ?? null;
         if (sid != null && existingSignIds.has(sid)) continue;
+        const style = this.hooks.stallLabel?.(stall, drawnStalls.has(stall));
+        if (style === false) continue;
         if (sid != null) existingSignIds.add(sid);
         if (!autoStallLabels) autoStallLabels = [];
         autoStallLabels.push({
@@ -2847,10 +3204,12 @@ export class SpriteView {
           alpha: 1,
           scale: 0.95,
           pill: true,
+          ...style,
         });
       }
     }
     this.#drawWorldOverlay(overlay, this.left, this.top, right, bottom, now, actorDetails, autoStallLabels);
+    this.hooks.afterOverlay?.(this, options, now);
     this.flush();
     this.#pruneActorSurfaceTextures();
     this.cache.endFrame();
@@ -2863,6 +3222,6 @@ export class SpriteView {
       this.trimAfterCut=this.trimAfterCut && trimmed===16 && cache.residentBytes>target;
       this.coldCheck=this.frame+(trimmed ? 1 : 12);
     }
-    this.#streamAhead(position,now,options,{left:this.left,top:this.top,right,bottom});
+    this.#streamAhead(position,now,options,bounds);
   }
 }

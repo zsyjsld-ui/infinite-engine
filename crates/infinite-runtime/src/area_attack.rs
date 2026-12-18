@@ -12,6 +12,8 @@ pub enum AreaShape {
     /// Ground-targeted splash circle centered on the aimed point `aim` with explicit splash `radius`
     /// (while `TargetedAttack::range` bounds maximum cast distance from caster to `aim`).
     GroundCircle { radius: NonZeroU32 },
+    /// Select the closest eligible target and scale damage linearly with its distance from the center.
+    GroundNearest { radius: NonZeroU32, edge_per_mille: u16 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,34 +72,41 @@ impl AreaResolver {
         locked: EntityId, radius: u32, sight: bool, rule: AreaRule,
         budget: &mut CombatQueryBudget, skill:u16, policy:&P) -> Result<(), AreaError>
     {
+        self.collect_with_flags(frame,attacker,locked,radius,sight,rule,budget,skill,0,policy)
+    }
+
+    pub fn collect_with_flags<P:infinite_core::InteractionPolicy+?Sized>(&mut self, frame: &mut MovementFrame<'_>, attacker: ControlToken,
+        locked: EntityId, radius: u32, sight: bool, rule: AreaRule,
+        budget: &mut CombatQueryBudget, skill:u16, flags:u8, policy:&P) -> Result<(), AreaError>
+    {
         self.sync_spatial(frame)?;
         let actor = frame.runtime.view(attacker.id).map_err(AreaError::Runtime)?;
         let origin = actor.position;
         let aim = frame.runtime.world().position(locked).map_err(RuntimeError::from).map_err(AreaError::Runtime)?;
         let (center, splash_radius, sight_from) = match rule.shape {
-            AreaShape::GroundCircle { radius: r } => (aim, r.get(), sight.then_some(aim)),
+            AreaShape::GroundCircle { radius: r } | AreaShape::GroundNearest { radius:r, .. } => (aim, r.get(), sight.then_some(aim)),
             AreaShape::Circle | AreaShape::ForwardHalf => (origin, radius, sight.then_some(origin)),
         };
         self.collect_circle(frame, attacker, actor.entity, Some(locked), origin, aim, center,
-            splash_radius, sight_from, rule, budget, skill, policy)?;
+            splash_radius, sight_from, rule, budget, skill, flags, policy)?;
         Ok(())
     }
 
     /// Ground-point or directional AoE selection (`CastPoint` / `CastDirection`) without requiring a locked entity.
     pub fn collect_at_point<P:infinite_core::InteractionPolicy+?Sized>(&mut self, frame: &mut MovementFrame<'_>, attacker: ControlToken,
         aim: GridPosition, radius: u32, sight: bool, rule: AreaRule,
-        budget: &mut CombatQueryBudget, skill: u16, policy: &P) -> Result<u32, AreaError>
+        budget: &mut CombatQueryBudget, skill: u16, flags:u8, policy: &P) -> Result<u32, AreaError>
     {
         self.sync_spatial(frame)?;
         let actor = frame.runtime.view(attacker.id).map_err(AreaError::Runtime)?;
         let origin = actor.position;
         let (center, splash_radius, sight_from, impact_reach) = match rule.shape {
-            AreaShape::GroundCircle { radius: r } => (aim, r.get(), sight.then_some(aim), radius.saturating_add(r.get())),
+            AreaShape::GroundCircle { radius: r } | AreaShape::GroundNearest { radius:r, .. } => (aim, r.get(), sight.then_some(aim), radius.saturating_add(r.get())),
             AreaShape::Circle => (aim, radius, sight.then_some(aim), radius.saturating_mul(2)),
             AreaShape::ForwardHalf => (origin, radius, sight.then_some(origin), radius),
         };
         self.collect_circle(frame, attacker, actor.entity, None, origin, aim, center,
-            splash_radius, sight_from, rule, budget, skill, policy)?;
+            splash_radius, sight_from, rule, budget, skill, flags, policy)?;
         Ok(impact_reach)
     }
 
@@ -105,7 +114,7 @@ impl AreaResolver {
         &mut self, frame: &MovementFrame<'_>, attacker: ControlToken, source: EntityId,
         locked: Option<EntityId>, origin: GridPosition, aim: GridPosition,
         center: GridPosition, splash_radius: u32, sight_from: Option<GridPosition>,
-        rule: AreaRule, budget: &mut CombatQueryBudget, skill: u16, policy: &P,
+        rule: AreaRule, budget: &mut CombatQueryBudget, skill: u16, flags: u8, policy: &P,
     ) -> Result<(), AreaError> {
         let mut direction = (i64::from(aim.x) - i64::from(origin.x), i64::from(aim.y) - i64::from(origin.y));
         if direction == (0, 0) { direction = (i64::from(rule.overlap_direction.x), i64::from(rule.overlap_direction.y)); }
@@ -120,7 +129,7 @@ impl AreaResolver {
             targets.get(&key(id)).is_some_and(|&(mask, _)| mask & rule.target_mask != 0)
                 && frame.runtime.control_for(id).is_some()
                 && world.health(id).is_ok_and(|h| !h.is_depleted())
-                && policy.permits(world, frame.interaction(source, id, infinite_core::InteractionKind::Direct { skill }))
+                && policy.permits_cast(world, frame.interaction(source, id, infinite_core::InteractionKind::Direct { skill }),flags)
         };
         let query = CombatQueryContext::new(&self.frame, world.collision_map());
         query.collect(CombatQuery {
@@ -163,9 +172,27 @@ impl AreaResolver {
             RankedHit { hit, rank: (Some(hit.entity) != locked, (dx * dx + dy * dy) as u128, targets[&key(hit.entity)].1, key(hit.entity)) }
         }));
         self.ranked.sort_unstable_by_key(|hit| hit.rank);
-        self.hits.clear();
-        self.hits.extend(self.ranked.iter().map(|h| h.hit));
+        self.select_ranked(rule.shape);
         Ok(())
+    }
+
+    fn select_ranked(&mut self, shape: AreaShape) {
+        self.hits.clear();
+        if matches!(shape, AreaShape::GroundNearest { .. }) {
+            if let Some(first) = self.ranked.first() { self.hits.push(first.hit); }
+        } else {
+            self.hits.extend(self.ranked.iter().map(|h| h.hit));
+        }
+    }
+
+    pub fn impact_scale(&self, rule: AreaRule, index: usize) -> u16 {
+        let scale = rule.scale_per_mille[self.hits.len().min(4)-1];
+        if let AreaShape::GroundNearest { radius, edge_per_mille } = rule.shape {
+            let distance = (self.ranked[index].rank.1 as f64).sqrt();
+            let t = (distance / f64::from(radius.get())).min(1.0);
+            return (f64::from(scale) * (1.0 - t * (1.0 - f64::from(edge_per_mille)/1000.0))).round() as u16;
+        }
+        scale
     }
 
     /// Select the first eligible enemy along a directional ray (`CastDirection` single-target thrust)
@@ -180,6 +207,7 @@ impl AreaResolver {
         sight: bool,
         budget: &mut CombatQueryBudget,
         skill: u16,
+        flags:u8,
         policy: &P,
     ) -> Result<Option<EntityId>, AreaError> {
         self.sync_spatial(frame)?;
@@ -197,7 +225,7 @@ impl AreaResolver {
                 has_target_entry
                     && frame.runtime.control_for(hit.entity).is_some()
                     && world.health(hit.entity).is_ok_and(|h| !h.is_depleted())
-                    && policy.permits(world, frame.interaction(actor.entity, hit.entity, infinite_core::InteractionKind::Direct { skill }))
+                    && policy.permits_cast(world, frame.interaction(actor.entity, hit.entity, infinite_core::InteractionKind::Direct { skill }),flags)
             })
             .map_err(AreaError::Query)?;
         if let Some(s) = found {
@@ -239,11 +267,15 @@ impl AreaResolver {
 impl AreaRule {
     pub(crate) fn validate(self) -> Result<(), AreaError> {
         if self.target_mask == 0 || self.scale_per_mille.iter().any(|&v| v == 0 || v > 1000)
+            || matches!(self.shape, AreaShape::GroundNearest { edge_per_mille, .. } if edge_per_mille==0 || edge_per_mille>1000)
             || self.overlap_direction == (GridPosition { x: 0, y: 0 }) { return Err(AreaError::InvalidRule); }
         Ok(())
     }
     pub(crate) fn damage(self, base: NonZeroU32, count: usize) -> NonZeroU32 {
-        let scale = u64::from(self.scale_per_mille[count.min(4)-1]);
+        Self::scaled_damage(base, self.scale_per_mille[count.min(4)-1])
+    }
+    pub(crate) fn scaled_damage(base: NonZeroU32, scale: u16) -> NonZeroU32 {
+        let scale = u64::from(scale);
         // Non-negative round-half-up; an authorized positive hit stays >= 1.
         NonZeroU32::new(((u64::from(base.get())*scale+500)/1000).max(1) as u32).unwrap()
     }

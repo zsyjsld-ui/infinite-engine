@@ -13,7 +13,8 @@ impl AttackActions{
         let mut areas=extra_areas;let mut launches=extra_flights;
         for actor in self.actors.values(){
             if let Some(p)=actor.pending.and_then(|id|self.queue.get(id)){
-                areas+=usize::from(p.value.area.is_some());launches+=usize::from(p.value.flight.is_some());
+                areas+=usize::from(p.value.area.is_some() || p.value.flight.is_some_and(|f|f.mode==crate::ProjectileMode::Homing));
+                launches+=usize::from(p.value.flight.is_some());
             }
         }
         // Two participant reads, two possible injury reactions (reflection),
@@ -42,7 +43,8 @@ impl AttackActions{
     pub(crate) fn cast_work(&self,runtime:&MovementRuntime,area:Option<AreaRule>,flight:Option<crate::ProjectileRule>)->Result<ActionWork,AttackActionError>{
         let targets=self.active_target_bound();
         let hits=flight.map_or(if area.is_some(){targets}else{1},|f|f.hit_budget(targets));
-        self.action_work(runtime,hits,usize::from(area.is_some()),usize::from(flight.is_some()))
+        let selects_at_release=area.is_some() || flight.is_some_and(|f|f.mode==crate::ProjectileMode::Homing);
+        self.action_work(runtime,hits,usize::from(selects_at_release),usize::from(flight.is_some()))
     }
 
     pub(super) fn check_cast_work(&self,runtime:&MovementRuntime,area:Option<AreaRule>,flight:Option<crate::ProjectileRule>)->Result<(),AttackActionError>{

@@ -46,8 +46,13 @@ impl BattleRuntime{
         self.timeline_room(count+promised)
     }
     pub fn bind_hit_control(&mut self,token:ControlToken,skill:u16,rule:HitControl)->Result<(),BattleError>{
+        if self.actions.control_rules.contains_key(&(token.id,skill)){self.bound_entity(token)?;return Err(BattleError::Configuration);}
+        self.set_hit_control(token,skill,rule)
+    }
+    /// Update a learned attack's control for subsequent casts. Pending casts keep their admitted rule.
+    pub fn set_hit_control(&mut self,token:ControlToken,skill:u16,rule:HitControl)->Result<(),BattleError>{
         self.bound_entity(token)?;
-        if !rule.spec.valid()||self.actions.control_rules.contains_key(&(token.id,skill))||!self.books.get(&token.id).is_some_and(|book|book.iter().any(|s|s.id()==skill&&matches!(s,crate::BattleSkill::Attack(_)|crate::BattleSkill::Projectile{..}))){return Err(BattleError::Configuration);}
+        if !rule.spec.valid()||!self.books.get(&token.id).is_some_and(|book|book.iter().any(|s|s.id()==skill&&matches!(s,crate::BattleSkill::Attack(_)|crate::BattleSkill::Projectile{..}))){return Err(BattleError::Configuration);}
         self.actions.control_rules.insert((token.id,skill),rule);Ok(())
     }
     pub fn hit_control_feedback(&self)->&[HitControlFeedback]{&self.actions.control_feedback}

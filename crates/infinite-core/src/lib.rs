@@ -125,7 +125,7 @@ pub use skills::{SkillId,SkillRecovery,SkillSpec,CastTarget,CastRequest,CastTick
 pub use effects::{ControlKind,ControlSpec,ControlState,HitStatus,EffectId,PeriodicKind,PeriodicRefresh,PeriodicEffect,BuffModifiers,AttributeBuff,
     EffectDisposition,EffectApplication,EffectState,EffectStateKind,EffectEnd,EffectEventKind,EffectEvent,EffectError,EffectReport,EffectWorkReservation,EffectWorkLease,EffectWorkInterval,EffectSlotClaim,EffectTargetSlot,
     MAX_ACTIVE_EFFECTS,MAX_EFFECTS_PER_ENTITY,MAX_EFFECT_WORK,MAX_DEBUFF_DURATION_BPS};
-pub use shields::{ShieldProfile,ShieldSpec,ShieldState,ShieldError,ShieldExpired,ShieldReport,
+pub use shields::{ShieldBreakFloor,ShieldProfile,ShieldSpec,ShieldState,ShieldError,ShieldExpired,ShieldReport,
     DamageOutcome,MAX_ACTIVE_SHIELDS,MAX_SHIELD_WORK};
 pub use ai::{AiSenses,AiProfile,AiMode,AiState,AiError,AiThreat,AiReason,AiEvent,AiReport,AiSystem,
     MAX_AI_ACTORS,MAX_AI_TARGETS,MAX_AI_THREATS,MAX_AI_TOTAL_THREATS,MAX_AI_WORK};
@@ -172,3 +172,5 @@ pub struct EntityId {
     pub index: u32,
     pub generation: u32,
 }
+
+pub mod application_v1;

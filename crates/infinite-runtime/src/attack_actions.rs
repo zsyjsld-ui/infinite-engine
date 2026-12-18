@@ -72,24 +72,68 @@ pub(crate) enum CastAim{
     Point(infinite_core::GridPosition),
     Direction{dx:i16,dy:i16},
 }
-fn ray_endpoint(from:infinite_core::GridPosition,dx:i16,dy:i16,range:u32)->Result<infinite_core::GridPosition,ImpactError>{
+fn ray_endpoint(from:infinite_core::GridPosition,dx:i64,dy:i64,range:u32)->Result<infinite_core::GridPosition,ImpactError>{
     if dx==0&&dy==0{return Err(ImpactError::OutOfRange);}
     let len_sq=i128::from(dx)*i128::from(dx)+i128::from(dy)*i128::from(dy);
-    let len=(len_sq as u128).isqrt().max(1) as i128;
-    let x=i128::from(from.x)+i128::from(dx)*i128::from(range)/len;
-    let y=i128::from(from.y)+i128::from(dy)*i128::from(range)/len;
+    // A floor-rounded length can put the endpoint outside the very range
+    // checked again at launch. Keep fractional precision for short diagonals.
+    let square = (len_sq as u128) << 32;
+    let floor = square.isqrt();
+    let length = (floor + u128::from(floor * floor != square)) as i128;
+    let scale = i128::from(range) << 16;
+    let x = i128::from(from.x) + i128::from(dx) * scale / length;
+    let y = i128::from(from.y) + i128::from(dy) * scale / length;
     Ok(infinite_core::GridPosition{
         x:i32::try_from(x).map_err(|_|ImpactError::OutOfRange)?,
         y:i32::try_from(y).map_err(|_|ImpactError::OutOfRange)?,
     })
 }
+
+fn bounded_point(
+    from: infinite_core::GridPosition, point: infinite_core::GridPosition, range: u32,
+    flight: Option<crate::ProjectileRule>,
+) -> Result<infinite_core::GridPosition, ImpactError> {
+    if within_attack_range(from, point, range) {
+        return Ok(point);
+    }
+    if !flight.is_some_and(|rule| rule.clamp_point_to_range) {
+        return Err(ImpactError::OutOfRange);
+    }
+    ray_endpoint(from, i64::from(point.x) - i64::from(from.x),
+        i64::from(point.y) - i64::from(from.y), range)
+}
+
+#[cfg(test)]
+mod ray_endpoint_tests {
+    use super::*;
+    #[test]
+    fn directional_endpoints_survive_the_projectile_range_check() {
+        let from = infinite_core::GridPosition { x: 53_000, y: -19_000 };
+        for (dx, dy) in [(32765, 6), (1, 1), (-1, -1), (6, -32765), (0, -1)] {
+            let to = ray_endpoint(from, i64::from(dx), i64::from(dy), 6400).unwrap();
+            assert!(within_attack_range(from, to, 6400));
+            assert!(!within_attack_range(from, to, 6398));
+        }
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct Request{aim:CastAim,profile:TargetedAttack,area:Option<AreaRule>,skill:Option<AttackSkill>,flight:Option<crate::ProjectileRule>}
+struct Request{aim:CastAim,flags:u8,profile:TargetedAttack,area:Option<AreaRule>,skill:Option<AttackSkill>,flight:Option<crate::ProjectileRule>,charge_bps:Option<u16>}
 #[derive(Clone,Copy)]
-struct Pending{aim:CastAim,auto_attack:bool,skill:u16,token:ControlToken,entity:EntityId,receipt:AttackReceipt,hit:Impact,area:Option<AreaRule>,damage:Option<DamageSnapshot>,application:Option<infinite_core::ApplicationCastSnapshot>,flight:Option<crate::ProjectileRule>,status:Option<infinite_core::HitStatus>,control:Option<crate::HitControl>,effect_lease:Option<infinite_core::EffectWorkLease>}
+struct Pending{aim:CastAim,flags:u8,auto_attack:bool,skill:u16,token:ControlToken,entity:EntityId,receipt:AttackReceipt,hit:Impact,area:Option<AreaRule>,damage:Option<DamageSnapshot>,application:Option<infinite_core::ApplicationCastSnapshot>,flight:Option<crate::ProjectileRule>,launch_cost:u32,status:Option<infinite_core::HitStatus>,control:Option<crate::HitControl>,effect_lease:Option<infinite_core::EffectWorkLease>}
 struct Actor{
     token:ControlToken,entity:EntityId,cadence:ActionCadence,pending:Option<TickTaskId>,
     last:Option<(Request,AttackReceipt)>,
+}
+impl Actor {
+    fn admitted_cadence(&self,profile:TargetedAttack,now:u64,flights:&crate::flights::Flights,policy:&(impl InteractionPolicy+?Sized))->Option<bool>{
+        let ready=self.cadence.readiness(profile.skill,profile.timing_ms,Tick(now));
+        if !ready.recovery { return None; }
+        if policy.requires_previous_flight_settled(self.entity,profile.skill) && flights.has_damaging_flight(self.entity,profile.skill) { return None; }
+        if ready.cooldown { return Some(false); }
+        (profile.timing_ms.recovery.is_some_and(|(_,duration)|duration>0)
+            && self.cadence.last_skill()==Some(profile.skill)
+            && policy.permits_early_repeat(self.entity,profile.skill)).then_some(true)
+    }
 }
 #[derive(Debug)]
 pub struct AttackResolution{
@@ -212,13 +256,17 @@ impl AttackActions{
     pub(crate) fn flight_hit_reservation(&self)->usize{self.flights.hit_reservation(self.area_reservation())}
     pub(crate) fn rule_hit_reservation(&self,token:ControlToken)->usize{self.flight_rules.get(&token.id).map_or(1,|f|f.hit_budget(self.area_reservation()))}
     fn pending_flight_slots(&self)->usize{self.actors.values().filter_map(|a|a.pending.and_then(|p|self.queue.get(p))).filter_map(|p|p.value.flight).map(|f|usize::from(f.volley.count)).sum()}
-    pub(crate) fn cadence_ready(&self,token:ControlToken,profile:TargetedAttack,now:u64)->bool{let Some(a)=self.actors.get(&token.id)else{return false;};let ready=a.cadence.readiness(profile.skill,profile.timing_ms,Tick(now));ready.cooldown&&ready.recovery}
+    pub(crate) fn cadence_ready(&self,token:ControlToken,profile:TargetedAttack,now:u64,policy:&(impl InteractionPolicy+?Sized))->bool{
+        self.actors.get(&token.id).is_some_and(|actor|actor.admitted_cadence(profile,now,&self.flights,policy).is_some())
+    }
     pub(crate) fn flight_requirement(&self,token:ControlToken)->Option<(usize,usize)>{self.flight_rules.get(&token.id).map(|f|(usize::from(f.volley.count),f.hit_budget(self.area_reservation())))}
     pub(crate) fn flight_admission_budget(&self,runtime:&MovementRuntime,log:&ImpactLog,other:usize,extra_cuts:usize,reflect:bool)->Result<(usize,usize),AttackActionError>{
         if self.flight_rules.is_empty(){return Ok((0,0));}
         let reserved=self.pending_hit_reservation()+self.flight_hit_reservation()+other;
         let effects=runtime.world().effect_work_through_milliseconds(runtime.tick().0.checked_mul(50).and_then(|n|n.checked_add(50)).ok_or(AttackActionError::Time)?)?;
-        let cuts=self.actors.values().filter_map(|a|a.pending.and_then(|p|self.queue.get(p))).filter(|p|p.value.area.is_some()).map(|p|p.due.0).collect::<std::collections::BTreeSet<_>>().len();
+        let cuts=self.actors.values().filter_map(|a|a.pending.and_then(|p|self.queue.get(p)))
+            .filter(|p|p.value.area.is_some() || p.value.flight.is_some_and(|f|f.mode==crate::ProjectileMode::Homing))
+            .map(|p|p.due.0).collect::<std::collections::BTreeSet<_>>().len();
         let reaction=usize::from(self.reaction_queries);
         let control=usize::from(!self.control_rules.is_empty());let short=control;
         let per_hit=2+reaction*(1+usize::from(reflect))+control+(1+reaction)*short;
@@ -323,37 +371,32 @@ impl AttackActions{
     /// authorization. Range and optional sight are rechecked at impact time.
     pub fn submit(&mut self,runtime:&mut MovementRuntime,token:ControlToken,sequence:u64,target:EntityId,profile:TargetedAttack)->Result<AttackAdmission,AttackActionError>{
         let flight=self.flight_rules.get(&token.id).copied();
-        self.submit_shape(runtime,token,sequence,CastAim::Entity(target),profile,None,None,flight,true,&OpenInteractions)
+        self.submit_shape(runtime,token,sequence,CastAim::Entity(target),profile,None,None,flight,true,0,None,&OpenInteractions)
     }
     pub fn submit_area(&mut self,runtime:&mut MovementRuntime,token:ControlToken,sequence:u64,target:EntityId,profile:TargetedAttack,area:AreaRule)->Result<AttackAdmission,AttackActionError>{
         area.validate()?;
         let flight=self.flight_rules.get(&token.id).copied();
-        self.submit_shape(runtime,token,sequence,CastAim::Entity(target),profile,Some(area),None,flight,true,&OpenInteractions)
+        self.submit_shape(runtime,token,sequence,CastAim::Entity(target),profile,Some(area),None,flight,true,0,None,&OpenInteractions)
     }
     pub fn submit_skill(&mut self,runtime:&mut MovementRuntime,token:ControlToken,sequence:u64,target:EntityId,skill:AttackSkill)->Result<AttackAdmission,AttackActionError>{
         self.submit_with_policy(runtime,token,sequence,target,skill.profile,skill.area,Some(skill),&OpenInteractions)
     }
     pub(crate) fn submit_with_policy<P:InteractionPolicy+?Sized>(&mut self,runtime:&mut MovementRuntime,token:ControlToken,sequence:u64,target:EntityId,profile:TargetedAttack,area:Option<AreaRule>,skill:Option<AttackSkill>,policy:&P)->Result<AttackAdmission,AttackActionError>{
         let flight=self.flight_rules.get(&token.id).copied();
-        self.submit_aimed_with_policy(runtime,token,sequence,CastAim::Entity(target),profile,area,skill,flight,true,policy)
+        self.submit_aimed_with_policy(runtime,token,sequence,CastAim::Entity(target),profile,area,skill,flight,true,0,None,policy)
     }
-    pub(crate) fn submit_aimed_with_policy<P:InteractionPolicy+?Sized>(&mut self,runtime:&mut MovementRuntime,token:ControlToken,sequence:u64,aim:CastAim,profile:TargetedAttack,area:Option<AreaRule>,skill:Option<AttackSkill>,flight:Option<crate::ProjectileRule>,auto_attack:bool,policy:&P)->Result<AttackAdmission,AttackActionError>{
+    pub(crate) fn submit_aimed_with_policy<P:InteractionPolicy+?Sized>(&mut self,runtime:&mut MovementRuntime,token:ControlToken,sequence:u64,aim:CastAim,profile:TargetedAttack,area:Option<AreaRule>,skill:Option<AttackSkill>,flight:Option<crate::ProjectileRule>,auto_attack:bool,flags:u8,charge_bps:Option<u16>,policy:&P)->Result<AttackAdmission,AttackActionError>{
         if let Some(area)=area{area.validate()?;}
         if flight.is_some()||area.is_some()||!matches!(aim,CastAim::Entity(_)){
             self.area.get_or_insert_with(AreaResolver::new);
         }
-        let result=self.submit_shape(runtime,token,sequence,aim,profile,area,skill,flight,auto_attack,policy)?;
-        if let Some(cost)=skill.map(|s|s.resource_cost).filter(|&cost|cost!=0&&matches!(result,AttackAdmission::Accepted(_))){
-            let entity=self.actors[&token.id].entity;
-            runtime.world.apply_resource(entity,infinite_core::ResourceCommand::Spend(cost)).expect("exclusive resource preflight");
-        }
-        Ok(result)
+        self.submit_shape(runtime,token,sequence,aim,profile,area,skill,flight,auto_attack,flags,charge_bps,policy)
     }
-    fn submit_shape<P:InteractionPolicy+?Sized>(&mut self,runtime:&mut MovementRuntime,token:ControlToken,sequence:u64,aim:CastAim,profile:TargetedAttack,area:Option<AreaRule>,skill:Option<AttackSkill>,flight:Option<crate::ProjectileRule>,auto_attack:bool,policy:&P)->Result<AttackAdmission,AttackActionError>{
+    fn submit_shape<P:InteractionPolicy+?Sized>(&mut self,runtime:&mut MovementRuntime,token:ControlToken,sequence:u64,aim:CastAim,profile:TargetedAttack,area:Option<AreaRule>,skill:Option<AttackSkill>,flight:Option<crate::ProjectileRule>,auto_attack:bool,flags:u8,charge_bps:Option<u16>,policy:&P)->Result<AttackAdmission,AttackActionError>{
         self.prepare_effect_interval(runtime)?;
         let actor=self.actors.get(&token.id).ok_or(AttackActionError::UnknownActor)?;
         if actor.token!=token||runtime.control_for(actor.entity)!=Some(token){return Err(AttackActionError::Identity);}
-        let request=Request{aim,profile,area,skill,flight};
+        let request=Request{aim,flags,profile,area,skill,flight,charge_bps};
         if let Some((last,receipt))=actor.last{
             if sequence==receipt.sequence&&request==last{return Ok(AttackAdmission::Duplicate(receipt));}
             if sequence<=receipt.sequence{return Err(AttackActionError::Sequence);}
@@ -363,6 +406,14 @@ impl AttackActions{
         let world=runtime.world();
         if world.health(actor.entity).map_err(ImpactError::from)?.is_depleted(){return Err(ImpactError::AttackerUnavailable.into());}
         let from=world.position(actor.entity).map_err(RuntimeError::from)?;
+        let homing = flight.filter(|r| r.mode == crate::ProjectileMode::Homing);
+        if flight.is_some_and(|r| matches!(r.mode, crate::ProjectileMode::EntityHoming { .. }))
+            && !matches!(aim, CastAim::Entity(_)) {
+            return Err(ImpactError::TargetUnavailable.into());
+        }
+        if homing.is_some() && !matches!(aim, CastAim::Point(_)) {
+            return Err(ImpactError::TargetUnavailable.into());
+        }
         let (representative_target,damage)=match aim{
             CastAim::Entity(target)=>{
                 if let Some(rule)=area{if !self.area.as_ref().is_some_and(|r|r.targets.get(&key(target)).is_some_and(|&(mask,_)|mask&rule.target_mask!=0)){return Err(ImpactError::TargetUnavailable.into());}}
@@ -391,38 +442,52 @@ impl AttackActions{
                 (target,snap)
             }
             CastAim::Point(point)=>{
-                if !within_attack_range(from,point,profile.range){return Err(ImpactError::OutOfRange.into());}
-                if profile.require_sight&&!world.collision_map().expect("runtime map").segment_is_clear(from,point){return Err(ImpactError::Occluded.into());}
+                let target = if let Some(rule) = homing {
+                    let selection = crate::flights::AimSelection { owner: actor.entity, point, range: profile.range,
+                        mask: rule.target_mask, skill: profile.skill, flags, sight: profile.require_sight,
+                        at_ms: runtime.tick().0.checked_mul(50).ok_or(AttackActionError::Time)?,
+                        needs_attributes: skill.is_some_and(|s| s.physical.is_some()) };
+                    selection.closest(runtime, &self.area.as_ref().ok_or(ImpactError::TargetUnavailable)?.targets, policy)?
+                } else {
+                    let point = bounded_point(from, point, profile.range, flight)?;
+                    if profile.require_sight&&!world.collision_map().expect("runtime map").segment_is_clear(from,point){return Err(ImpactError::Occluded.into());}
+                    actor.entity
+                };
                 let snap=if let Some(formula)=skill.and_then(|s|s.physical){
                     Some(DamageSnapshot::new(world.combat_attributes(actor.entity).map_err(ImpactError::from)?,formula)?)
                 }else{None};
-                (actor.entity,snap)
+                (target,snap)
             }
             CastAim::Direction{dx,dy}=>{
                 if dx==0&&dy==0{return Err(RuntimeError::Direction.into());}
-                let _=ray_endpoint(from,dx,dy,profile.range)?;
+                let _=ray_endpoint(from,i64::from(dx),i64::from(dy),profile.range)?;
                 let snap=if let Some(formula)=skill.and_then(|s|s.physical){
                     Some(DamageSnapshot::new(world.combat_attributes(actor.entity).map_err(ImpactError::from)?,formula)?)
                 }else{None};
                 (actor.entity,snap)
             }
         };
-        if let Some(cost)=skill.map(|s|s.resource_cost).filter(|&v|v!=0){if world.resource(actor.entity)?.current<cost{return Err(infinite_core::ResourceError::Insufficient.into());}}
         let now=runtime.tick().0.checked_mul(50).ok_or(AttackActionError::Time)?;
+        let cast_request=infinite_core::ApplicationCastRequest{source:actor.entity,target:representative_target,skill:profile.skill,sequence,accepted_ms:now};
+        let base_cost=skill.map_or(0,|s|s.resource_cost);
+        let cost=policy.cast_resource_cost(cast_request,base_cost);
+        if cost!=0 && world.resource(actor.entity)?.current<cost{return Err(infinite_core::ResourceError::Insufficient.into());}
         let due=now.checked_add(u64::from(profile.windup_ms)).ok_or(AttackActionError::Time)?;
-        let ready=actor.cadence.readiness(profile.skill,profile.timing_ms,Tick(now));
-        if !ready.cooldown||!ready.recovery{return Err(AttackActionError::Cooldown);}
+        let early_repeat=actor.admitted_cadence(profile,now,&self.flights,policy).ok_or(AttackActionError::Cooldown)?;
         if self.bounded_admission{self.check_cast_work(runtime,area,flight)?;}
         if flight.is_some(){
         let flight_slots=self.pending_flight_slots();let flight_hits=self.pending_hit_reservation()+self.flight_hit_reservation();let flight_new=flight.map_or(0,|f|f.hit_budget(self.area_reservation()));
         if flight.is_some_and(|f|self.flights.len()+flight_slots+usize::from(f.volley.count)>crate::MAX_RUNTIME_PROJECTILES||flight_hits+flight_new>self.hit_capacity){return Err(AttackActionError::FlightFull);}
         }
         self.queue.check_schedule()?;
-        let cast_request=infinite_core::ApplicationCastRequest{source:actor.entity,target:representative_target,skill:profile.skill,sequence,accepted_ms:now};
         let status=self.status_rules.get(&(token.id,profile.skill)).copied();let control=self.control_rules.get(&(token.id,profile.skill)).copied();
         let broad_aim=!matches!(aim,CastAim::Entity(_));
         let effect_lease=self.reserve_cast_effects(runtime,representative_target,area,flight,broad_aim,status,control)?;
-        let application=match policy.snapshot_cast(runtime.world(),cast_request){
+        let captured=match charge_bps {
+            Some(ratio)=>policy.snapshot_charged_cast(runtime.world(),cast_request,early_repeat,ratio),
+            None=>policy.snapshot_cast_with_cadence(runtime.world(),cast_request,early_repeat),
+        };
+        let application=match captured{
             Ok(snapshot) if snapshot.is_none()||damage.is_none()=>snapshot,
             // There is only one raw formula owner per cast. Failure releases
             // this uncharged admission's reservation, not another cast's work.
@@ -434,8 +499,20 @@ impl AttackActions{
         }
         let receipt=AttackReceipt{sequence,accepted_ms:now,due_ms:due};
         let hit=Impact{attacker:token,target:representative_target,range:profile.range,damage:profile.damage,require_sight:profile.require_sight};
-        let task=self.queue.schedule(Tick(due),Pending{aim,auto_attack,skill:profile.skill,token,entity:actor.entity,receipt,hit,area,damage,application,flight,status,control,effect_lease}).expect("exclusive preflight");
-        actor.pending=Some(task);actor.last=Some((request,receipt));Ok(AttackAdmission::Accepted(receipt))
+        let aimed_launch_payment = !matches!(aim, CastAim::Entity(_))
+            && flight.is_some_and(|rule| rule.pay_on_aimed_launch);
+        let charged_point_release = charge_bps.is_some() && flight.is_some()
+            && profile.windup_ms != 0 && matches!(aim, CastAim::Point(_));
+        let launch_cost=if homing.is_some() || aimed_launch_payment || charged_point_release {
+            cost
+        } else {
+            if cost!=0 {runtime.world.apply_resource(actor.entity,infinite_core::ResourceCommand::Spend(cost)).expect("exclusive resource preflight");}
+            0
+        };
+        let task=self.queue.schedule(Tick(due),Pending{aim,flags,auto_attack,skill:profile.skill,token,entity:actor.entity,receipt,hit,area,damage,application,flight,launch_cost,status,control,effect_lease}).expect("exclusive preflight");
+        actor.pending=Some(task);actor.last=Some((request,receipt));
+        policy.cast_resource_committed(cast_request,base_cost,cost);
+        Ok(AttackAdmission::Accepted(receipt))
     }
     /// Trusted boundary cancellation. It never refunds cooldown or erases replay
     /// protection, and is not itself a network command acknowledgement.
@@ -494,6 +571,7 @@ impl AttackActions{
         if let Some(area)=&mut self.area{area.begin_step();}
         let mut area_budget=infinite_core::CombatQueryBudget::new(u32::MAX);
         let (report,())=runtime.step_with(|frame|{
+            self.flights.expire_finished(&mut frame.runtime.world,end);
             loop{
                 let effect=frame.runtime.world().next_effect_milliseconds().expect("timebase preflight").filter(|e|e.next_due.0<=end);
                 let attack=self.queue.peek().filter(|task|task.due.0<=end).copied();
@@ -522,8 +600,11 @@ impl AttackActions{
                         observer(frame,ActionObservation::Attack(&resolution),self,&*policy);self.resolved.push(resolution);continue;
                     }
                     let aim_point=match pending.aim{
+                        CastAim::Point(p) if pending.flight.is_some_and(|rule| rule.clamp_point_to_range) =>
+                            frame.position(pending.token).map_err(ImpactError::from)
+                                .and_then(|from| bounded_point(from, p, pending.hit.range, pending.flight)),
                         CastAim::Point(p)=>Ok(p),
-                        CastAim::Direction{dx,dy}=>frame.position(pending.token).map_err(ImpactError::from).and_then(|from|ray_endpoint(from,dx,dy,pending.hit.range)),
+                        CastAim::Direction{dx,dy}=>frame.position(pending.token).map_err(ImpactError::from).and_then(|from|ray_endpoint(from,i64::from(dx),i64::from(dy),pending.hit.range)),
                         CastAim::Entity(_)=>unreachable!(),
                     };
                     let aim_point=match aim_point{
@@ -535,9 +616,27 @@ impl AttackActions{
                         }
                     };
                     if let Some(rule)=pending.flight{
-                        let check_sight=pending.hit.require_sight&&matches!(pending.aim,CastAim::Point(_));
                         let area=self.area.get_or_insert_with(AreaResolver::new);
-                        let result=self.flights.launch_at_point(frame,pending.token,aim_point,pending.hit.range,check_sight,pending.skill,rule,pending.hit.damage,pending.damage,pending.application,pending.status,pending.control,pending.effect_lease,if self.bounded_admission{self.capacity}else{0},&area.targets);
+                        let result=(||{
+                            if pending.launch_cost!=0 && frame.runtime.world.resource(pending.entity).map_err(ImpactError::Resource)?.current<pending.launch_cost {
+                                return Err(ImpactError::Resource(infinite_core::ResourceError::Insufficient));
+                            }
+                            let capacity=if self.bounded_admission{self.capacity}else{0};
+                            if rule.mode == crate::ProjectileMode::Homing {
+                                area.sync_spatial(frame).map_err(ImpactError::Area)?;
+                                let lock = crate::flights::AimSelection { owner: pending.entity, point: aim_point, range: pending.hit.range,
+                                    mask: rule.target_mask, skill: pending.skill, flags: pending.flags, sight: pending.hit.require_sight,
+                                    at_ms: task.due.0, needs_attributes: pending.damage.is_some() }
+                                    .closest(frame.runtime, &area.targets, policy)?;
+                                self.flights.launch(frame,pending.token,lock,pending.hit.range,pending.hit.require_sight,pending.skill,pending.flags,rule,pending.hit.damage,pending.damage,pending.application,pending.status,pending.control,pending.effect_lease,capacity,&area.targets)?;
+                            } else {
+                                self.flights.launch_at_point(frame,pending.token,aim_point,pending.hit.range,pending.hit.require_sight,matches!(pending.aim,CastAim::Point(_)),pending.skill,pending.flags,rule,pending.hit.damage,pending.damage,pending.application,pending.status,pending.control,pending.effect_lease,capacity,&area.targets)?;
+                            }
+                            if pending.launch_cost!=0 {
+                                frame.runtime.world.apply_resource(pending.entity,infinite_core::ResourceCommand::Spend(pending.launch_cost)).expect("exclusive launch cost preflight");
+                            }
+                            Ok(())
+                        })();
                         if let Err(error)=result{
                             if let Some(lease)=pending.effect_lease{self.effect_releases.push(lease);}
                             let resolution=AttackResolution{attacker:pending.token,target:pending.hit.target,request:pending.receipt,result:Err(error)};
@@ -547,13 +646,15 @@ impl AttackActions{
                     }
                     if let Some(rule)=pending.area{
                         let area=self.area.get_or_insert_with(AreaResolver::new);
-                        match area.collect_at_point(frame,pending.token,aim_point,pending.hit.range,pending.hit.require_sight,rule,&mut area_budget,pending.skill,policy){
+                        match area.collect_at_point(frame,pending.token,aim_point,pending.hit.range,pending.hit.require_sight,rule,&mut area_budget,pending.skill,pending.flags,policy){
                             Ok(impact_reach)=>{
                                 let count=area.hits.len();
                                 for index in 0..count{
-                                    let target=self.area.as_ref().unwrap().hits[index].entity;
-                                    let context=pending.application.as_ref().map(|snapshot|infinite_core::CastImpact{snapshot,scale_per_mille:rule.scale_per_mille[count.min(4)-1],ordinal:index as u32});
-                                    let result=resolve_damage(frame,&pending,target).and_then(|damage|frame.apply_cast_impact(Impact{target,range:impact_reach,damage:rule.damage(damage,count),require_sight:false,..pending.hit},pending.skill,context,log,policy));
+                                    let selected=self.area.as_ref().unwrap();
+                                    let target=selected.hits[index].entity;
+                                    let scale=selected.impact_scale(rule,index);
+                                    let context=pending.application.as_ref().map(|snapshot|infinite_core::CastImpact{snapshot,scale_per_mille:scale,ordinal:index as u32});
+                                    let result=resolve_damage(frame,&pending,target).and_then(|damage|frame.apply_cast_impact(Impact{target,range:impact_reach,damage:AreaRule::scaled_damage(damage,scale),require_sight:false,..pending.hit},pending.skill,pending.flags,context,log,policy));
                                     let resolution=AttackResolution{attacker:pending.token,target,request:pending.receipt,result};
                                     if let Ok(hit)=&resolution.result{crate::battle::hit_status::apply(&mut frame.runtime.world,*hit,pending.status,pending.effect_lease,policy,&mut self.status_feedback);}
                                     observer(frame,ActionObservation::Attack(&resolution),self,&*policy);if let Ok(hit)=&resolution.result{self.notify_control(frame,*hit,pending.control,pending.effect_lease,policy,&mut observer);}self.resolved.push(resolution);
@@ -574,10 +675,10 @@ impl AttackActions{
                         CastAim::Entity(_)=>unreachable!(),
                     };
                     let area=self.area.get_or_insert_with(AreaResolver::new);
-                    match area.first_along_segment(frame,pending.token,seg_from,seg_to,sweep_radius,pending.hit.require_sight,&mut area_budget,pending.skill,policy){
+                    match area.first_along_segment(frame,pending.token,seg_from,seg_to,sweep_radius,pending.hit.require_sight,&mut area_budget,pending.skill,pending.flags,policy){
                         Ok(Some(target))=>{
                             let context=pending.application.as_ref().map(|snapshot|infinite_core::CastImpact{snapshot,scale_per_mille:1000,ordinal:0});
-                            let result=resolve_damage(frame,&pending,target).and_then(|damage|frame.apply_cast_impact(Impact{target,range:pending.hit.range.saturating_add(sweep_radius),damage,require_sight:false,..pending.hit},pending.skill,context,log,policy));
+                            let result=resolve_damage(frame,&pending,target).and_then(|damage|frame.apply_cast_impact(Impact{target,range:pending.hit.range.saturating_add(sweep_radius),damage,require_sight:false,..pending.hit},pending.skill,pending.flags,context,log,policy));
                             let resolution=AttackResolution{attacker:pending.token,target,request:pending.receipt,result};
                             if let Ok(hit)=&resolution.result{crate::battle::hit_status::apply(&mut frame.runtime.world,*hit,pending.status,pending.effect_lease,policy,&mut self.status_feedback);}
                             observer(frame,ActionObservation::Attack(&resolution),self,&*policy);if let Ok(hit)=&resolution.result{self.notify_control(frame,*hit,pending.control,pending.effect_lease,policy,&mut observer);}self.resolved.push(resolution);
@@ -592,13 +693,13 @@ impl AttackActions{
                 }
                 // Direct hits are checked after materializing positions in apply_impact.
                 // Only locked area/flight selection needs this earlier gate.
-                if !invalid&&(pending.area.is_some()||pending.flight.is_some())&&!policy.permits(frame.runtime.world(),frame.interaction(pending.entity,pending.hit.target,kind)){
+                if !invalid&&(pending.area.is_some()||pending.flight.is_some())&&!policy.permits_cast(frame.runtime.world(),frame.interaction(pending.entity,pending.hit.target,kind),pending.flags){
                     if pending.flight.is_some(){if let Some(lease)=pending.effect_lease{self.effect_releases.push(lease);}}
                     let resolution=AttackResolution{attacker:pending.token,target:pending.hit.target,request:pending.receipt,result:Err(ImpactError::PolicyDenied)};
                     observer(frame,ActionObservation::Attack(&resolution),self,&*policy);self.resolved.push(resolution);continue;
                 }
                 if let Some(rule)=pending.flight.filter(|_|!invalid){
-                    let result=self.flights.launch(frame,pending.token,pending.hit.target,pending.hit.range,pending.skill,rule,pending.hit.damage,pending.damage,pending.application,pending.status,pending.control,pending.effect_lease,if self.bounded_admission{self.capacity}else{0},&self.area.as_ref().expect("flight target registry").targets);
+                    let result=self.flights.launch(frame,pending.token,pending.hit.target,pending.hit.range,pending.hit.require_sight,pending.skill,pending.flags,rule,pending.hit.damage,pending.damage,pending.application,pending.status,pending.control,pending.effect_lease,if self.bounded_admission{self.capacity}else{0},&self.area.as_ref().expect("flight target registry").targets);
                     if let Err(error)=result{if let Some(lease)=pending.effect_lease{self.effect_releases.push(lease);}let resolution=AttackResolution{attacker:pending.token,target:pending.hit.target,request:pending.receipt,result:Err(error)};
                     observer(frame,ActionObservation::Attack(&resolution),self,&*policy);if let Ok(hit)=&resolution.result{self.notify_control(frame,*hit,pending.control,pending.effect_lease,policy,&mut observer);}self.resolved.push(resolution);}continue;
                 }
@@ -608,14 +709,23 @@ impl AttackActions{
                 }
                 if let Some(rule)=pending.area.filter(|_|!invalid){
                     let area=self.area.as_mut().expect("area admitted with resolver");
-                    let selected=area.collect(frame,pending.token,pending.hit.target,pending.hit.range,pending.hit.require_sight,rule,&mut area_budget,pending.skill,policy);
+                    let selected = if pending.flags == 0 {
+                        area.collect(frame,pending.token,pending.hit.target,pending.hit.range,pending.hit.require_sight,rule,&mut area_budget,pending.skill,policy)
+                    } else {
+                        area.collect_with_flags(frame,pending.token,pending.hit.target,pending.hit.range,pending.hit.require_sight,rule,&mut area_budget,pending.skill,pending.flags,policy)
+                    };
                     if selected.is_ok()&&!area.hits.is_empty(){
                         let count=area.hits.len();
-                        let splash_extra=match rule.shape{crate::AreaShape::GroundCircle{radius}=>radius.get(),_=>0};
+                        let splash_extra=match rule.shape{crate::AreaShape::GroundCircle{radius}|crate::AreaShape::GroundNearest{radius,..}=>radius.get(),_=>0};
                         for index in 0..count{
-                            let target=self.area.as_ref().unwrap().hits[index].entity;
-                            let context=pending.application.as_ref().map(|snapshot|infinite_core::CastImpact{snapshot,scale_per_mille:rule.scale_per_mille[count.min(4)-1],ordinal:index as u32});
-                            let result=resolve_damage(frame,&pending,target).and_then(|damage|frame.apply_cast_impact(Impact{target,range:pending.hit.range.saturating_add(splash_extra),damage:rule.damage(damage,count),..pending.hit},pending.skill,context,log,policy));
+                            let selected=self.area.as_ref().unwrap();
+                            let target=selected.hits[index].entity;
+                            let scale=selected.impact_scale(rule,index);
+                            let context=pending.application.as_ref().map(|snapshot|infinite_core::CastImpact{snapshot,scale_per_mille:scale,ordinal:index as u32});
+                            let result=resolve_damage(frame,&pending,target).and_then(|damage|frame.apply_cast_impact(Impact{target,range:pending.hit.range.saturating_add(splash_extra),damage:match rule.shape {
+                                crate::AreaShape::GroundNearest { .. } => AreaRule::scaled_damage(damage,scale),
+                                _ => rule.damage(damage,count),
+                            },..pending.hit},pending.skill,pending.flags,context,log,policy));
                             let resolution=AttackResolution{attacker:pending.token,target,request:pending.receipt,result};
                             if let Ok(hit)=&resolution.result{crate::battle::hit_status::apply(&mut frame.runtime.world,*hit,pending.status,pending.effect_lease,policy,&mut self.status_feedback);}
                     observer(frame,ActionObservation::Attack(&resolution),self,&*policy);if let Ok(hit)=&resolution.result{self.notify_control(frame,*hit,pending.control,pending.effect_lease,policy,&mut observer);}self.resolved.push(resolution);
@@ -631,7 +741,7 @@ impl AttackActions{
                     observer(frame,ActionObservation::Attack(&resolution),self,&*policy);if let Ok(hit)=&resolution.result{self.notify_control(frame,*hit,pending.control,pending.effect_lease,policy,&mut observer);}self.resolved.push(resolution);
                 }else{
                     let context=pending.application.as_ref().map(|snapshot|infinite_core::CastImpact{snapshot,scale_per_mille:1000,ordinal:0});
-                    let result=if invalid{Err(ImpactError::AttackerUnavailable)}else{resolve_damage(frame,&pending,pending.hit.target).and_then(|damage|frame.apply_cast_impact(Impact{damage,..pending.hit},pending.skill,context,log,policy))};
+                    let result=if invalid{Err(ImpactError::AttackerUnavailable)}else{resolve_damage(frame,&pending,pending.hit.target).and_then(|damage|frame.apply_cast_impact(Impact{damage,..pending.hit},pending.skill,pending.flags,context,log,policy))};
                     let resolution=AttackResolution{attacker:pending.token,target:pending.hit.target,request:pending.receipt,result};
                     if let Ok(hit)=&resolution.result{crate::battle::hit_status::apply(&mut frame.runtime.world,*hit,pending.status,pending.effect_lease,policy,&mut self.status_feedback);}
                     observer(frame,ActionObservation::Attack(&resolution),self,&*policy);if let Ok(hit)=&resolution.result{self.notify_control(frame,*hit,pending.control,pending.effect_lease,policy,&mut observer);}self.resolved.push(resolution);

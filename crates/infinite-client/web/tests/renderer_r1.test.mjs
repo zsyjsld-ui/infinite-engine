@@ -12,7 +12,7 @@ import {
   pickGroundDrop,
 } from '../sprite-geometry.mjs';
 import { BoundedTextureCache } from '../texture-cache.mjs';
-import { SpriteView } from '../renderer.mjs';
+import { SpriteView, defineSpriteViewV1 } from '../renderer.mjs';
 
 function makeMockCanvas(clientWidth = 800, clientHeight = 600) {
   const deleted = [];
@@ -517,4 +517,137 @@ test('a failed restore leaves drawing suspended and reports the error',()=>{
   assert.match(errors[0].message,/Shader link failed/);
   view.draw(scene.spawn,1000);
   assert.equal(view.frame,0);
+});
+
+function policyScene() {
+  return {
+    spawn:{x:400,y:300}, width:800, height:600,
+    navigation:{columnWidth:32,rowHeight:16,blocked:[]},
+    rawTextures:{sheet:{width:2,height:2,bytes:new Uint8Array(16),pinned:true}},
+    decorAssets:{tile:[{texture:'sheet',x:0,y:0,w:2,h:2,logicalW:20,logicalH:20}]},
+    decor:[{asset:'tile',x:400,y:300,depth:310},{asset:'tile',x:420,y:300,depth:320}],
+  };
+}
+
+test('v1 ground layers, picking and asynchronous replacements follow the current scene', async () => {
+  let finish, previous;
+  const scene = policyScene();
+  const View = defineSpriteViewV1({
+    groundDecor(scene, decor, frames, keys) {
+      if (decor.depth !== 310) return;
+      keys.set('key', 'variant');
+      return {depth:0, decor:{...decor, x:395}};
+    },
+    loadDecorFrames(map, signal) {
+      if (scene === map) {
+        previous = signal;
+        return new Promise(resolve => { finish = resolve; });
+      }
+      return () => [{key:{...map.decorAssets.tile[0], offX:5, offY:0}}];
+    },
+    decorAlpha: () => 0.4,
+  });
+  const {canvas} = makeMockCanvas();
+  const view = new View(canvas, scene);
+  assert.equal(view.textureKey('key'), 'variant');
+  assert.equal(view.preparedGroundDecor[0].decor.x, 395);
+  assert.equal(scene.decor[0].x, 400);
+  view.draw(scene.spawn, 10);
+  assert.equal(view.sceneryCoversPoint(401,301,0), false);
+  assert.equal(view.sceneryCoversPoint(421,301,321), false);
+  assert.equal(view.sceneryCoversPoint(421,301,319, () => false), false);
+  assert.equal(view.sceneryCoversPoint(421,301,319, (_, f, u, v) => u===0.05 && v===0.05), true);
+  const next = policyScene();
+  next.decor.shift();
+  view.switchScene(next);
+  assert.ok(previous.aborted);
+  assert.equal(view.textureKey('key'), 'key');
+  assert.equal(view.sceneryCoversPoint(421,301,0), false);
+  finish(() => [{key:{...scene.decorAssets.tile[0], offX:50, offY:0}}]);
+  await new Promise(resolve => setImmediate(resolve));
+  view.draw(next.spawn, 40);
+  assert.equal(view.sceneryCoversPoint(421,301,0), false);
+  assert.equal(view.sceneryCoversPoint(426,301,0), true);
+});
+
+test('v1 preserves painter order and scopes effects to one view class', async () => {
+  const events = [];
+  const View = defineSpriteViewV1({
+    effectFragment:'color = vColor;',
+    underlayDrops:true,
+    dropVisible:drop => drop.visible,
+    drawDrop(view, drop, now, stamp) {
+      events.push(stamp);
+      view.effectQuad(1,2,3,4,0,0,1,1,1,1,1,1);
+    },
+    collectSorted(opts, bounds, submit) {
+      for (const depth of [400,150,400]) submit(depth, events.length, () => events.push(depth));
+    },
+    drawStall() { events.push('stall'); return false; },
+    stallLabel(_, drawn) { assert.equal(drawn, false); return false; },
+    afterOverlay() { events.push('end'); },
+  });
+  const {canvas,drawLog} = makeMockCanvas();
+  const scene = policyScene();
+  const prepared = await View.prepare(canvas);
+  const Other = defineSpriteViewV1();
+  assert.throws(() => new Other(canvas,scene,null,{}, {prepared}),/policies/);
+  const view = new View(canvas,scene,null,{}, {prepared});
+  view.draw(scene.spawn, 20, {serverNowMs:9,groundDrops:[{visible:true},{visible:false}],
+    stalls:[{title:'market',x:400,y:300}]});
+  assert.deepEqual(events,[9,150,'stall',400,400,'end']);
+  assert.ok(drawLog.some(call => call.data[8]===-4));
+  const ordinary = new Other(makeMockCanvas().canvas, scene);
+  assert.throws(() => ordinary.effectQuad(), /Missing effect/);
+  assert.equal(ordinary.preparedGroundDecor.length,0);
+});
+
+test('v1 shared atlas uses physical crop coordinates and reports submitted actor surfaces', () => {
+  const View = defineSpriteViewV1({
+    actorDepth: pos => pos.y+1, actorStyle: () => ({alpha:0.25, flash:0}),
+  });
+  const {canvas,drawLog} = makeMockCanvas();
+  const scene = policyScene();
+  const view = new View(canvas, scene, null, {adaptiveQuality:false});
+  const atlas = {canvas:{width:64,height:32}, x:16, y:8, revision:1};
+  const surface = {x:381,y:281,w:32,h:16,width:16,height:8,atlas,hasShadow:true};
+  const texture = view.prewarmActorSurface('a', surface);
+  assert.equal(view.prewarmActorSurface('b', surface), texture);
+  const entryFrame = {};
+  const options = {entryFrame,owner:'a',actorSurfaces:new Map([['a',surface]]),
+    resolutionFor:()=>1.5,cameraSmoothing:false,cameraDeltaSeconds:0};
+  view.draw(scene.spawn, 1, options);
+  assert.deepEqual(entryFrame, {ground:true,owner:true});
+  assert.equal(canvas.width,1200);
+  const vertices = drawLog.flatMap(call=>Array.from(call.data));
+  const at = vertices.findIndex((n,i)=>i%9===0 && n===381);
+  assert.ok(at>=0);
+  assert.deepEqual([vertices[at+2],vertices[at+3],vertices[at+7],vertices[at+11]], [0.25,0.25,0.25,0.5]);
+  atlas.revision++;
+  view.draw(scene.spawn, 2, options);
+  assert.equal(texture.revision,2);
+  canvas.clientWidth=0;
+  view.draw(scene.spawn, 3, options);
+  assert.deepEqual(entryFrame,{ground:false,owner:false});
+});
+
+test('v1 bitmap observation preserves the request signal and cache ownership', async () => {
+  const calls = [], seen = [];
+  const View = defineSpriteViewV1({
+    bitmapLoader: () => async (key, signal) => {
+      calls.push({key,signal});
+      return {width:1,height:1,close(){}};
+    },
+  });
+  const view = new View(makeMockCanvas().canvas,policyScene(),null,{
+    onBitmap(view,key,page,image) { seen.push([key, page===view.cache.textures.get(key),image.width]); },
+  });
+  view.texture('sample',true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(seen,[['sample',true,1]]);
+  const signal = new AbortController().signal;
+  const image = await view.decodeTexture('other',signal);
+  assert.equal(calls.at(-1).signal,signal);
+  assert.equal(seen.length,1);
+  image.close();
 });

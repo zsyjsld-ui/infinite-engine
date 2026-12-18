@@ -10,13 +10,51 @@ impl Default for AutonomyConfig{fn default()->Self{Self{visits_per_step:256,quer
 #[derive(Clone,Copy,Debug)]
 pub struct ThreatRejection{pub actor:EntityId,pub source:EntityId,pub damage:u32,pub error:AiError}
 #[derive(Clone,Copy)]
-struct Monster{token:ControlToken,senses:AiSenses}
+struct Monster{token:ControlToken,senses:AiSenses,pursue_moving_targets:bool}
 pub(super) struct Autonomy{
     system:AiSystem,config:AutonomyConfig,monsters:BTreeMap<u64,Monster>,targets:BTreeSet<(u32,u32)>,
     events:Vec<AiEvent>,report:Option<AiReport>,
     pub(super) threat_rejections:Vec<ThreatRejection>,
 }
 fn key(e:EntityId)->(u32,u32){(e.index,e.generation)}
+
+/// A running target can cover most of a melee monster's reach during a long
+/// swing. Predict a navigation goal only; damage still uses both real positions.
+pub(super) fn pursuit_aim(ai: &Option<Autonomy>, actor: u64, movement: &crate::MovementRuntime,
+    target: EntityId, from: infinite_core::GridPosition, to: infinite_core::GridPosition,
+    windup_ms: u32, range: u32) -> (u32, Option<infinite_core::GridPosition>) {
+    if !ai.as_ref().and_then(|ai| ai.monsters.get(&actor)).is_some_and(|npc| npc.pursue_moving_targets) { return (0, None); }
+    let Some(controller) = movement.control_for(target).and_then(|token| movement.actors.get(&token.id)) else { return (0, None); };
+    if controller.phase != crate::Phase::Running { return (0, None); }
+    let pursuer = &movement.actors[&actor];
+    if !pursuer.enabled || pursuer.effective_speed() == 0 { return (0, None); }
+    let (dx, dy) = match controller.intent {
+        crate::Input::Direction {x, y} => (i64::from(x), i64::from(y)),
+        crate::Input::Goal(goal) | crate::Input::RouteGoal(goal) =>
+            (i64::from(goal.x) - i64::from(to.x), i64::from(goal.y) - i64::from(to.y)),
+        _ => return (0, None),
+    };
+    let outward = i128::from(i64::from(to.x) - i64::from(from.x)) * i128::from(dx)
+        + i128::from(i64::from(to.y) - i64::from(from.y)) * i128::from(dy);
+    let speed = u32::from(controller.effective_speed());
+    let retreat = if outward > 0 { speed } else { 0 };
+    let travel = (u64::from(speed) * u64::from(windup_ms)).div_ceil(1000);
+    if pursuer.effective_speed() <= controller.effective_speed() || travel <= u64::from(range / 2)
+        || travel > 2 * u64::from(range) || (dx == 0 && dy == 0)
+        || !infinite_core::within_attack_range(from, to, range.saturating_mul(2)) {
+        return (retreat, None);
+    }
+    let length = (dx as f64).hypot(dy as f64);
+    let mut fraction = travel as f64 / length;
+    if !matches!(controller.intent, crate::Input::Direction { .. }) { fraction = fraction.min(1.0); }
+    let lead = infinite_core::GridPosition {
+        x: (f64::from(to.x) + dx as f64 * fraction).round() as i32,
+        y: (f64::from(to.y) + dy as f64 * fraction).round() as i32,
+    };
+    if movement.world.collision_map().expect("runtime map").segment_is_clear(to, lead) {
+        (speed, Some(lead))
+    } else { (retreat, None) }
+}
 /// Called exactly once at the shared hit observation point, after the HP event
 /// is journaled. Intent changes are trusted reactions, not client command ACKs.
 pub(super) fn react<P:infinite_core::InteractionPolicy+?Sized>(
@@ -60,7 +98,7 @@ pub(super) fn react<P:infinite_core::InteractionPolicy+?Sized>(
 impl BattleRuntime{
     pub(super) fn adopt_monster(&mut self,token:ControlToken,senses:AiSenses){
         if let Some(a)=self.movement.actors.get_mut(&token.id){a.is_autonomous=true;}
-        self.autonomy.as_mut().expect("autonomy preflight").monsters.insert(token.id,Monster{token,senses});
+        self.autonomy.as_mut().expect("autonomy preflight").monsters.insert(token.id,Monster{token,senses,pursue_moving_targets:false});
     }
     pub(super) fn forget_monster(&mut self,token:ControlToken,entity:EntityId){
         if let Some(a)=self.movement.actors.get_mut(&token.id){a.is_autonomous=false;}
@@ -71,12 +109,32 @@ impl BattleRuntime{
         self.actions.reaction_queries=true;
         self.autonomy=Some(Autonomy{system:AiSystem::new(config.cell_size),config,monsters:BTreeMap::new(),targets:BTreeSet::new(),events:Vec::new(),report:None,threat_rejections:Vec::new()});Ok(())
     }
+    /// For freshly activated autonomous actors, the application can choose whether their
+    /// locally generated commands share the grace granted to remote player inputs.
+    pub fn set_initial_npc_cadence_grace(&mut self, token:ControlToken, grace:infinite_core::CadenceGrace)->Result<(),BattleError>{
+        if !self.autonomy.as_ref().is_some_and(|a|a.monsters.get(&token.id).is_some_and(|m|m.token==token)){
+            return Err(BattleError::Identity);
+        }
+        let cadence=self.actions.player_cadence(token)?;
+        if cadence.last_skill().is_some(){return Err(BattleError::Configuration);}
+        *cadence=infinite_core::ActionCadence::new(grace);
+        Ok(())
+    }
     pub fn register_monster(&mut self,token:ControlToken,senses:AiSenses)->Result<(),BattleError>{
         let entity=self.bound_entity(token)?;let f=self.fighters.get(&token.id).ok_or(BattleError::Unknown)?;
         if f.target.is_some()||f.profile.range!=senses.attack_range||self.autonomy.is_none(){return Err(BattleError::Configuration);}
         self.movement.world.register_ai_decision_actor(entity,senses)?;
         if let Some(a)=self.movement.actors.get_mut(&token.id){a.is_autonomous=true;}
-        self.autonomy.as_mut().unwrap().monsters.insert(token.id,Monster{token,senses});Ok(())
+        self.autonomy.as_mut().unwrap().monsters.insert(token.id,Monster{token,senses,pursue_moving_targets:false});Ok(())
+    }
+    /// Mobile attackers may approach inside the sampled range perimeter while
+    /// their target is running away. Scripted or stationary actors can retain
+    /// their authored stand-off behavior.
+    pub fn enable_moving_target_pursuit(&mut self, token: ControlToken) -> Result<(), BattleError> {
+        let npc = self.autonomy.as_mut().and_then(|ai| ai.monsters.get_mut(&token.id))
+            .filter(|npc| npc.token == token).ok_or(BattleError::Identity)?;
+        npc.pursue_moving_targets = true;
+        Ok(())
     }
     /// Trusted application seed, accepted only before this actor's first AI
     /// decision. Target validity and leash are resolved before any action runs.

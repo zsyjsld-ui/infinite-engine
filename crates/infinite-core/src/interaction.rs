@@ -31,7 +31,8 @@ pub struct ApplicationCastRequest {
     pub sequence:u64, pub accepted_ms:u64,
 }
 /// Scale is selected once from the admitted area rule before settling its hits.
-/// Ordinal is the area-hit index or the projectile pellet index, not a wire id.
+/// Ordinal is the area-hit index or the projectile pellet index. A limited
+/// piercing projectile reports its own successful contact index instead.
 #[derive(Clone,Copy,Debug)]
 pub struct CastImpact<'a> {
     pub snapshot:&'a ApplicationCastSnapshot, pub scale_per_mille:u16, pub ordinal:u32,
@@ -88,6 +89,13 @@ pub struct HitSettlementExt {
 /// application metadata, but cannot mutate world health or recursively attack.
 /// Hosts must use the same policy for command-boundary effects and simulation.
 pub trait InteractionPolicy: Send {
+    /// Quote during preflight. A rejected or duplicate cast never commits the quote.
+    fn cast_resource_cost(&self,_cast:ApplicationCastRequest,base:u32)->u32{base}
+    fn cast_resource_committed(&self,_cast:ApplicationCastRequest,_base:u32,_paid:u32){}
+    /// Break equal cursor distances using the application's stable public identity.
+    fn prefer_aim_target(&self, _world: &World, candidate: EntityId, current: EntityId) -> bool {
+        (candidate.index, candidate.generation) < (current.index, current.generation)
+    }
     /// Trusted instant treatment selection/quote, separate from hostile
     /// eligibility. Called after due boundary effects. Default is denial.
     fn treatment(&mut self,_world:&World,_request:crate::ApplicationTreatmentRequest)->Result<crate::ApplicationTreatment,DamageRuleRejected>{Err(DamageRuleRejected)}
@@ -104,10 +112,30 @@ pub trait InteractionPolicy: Send {
     /// hostile permissions; unknown actors and policies deny by default.
     fn treatment_candidate(&self,_world:&World,_source:EntityId,_target:EntityId,_range:u32,_at_ms:u64)->Option<u64>{None}
     fn permits(&self,world:&World,interaction:Interaction)->bool;
+    /// A temporary application action can own this actor without applying a crowd-control effect.
+    /// Cancellation and movement stop/keepalive still use the ordinary input path.
+    fn blocks_action_input(&self, _source: EntityId, _now_ms: u64) -> bool { false }
+    /// Eligibility for one action, including each flight contact and final hit.
+    /// Flags are input intent only. Applications must still check live permissions.
+    fn permits_cast(&self,world:&World,interaction:Interaction,_flags:u8)->bool{self.permits(world,interaction)}
     /// Pure capture at acceptance, after ordinary capacity checks and before
     /// resource/cooldown mutation. Waiting intents are not captured. Validate
     /// arithmetic for all admitted targets, including future target identities.
     fn snapshot_cast(&self,_world:&World,_cast:ApplicationCastRequest)->Result<Option<ApplicationCastSnapshot>,DamageRuleRejected>{Ok(None)}
+    /// Allow this skill to repeat after shared recovery while its own cooldown is active.
+    /// The runtime checks the previous accepted skill and the recovery deadline.
+    fn permits_early_repeat(&self,_source:EntityId,_skill:u16)->bool{false}
+    /// Wait for this actor's previous volley of the same skill to finish dealing
+    /// damage. Terminal visuals and attached status effects do not block a cast.
+    fn requires_previous_flight_settled(&self,_source:EntityId,_skill:u16)->bool{false}
+    /// Capture the cadence actually granted at admission for use at later impacts.
+    fn snapshot_cast_with_cadence(&self,world:&World,cast:ApplicationCastRequest,_early_repeat:bool)->Result<Option<ApplicationCastSnapshot>,DamageRuleRejected>{
+        self.snapshot_cast(world,cast)
+    }
+    /// Charge is measured by the runtime at release and capped at 10,000 basis points.
+    fn snapshot_charged_cast(&self,world:&World,cast:ApplicationCastRequest,early_repeat:bool,_charge_bps:u16)->Result<Option<ApplicationCastSnapshot>,DamageRuleRejected>{
+        self.snapshot_cast_with_cadence(world,cast,early_repeat)
+    }
     /// Resolve application damage from the immutable accepted snapshot and live
     /// World/metadata. Called only for Some(snapshot), after hit eligibility and
     /// before prepare_damage/shields/reflection. Must remain valid for its whole
@@ -181,6 +209,11 @@ pub trait InteractionPolicy: Send {
     /// cannot consult a different live classification after numeric preflight.
     fn reflected_cast_damage(&self,world:&World,interaction:Interaction,_cast:CastImpact<'_>,primary:DamageOutcome)->u32{self.reflected_damage(world,interaction,primary)}
     fn committed(&mut self,_world:&World,_interaction:Interaction,_outcome:InteractionOutcome) {}
+    /// Notify the policy after the primary hit settles, with the same immutable
+    /// snapshot and contact ordinal used to quote its damage.
+    fn committed_cast(&mut self,world:&World,interaction:Interaction,_cast:Option<CastImpact<'_>>,outcome:InteractionOutcome){
+        self.committed(world,interaction,outcome)
+    }
 }
 
 /// Compatibility policy for applications without additional interaction rules.

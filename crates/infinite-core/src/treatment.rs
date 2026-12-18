@@ -31,9 +31,10 @@ impl World {
         if self.health(spec.source)?.is_depleted()||self.health(spec.target)?.is_depleted(){return Err(HealthError::Depleted.into());}
         if spec.resource_cost>0&&self.resource(spec.source)?.current<spec.resource_cost{return Err(ResourceError::Insufficient.into());}
         if let Some(shield)=spec.shield{
-            if spec.source==spec.target{if let ShieldProfile::Mana{minimum_resource,..}=shield.profile{
-                if self.resource(spec.target)?.current.saturating_sub(spec.resource_cost)<minimum_resource.get(){return Err(ShieldError::InsufficientResource.into());}
-            }}
+            if spec.source==spec.target && !matches!(shield.profile, ShieldProfile::Absorb { .. })
+                && !shield.profile.accepts_resource(self.resource(spec.target)?.current.saturating_sub(spec.resource_cost)) {
+                return Err(ShieldError::InsufficientResource.into());
+            }
             self.check_shield_refresh_milliseconds(ShieldSpec{source:spec.source,target:spec.target,duration:None,profile:shield.profile},shield.duration_ms)?;
         }
         Ok(())

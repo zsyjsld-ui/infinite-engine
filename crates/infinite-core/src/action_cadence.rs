@@ -18,10 +18,25 @@ pub enum CadenceError {SkillCapacity,GroupCapacity,TimeOverflow}
 #[derive(Clone)]
 pub struct ActionCadence {
     grace:CadenceGrace,last_skill:Option<u16>,last_accepted:Tick,
-    cooldowns:Vec<CadenceDeadline>,recoveries:Vec<CadenceDeadline>,
+    cooldowns:Vec<CadenceDeadline>,recoveries:Vec<CadenceDeadline>,original_ready:Vec<(u16,Tick)>,
 }
 impl ActionCadence {
-    pub fn new(grace:CadenceGrace)->Self {Self{grace,last_skill:None,last_accepted:Tick(0),cooldowns:Vec::new(),recoveries:Vec::new()}}
+    pub fn new(grace:CadenceGrace)->Self {Self{grace,last_skill:None,last_accepted:Tick(0),cooldowns:Vec::new(),recoveries:Vec::new(),original_ready:Vec::new()}}
+    /// Adjust only pending skill timers. Callers provide the permitted reduction and
+    /// minimum duration relative to the original acceptance, even on repeated uses.
+    pub fn reduce_pending(&mut self, now:Tick, mut limits:impl FnMut(u16,u32,u64)->Option<(u64,u32)>) {
+        for slot in &mut self.cooldowns {
+            if slot.ready<=now {continue;}
+            let Some((cut,min_duration))=limits(slot.key,slot.duration,slot.ready.0-now.0) else {continue};
+            if cut==0 || min_duration>=slot.duration {continue;}
+            let original=match self.original_ready.iter().find(|r|r.0==slot.key) {
+                Some(row)=>row.1,
+                None=>{self.original_ready.push((slot.key,slot.ready));slot.ready}
+            };
+            let floor=original.0.saturating_sub(u64::from(slot.duration.saturating_sub(min_duration)));
+            slot.ready=Tick(slot.ready.0.saturating_sub(cut).max(now.0).max(floor).min(slot.ready.0));
+        }
+    }
     /// Restore a trusted offline ledger. A new simulation clock subtracts
     /// the old origin from deadlines without granting extra casts.
     pub fn from_snapshot(
@@ -44,7 +59,7 @@ impl ActionCadence {
         }
         Some(Self {
             grace, last_skill, last_accepted: Tick(last_accepted.0.saturating_sub(origin.0)),
-            cooldowns, recoveries,
+            cooldowns, recoveries, original_ready: Vec::new(),
         })
     }
     pub fn grace(&self)->CadenceGrace{self.grace}
@@ -52,6 +67,21 @@ impl ActionCadence {
     pub fn last_accepted(&self)->Tick{self.last_accepted}
     pub fn cooldowns(&self)->&[CadenceDeadline]{&self.cooldowns}
     pub fn recoveries(&self)->&[CadenceDeadline]{&self.recoveries}
+    /// The minimum cooldown after a reduction still refers to the initial cast.
+    pub fn original_deadlines(&self) -> &[(u16, Tick)] { &self.original_ready }
+    pub fn with_original_deadlines(mut self, mut rows: Vec<(u16, Tick)>, origin: Tick) -> Option<Self> {
+        if rows.len() > self.cooldowns.len() { return None; }
+        for i in 0..rows.len() {
+            let (key, original) = rows[i];
+            let slot = self.cooldowns.iter().find(|s| s.key == key)?;
+            let ready = original.0.saturating_sub(origin.0);
+            if ready < slot.ready.0 || ready - slot.ready.0 > u64::from(slot.duration)
+                || rows[..i].iter().any(|r| r.0 == key) { return None; }
+            rows[i].1 = Tick(ready);
+        }
+        self.original_ready = rows;
+        Some(self)
+    }
     fn allowance(&self,duration:u32)->u64{u64::from(self.grace.maximum.min(duration/self.grace.divisor.get()))}
     fn ready(&self,slot:Option<&CadenceDeadline>,now:Tick)->bool {
         slot.is_none_or(|s|now>=s.ready||s.ready.0-now.0<=self.allowance(s.duration))
@@ -78,6 +108,7 @@ impl ActionCadence {
             Some((index,CadenceDeadline{key,ready,duration}))
         }else{None};
         let value=CadenceDeadline{key:skill,ready:next,duration:timing.cooldown};
+        if !self.original_ready.is_empty(){self.original_ready.retain(|r|r.0!=skill);}
         if let Some(i)=cd{self.cooldowns[i]=value}else{self.cooldowns.push(value)}
         if let Some((index,value))=recovery{if let Some(i)=index{self.recoveries[i]=value}else{self.recoveries.push(value)}}
         self.last_skill=Some(skill);self.last_accepted=now;Ok(())

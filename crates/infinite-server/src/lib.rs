@@ -50,3 +50,5 @@ pub use multi_room_daemon::{
     AdmissionStats, CombatQueueStats, DirectMapSessionGrant, InboundRateLimitConfig, IngressStats, PackingEffort, PackingStats, UnifiedEdgeConfig, UnifiedEdgeHost,
 };
 pub use world_worker_pool::{OfflineArchive, OfflineArchiveStats, WorldShardSpec};
+
+pub mod application_v1;
