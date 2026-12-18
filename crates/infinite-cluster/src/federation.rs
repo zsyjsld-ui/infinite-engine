@@ -431,6 +431,7 @@ struct OutboundVisaEntry {
     host_realm: RealmId,
     target_lease_id: u64,
     archetype_code: u16,
+    mode: CrossRealmMode,
 }
 
 /// Runs on each server owner's Home Server to issue outbound cross-realm passports and validate
@@ -473,8 +474,10 @@ impl HomeRealmSovereignVault {
         now_ms: u64,
         ttl_ms: u64,
     ) -> Result<RealmPassportWire, FederationAuthError> {
+        if registry.local_realm() != self.home_realm {
+            return Err(FederationAuthError::WrongHostRealm);
+        }
         let grant_id = self.next_grant_id;
-        self.next_grant_id += 1;
 
         let mut passport = RealmPassportWire {
             outbound_grant_id: grant_id,
@@ -495,6 +498,7 @@ impl HomeRealmSovereignVault {
             display_tag,
         };
         registry.sign_outbound_passport(&mut passport)?;
+        self.next_grant_id += 1;
 
         self.open_visas.insert(
             grant_id,
@@ -503,6 +507,7 @@ impl HomeRealmSovereignVault {
                 host_realm,
                 target_lease_id,
                 archetype_code: archetype.to_code(),
+                mode,
             },
         );
         Ok(passport)
@@ -513,6 +518,9 @@ impl HomeRealmSovereignVault {
         registry: &FederationPeerRegistry,
         attestation: &FederatedAttestationWire,
     ) -> Result<SovereignHomeCredit, SovereignRedeemError> {
+        if registry.local_realm() != self.home_realm {
+            return Err(SovereignRedeemError::Auth(FederationAuthError::WrongHostRealm));
+        }
         registry
             .verify_inbound_attestation(attestation)
             .map_err(SovereignRedeemError::Auth)?;
@@ -529,6 +537,7 @@ impl HomeRealmSovereignVault {
             || visa.host_realm != attestation.host_realm
             || visa.target_lease_id != attestation.target_lease_id
             || visa.archetype_code != attestation.archetype_code
+            || visa.mode != attestation.mode
         {
             return Err(SovereignRedeemError::VisaIdentityMismatch);
         }

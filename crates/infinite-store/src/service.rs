@@ -90,7 +90,7 @@ pub struct Shutdown{pub completions:Vec<Completion>,pub worker:Result<(),Service
 enum CommandKind{Commit{expected:Option<JournalMark>,changes:Vec<Change>},Checkpoint}
 struct Command{ticket:Ticket,kind:CommandKind}
 struct Reservation{bytes:usize,ticket:Ticket}
-pub struct JournalService{sender:Option<SyncSender<Command>>,receiver:Receiver<Completion>,worker:Option<JoinHandle<Result<(),JournalError>>>,pending:BTreeMap<u64,Reservation>,bytes:usize,next:u64,options:ServiceOptions,limits:Limits,mark:JournalMark,lost:bool,telemetry:Arc<SharedTelemetry>}
+pub struct JournalService{status:crate::JournalStatus,sender:Option<SyncSender<Command>>,receiver:Receiver<Completion>,worker:Option<JoinHandle<Result<(),JournalError>>>,pending:BTreeMap<u64,Reservation>,bytes:usize,next:u64,options:ServiceOptions,limits:Limits,mark:JournalMark,lost:bool,telemetry:Arc<SharedTelemetry>}
 fn complete(sender:&mpsc::Sender<Completion>,ticket:&Ticket,kind:CompletionKind){ticket.state.store(FINISHED,Ordering::Release);let _=sender.send(Completion{ticket:ticket.id,kind});}
 struct PendingPrune{
  opt_ticket:Option<Ticket>,
@@ -305,19 +305,21 @@ impl JournalService{
  fn start_inner(mut journal:Journal,options:ServiceOptions,auto_policy:AutoCheckpointPolicy,before:impl FnOnce()+Send+'static)->Result<Self,ServiceError>{
   if options.outstanding==0||options.outstanding>1024||options.retained_bytes==0||options.retained_bytes>256*1024*1024{return Err(ServiceError::InvalidOptions);}
   journal.drain_background_checkpoint().map_err(ServiceError::Journal)?;
-  let mark=journal.mark();let limits=journal.limits();
+  let status=journal.status();let mark=journal.mark();let limits=journal.limits();
   let telemetry=Arc::new(SharedTelemetry::default());
   telemetry.refresh_from_journal(&journal);
   let worker_tel=Arc::clone(&telemetry);
   let(sender,commands)=mpsc::sync_channel(options.outstanding);let(completions,receiver)=mpsc::channel();let worker=thread::Builder::new().name("infinite-journal".into()).spawn(move||{before();work(journal,commands,completions,auto_policy,worker_tel)}).map_err(ServiceError::Spawn)?;
-  Ok(Self{sender:Some(sender),receiver,worker:Some(worker),pending:BTreeMap::new(),bytes:0,next:1,options,limits,mark,lost:false,telemetry})
+  Ok(Self{status,sender:Some(sender),receiver,worker:Some(worker),pending:BTreeMap::new(),bytes:0,next:1,options,limits,mark,lost:false,telemetry})
  }
  pub fn telemetry(&self)->JournalTelemetrySnapshot{self.telemetry.snapshot()}
  pub fn outstanding(&self)->usize{self.pending.len()}
  pub fn retained_bytes(&self)->usize{self.bytes}
  pub fn max_transaction_bytes(&self)->usize{self.limits.max_transaction_bytes}
  pub(crate) fn max_record_bytes(&self)->usize{self.limits.max_record_bytes}
- pub(crate) fn accepting(&self)->bool{self.sender.is_some()&&!self.lost&&self.next!=u64::MAX}
+ // Reject fresh reservations once the journal stops. Already staged batches
+ // can still drain through the worker and receive their individual errors.
+ pub(crate) fn accepting(&self)->bool{!self.status.stopped()&&self.sender.is_some()&&!self.lost&&self.next!=u64::MAX}
  pub fn max_transaction_records(&self)->usize{self.limits.max_transaction_records}
  pub fn max_commit_reservation_bytes(&self)->usize{self.options.retained_bytes}
  /// Latest commit confirmed by a polled receipt, not a speculative queue head.
@@ -342,7 +344,11 @@ impl JournalService{
  pub fn try_checkpoint(&mut self)->Result<Ticket,SubmitError>{self.enqueue(CommandKind::Checkpoint,128).map_err(|(e,_)|e)}
  pub fn try_poll(&mut self)->Result<Option<Completion>,ServiceError>{
   match self.receiver.try_recv(){Ok(completion)=>{let Some(reservation)=self.pending.remove(&completion.ticket)else{self.lost=true;return Err(ServiceError::WorkerLost);};self.bytes-=reservation.bytes;
-   let committed=match &completion.kind{CompletionKind::Commit(Ok(r))=>Some(r.mark),CompletionKind::Commit(Err(JournalError::Published{mark,..}))=>Some(*mark),_=>None};if let Some(mark)=committed{if mark.sequence>self.mark.sequence{self.mark=mark;}}Ok(Some(completion))},Err(TryRecvError::Empty)=>Ok(None),Err(TryRecvError::Disconnected)=>{if self.pending.is_empty(){Ok(None)}else{self.lost=true;Err(ServiceError::WorkerLost)}}}
+   // A published but unsynced transaction has a recovery mark, not a confirmed one.
+   if let CompletionKind::Commit(Ok(receipt)) = &completion.kind {
+    if receipt.mark.sequence > self.mark.sequence { self.mark = receipt.mark; }
+   }
+   Ok(Some(completion))},Err(TryRecvError::Empty)=>Ok(None),Err(TryRecvError::Disconnected)=>{if self.pending.is_empty(){Ok(None)}else{self.lost=true;Err(ServiceError::WorkerLost)}}}
  }
  /// Blocking lifecycle operation, never a tick-path flush. Drain all accepted
  /// work and return every unpolled receipt even if the worker/close failed.

@@ -90,23 +90,29 @@ pub struct DurableVisaEntry {
     pub expires_ms: u64,
 }
 
+// Only legacy rows lack a mode. Never infer a mode from an incoming receipt.
+type OpenVisa = (DurableVisaEntry, Option<CrossRealmMode>);
+
 impl DurableVisaEntry {
-    fn encode(self) -> Arc<[u8]> {
-        let mut b = [0u8; 38];
+    fn encode(self, mode: CrossRealmMode) -> Arc<[u8]> {
+        let mut b = [0u8; 39];
         b[0..8].copy_from_slice(&self.local_account_id.to_le_bytes());
         b[8..12].copy_from_slice(&self.host_realm.0.to_le_bytes());
         b[12..20].copy_from_slice(&self.target_lease_id.to_le_bytes());
         b[20..22].copy_from_slice(&self.archetype_code.to_le_bytes());
         b[22..30].copy_from_slice(&self.issued_ms.to_le_bytes());
         b[30..38].copy_from_slice(&self.expires_ms.to_le_bytes());
+        b[38] = mode as u8;
         Arc::from(b)
     }
 
-    fn decode(grant_id: u64, b: &[u8]) -> Result<Self, StoreLedgerError> {
-        if b.len() != 38 {
-            return Err(StoreLedgerError::CorruptRecord);
-        }
-        Ok(Self {
+    fn decode(grant_id: u64, b: &[u8]) -> Result<OpenVisa, StoreLedgerError> {
+        let mode = match b.len() {
+            38 => None,
+            39 => Some(CrossRealmMode::from_code(b[38]).ok_or(StoreLedgerError::CorruptRecord)?),
+            _ => return Err(StoreLedgerError::CorruptRecord),
+        };
+        let visa = Self {
             grant_id,
             local_account_id: u64::from_le_bytes(b[0..8].try_into().unwrap()),
             host_realm: RealmId(u32::from_le_bytes(b[8..12].try_into().unwrap())),
@@ -114,7 +120,8 @@ impl DurableVisaEntry {
             archetype_code: u16::from_le_bytes(b[20..22].try_into().unwrap()),
             issued_ms: u64::from_le_bytes(b[22..30].try_into().unwrap()),
             expires_ms: u64::from_le_bytes(b[30..38].try_into().unwrap()),
-        })
+        };
+        Ok((visa, mode))
     }
 }
 
@@ -351,7 +358,7 @@ pub struct DurableSovereignLedger {
     policy: HomeRewardPolicy,
     backend: LedgerStoreBackend,
     next_grant_id: u64,
-    confirmed_open_visas: HashMap<u64, DurableVisaEntry>,
+    confirmed_open_visas: HashMap<u64, OpenVisa>,
     confirmed_redeemed: HashMap<u64, (DurableRedeemedRecord, Option<[u8; 32]>)>,
     confirmed_balances: HashMap<u64, SovereignPlayerBalance>,
     days: HashMap<(u64, u64), DailyHonor>,
@@ -509,7 +516,7 @@ impl DurableSovereignLedger {
                 let outs = client.poll_outcomes().map_err(StoreLedgerError::Service)?;
                 if let Some(done) = outs.into_iter().find(|o| o.tx_id == mig_tx) {
                     match done.result {
-                        Ok(_) | Err(JournalError::Published { .. }) => break,
+                        Ok(_) => break,
                         Err(e) => return Err(StoreLedgerError::Journal(e)),
                     }
                 }
@@ -573,7 +580,7 @@ impl DurableSovereignLedger {
 
     /// Includes uncommitted issues and visas awaiting durable settlement.
     pub fn has_active_or_pending_visa(&self, local_account_id: u64) -> bool {
-        self.confirmed_open_visas.values().any(|visa| visa.local_account_id == local_account_id)
+        self.confirmed_open_visas.values().any(|(visa, _)| visa.local_account_id == local_account_id)
             || self.pending_ops.values().any(|op| matches!(op,
                 PendingOp::VisaIssued { visa, .. } if visa.local_account_id == local_account_id))
     }
@@ -649,7 +656,7 @@ impl DurableSovereignLedger {
                 table: TABLE_OPEN_VISA,
                 id: grant_id,
             },
-            value: Some(visa.encode()),
+            value: Some(visa.encode(mode)),
         }])?;
 
         self.next_grant_id = next_id;
@@ -688,7 +695,7 @@ impl DurableSovereignLedger {
         if self.in_flight_redemptions.contains(&grant_id) || self.in_flight_visas.contains(&grant_id) {
             return Err(StoreLedgerError::GrantAlreadyInFlight);
         }
-        let visa = self
+        let (visa, mode) = self
             .confirmed_open_visas
             .get(&grant_id)
             .copied()
@@ -700,6 +707,7 @@ impl DurableSovereignLedger {
             || visa.host_realm != attestation.host_realm
             || visa.target_lease_id != attestation.target_lease_id
             || visa.archetype_code != attestation.archetype_code
+            || mode.is_some_and(|expected| expected != attestation.mode)
         {
             return Err(StoreLedgerError::Redeem(
                 SovereignRedeemError::VisaIdentityMismatch,
@@ -883,90 +891,55 @@ impl DurableSovereignLedger {
         let mut events = Vec::with_capacity(outcomes.len());
         let mut failures = Vec::new();
         for outcome in outcomes {
-            if let Some(op) = self.pending_ops.remove(&outcome.tx_id) {
-                let published_mark = match &outcome.result {
-                    Ok(CommitReceipt { mark, .. }) => Some(*mark),
-                    Err(JournalError::Published { mark, .. }) => Some(*mark),
-                    Err(_) => None,
-                };
-                match (op, published_mark, outcome.result) {
-                    (PendingOp::VisaIssued { visa, passport }, Some(mark), raw_res) => {
-                        self.in_flight_visas.remove(&visa.grant_id);
-                        self.confirmed_open_visas.insert(visa.grant_id, visa);
-                        events.push(ConfirmedSovereignEvent::PassportCommitted {
-                            tx_id: outcome.tx_id,
-                            grant_id: visa.grant_id,
-                            passport,
-                            mark,
-                        });
-                        if let Err(e) = raw_res {
-                            failures.push((outcome.tx_id, e));
-                        }
+            let tx_id = outcome.tx_id;
+            let Some(op) = self.pending_ops.remove(&tx_id) else { continue };
+            match &op {
+                PendingOp::VisaIssued { visa, .. } => {
+                    self.in_flight_visas.remove(&visa.grant_id);
+                }
+                PendingOp::AttestationRedeemed { redeemed, .. } => {
+                    self.in_flight_redemptions.remove(&redeemed.grant_id);
+                    self.in_flight_accounts.remove(&redeemed.local_account_id);
+                }
+                PendingOp::HistoryPruned { grant_ids } => {
+                    for gid in grant_ids {
+                        self.in_flight_redemptions.remove(gid);
                     }
-                    (PendingOp::VisaIssued { visa, .. }, None, Err(e)) => {
-                        self.in_flight_visas.remove(&visa.grant_id);
-                        failures.push((outcome.tx_id, e));
-                    }
-                    (
-                        PendingOp::AttestationRedeemed {
-                            redeemed,
-                            mac,
-                            credit,
-                            updated_balance,
-                            daily,
-                        },
-                        Some(mark),
-                        raw_res,
-                    ) => {
-                        self.in_flight_redemptions.remove(&redeemed.grant_id);
-                        self.in_flight_accounts.remove(&redeemed.local_account_id);
-                        self.confirmed_open_visas.remove(&redeemed.grant_id);
-                        // A published-but-uncertain commit must be reopened before ACK.
-                        let verified_mac = raw_res.is_ok().then_some(mac);
-                        self.confirmed_redeemed.insert(redeemed.grant_id, (redeemed, verified_mac));
-                        self.days.insert((daily.account, daily.day), daily);
-                        self.confirmed_balances
-                            .insert(updated_balance.local_account_id, updated_balance);
-                        events.push(ConfirmedSovereignEvent::SettlementCommitted {
-                            tx_id: outcome.tx_id,
-                            grant_id: redeemed.grant_id,
-                            credit,
-                            balance: updated_balance,
-                            mark,
-                        });
-                        if let Err(e) = raw_res {
-                            failures.push((outcome.tx_id, e));
-                        }
-                    }
-                    (PendingOp::AttestationRedeemed { redeemed, .. }, None, Err(e)) => {
-                        self.in_flight_redemptions.remove(&redeemed.grant_id);
-                        self.in_flight_accounts.remove(&redeemed.local_account_id);
-                        failures.push((outcome.tx_id, e));
-                    }
-                    (PendingOp::HistoryPruned { grant_ids }, Some(mark), raw_res) => {
-                        let pruned_count = grant_ids.len();
-                        for gid in grant_ids {
-                            self.in_flight_redemptions.remove(&gid);
-                            self.confirmed_redeemed.remove(&gid);
-                        }
-                        events.push(ConfirmedSovereignEvent::HistoryPruned {
-                            tx_id: outcome.tx_id,
-                            pruned_count,
-                            mark,
-                        });
-                        if let Err(e) = raw_res {
-                            failures.push((outcome.tx_id, e));
-                        }
-                    }
-                    (PendingOp::HistoryPruned { grant_ids }, None, Err(e)) => {
-                        for gid in grant_ids {
-                            self.in_flight_redemptions.remove(&gid);
-                        }
-                        failures.push((outcome.tx_id, e));
-                    }
-                    (_, None, Ok(_)) => unreachable!(),
                 }
             }
+            // Published means the rename succeeded but durability is unknown.
+            // Only recovery can decide whether that transaction survived.
+            let mark = match outcome.result {
+                Ok(CommitReceipt { mark, .. }) => mark,
+                Err(error) => {
+                    failures.push((tx_id, error));
+                    continue;
+                }
+            };
+            events.push(match op {
+                PendingOp::VisaIssued { visa, passport } => {
+                    self.confirmed_open_visas.insert(visa.grant_id, (visa, Some(passport.mode)));
+                    ConfirmedSovereignEvent::PassportCommitted {
+                        tx_id, grant_id: visa.grant_id, passport, mark,
+                    }
+                }
+                PendingOp::AttestationRedeemed { redeemed, mac, credit, updated_balance, daily } => {
+                    self.confirmed_open_visas.remove(&redeemed.grant_id);
+                    self.confirmed_redeemed.insert(redeemed.grant_id, (redeemed, Some(mac)));
+                    self.days.insert((daily.account, daily.day), daily);
+                    self.confirmed_balances.insert(updated_balance.local_account_id, updated_balance);
+                    ConfirmedSovereignEvent::SettlementCommitted {
+                        tx_id, grant_id: redeemed.grant_id, credit, balance: updated_balance, mark,
+                    }
+                }
+                PendingOp::HistoryPruned { grant_ids } => {
+                    let pruned_count = grant_ids.len();
+                    for gid in grant_ids {
+                        self.confirmed_redeemed.remove(&gid);
+                    }
+                    ConfirmedSovereignEvent::HistoryPruned { tx_id, pruned_count, mark }
+                }
+            });
         }
         if failures.is_empty() { Ok(events) } else { Err(StoreLedgerError::CommitFailures { committed: events, failures }) }
     }
