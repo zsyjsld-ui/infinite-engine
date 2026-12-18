@@ -494,17 +494,22 @@ impl DurableSovereignLedger {
         )
     }
 
+    /// Pass a dedicated, unshared client. Remounting requires a fresh hub and
+    /// recovered records, since the original snapshot may already be obsolete.
     pub fn attach_shared_client(
         directory: impl AsRef<Path>,
         home_realm: RealmId,
         policy: HomeRewardPolicy,
         initial_records: &Records,
-        client: SharedStoreClient,
+        mut client: SharedStoreClient,
     ) -> Result<Self, StoreLedgerError> {
         let Projection {
             confirmed_open_visas, confirmed_redeemed, confirmed_balances, days,
             next_day_id, opening, max_grant_id, mut migration,
         } = Projection::read(initial_records)?;
+        client.claim_initial_tables(&[
+            TABLE_OPEN_VISA, TABLE_REDEEMED_GRANT, TABLE_SOVEREIGN_ACCOUNT, TABLE_DAILY_HONOR,
+        ]).map_err(|_| StoreLedgerError::Submit(SubmitError::Closed))?;
         if !migration.is_empty() {
             migration.sort_by_key(|c| c.key);
             let mig_tx = client

@@ -420,6 +420,10 @@ async fn stop(host: &mut infinite_server::UnifiedEdgeHost) -> Result<(), String>
 
 ## 共享日志的接收与关闭
 
+同一个 `SharedJournalHub` 只挂载一个跨服奖励账本，让各分片通过它核销。使用同一次 `open_or_create` 返回的日志和初始记录，优先调用 `DurableSovereignLedger::attach_shared`。使用 `attach_shared_client` 时传入独立、未克隆、没有待收回执的客户端。通过 `from_service` 创建日志时，先确保写入器和批处理器没有待处理任务。
+
+挂载时一次性锁定表 201 至 204 的写入权。若表已有写入排队、已被占用或客户端不独立，挂载会返回 `Submit(Closed)`。其他客户端仍可写各自的业务表，混入受保护表的事务会整笔拒绝。释放账本不会更新启动时的快照。重新挂载时，先排空并关闭原共享日志，重新打开日志并使用最新恢复记录。
+
 `SharedStoreClient::stage` 与 `GroupCommitCoordinator::stage_for_service` 会检查单条记录、事务记录数、编码大小和后台预留内存。遇到 `StageError::Oversize` 应调整数据或容量，遇到 `StageError::Closed` 应停止向该服务提交。队列暂满时可在消费回执后重试。直接调用独立协调器的 `stage` 不会检查尚未绑定的服务限制。
 
 `SharedJournalHub::shutdown` 会停止接收新事务和检查点，排空已接收的批次，等待后台线程结束。请在逻辑帧之外调用。临时背压可能延长等待时间，无法提交的批次会返回 `ServiceError::Submission`。调用方需要保留客户端句柄，关闭后通过 `poll_outcomes` 逐笔确认提交结果。最后一个客户端句柄释放时会丢弃未读回执，已接收的写入仍由共享日志处理。

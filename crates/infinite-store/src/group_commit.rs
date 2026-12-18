@@ -387,6 +387,10 @@ struct SharedHubInner {
     service: JournalService,
     batcher: GroupCommitCoordinator,
     owner_by_tx: BTreeMap<LogicalTxId, u64>,
+    // Absent = untouched, None = shared writes since opening, Some = exclusive
+    // writer. A detached writer cannot hand the stale opening snapshot to another.
+    tables: BTreeMap<u16, Option<u64>>,
+    preloaded: bool,
     client_inboxes: BTreeMap<u64, VecDeque<LogicalCommitOutcome>>,
 }
 
@@ -406,9 +410,13 @@ impl SharedJournalHub {
             next_client_id: AtomicU64::new(1),
             inner: Mutex::new(SharedHubInner {
                 closing: false,
+                // Work supplied by an external coordinator predates our table tracking.
+                preloaded: service.outstanding() != 0 || !batcher.in_flight.is_empty()
+                    || !batcher.staged.is_empty(),
                 service,
                 batcher,
                 owner_by_tx: BTreeMap::new(),
+                tables: BTreeMap::new(),
                 client_inboxes: BTreeMap::new(),
             }),
         })
@@ -549,14 +557,42 @@ impl SharedStoreClient {
         &self.registration.hub
     }
 
+    /// Bind a projection built from the opening snapshot to a dedicated client.
+    /// The claim lasts until the hub is reopened, even if the client disconnects.
+    /// Never let a second projection replay the same snapshot or steal receipts.
+    pub fn claim_initial_tables(&mut self, tables: &[u16]) -> Result<(), StageError> {
+        let registration = Arc::get_mut(&mut self.registration).ok_or(StageError::Closed)?;
+        let id = registration.client_id;
+        let mut inner = registration.hub.inner.lock().expect("shared journal hub lock");
+        if inner.closing || inner.preloaded || !inner.service.accepting()
+            || tables.iter().any(|table| inner.tables.contains_key(table))
+            || inner.owner_by_tx.values().any(|owner| *owner == id)
+            || !inner.client_inboxes.get(&id).is_some_and(VecDeque::is_empty)
+        {
+            return Err(StageError::Closed);
+        }
+        for &table in tables {
+            inner.tables.insert(table, Some(id));
+        }
+        Ok(())
+    }
+
     pub fn stage(&self, changes: Vec<Change>) -> Result<LogicalTxId, StageError> {
         let mut guard = self.hub().inner.lock().expect("shared journal hub lock");
         let inner = &mut *guard;
-        if inner.closing {
+        let id = self.registration.client_id;
+        if inner.closing || changes.iter().any(|c| {
+            matches!(inner.tables.get(&c.key.table), Some(Some(owner)) if *owner != id)
+        }) {
             return Err(StageError::Closed);
         }
         let tx_id = inner.batcher.stage_for_service(changes, &inner.service)?;
-        inner.owner_by_tx.insert(tx_id, self.registration.client_id);
+        // Record successful admission under the same lock, before any flush.
+        let staged = inner.batcher.staged.back().expect("just staged a transaction");
+        for change in &staged.changes {
+            inner.tables.entry(change.key.table).or_insert(None);
+        }
+        inner.owner_by_tx.insert(tx_id, id);
         Ok(tx_id)
     }
 
@@ -689,6 +725,7 @@ mod tests {
         let mut batcher = GroupCommitCoordinator::default();
         batcher.stage(vec![change(1024)]).unwrap();
         let hub = SharedJournalHub::from_service(service, batcher);
+        assert_eq!(hub.register_client().claim_initial_tables(&[1]), Err(StageError::Closed));
         assert!(matches!(hub.shutdown(), Err(ServiceError::Submission(SubmitError::Oversize))));
     }
 

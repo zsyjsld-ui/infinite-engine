@@ -295,3 +295,105 @@ fn uncertain_legacy_migration_cannot_start_a_shared_ledger() {
     assert_eq!(ledger.confirmed_balance(7).total_currency, 75);
     ledger.shutdown().unwrap();
 }
+
+fn shared(temp: &Temp) -> (Arc<SharedJournalHub>, infinite_store::Records) {
+    SharedJournalHub::open_or_create(
+        &temp.0,
+        [4; 16],
+        Default::default(),
+        Default::default(),
+        infinite_store::AutoCheckpointPolicy::disabled(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn duplicate_claim_from_same_shared_snapshot_is_fenced_until_reopen() {
+    use infinite_server::sovereign_store::TABLE_OPEN_VISA;
+    use infinite_store::{Change, RecordKey, StageError, SubmitError};
+    let temp = Temp::new("duplicate");
+    let mut ledger = temp.open();
+    let r = receipt(&issue(&mut ledger).unwrap(), FAIR);
+    ledger.shutdown().unwrap();
+
+    let (hub, rows) = shared(&temp);
+    let start = || Ledger::attach_shared(&temp.0, HOME, Default::default(), &rows, &hub);
+    let client = hub.register_client();
+    assert!(matches!(
+        Ledger::attach_shared_client(&temp.0, HOME, Default::default(), &rows, client.clone()),
+        Err(StoreLedgerError::Submit(SubmitError::Closed))
+    ));
+    let mut ledger = start().unwrap();
+    assert!(matches!(
+        start(),
+        Err(StoreLedgerError::Submit(SubmitError::Closed))
+    ));
+    let home = peers(HOME);
+    ledger.stage_redeem_attestation(&home, &r).unwrap();
+    let change = |table| Change {
+        key: RecordKey { table, id: 1 },
+        value: Some(Arc::from([1])),
+    };
+    assert_eq!(
+        client.stage(vec![change(1), change(TABLE_OPEN_VISA)]),
+        Err(StageError::Closed)
+    );
+    let unrelated = client.stage(vec![change(2)]).unwrap();
+    assert!(matches!(
+        ledger.shutdown().unwrap().as_slice(),
+        [ConfirmedSovereignEvent::SettlementCommitted { .. }]
+    ));
+    // Dropping the writer cannot make the original startup snapshot current again.
+    assert!(matches!(
+        start(),
+        Err(StoreLedgerError::Submit(SubmitError::Closed))
+    ));
+    hub.shutdown().unwrap();
+    assert!(
+        client
+            .poll_outcomes()
+            .unwrap()
+            .iter()
+            .any(|o| o.tx_id == unrelated && o.result.is_ok())
+    );
+    drop(client);
+    drop(hub);
+
+    let (hub, rows) = shared(&temp);
+    assert!(!rows.contains_key(&change(1).key));
+    assert!(rows.contains_key(&change(2).key));
+    let mut ledger = Ledger::attach_shared(&temp.0, HOME, Default::default(), &rows, &hub).unwrap();
+    assert_eq!(ledger.confirmed_balance(7).total_honor, 60);
+    assert!(ledger.confirms_redemption(&home, &r));
+    assert!(matches!(
+        ledger.stage_redeem_attestation(&home, &r),
+        Err(StoreLedgerError::Redeem(
+            SovereignRedeemError::UnknownOrAlreadyRedeemedVisa
+        ))
+    ));
+    assert!(ledger.shutdown().unwrap().is_empty());
+    hub.shutdown().unwrap();
+}
+
+#[test]
+fn prior_staged_write_blocks_a_stale_projection_even_before_flush() {
+    use infinite_server::sovereign_store::TABLE_OPEN_VISA;
+    use infinite_store::{Change, RecordKey, SubmitError};
+    let temp = Temp::new("stale");
+    let (hub, rows) = shared(&temp);
+    let writer = hub.register_client();
+    writer
+        .stage(vec![Change {
+            key: RecordKey {
+                table: TABLE_OPEN_VISA,
+                id: 1,
+            },
+            value: None,
+        }])
+        .unwrap();
+    assert!(matches!(
+        Ledger::attach_shared(&temp.0, HOME, Default::default(), &rows, &hub),
+        Err(StoreLedgerError::Submit(SubmitError::Closed))
+    ));
+    hub.shutdown().unwrap();
+}
