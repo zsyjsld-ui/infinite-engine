@@ -461,3 +461,55 @@ async fn sealed_vote_survives_restart_and_only_its_target_can_finish() {
     replacement.shutdown().await;
     lab.stop().await;
 }
+
+#[tokio::test]
+async fn crowded_archive_restores_all_roles_after_quorum_turnover() {
+    use crate::{WorldShardSpec, battle_application::NoApplication, world_worker_pool::BattleWorldShard};
+    use infinite_core::{CollisionMap, GridPosition};
+    use infinite_cluster::{ChannelId, MapId};
+    use infinite_runtime::ControlToken;
+    use infinite_protocol::asset::MapAsset;
+    let mut lab = Lab::new(Layout::Players).await;
+    let spec = ArchiveSpec { slot: 3, map: MapId(7), channel: ChannelId::PRIMARY, hash: [44;32] };
+    let make = |archive| {
+        let n = |i| std::num::NonZeroU32::new(i).unwrap();
+        let map = MapAsset {
+            map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
+            hash: spec.hash,
+        };
+        let mut shard = BattleWorldShard::from_spec(
+            1, "burst", WorldShardSpec::new(map), Box::new(NoApplication),
+        ).unwrap();
+        shard.enable_offline_archive(archive).unwrap();
+        shard
+    };
+    let mut primary = lab.group.archives(lab.dir.clone(), vec![spec]).unwrap();
+    let active = primary.wait_active(LIMIT).await.unwrap();
+    let mut shard = make(active.client.take(3).unwrap());
+    for id in 1..=100 {
+        let token = ControlToken { id, epoch: 7 };
+        shard.attach_default_player(id, token, None, tokio::sync::mpsc::channel(2).0).unwrap();
+        shard.runtime_mut().apply_trusted_damage(token, (id % 80 + 1) as u32).unwrap();
+        shard.detach_player_with_grace(id, Some(Duration::ZERO)).unwrap();
+    }
+    tokio::task::spawn_blocking(move || {
+        shard.flush_offline_archive().unwrap();
+        assert_eq!(shard.offline_archive_stats().unwrap().confirmed, 100);
+    }).await.unwrap();
+    primary.shutdown().await;
+    lab.down(0).await;
+    let root = lab.dir.join("clean");
+    fs::create_dir(&root).unwrap();
+    let mut standby = lab.group.archives(root, vec![spec]).unwrap();
+    let ready = standby.wait_active(LIMIT).await.unwrap();
+    let mut shard = make(ready.client.take(3).unwrap());
+    for id in 1..=100 {
+        let token = ControlToken { id, epoch: 8 };
+        shard.attach_default_player(id, token, None, tokio::sync::mpsc::channel(2).0).unwrap();
+        let hp = shard.runtime().snapshot_player(token).unwrap().health.current;
+        assert_eq!(hp, 99 - (id % 80) as u32);
+    }
+    drop(shard);
+    standby.shutdown().await;
+    lab.stop().await;
+}

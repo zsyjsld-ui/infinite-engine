@@ -6,7 +6,7 @@ use StoreLedgerError::CorruptRecord as Bad;
 #[derive(Default)]
 pub(super) struct Projection {
     pub(super) confirmed_open_visas: HashMap<u64, OpenVisa>,
-    pub(super) confirmed_redeemed: HashMap<u64, (DurableRedeemedRecord, Option<[u8; 32]>)>,
+    pub(super) confirmed_redeemed: history::History,
     pub(super) confirmed_balances: HashMap<u64, SovereignPlayerBalance>,
     pub(super) days: HashMap<(u64, u64), DailyHonor>,
     pub(super) next_day_id: u64,
@@ -37,13 +37,12 @@ impl Projection {
                         .insert(id, DurableVisaEntry::decode(id, val)?);
                 }
                 TABLE_REDEEMED_GRANT => {
-                    p.max_grant_id = p.max_grant_id.max(id);
-                    let (r, mac) = DurableRedeemedRecord::decode(id, val)?;
-                    let entry = receipts
-                        .entry((r.local_account_id, r.completed_ms / MILLIS_PER_DAY))
-                        .or_default();
-                    *entry = entry.checked_add(r.accepted_honor).ok_or(Bad)?;
-                    p.confirmed_redeemed.insert(id, (r, mac));
+                    let last = p.confirmed_redeemed.restore(id, val, |account, ms, honor| {
+                        let entry = receipts.entry((account, ms / MILLIS_PER_DAY)).or_default();
+                        *entry = entry.checked_add(honor).ok_or(Bad)?;
+                        Ok(())
+                    })?;
+                    p.max_grant_id = p.max_grant_id.max(last);
                 }
                 TABLE_SOVEREIGN_ACCOUNT => {
                     let b = SovereignPlayerBalance::decode(id, val)?;
@@ -88,7 +87,7 @@ impl Projection {
         }
         if p.confirmed_open_visas
             .keys()
-            .any(|id| p.confirmed_redeemed.contains_key(id))
+            .any(|id| p.confirmed_redeemed.contains(*id))
         {
             return Err(Bad);
         }

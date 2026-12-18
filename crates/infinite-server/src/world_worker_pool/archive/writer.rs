@@ -67,10 +67,16 @@ impl Writers {
 
 impl Batch {
     pub(super) fn save(self) {
+        // Limit extensions to 128 KiB so a map with large images does
+        // not monopolize the shared workers while the disk is congested.
+        self.save_with_limit(128 * 1024);
+    }
+
+    pub(super) fn save_with_limit(self, limit: usize) {
         let Batch { mut disk, jobs, reply } = self;
         let started = Instant::now();
         let wait = started.saturating_duration_since(jobs[0].queued_at);
-        let result = disk.save(&jobs);
+        let result = disk.save_prefix(&jobs, limit);
         let elapsed = started.elapsed();
         let _ = reply.send(Receipt { disk, jobs, result, wait, elapsed });
     }

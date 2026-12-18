@@ -444,3 +444,75 @@ fn shared_recovery_rejects_an_old_unspent_visa_after_a_confirmed_reward() {
     assert!(ledger.shutdown().unwrap().is_empty());
     hub.shutdown().unwrap();
 }
+
+#[test]
+fn automatic_receipt_pruning_preserves_exact_retries_and_out_of_order_visas() {
+    use infinite_server::sovereign_store::TABLE_REDEEMED_GRANT;
+    let temp = Temp::new("long-history");
+    let home = peers(HOME);
+    let mut ledger = temp.open();
+    let drain = |ledger: &mut Ledger, expected| {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let mut n = 0;
+        while n < expected {
+            ledger.flush_batches().unwrap();
+            n += ledger.poll_confirmed().unwrap().len();
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(n, expected);
+    };
+    let late = issue(&mut ledger).unwrap();
+    let mut first = None;
+    for round in 0..24 {
+        let mut batch = Vec::new();
+        for account in 1..=100 {
+            let (_, passport) = ledger.stage_issue_passport(
+                &home, account, "p".into(), HOST, 42, GameArchetype::HeroDefense,
+                FAIR, 0, CarriedCharacterSummary::empty_template(), 1, 1000,
+            ).unwrap();
+            batch.push(receipt(&passport, FAIR));
+        }
+        drain(&mut ledger, if round == 0 { 101 } else { 100 });
+        first.get_or_insert(batch[0]);
+        for claim in batch {
+            ledger.stage_redeem_attestation(&home, &claim).unwrap();
+        }
+        drain(&mut ledger, 100);
+    }
+    let first = first.unwrap();
+    let before = ledger.confirmed_balance(1);
+    assert_eq!(before.total_honor, 1200);
+    assert!(ledger.shutdown().unwrap().is_empty());
+    let (hub, rows) = shared(&temp);
+    let count = rows.keys().filter(|k| k.table == TABLE_REDEEMED_GRANT).count();
+    assert!(count < 2300, "old receipts still occupy {count} rows");
+    let mut ledger = Ledger::attach_shared(&temp.0, HOME, Default::default(), &rows, &hub).unwrap();
+    assert!(ledger.confirms_redemption(&home, &first));
+    let mut changed = first;
+    changed.attestation_id += 1;
+    peers(HOST).sign_outbound_attestation(&mut changed).unwrap();
+    assert!(!ledger.confirms_redemption(&home, &changed));
+    assert!(ledger.stage_redeem_attestation(&home, &first).is_err());
+    assert_eq!(ledger.confirmed_balance(1), before);
+    ledger.stage_redeem_attestation(&home, &receipt(&late, FAIR)).unwrap();
+    drain(&mut ledger, 1);
+    assert!(ledger.shutdown().unwrap().is_empty());
+    hub.shutdown().unwrap();
+    drop(hub);
+    let mut ledger = temp.open();
+    assert_eq!(ledger.confirmed_redeemed_count(), 2401);
+    assert_eq!(ledger.confirmed_open_visa_count(), 0);
+    assert!(ledger.confirms_redemption(&home, &first));
+    while let Some((_, _)) = ledger.stage_prune_redeemed_before(201, 64).unwrap() {
+        drain(&mut ledger, 1);
+    }
+    ledger.shutdown().unwrap();
+    let mut ledger = temp.open();
+    assert_eq!(ledger.confirmed_redeemed_count(), 1);
+    assert_eq!(ledger.confirmed_balance(1), before);
+    assert!(!ledger.confirms_redemption(&home, &first));
+    assert!(ledger.stage_redeem_attestation(&home, &first).is_err());
+    assert_eq!(issue(&mut ledger).unwrap().outbound_grant_id, 2402);
+    ledger.shutdown().unwrap();
+}

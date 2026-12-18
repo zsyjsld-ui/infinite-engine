@@ -96,7 +96,8 @@ fn churn_reclaims_resident_images_and_reopens_only_the_requested_player() {
     assert_eq!((stats.archived, stats.pending, stats.confirmed), (1024, 0, 1024));
     assert_eq!(memory_only.offline_player_bytes(), bytes);
     assert!(s.retained_memory_bytes_estimate() < baseline);
-    assert_eq!(fs::read_dir(tmp.dir().join("players")).unwrap().count(), 32);
+    // Each of the eight simultaneous 128-player waves fits in one pack.
+    assert_eq!(fs::read_dir(tmp.dir().join("players")).unwrap().count(), 8);
     eprintln!("1024 retired, image bytes {bytes} -> {}, idle estimate {baseline} -> {}, time {:?}",
         s.offline_player_bytes(), s.retained_memory_bytes_estimate(), started.elapsed());
     drop(s);

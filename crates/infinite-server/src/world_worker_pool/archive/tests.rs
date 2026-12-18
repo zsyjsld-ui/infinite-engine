@@ -370,3 +370,81 @@ mod shutdown;
 mod checkpoints;
 
 mod replica_restore;
+
+#[test]
+fn crowded_retirement_combines_syncs_and_waits_for_durable_confirmation() {
+    let tmp = Temp::new();
+    let (tx, rx) = mpsc::channel();
+    let (resume, next) = mpsc::channel();
+    let gate = Mutex::new(next);
+    let writers = Writers::start(1, 4, move |batch| {
+        if batch.jobs[0].id == 1 {
+            tx.send(batch.jobs.len()).unwrap();
+            let _ = gate.lock().unwrap().recv_timeout(LIMIT);
+        }
+        batch.save();
+    }).unwrap();
+    let mut s = tmp.shard(1, &writers);
+    for id in 1..=100 { retire(&mut s, id, 1); }
+    s.step_tick(1, 50, 262144).unwrap();
+    s.poll_offline_archive().unwrap();
+    let count = rx.recv_timeout(LIMIT).unwrap();
+    let stats = s.offline_archive_stats().unwrap();
+    assert_eq!((stats.pending, stats.confirmed, stats.resident), (100, 0, 100));
+    assert!(s.ensure_archive_clean().is_err());
+    resume.send(()).unwrap();
+    s.flush_offline_archive().unwrap();
+    assert_eq!(s.offline_archive_stats().unwrap().confirmed, 100);
+    assert_eq!(count, 100);
+    assert_eq!(fs::read_dir(tmp.0.join("1/players")).unwrap().count(), 1);
+    drop(s);
+    let a = OfflineArchive::open(tmp.0.join("1"), [1;16], MapId(1), ChannelId::PRIMARY, [11;32]).unwrap();
+    assert_eq!(a.cold.len(), 100);
+}
+
+#[test]
+fn byte_limited_burst_requeues_the_tail_without_replacing_a_newer_session() {
+    let tmp = Temp::new();
+    let (tx, rx) = mpsc::channel();
+    let (resume, next) = mpsc::channel();
+    let gate = Mutex::new(next);
+    let writers = Writers::start(1, 4, move |batch| {
+        let ids = batch.jobs.iter().map(|j| (j.id, j.token.epoch)).collect::<Vec<_>>();
+        tx.send(ids).unwrap();
+        let _ = gate.lock().unwrap().recv_timeout(LIMIT);
+        batch.save_with_limit(1);
+    }).unwrap();
+    let mut s = tmp.shard(1, &writers);
+    for id in 1..=100 { retire(&mut s, id, 1); }
+    s.step_tick(1, 50, 262144).unwrap();
+    s.poll_offline_archive().unwrap();
+    let first = rx.recv_timeout(LIMIT).unwrap();
+    assert_eq!(first.len(), 100);
+    retire(&mut s, 88, 2);
+    s.step_tick(2, 100, 262144).unwrap();
+    resume.send(()).unwrap();
+    let start = Instant::now();
+    let mut saved = Vec::new();
+    loop {
+        s.poll_offline_archive().unwrap();
+        let st = s.offline_archive_stats().unwrap();
+        if let Ok(ids) = rx.try_recv() {
+            assert_eq!(st.pending + st.confirmed as usize, 100);
+            if saved.is_empty() {
+                assert_eq!((st.confirmed, st.resident), (32, 68));
+                assert_eq!(ids[0], (33, 1));
+            }
+            saved.extend(ids.into_iter().take(BATCH));
+            resume.send(()).unwrap();
+        }
+        if st.pending == 0 { break; }
+        assert!(start.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(saved.contains(&(88, 2)) && !saved.contains(&(88, 1)));
+    let st = s.offline_archive_stats().unwrap();
+    assert_eq!((st.confirmed, st.resident, st.archived), (100, 0, 100));
+    drop(s);
+    let a = OfflineArchive::open(tmp.0.join("1"), [1;16], MapId(1), ChannelId::PRIMARY, [11;32]).unwrap();
+    assert_eq!(a.cold[&88].token().epoch, 2);
+}

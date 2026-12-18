@@ -177,6 +177,12 @@ impl Disk {
     }
 
     pub fn save(&mut self, jobs: &[Write]) -> Result<Vec<(u64, Entry)>, String> {
+        // Restore always feeds fixed-size chunks and needs all of them.
+        if jobs.len() > BATCH { return Err(BAD.into()); }
+        Ok(self.save_prefix(jobs, 0)?.entries)
+    }
+
+    pub(super) fn save_prefix(&mut self, jobs: &[Write], extra_limit: usize) -> Result<super::Saved, String> {
         self.retryable = false;
         // A batch can sit in the shared writer queue past a takeover.
         if let Some(backup) = &self.backup { backup.check()?; }
@@ -186,7 +192,8 @@ impl Disk {
         let mut committed = Vec::with_capacity(jobs.len());
         let mut obsolete = Vec::new();
         let mut bytes = Vec::new();
-        for job in jobs {
+        let mut processed = jobs.len();
+        for (index, job) in jobs.iter().enumerate() {
             let k = key(job.id);
             let previous = self.index.records().get(&k).map(|raw| Entry::parse(job.id, raw)).transpose()?;
             let live = self.live.get(&job.id).filter(|(epoch, _)| *epoch == job.token.epoch);
@@ -207,11 +214,17 @@ impl Disk {
                 if live.is_some_and(|(_, digest)| *digest == hash) { continue; }
                 Some(hash)
             } else { None };
-            fingerprints.push(fingerprint);
-            if let Some(prev) = previous { obsolete.push(prev.file); }
             let data = Change { key: k, value: Some(payload.into()) };
             let (body, mark) = encode_transaction(base, &[data], Limits::default()).map_err(|_| BAD)?;
             if body.len() > MAX_BODY { return Err(BAD.into()); }
+            // Only extend a normal pack with small images. Decode still
+            // enforces the original BATCH * MAX_BODY file boundary.
+            if index >= BATCH && bytes.len() + body.len() > extra_limit.min(BATCH * MAX_BODY) {
+                processed = index;
+                break;
+            }
+            fingerprints.push(fingerprint);
+            if let Some(prev) = previous { obsolete.push(prev.file); }
             committed.push((job.id, Entry {
                 checkpoint: job.checkpoint,
                 token: job.token, identity: job.identity, origin_ms: job.clock_ms, digest: mark.digest,
@@ -221,7 +234,7 @@ impl Disk {
         }
         if committed.is_empty() {
             if let Some(backup) = &self.backup { backup.check()?; }
-            return Ok(committed);
+            return Ok(super::Saved { processed, entries: committed });
         }
         if base.sequence != 0 && base.sequence % CHECKPOINT_EVERY == 0 {
             self.index.checkpoint_with_paced_prune().map_err(journal)?;
@@ -289,6 +302,6 @@ impl Disk {
                 }
             }
         }
-        Ok(committed)
+        Ok(super::Saved { processed, entries: committed })
     }
 }

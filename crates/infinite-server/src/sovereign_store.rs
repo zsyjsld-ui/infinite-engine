@@ -28,6 +28,8 @@ use infinite_store::{
     Records, ServiceError, ServiceOptions, SharedJournalHub, SharedStoreClient, StageError, SubmitError,
 };
 
+mod history;
+
 pub const TABLE_OPEN_VISA: u16 = 201;
 pub const TABLE_REDEEMED_GRANT: u16 = 202;
 pub const TABLE_SOVEREIGN_ACCOUNT: u16 = 203;
@@ -258,9 +260,7 @@ enum PendingOp {
         updated_balance: SovereignPlayerBalance,
         daily: DailyHonor,
     },
-    HistoryPruned {
-        grant_ids: Vec<u64>,
-    },
+    History(history::Edit),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,7 +359,7 @@ pub struct DurableSovereignLedger {
     backend: LedgerStoreBackend,
     next_grant_id: u64,
     confirmed_open_visas: HashMap<u64, OpenVisa>,
-    confirmed_redeemed: HashMap<u64, (DurableRedeemedRecord, Option<[u8; 32]>)>,
+    confirmed_redeemed: history::History,
     confirmed_balances: HashMap<u64, SovereignPlayerBalance>,
     days: HashMap<(u64, u64), DailyHonor>,
     next_day_id: u64,
@@ -572,15 +572,7 @@ impl DurableSovereignLedger {
     ) -> bool {
         registry.local_realm() == self.home_realm
             && registry.verify_inbound_attestation(receipt).is_ok()
-            && self
-                .confirmed_redeemed
-                .get(&receipt.outbound_grant_id)
-                .is_some_and(|(r, mac)| {
-                    r.local_account_id == receipt.player.local_account_id
-                        && r.attestation_id == receipt.attestation_id
-                        && r.completed_ms == receipt.completed_ms
-                        && *mac == Some(receipt.host_to_home_mac)
-                })
+            && self.confirmed_redeemed.confirms(receipt)
     }
 
     /// Includes uncommitted issues and visas awaiting durable settlement.
@@ -692,7 +684,7 @@ impl DurableSovereignLedger {
             .map_err(|e| StoreLedgerError::Redeem(SovereignRedeemError::Auth(e)))?;
 
         let grant_id = attestation.outbound_grant_id;
-        if self.confirmed_redeemed.contains_key(&grant_id) {
+        if self.confirmed_redeemed.contains(grant_id) {
             return Err(StoreLedgerError::Redeem(
                 SovereignRedeemError::UnknownOrAlreadyRedeemedVisa,
             ));
@@ -815,11 +807,24 @@ impl DurableSovereignLedger {
         Ok(tx_id)
     }
 
-    /// Flush all staged visa/attestation operations as coalesced Group Commit batches (`batches, logical_txs`).
+    /// Flush staged operations as coalesced Group Commit batches (`batches, logical_txs`).
+    /// The physical queue can include shared clients and receipt maintenance.
+    /// Match confirmed business events by transaction ID, not by this count.
     pub fn flush_batches(&mut self) -> Result<(usize, usize), StoreLedgerError> {
-        self.backend
-            .flush_batches()
-            .map_err(StoreLedgerError::Submit)
+        // Piggyback on accepted foreground work. Never initiate an idle fsync,
+        // wait for space, or block a business transaction on maintenance.
+        if !self.pending_ops.is_empty() && !self.history_busy() {
+            if let Some(edit) = self.confirmed_redeemed.compact() {
+                match self.backend.stage(self.confirmed_redeemed.changes(&edit)) {
+                    Ok(tx) => { self.pending_ops.insert(tx, PendingOp::History(edit)); }
+                    // A full queue or a smaller custom journal must still be
+                    // able to commit the business operations already admitted.
+                    Err(StoreLedgerError::Submit(SubmitError::Full | SubmitError::Oversize)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        self.backend.flush_batches().map_err(StoreLedgerError::Submit)
     }
 
     /// Trigger a background non-blocking `Checkpoint` compaction on `JournalService`.
@@ -834,57 +839,31 @@ impl DurableSovereignLedger {
         self.backend.telemetry()
     }
 
-    /// Stage bounded pruning of historical `TABLE_REDEEMED_GRANT` rows completed strictly before
-    /// `before_completed_ms` (capped at `max_batch` rows per call), ALWAYS retaining the highest
-    /// `grant_id` watermark so `next_grant_id` monotonicity and replay immunity
-    /// (`confirmed_open_visas` positive allowlist) remain 100% preserved across cold restarts!
+    /// Permanently remove proofs older than a caller-verified retry and audit cutoff.
+    /// Preserve the highest grant ID across cold restarts. A removed grant cannot
+    /// be spent again, but the original receipt can no longer be acknowledged.
+    /// Poll for confirmation and repeat until `None`. A pending history edit
+    /// returns `Submit(Full)`. Each call touches at most 16 packed pages.
     pub fn stage_prune_redeemed_before(
         &mut self,
         before_completed_ms: u64,
         max_batch: usize,
     ) -> Result<Option<(LogicalTxId, usize)>, StoreLedgerError> {
-        let Some(&highest_grant_id) = self.confirmed_redeemed.keys().max() else {
+        // A partial page rewrite must not race another edit of the same row.
+        if self.history_busy() {
+            return Err(StoreLedgerError::Submit(SubmitError::Full));
+        }
+        let Some(edit) = self.confirmed_redeemed.prune(before_completed_ms, max_batch.clamp(1, 1024)) else {
             return Ok(None);
         };
-        let cap = max_batch.clamp(1, 1024);
-        let mut to_prune = Vec::new();
-        for (&gid, (rec, _)) in &self.confirmed_redeemed {
-            if gid == highest_grant_id || self.in_flight_redemptions.contains(&gid) {
-                continue;
-            }
-            if rec.completed_ms < before_completed_ms {
-                to_prune.push(gid);
-                if to_prune.len() >= cap {
-                    break;
-                }
-            }
-        }
-        if to_prune.is_empty() {
-            return Ok(None);
-        }
-        to_prune.sort_unstable();
-        let changes: Vec<Change> = to_prune
-            .iter()
-            .map(|&gid| Change {
-                key: RecordKey {
-                    table: TABLE_REDEEMED_GRANT,
-                    id: gid,
-                },
-                value: None,
-            })
-            .collect();
-        let count = to_prune.len();
-        let tx_id = self.backend.stage(changes)?;
-        for &gid in &to_prune {
-            self.in_flight_redemptions.insert(gid);
-        }
-        self.pending_ops.insert(
-            tx_id,
-            PendingOp::HistoryPruned {
-                grant_ids: to_prune,
-            },
-        );
-        Ok(Some((tx_id, count)))
+        let count = edit.pruned;
+        let tx = self.backend.stage(self.confirmed_redeemed.changes(&edit))?;
+        self.pending_ops.insert(tx, PendingOp::History(edit));
+        Ok(Some((tx, count)))
+    }
+
+    fn history_busy(&self) -> bool {
+        self.pending_ops.values().any(|op| matches!(op, PendingOp::History(_)))
     }
 
     /// Non-blocking poll applying `fsync`-confirmed receipts into live spendable balances & visa tables.
@@ -906,11 +885,7 @@ impl DurableSovereignLedger {
                     self.in_flight_redemptions.remove(&redeemed.grant_id);
                     self.in_flight_accounts.remove(&redeemed.local_account_id);
                 }
-                PendingOp::HistoryPruned { grant_ids } => {
-                    for gid in grant_ids {
-                        self.in_flight_redemptions.remove(gid);
-                    }
-                }
+                PendingOp::History(_) => {}
             }
             // Published means the rename succeeded but durability is unknown.
             // Only recovery can decide whether that transaction survived.
@@ -930,18 +905,19 @@ impl DurableSovereignLedger {
                 }
                 PendingOp::AttestationRedeemed { redeemed, mac, credit, updated_balance, daily } => {
                     self.confirmed_open_visas.remove(&redeemed.grant_id);
-                    self.confirmed_redeemed.insert(redeemed.grant_id, (redeemed, Some(mac)));
+                    self.confirmed_redeemed.insert(redeemed, mac);
                     self.days.insert((daily.account, daily.day), daily);
                     self.confirmed_balances.insert(updated_balance.local_account_id, updated_balance);
                     ConfirmedSovereignEvent::SettlementCommitted {
                         tx_id, grant_id: redeemed.grant_id, credit, balance: updated_balance, mark,
                     }
                 }
-                PendingOp::HistoryPruned { grant_ids } => {
-                    let pruned_count = grant_ids.len();
-                    for gid in grant_ids {
-                        self.confirmed_redeemed.remove(&gid);
-                    }
+                PendingOp::History(edit) => {
+                    let pruned_count = edit.pruned;
+                    self.confirmed_redeemed.apply(edit);
+                    // Compaction preserves every proof. Only explicit pruning
+                    // removes proof coverage or has a caller waiting for an event.
+                    if pruned_count == 0 { continue; }
                     ConfirmedSovereignEvent::HistoryPruned { tx_id, pruned_count, mark }
                 }
             });

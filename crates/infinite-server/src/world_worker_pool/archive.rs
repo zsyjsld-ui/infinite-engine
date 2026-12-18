@@ -56,6 +56,10 @@ impl ArchiveRead {
 
 type Images = BTreeMap<u64, (ControlToken, Arc<OfflinePlayer>)>;
 const BATCH: usize = 32;
+const BURST: usize = 4 * BATCH;
+// Critical transactions accept at most 64 updates. Do not make quorum
+// confirmation depend on a larger local packing limit.
+const REPLICATED_BURST: usize = 64;
 
 #[derive(Clone)]
 enum Cold {
@@ -111,10 +115,15 @@ struct Batch {
     reply: mpsc::Sender<Receipt>,
 }
 
+struct Saved {
+    processed: usize,
+    entries: Vec<(u64, Entry)>,
+}
+
 struct Receipt {
     disk: Disk,
     jobs: Vec<Write>,
-    result: Result<Vec<(u64, Entry)>, String>,
+    result: Result<Saved, String>,
     wait: Duration,
     elapsed: Duration,
 }
@@ -395,7 +404,7 @@ impl OfflineArchive {
         }
     }
 
-    fn complete(&mut self, receipt: Receipt, images: &mut Images) {
+    fn complete(&mut self, mut receipt: Receipt, images: &mut Images) {
         self.last_queue_ms = millis(receipt.wait);
         self.last_write_ms = millis(receipt.elapsed);
         if let Some(gauge) = &self.gauge {
@@ -405,7 +414,12 @@ impl OfflineArchive {
         let retryable = receipt.disk.retryable;
         self.disk = Some(receipt.disk);
         match receipt.result {
-            Ok(entries) => {
+            Ok(Saved { processed, entries }) => {
+                // The writer may have reached its byte budget. Unwritten
+                // images are still dirty, even when all written ones matched.
+                if processed < receipt.jobs.len() {
+                    self.put_back(receipt.jobs.split_off(processed));
+                }
                 self.failures = 0;
                 self.checkpoints.unchanged = self.checkpoints.unchanged
                     .saturating_add((receipt.jobs.len() - entries.len()) as u64);
@@ -474,7 +488,14 @@ impl OfflineArchive {
             self.error = Some("offline writer unavailable".into());
             return;
         };
-        let jobs: Vec<_> = self.order.drain(..self.order.len().min(BATCH))
+        // No batching timer. Coalesce work already waiting for this disk,
+        // never delay a lone save or lend the journal to a second worker.
+        let congested = self.order.len() >= 2 * BATCH || self.last_write_ms >= 50
+            || self.last_queue_ms >= 50 || self.checkpoints.pressured || wait;
+        let limit = if !congested { BATCH } else if disk.backup.is_some() {
+            REPLICATED_BURST
+        } else { BURST };
+        let jobs: Vec<_> = self.order.drain(..self.order.len().min(limit))
             .map(|id| self.queued.remove(&id).expect("queued archive job")).collect();
         let oldest = jobs[0].queued_at;
         let count = jobs.len();
