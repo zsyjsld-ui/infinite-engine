@@ -662,7 +662,11 @@ impl BattleWorldShard {
             .map(|m| (m.blocked_bitset().to_vec(), m.dimensions().0))
             .unwrap_or_else(|| (Vec::new(), 0));
         let initial_geometry = MapVersion { epoch: runtime.movement().world().collision_map().map_or(1, |m| m.geometry_epoch()), bits: initial_blocked_bitset.into() };
-        let first_stream = crate::visibility::fresh_wire_counter(1)?;
+        // Keep initial stream ids within five varint bytes in packed updates,
+        // including for randomized host shard ids. Fold only the starting offset
+        // by a multiple of the scheduling period. Live counters never wrap here.
+        const STREAM_SPAN: u128 = 120 << 28;
+        let first_stream = 10_000 + (u128::from(shard_id) * 10_000 % STREAM_SPAN) as u64;
         let mut visibility = BattleVisibility::for_battle(first_stream, max_connections.max(4), &runtime)
             .map_err(|e| format!("visibility init: {e:?}"))?;
         visibility.configure_bandwidth_v2(true, Some(MotionLodPolicy::default()));

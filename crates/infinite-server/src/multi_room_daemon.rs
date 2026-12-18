@@ -569,6 +569,23 @@ async fn until_shutdown<F: std::future::Future>(stop: &mut watch::Receiver<bool>
     }
 }
 
+// Recreated hosts can mount the same maps in the same order. Give each
+// host a separate local shard range. Each shard advances the initial stream
+// by 10,000, so shifting by triples preserves the original phase modulo 120
+// for movement, combat and component scheduling (2..6, 8, 10, 12, 20).
+fn first_host_shard() -> Result<u64, String> {
+    let salt = getrandom::u32().map_err(|e| format!("shard counter seed: {e}"))?;
+    Ok(1 + 3 * u64::from(salt))
+}
+
+// Keep the session offset within six varint bytes and reserve headroom
+// for subsequent admissions even with a high archived epoch.
+fn first_session_epoch(minimum: u64) -> Result<u64, String> {
+    let span = (1u64 << 42).min(1 + (u64::MAX - minimum) / 2);
+    let salt = getrandom::u64().map_err(|e| format!("wire counter seed: {e}"))?;
+    Ok(minimum + salt % span)
+}
+
 impl EdgeDaemonShared {
     // A caller can retain the old host while quorum ownership is being revoked.
     // Checking the transport task on wake alone does not cover synchronous APIs.
@@ -935,8 +952,8 @@ impl MultiRoomEdgeServer {
             account_inbound_policy: config.account_inbound_policy,
             http_handler: RwLock::new(config.http_handler),
             http_max_body_bytes: config.http_max_body_bytes.max(1024),
-            next_shard_id: AtomicU64::new(1),
-            next_session_epoch: AtomicU64::new(crate::visibility::fresh_wire_counter(1)?),
+            next_shard_id: AtomicU64::new(first_host_shard()?),
+            next_session_epoch: AtomicU64::new(first_session_epoch(1)?),
             has_archives: AtomicBool::new(false),
             archive_reads: Arc::new(tokio::sync::Semaphore::new(8)),
             last_redirect_expires_ms: AtomicU64::new(0),
@@ -1477,7 +1494,7 @@ impl MultiRoomEdgeServer {
             // session counters at the identical first unused archive epoch.
             let next = archive.next_epoch()?;
             let next = if next >= self.shared.next_session_epoch.load(Ordering::Relaxed) {
-                crate::visibility::fresh_wire_counter(next)?
+                first_session_epoch(next)?
             } else {
                 next
             };

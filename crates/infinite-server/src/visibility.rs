@@ -8,16 +8,6 @@ use infinite_protocol::{
 };
 use tokio::sync::mpsc;
 
-// Each host/session counter and each shard stream counter needs its own
-// starting point. The map slot and join order can repeat after a restart.
-// Keep the normal offset within six varint bytes and reserve headroom for
-// subsequent admissions even when importing a high archived epoch.
-pub(crate) fn fresh_wire_counter(minimum: u64) -> Result<u64, String> {
-    let span = (1u64 << 42).min(1 + (u64::MAX - minimum) / 2);
-    let salt = getrandom::u64().map_err(|e| format!("wire counter seed: {e}"))?;
-    Ok(minimum + salt % span)
-}
-
 const MAX_WRITER_RECYCLE_LEN: usize = 8;
 const MAX_WRITER_RECYCLE_CAP: usize = 16_384;
 const OVERSIZE_SINGLE_SPARE: usize = 512;

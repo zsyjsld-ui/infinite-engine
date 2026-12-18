@@ -197,6 +197,16 @@ async fn previous_host_packets_cannot_initialize_the_replacement_replica() {
     assert!(client.vitals().is_empty() && client.components().is_empty());
     for packet in &current { client.receive(packet, 4).unwrap(); }
     assert_eq!(hp(&client), 93);
-    assert!(client.movement().authority().is_some());
     assert!(!client.components().is_empty());
+
+    // The same packets may also race behind the new host's first full state.
+    let snapshot = |c: &BattleClient| {
+        let a = c.movement().authority().unwrap();
+        (a.epoch, a.tick, a.position, c.vitals().to_vec(), c.components().to_vec())
+    };
+    let expected = snapshot(&client);
+    for packet in delayed {
+        assert!(client.receive(&packet, 5).is_err());
+        assert_eq!(snapshot(&client), expected);
+    }
 }
