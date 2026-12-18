@@ -2,7 +2,7 @@
 //! This executor is not a wire handler or a committed projectile owner.
 //! Admission/cancellation receipts must be journaled by the application before
 //! acknowledging commands. Runtime input and action sequences remain separate.
-use std::{collections::BTreeMap,num::NonZeroU32};
+use std::{collections::{BTreeMap, BTreeSet},num::NonZeroU32};
 use infinite_core::{ActionCadence,CadenceGrace,CadenceTiming,CadenceError,EntityId,
     Tick,TickQueue,TickTaskId,TickQueueError,within_attack_range};
 use crate::{ControlToken,MovementRuntime,StepReport,RuntimeError,Impact,ImpactError,
@@ -120,6 +120,18 @@ mod ray_endpoint_tests {
 struct Request{aim:CastAim,flags:u8,profile:TargetedAttack,area:Option<AreaRule>,skill:Option<AttackSkill>,flight:Option<crate::ProjectileRule>,charge_bps:Option<u16>}
 #[derive(Clone,Copy)]
 struct Pending{aim:CastAim,flags:u8,auto_attack:bool,skill:u16,token:ControlToken,entity:EntityId,receipt:AttackReceipt,hit:Impact,area:Option<AreaRule>,damage:Option<DamageSnapshot>,application:Option<infinite_core::ApplicationCastSnapshot>,flight:Option<crate::ProjectileRule>,launch_cost:u32,status:Option<infinite_core::HitStatus>,control:Option<crate::HitControl>,effect_lease:Option<infinite_core::EffectWorkLease>}
+// Auto attacks follow the fighter's chase target. A one-shot or woven skill
+// may instead lock another entity, or have no chase target at all.
+type ExplicitLock = (crate::area_attack::TargetKey, u64);
+impl Pending {
+    fn explicit_lock(&self) -> Option<ExplicitLock> {
+        match self.aim {
+            CastAim::Entity(target) if !self.auto_attack => Some((key(target), self.token.id)),
+            _ => None,
+        }
+    }
+}
+
 struct Actor{
     token:ControlToken,entity:EntityId,cadence:ActionCadence,pending:Option<TickTaskId>,
     last:Option<(Request,AttackReceipt)>,
@@ -149,6 +161,7 @@ pub struct AttackActions{
     pub(crate) status_rules:BTreeMap<(u64,u16),infinite_core::HitStatus>,pub(crate) status_feedback:Vec<crate::HitStatusFeedback>,
     pub(crate) flights:crate::flights::Flights,flight_rules:BTreeMap<u64,crate::ProjectileRule>,
     capacity:usize,grace:CadenceGrace,actors:BTreeMap<u64,Actor>,
+    explicit_locks: BTreeSet<ExplicitLock>,
     queue:TickQueue<Pending>,resolved:Vec<AttackResolution>,
     hit_capacity:usize,area:Option<AreaResolver>,
     effects:Vec<infinite_core::EffectEvent>,effect_scratch:Vec<infinite_core::EffectEvent>,combat_scratch:Vec<infinite_core::CombatEvent>,effect_targets:Vec<EntityId>,
@@ -169,7 +182,10 @@ impl AttackActions{
     pub(crate) fn build(capacity: usize, grace: CadenceGrace, hit_capacity: usize, reserve: bool) -> Result<Self, AttackActionError> {
         // At most one distinct event cut per pending windup, even in worst case.
         if capacity==0||capacity>usize::from(MAX_FRAME_CUTS)||hit_capacity<capacity||hit_capacity>crate::MAX_IMPACT_EVENTS{return Err(AttackActionError::Capacity);}
-        Ok(Self{bounded_admission:false,future_targets:0,effect_releases:Vec::new(),control_rules:BTreeMap::new(),control_feedback:Vec::new(),reaction_queries:false,status_rules:BTreeMap::new(),status_feedback:Vec::new(),flights:crate::flights::Flights::new(),flight_rules:BTreeMap::new(),capacity,grace,actors:BTreeMap::new(),queue:TickQueue::new(capacity)?,resolved:Vec::with_capacity(if reserve { hit_capacity } else { 0 }),hit_capacity,area:None,effects:Vec::new(),effect_scratch:Vec::new(),combat_scratch:Vec::new(),effect_targets:Vec::new()})
+        // One transient slot lets an accepted replacement get its own deadline
+        // order before retiring the old auto hit, even with all actors casting.
+        let queue = TickQueue::new(capacity + 1)?;
+        Ok(Self{bounded_admission:false,future_targets:0,effect_releases:Vec::new(),control_rules:BTreeMap::new(),control_feedback:Vec::new(),reaction_queries:false,status_rules:BTreeMap::new(),status_feedback:Vec::new(),flights:crate::flights::Flights::new(),flight_rules:BTreeMap::new(),capacity,grace,actors:BTreeMap::new(),explicit_locks:BTreeSet::new(),queue,resolved:Vec::with_capacity(if reserve { hit_capacity } else { 0 }),hit_capacity,area:None,effects:Vec::new(),effect_scratch:Vec::new(),combat_scratch:Vec::new(),effect_targets:Vec::new()})
     }
     /// Trusted, generation-aware target eligibility and stable application order.
     /// A zero mask removes eligibility; live health is always checked at impact.
@@ -221,9 +237,10 @@ impl AttackActions{
     pub fn bind(&mut self,runtime:&MovementRuntime,token:ControlToken)->Result<(),AttackActionError>{
         let view=runtime.view(token.id)?;
         if view.epoch!=token.epoch{return Err(AttackActionError::Identity);}
-        if let Some(actor)=self.actors.get_mut(&token.id){
+        if let Some(actor)=self.actors.get(&token.id){
             if actor.token==token&&actor.entity==view.entity{return Ok(());}
-            if let Some(task)=actor.pending.take(){if let Some(lease)=self.queue.cancel(task).and_then(|task|task.value.effect_lease){self.effect_releases.push(lease);}}
+            self.cancel(actor.token)?;
+            let actor = self.actors.get_mut(&token.id).unwrap();
             if actor.entity!=view.entity{actor.cadence=ActionCadence::new(self.grace);}
             actor.token=token;actor.entity=view.entity;actor.last=None;
         }else{
@@ -246,7 +263,8 @@ impl AttackActions{
     pub fn remove_despawned(&mut self,runtime:&MovementRuntime,id:u64)->Result<(),AttackActionError>{
         let actor=self.actors.get(&id).ok_or(AttackActionError::UnknownActor)?;
         if runtime.control_for(actor.entity).is_some(){return Err(AttackActionError::Identity);}
-        let actor=self.actors.remove(&id).unwrap();if let Some(task)=actor.pending{if let Some(lease)=self.queue.cancel(task).and_then(|task|task.value.effect_lease){self.effect_releases.push(lease);}}
+        self.cancel(actor.token)?;
+        let actor=self.actors.remove(&id).unwrap();
         remove_rules(&mut self.control_rules, id);
         self.flight_rules.remove(&id);
         remove_rules(&mut self.status_rules, id);
@@ -275,6 +293,10 @@ impl AttackActions{
         let effect_hits=if short==0{usize::MAX}else{infinite_core::MAX_EFFECT_WORK.saturating_sub(self.effects.len()+effects+reserved)};
         Ok((crate::MAX_RUNTIME_PROJECTILES.saturating_sub(self.flights.len()+self.pending_flight_slots()),self.hit_capacity.saturating_sub(self.resolved.len()+reserved).min(log.remaining().saturating_sub(reserved)).min(query_hits).min(effect_hits)))
     }
+    pub(crate) fn locked_casters(&self, target: EntityId) -> impl Iterator<Item = u64> + '_ {
+        let k = key(target);
+        self.explicit_locks.range((k, 0)..=(k, u64::MAX)).map(|&(_, id)| id)
+    }
     pub fn pending(&self)->usize{self.queue.len()}
     pub fn pending_receipt(&self,token:ControlToken)->Option<AttackReceipt>{
         let actor=self.actors.get(&token.id)?;if actor.token!=token{return None;}
@@ -301,6 +323,51 @@ impl AttackActions{
         let Some(actor)=self.actors.get(&token.id)else{return false;};
         if actor.token!=token{return false;}
         actor.pending.and_then(|p|self.queue.get(p)).is_some_and(|t|t.value.auto_attack)
+    }
+    // Count the replacement instead of both hits in output and flight budgets.
+    // Keep the task in the queue so rejection preserves equal-deadline ordering.
+    // The original link is restored before any boundary effects are resolved.
+    pub(crate) fn quote_replacing_auto<T>(
+        &mut self, token: ControlToken, quote: impl FnOnce(&Self) -> T,
+    ) -> T {
+        if !self.pending_is_auto_attack(token) { return quote(self); }
+        let old = self.actors.get_mut(&token.id).unwrap().pending.take();
+        let result = quote(self);
+        self.actors.get_mut(&token.id).unwrap().pending = old;
+        result
+    }
+
+    pub(crate) fn admit_replacing_auto(
+        &mut self, runtime: &mut MovementRuntime, token: ControlToken,
+        admit: impl FnOnce(&mut Self, &mut MovementRuntime) -> Result<AttackAdmission, AttackActionError>,
+    ) -> Result<AttackAdmission, AttackActionError> {
+        if !self.pending_is_auto_attack(token) { return admit(self, runtime); }
+        let id = self.actors.get_mut(&token.id).unwrap().pending.take().unwrap();
+        let mut old = self.queue.get(id).expect("pending auto attack").value;
+        // An unreleased windup still owns its entire effect allowance. Lend it
+        // to the new cast; no stepping or target changes occur during admission.
+        let leased = old.effect_lease.is_some();
+        effect_reservation::release_remaining(&mut runtime.world, old.effect_lease.take());
+        let result = admit(self, runtime);
+        if matches!(result, Ok(AttackAdmission::Accepted(_))) {
+            self.queue.cancel(id).expect("reserved auto attack");
+        } else {
+            if leased {
+                // A rejected cast released any provisional claims. Rebuild the
+                // previous claims from the same snapshot and eligible targets.
+                old.effect_lease = match self.reserve_cast_effects(runtime, old.hit.target,
+                    old.area, old.flight, false, old.status, old.control) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        self.queue.cancel(id);
+                        return Err(error);
+                    }
+                };
+                self.queue.replace_value(id, old).expect("reserved auto attack");
+            }
+            self.actors.get_mut(&token.id).unwrap().pending = Some(id);
+        }
+        result
     }
     pub fn resolutions(&self)->&[AttackResolution]{&self.resolved}
     /// Call only after the application has captured all results for delivery.
@@ -509,7 +576,9 @@ impl AttackActions{
             if cost!=0 {runtime.world.apply_resource(actor.entity,infinite_core::ResourceCommand::Spend(cost)).expect("exclusive resource preflight");}
             0
         };
-        let task=self.queue.schedule(Tick(due),Pending{aim,flags,auto_attack,skill:profile.skill,token,entity:actor.entity,receipt,hit,area,damage,application,flight,launch_cost,status,control,effect_lease}).expect("exclusive preflight");
+        let pending=Pending{aim,flags,auto_attack,skill:profile.skill,token,entity:actor.entity,receipt,hit,area,damage,application,flight,launch_cost,status,control,effect_lease};
+        let task=self.queue.schedule(Tick(due),pending).expect("exclusive preflight");
+        if let Some(lock) = pending.explicit_lock() { self.explicit_locks.insert(lock); }
         actor.pending=Some(task);actor.last=Some((request,receipt));
         policy.cast_resource_committed(cast_request,base_cost,cost);
         Ok(AttackAdmission::Accepted(receipt))
@@ -523,6 +592,7 @@ impl AttackActions{
         let actor=self.actors.get_mut(&token.id).ok_or(AttackActionError::UnknownActor)?;
         if actor.token!=token{return Err(AttackActionError::Identity);}
         Ok(actor.pending.take().and_then(|task|self.queue.cancel(task)).map(|task|{
+            if let Some(lock) = task.value.explicit_lock() { self.explicit_locks.remove(&lock); }
             if let Some(lease)=task.value.effect_lease{self.effect_releases.push(lease);}
             (task.value.receipt,task.value.aim)
         }))
@@ -591,6 +661,7 @@ impl AttackActions{
                 self.queue.pop_due(Tick(end));
                 if let Some(actor)=self.actors.get_mut(&task.value.token.id){actor.pending=None;}
                 let pending=task.value;
+                if let Some(lock) = pending.explicit_lock() { self.explicit_locks.remove(&lock); }
                 let invalid=frame.runtime.control_for(pending.entity)!=Some(pending.token)||frame.runtime.world().health(pending.entity).is_ok_and(|h|h.is_depleted());
                 if pending.flight.is_none()||invalid{if let Some(lease)=pending.effect_lease{self.effect_releases.push(lease);}}
                 let kind=if pending.flight.is_some(){InteractionKind::Projectile{skill:pending.skill}}else{InteractionKind::Direct{skill:pending.skill}};
