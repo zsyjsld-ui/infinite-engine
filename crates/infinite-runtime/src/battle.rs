@@ -180,7 +180,12 @@ fn clear_target(fighters:&mut BTreeMap<u64,Fighter>,followers:&mut BTreeMap<Targ
     let Some(f)=fighters.get_mut(&id)else{return;};
     if matches!(phase,BattlePhase::Dead|BattlePhase::TargetLost|BattlePhase::CapacityExpired){f.retired_sequence=f.last.map_or(0,|(_,r)|r.sequence);}
     if let Some(target)=f.target.take(){let k=key(target);if let Some(list)=followers.get_mut(&k){list.retain(|&other|other!=id);if list.is_empty(){followers.remove(&k);}}}
-    f.phase=phase;f.route=None;f.route_request=None;f.capacity_wait_since=None;
+    // Cancelling intent during teardown or a stop must preserve death
+    // until the fighter is revived.
+    if phase != BattlePhase::Cancelled || f.phase != BattlePhase::Dead {
+        f.phase = phase;
+    }
+    f.route=None;f.route_request=None;f.capacity_wait_since=None;
 }
 fn cancel_action(actions:&mut AttackActions,fighters:&BTreeMap<u64,Fighter>,events:&mut Vec<CombatFeedback>,token:ControlToken,at:Tick)->Result<Option<AttackReceipt>,AttackActionError>{
     let cancelled=actions.cancel_with_aim(token)?;
@@ -554,11 +559,12 @@ impl BattleRuntime{
 
     pub fn bind(&mut self,token:ControlToken,profile:TargetedAttack)->Result<(),BattleError>{
         let view=self.movement.view(token.id)?;if view.epoch!=token.epoch{return Err(BattleError::Identity);}
-        self.movement.world().health(view.entity).map_err(ImpactError::from)?;
+        let health = self.movement.world().health(view.entity).map_err(ImpactError::from)?;
+        let phase = if health.is_depleted() { BattlePhase::Dead } else { BattlePhase::Idle };
         if let Some(f)=self.fighters.get_mut(&token.id){if f.token!=token||f.entity!=view.entity{return Err(BattleError::Identity);}f.profile=profile;f.skill=None;f.selected_from_book=false;return Ok(());}
         if self.appearances.contains_key(&token.id)||self.pending_appearances.contains_key(&token.id)||self.fighters.len()+self.appearances.len()+self.pending_appearances.len()>=self.capacity{return Err(BattleError::Configuration);}
         self.actions.bind(&self.movement,token)?;
-        self.fighters.insert(token.id,Fighter{token,entity:view.entity,profile,target:None,phase:BattlePhase::Idle,last:None,denial:None,intent_sequence:0,cast_sequence:0,cast_command:0,reaction_ready:0,listed:false,route:None,route_request:None,retired_sequence:0,area:None,skill:None,selected_from_book:false,capacity_wait_since:None,charge:None,buffered_move:None,allow_depleted_movement:false});Ok(())
+        self.fighters.insert(token.id,Fighter{token,entity:view.entity,profile,target:None,phase,last:None,denial:None,intent_sequence:0,cast_sequence:0,cast_command:0,reaction_ready:0,listed:false,route:None,route_request:None,retired_sequence:0,area:None,skill:None,selected_from_book:false,capacity_wait_since:None,charge:None,buffered_move:None,allow_depleted_movement:false});Ok(())
     }
     pub fn charge_state(&self,id:u64)->Result<Option<ChargeState>,BattleError>{
         let f=self.fighters.get(&id).ok_or(BattleError::Unknown)?;
