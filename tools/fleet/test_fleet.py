@@ -1094,8 +1094,10 @@ class ReleaseTest(unittest.TestCase):
         request=dict(op="switch",id=1,group=GROUP,old=OLD,new=NEW,tx="a"*32)
         with patch.object(agent,"ROOT",self.folder),patch.object(agent,"status",return_value=self.rows[1]), \
                 patch.object(agent,"installed",return_value=OLD),patch.object(agent,"stop") as stop:
-            for scope in (None,agent.acceptance_scope(dict(request,tx="b"*32)),
-                          agent.acceptance_scope(dict(request,new=OLD))):
+            passed=agent.acceptance_scope(request,probe=acceptance.PROBE)
+            legacy={k:v for k,v in passed.items() if k!="probe"}
+            for scope in (None,legacy,dict(passed,probe="unknown"),
+                          dict(passed,tx="b"*32),dict(passed,new=OLD)):
                 with self.assertRaisesRegex(agent.Refused,"玩家验收"):
                     agent.dispatch(dict(request,accepted=scope))
             stop.assert_not_called()
@@ -1107,6 +1109,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.ctrl.state["current"],OLD)
         self.assertEqual(self.ctrl.state["previous"],NEW)
         self.assertEqual(self.gate.call_count,2)
+        self.assertEqual(self.ctrl.state["acceptance"]["probe"],acceptance.PROBE)
 
     def test_lost_ack_and_interrupted_reverse_rollback(self):
         def ambiguous(alias,q):
@@ -1135,13 +1138,99 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(agent.Refused):
                 agent.dispatch(request)
             request["backup"].update(identity=OLD,at=100)
-            request["accepted"]=agent.acceptance_scope(request)
+            request["accepted"]=agent.acceptance_scope(request,probe=acceptance.PROBE)
             # Good at preflight, stale after hashing the local binary.
             with patch.object(agent,"digest",side_effect=[OLD,NEW,NEW]), \
                     patch.object(agent.time,"time",side_effect=[399,401]):
                 with self.assertRaises(agent.Refused):
                     agent.dispatch(request)
             stop.assert_not_called()
+
+    def test_failed_reverse_probe_blocks_switch_before_pending(self):
+        self.gate.return_value="rollback"
+        with self.assertRaises(fleet.AcceptanceError):
+            self.ctrl.rollout(NEW)
+        journal=json.loads(self.path.read_text())
+        self.assertNotIn("pending",journal)
+        self.assertEqual(journal["acceptance"]["stage"],"rollback")
+        self.assertNotIn("probe",journal["acceptance"])
+        self.assertFalse(self.changes)
+
+    def test_interrupted_switch_restarts_only_confirmed_idle_original(self):
+        q=dict(op="restore",id=1,group=GROUP,old=OLD,new=NEW,tx="a"*32)
+        unit=dict(ActiveState="inactive",Result="success",ExecMainStatus="0",MainPID="0")
+        def show(op,p,key,value):
+            self.assertEqual((op,p,value),("show","-p","--value"))
+            return unit[key]
+        with patch.object(agent,"ROOT",self.folder),patch.object(agent,"DATA",self.folder), \
+                patch.object(agent,"installed",return_value=OLD),patch.object(agent,"running",return_value=False), \
+                patch.object(agent,"system",side_effect=show),patch.object(agent,"start") as start, \
+                patch.object(agent,"wait_ready",return_value=self.rows[1]) as ready:
+            agent.record_switch(q)
+            with self.assertRaises(agent.Refused):
+                agent.dispatch(q)
+            agent.record_switch(q,stopped=True)
+            for bad in (dict(tx="b"*32),dict(id=2),dict(group="1234567890ab"),dict(new="4"*64)):
+                with self.assertRaises(agent.Refused):
+                    agent.dispatch(dict(q,**bad))
+            for key,value in (("ActiveState","failed"),("Result","exit-code"),("ExecMainStatus","1"),("MainPID","23")):
+                with patch.dict(unit,{key:value}),self.assertRaises(agent.Refused):
+                    agent.dispatch(q)
+            for name in ("STOP","DRAIN","DRAINED"):
+                marker=self.folder/name
+                marker.touch()
+                with self.assertRaises(agent.Refused):
+                    agent.dispatch(q)
+                self.assertTrue(marker.exists())
+                marker.unlink()
+            start.assert_not_called()
+            self.assertEqual(agent.dispatch(q),self.rows[1])
+            ready.assert_called_once_with(q,OLD)
+            with self.assertRaises(agent.Refused):
+                agent.dispatch(q)
+            start.assert_called_once()
+
+    def test_process_exit_on_each_side_of_atomic_install_recovers_same_batch(self):
+        # Exercise the actual fsync, hard links, journal and rename. Only the
+        # service manager and status probes are simulated in this directory.
+        for edge in ("before","after","restoring"):
+            with self.subTest(edge=edge),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                with patch.object(agent,"ROOT",root),patch.object(agent,"DATA",root):
+                    (root/"versions").mkdir()
+                    def build(name):
+                        binary=root/name
+                        binary.write_bytes(b"\x7fELF\2\1"+bytes(12)+b">\0"+name.encode())
+                        version=agent.digest(binary)
+                        os.link(binary,agent.cache(version))
+                        return version
+                    old=build("server")
+                    new=build("candidate")
+                    q=dict(op="switch",id=1,group=GROUP,old=old,new=new,tx="b"*32)
+                    q["accepted"]=agent.acceptance_scope(q,probe=acceptance.PROBE)
+                    original=dict(self.rows[1],version=old)
+                    def start():
+                        if edge=="after" or (edge=="restoring" and agent.installed()==old):
+                            raise SystemExit(75)
+                    link=os.link
+                    def install(src,dst):
+                        if edge=="before":
+                            raise SystemExit(75)
+                        link(src,dst)
+                    with patch.object(agent,"status",return_value=original),patch.object(agent,"stop"), \
+                            patch.object(agent,"start",side_effect=start),patch.object(agent,"wait_ready",return_value={}), \
+                            patch.object(os,"link",side_effect=install),self.assertRaises(SystemExit):
+                        agent.dispatch(q)
+                        if edge=="restoring":
+                            agent.dispatch(dict(q,op="restore"))
+                    self.assertEqual(agent.installed(),new if edge=="after" else old)
+                    with patch.object(agent,"running",return_value=False),patch.object(agent,"stop"), \
+                            patch.object(agent,"confirm_stopped"),patch.object(agent,"start") as restart, \
+                            patch.object(agent,"wait_ready",return_value=original):
+                        self.assertEqual(agent.dispatch(dict(q,op="restore")),original)
+                    restart.assert_called_once()
+                    self.assertEqual(agent.installed(),old)
+                    self.assertEqual(json.loads((root/"last-switch").read_text()),agent.switch_id(q))
 
     def test_stop_not_confirmed_never_replaces_program(self):
         launch=self.folder/"server"
@@ -1154,7 +1243,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_node_health_rejection_automatically_restores(self):
         request=dict(op="switch",id=1,group=GROUP,old=OLD,new=NEW,tx="a"*32)
-        request["accepted"]=agent.acceptance_scope(request)
+        request["accepted"]=agent.acceptance_scope(request,probe=acceptance.PROBE)
         with patch.object(agent,"ROOT",self.folder),patch.object(agent,"status",return_value=self.rows[1]), \
                 patch.object(agent,"installed",side_effect=[OLD,NEW]), \
                 patch.object(agent,"digest",side_effect=[OLD,NEW]), \
@@ -1555,12 +1644,37 @@ class PlayerCheckTest(unittest.TestCase):
                 with self.assertRaises(agent.Refused):
                     call(name)
 
+    def test_restart_rejects_changed_history_or_any_lane_regression(self):
+        before=dict(group=GROUP,backupId=OLD,partitions=[
+            dict(slot=n,map=n+10,channel=2,epoch=str(4*n)) for n in (1,2,3,4)])
+        after=copy.deepcopy(before)
+        for lane in after["partitions"]:
+            lane["epoch"]=str(int(lane["epoch"])+1)
+        acceptance.check_restart(before,after)
+        for field,value in (("map",42),("slot",2),("channel",1),("epoch","16")):
+            bad=copy.deepcopy(after)
+            bad["partitions"][-1][field]=value
+            with self.assertRaises(agent.Refused):
+                acceptance.check_restart(before,bad)
+        for bad in (dict(after,backupId=NEW),dict(after,group="changed"),
+                    dict(after,partitions=after["partitions"][:-1])):
+            with self.assertRaises(agent.Refused):
+                acceptance.check_restart(before,bad)
+
     def test_saved_role_requires_the_exact_session_in_a_complete_checkpoint(self):
         import hashlib,struct
         row=struct.pack("<QBQQ",1,1,88,17)+bytes(13)+b"IOP1data"
         image=b"IK\x01\x00"+bytes(56)+struct.pack("<I",1)+bytes([1,2,17,len(row)])+row
         image+=hashlib.sha256(image).digest()
         acceptance.saved_role(image,2,17,88)
+        def replace(old,new):
+            body=image[:-32].replace(old,new,1)
+            return body+hashlib.sha256(body).digest()
+        acceptance.saved_role(replace(b"IOP1",b"IOP2"),2,17,88)
+        for malformed in (replace(b"IOP1",b"IOP3"),replace(b"IOP1",b"????"),
+                          replace(row,bytes(8)+row[8:])):
+            with self.assertRaises(agent.Refused):
+                acceptance.saved_role(malformed,2,17,88)
         for args in ((2,17,89),(2,18,88),(1,17,88)):
             with self.assertRaises(agent.Refused):
                 acceptance.saved_role(image,*args)
@@ -1580,14 +1694,26 @@ class PlayerCheckTest(unittest.TestCase):
             batch=db["versions"].copy()
             def run():
                 return acceptance.check(private,dict(public=str(public)),db["versions"],batch,1,None,{})
-            def boot(root,node,players):
+            def boot(root,node,players,backup):
                 self.assertTrue(players)
+                self.assertFalse(backup)
                 self.assertEqual(agent.digest(root/"previous"),batch["old"])
                 self.assertEqual(agent.digest(root/"launch"),batch["new"])
                 return 32,None
             with patch.object(rehearsal,"boot",side_effect=boot) as child,patch.object(rehearsal,"runtime"), \
                     patch.object(rehearsal.shutil,"disk_usage",return_value=type("Disk",(),{"free":5*1024**3})):
                 self.assertEqual(run(),"map")
+                # A starter must also hold the exact rollback binary,
+                # even though the first boot comes from a backup.
+                previous=public/"releases"/batch["old"]/"launch"
+                pristine=previous.read_bytes()
+                previous.write_bytes(b"changed")
+                with patch("vault.Vault",autospec=True) as store:
+                    store.root=private
+                    self.assertEqual(acceptance.check(private,dict(public=str(public)),
+                                     db["versions"],batch,1,store,{}),"version")
+                    store.export.assert_not_called()
+                previous.write_bytes(pristine)
                 candidate=public/"releases"/batch["new"]/"launch"
                 candidate.write_bytes(b"changed")
                 self.assertEqual(run(),"version")

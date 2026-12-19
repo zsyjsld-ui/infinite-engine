@@ -194,8 +194,12 @@ def stop():
     require(system("show", "-p", "SendSIGKILL", "--value") == "no", "服务未启用安全停机")
     live = running()
     system("stop")
+    confirm_stopped(require_success=live)
+
+
+def confirm_stopped(*,require_success):
     state = system("show", "-p", "ActiveState", "--value")
-    if live:
+    if require_success:
         require(state == "inactive" and system("show", "-p", "Result", "--value") == "success" and
                 system("show", "-p", "ExecMainStatus", "--value") == "0", "正常停机未确认")
     require(state in ("inactive", "failed") and
@@ -213,6 +217,22 @@ def cache(version):
     return ROOT / "versions" / sha(version)
 
 
+def switch_id(q):
+    return {k:q[k] for k in ("id","group","old","new","tx")}
+
+
+def record_switch(q, *, stopped=False):
+    journal=switch_id(q)
+    if stopped:
+        journal["stopped"]=True
+    with (ROOT / "last-switch.tmp").open("w") as out:
+        json.dump(journal, out)
+        out.flush()
+        os.fsync(out.fileno())
+    (ROOT / "last-switch.tmp").replace(ROOT / "last-switch")
+    sync(ROOT)
+
+
 def activate(request, version):
     binary = cache(version)
     require(digest(binary) == version, "本地版本校验失败")
@@ -221,6 +241,9 @@ def activate(request, version):
     if request.get("backup") and version == request["new"]:
         require(0<=time.time()-request["backup"]["at"]<=300, "异地备份已过期，请等待新备份")
     stop()
+    # Only this durable phase permits resuming an inactive original.
+    # The intent written before stop() is not evidence of a clean drain.
+    record_switch(request,stopped=True)
     tmp = ROOT / ".next"
     tmp.unlink(missing_ok=True)
     if not binary.samefile(ROOT / "server"):
@@ -228,13 +251,14 @@ def activate(request, version):
         tmp.replace(ROOT / "server")
         sync(ROOT)
     start()
+    record_switch(request)
     return wait_ready(request, version)
 
 
-def acceptance_scope(q):
+def acceptance_scope(q,*,probe):
     # The SSH controller attests one transaction. A previous pass cannot be
     # reused for another release, group or selected backup.
-    return dict(group=q["group"],old=q["old"],new=q["new"],tx=q["tx"],backup=q.get("backup"))
+    return dict(group=q["group"],old=q["old"],new=q["new"],tx=q["tx"],backup=q.get("backup"),probe=probe)
 
 
 def dispatch(q):
@@ -248,11 +272,20 @@ def dispatch(q):
         require(current in (old, new), "存在其他版本，暂停恢复")
         # Only undo the exact local transaction. A controller cannot use
         # restore to activate an arbitrary cached file or a different group.
-        if current == old:
-            require(running(), "原版停机状态不明确，请检查日志与存档")
+        if current == old and running():
             return status()
-        require(json.loads((ROOT / "last-switch").read_text()) ==
-                {k: q[k] for k in ("id", "group", "old", "new", "tx")}, "无匹配的升级记录")
+        journal=json.loads((ROOT / "last-switch").read_text())
+        identity=switch_id(q)
+        stopped=journal==dict(identity,stopped=True)
+        require(stopped or journal==identity, "无匹配的升级记录")
+        if current == old:
+            # Interrupted between a confirmed drain and the atomic rename,
+            # or after restoring the original but before its service started.
+            require(stopped, "原版停机状态不明确，请检查日志与存档")
+            confirm_stopped(require_success=True)
+            start()
+            record_switch(q)
+            return wait_ready(q,old)
         return activate(q, old)
     s = status()
     require(s["ready"] and (s["id"], s["group"], current) ==
@@ -274,16 +307,10 @@ def dispatch(q):
             fetch(new, cache(new))
         require(digest(cache(new)) == new, "待升级版本校验失败")
         return s
-    require(q.get("accepted")==acceptance_scope(q),"缺少本次玩家验收记录，请更新资源服管理工具")
+    require(q.get("accepted")==acceptance_scope(q,probe="save-roundtrip-v1"),"缺少本次玩家验收记录，请更新资源服管理工具")
     require(digest(cache(old)) == old and digest(cache(new)) == new, "未完成版本预检")
-    journal = {k: q[k] for k in ("id", "group", "old", "new", "tx")}
-    require(re.fullmatch("[0-9a-f]{32}", journal["tx"]), "无效升级批次")
-    with (ROOT / "last-switch.tmp").open("w") as out:
-        json.dump(journal, out)
-        out.flush()
-        os.fsync(out.fileno())
-    (ROOT / "last-switch.tmp").replace(ROOT / "last-switch")
-    sync(ROOT)
+    require(re.fullmatch("[0-9a-f]{32}", q["tx"]), "无效升级批次")
+    record_switch(q)
     try:
         return activate(q, new)
     except TRANSIENT:

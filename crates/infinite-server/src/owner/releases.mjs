@@ -90,6 +90,7 @@ const playerAdvice={
   reconnect:'断线重连失败，请检查新票据、旧连接释放和角色接管。',
   save:'未能读回已保存的测试角色，请检查存档格式和停服写入。',
   resume:'角色恢复后无法重新进图，请检查角色数据及会话代次。',
+  rollback:'原版未能接管目标版写入的存档。请保留现用版本，核对回退程序的读写兼容性。',
   browser:'请先处理下方浏览器验收提示。',
   changed:'验收期间节点或恢复点发生变化，请刷新后重试。'
 };
@@ -163,14 +164,15 @@ export function acceptanceSummary(check,name) {
   const scope=check.scope==='backup'?'异地备份':'现用版本生成的隔离测试存档';
   if(check.status==='running') return {
     title:'升级前验收中 · '+name,
-    detail:scope+' · 正在验证登录、角色进图、切图、重连和存档恢复，线上服务继续运行。'
+    detail:scope+' · 正在验证登录、角色进图、切图、重连、存档恢复和版本回退，线上服务继续运行。'
   };
   const passed=check.status==='passed';
   const when=new Date(check.at*1000).toLocaleString();
   return {
     title:'最近验收'+(passed?'通过':'未通过')+' · '+name,
     detail:when+' · '+scope+' · '+duration(Math.ceil(check.ms/1000))+'。'+
-      (passed?'登录、角色进图、切图、断线重连及存档恢复均通过。':
+      (passed?'登录、角色进图、切图、断线重连及存档恢复均通过。'+
+        (check.probe==='save-roundtrip-v1'?'原版已读回目标版存档并重新进图。':'未验证版本回退。'):
         '已在停服前拦截。'+(playerAdvice[check.stage]||'请检查资源服验收环境。'))
   };
 }

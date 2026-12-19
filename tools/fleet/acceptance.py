@@ -18,7 +18,8 @@ import time
 import login
 from agent import require, sha, digest, LIMIT, TRANSIENT
 
-STAGES={30:"login",31:"enter",32:"map",33:"reconnect",34:"save",35:"resume"}
+PROBE="save-roundtrip-v1"
+STAGES={30:"login",31:"enter",32:"map",33:"reconnect",34:"save",35:"resume",36:"rollback"}
 ORIGIN="wss://game.invalid"
 
 
@@ -180,7 +181,7 @@ def saved_role(frame,slot,account,epoch):
     require(96<=len(frame)<=40*1024**2 and frame[:4]==b"IK\x01\x00" and
             hashlib.sha256(frame[:-32]).digest()==frame[-32:],"角色快照不完整")
     pos,end=64,len(frame)-32
-    found=False
+    found=None
     count=int.from_bytes(frame[60:64],"little")
     require(count<=250000,"快照记录过多")
     for _ in range(count):
@@ -192,36 +193,55 @@ def saved_role(frame,slot,account,epoch):
         require(pos+n<=end,"快照长度错误")
         if (table,key)==(slot,account):
             data=frame[pos:pos+n]
-            require(not found and n>42 and data[8]==1 and data[38:42]==b"IOP1" and
+            # The engine decodes the full payload on restore. Recognize both
+            # supported envelopes here, without accepting unknown generations.
+            require(not found and n>42 and any(data[:8]) and data[8]==1 and
+                    data[38:42] in (b"IOP1",b"IOP2") and
                     struct.unpack_from("<QQ",data,9)==(epoch,account),"恢复角色不符")
-            found=True
+            # A final shutdown checkpoint can advance the revision and
+            # simulation clock after disconnect. Keep those separate from
+            # the account, role epoch and actual offline player bytes.
+            payload=hashlib.sha256(data[8:30])
+            payload.update(data[38:])
+            found=(int.from_bytes(data[:8],"little"),bytes(data[30:38]),
+                   payload.digest())
         pos+=n
     require(pos==end and found,"未恢复测试角色")
+    return found
 
 
-def verify_save(call,state,account,epoch):
+def verify_save(call,state,account,epoch,index=0):
     from vault import parse_index,digest
     group=state["setup"]["group"]
-    _,_,size,row=parse_index(call("archive",group+"/0"),group,0)
+    _,_,size,row=parse_index(call("archive",f"{group}/{index}"),group,index)
     data=bytearray()
     for i,key in enumerate(row["blocks"]):
         block=call("archive-block",row["digest"]+"/"+str(i))
         require(digest(block)==key,"存档分块不匹配")
         data.extend(block)
     require(len(data)==size and digest(data)==row["digest"],"存档不匹配")
-    saved_role(memoryview(data)[data.index(b"\n")+1:],state["setup"]["partitions"][0]["slot"],account,epoch)
+    return saved_role(memoryview(data)[data.index(b"\n")+1:],state["setup"]["partitions"][index]["slot"],account,epoch)
 
 
-def journey(node,stage,server):
+def check_restart(before,after):
+    require(before["group"]==after["group"] and before["backupId"]==after["backupId"],
+            "重启后存档历史不符")
+    source,target=before["partitions"],after["partitions"]
+    require(len(source)==len(target) and len(source)>=2 and all(
+        (a["map"],a["slot"],a["channel"])==(b["map"],b["slot"],b["channel"]) and
+        int(b["epoch"])>int(a["epoch"]) for a,b in zip(source,target)
+    ),"重启后分线或代次不符")
+
+
+def journey(node,stage,server,backup):
     entry=secrets.token_hex(32)
     Path("/entry").write_text(entry)
     account=secrets.randbits(63) or 1
     # A starter begins from the real pinned export. For a quorum-only fleet
     # exercise an isolated save made by its actual current release instead.
-    synthetic=Path("/previous").exists()
-    with server("/previous" if synthetic else "/launch",True) as (call,state):
-        lanes=state["setup"]["partitions"]
-        home=lanes[0]
+    with server("/launch" if backup else "/previous",True) as (call,state):
+        original=state["setup"]
+        home=original["partitions"][0]
         stage(30)
         with gateway(node,entry) as gate:
             session(gate,account,home["slot"],False)
@@ -235,10 +255,9 @@ def journey(node,stage,server):
     with server("/launch",False) as (call,state):
         stage(34)
         verify_save(call,state,account,epoch)
-        lanes=state["setup"]["partitions"]
-        a,b=lanes[:2]
-        require((a["map"],a["slot"])==(home["map"],home["slot"]) and
-                int(a["epoch"])>int(home["epoch"]),"重启后地图或代次不符")
+        written=state["setup"]
+        check_restart(original,written)
+        a,b=written["partitions"][:2]
         stage(30)
         with gateway(node,entry) as gate:
             def issue(lane):
@@ -269,6 +288,22 @@ def journey(node,stage,server):
                 presence(call,a["slot"])
             presence(call)
 
+    # Automatic rollback keeps the live data. The original build must be
+    # able to read and use the target's latest rows, not just its own backup.
+    stage(36)
+    with server("/previous",False) as (call,state):
+        check_restart(written,state["setup"])
+        reopened=state["setup"]["partitions"]
+        with gateway(node,entry) as gate:
+            for index,last in enumerate((returned,after)):
+                verify_save(call,state,account,last,index)
+                lane=reopened[index]
+                raw=ticket(session(gate,account,lane["slot"]),node,lane,account)
+                with player(lane,raw,account) as current:
+                    require(current>last,"回退后角色代次未推进")
+                    presence(call,lane["slot"])
+                presence(call)
+
 
 def check(folder,config,versions,batch,node,store,host):
     """Return a bounded failure stage. Only a successful child can pass."""
@@ -278,9 +313,7 @@ def check(folder,config,versions,batch,node,store,host):
         public=Path(config["public"]).resolve(strict=True)
         private=folder.resolve(strict=True)
         require(public not in (private,*private.parents),"验收目录不可公开")
-        builds={"launch":sha(batch["new"])}
-        if store is None:
-            builds["previous"]=sha(batch["old"])
+        builds={"launch":sha(batch["new"]),"previous":sha(batch["old"])}
         sources={}
         for name,version in builds.items():
             path=public/"releases"/version/"launch"
@@ -308,7 +341,7 @@ def check(folder,config,versions,batch,node,store,host):
                     require(store.point(item,host["backupId"])==batch["backup"],"恢复点变化")
                 stage="isolation"
                 rehearsal.runtime(jail)
-                code,finished=rehearsal.boot(jail,node,players=True)
+                code,finished=rehearsal.boot(jail,node,players=True,backup=store is not None)
                 if code:
                     return STAGES.get(code,rehearsal.STAGES.get(code,"isolation"))
                 require(type(finished) is int and finished>0,"验收进程没有返回结果")

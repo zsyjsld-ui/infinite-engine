@@ -302,6 +302,8 @@ class Controller:
         self.report(record.copy())
         start=time.monotonic()
         stage=acceptance.check(self.path.parent,self.config,self.state["versions"],batch,node,vault,host)
+        if stage is None:
+            record["probe"]=acceptance.PROBE
         if enabled and stage is None:
             import browser
             record["browser"]={"status":"running"}
@@ -342,7 +344,7 @@ class Controller:
         self.report(record)
         if stage:
             raise AcceptanceError("玩家验收未通过，已在停服前拦截。请查看服务端版本中的验收结果。")
-        batch["accepted"]=acceptance_scope(batch)
+        batch["accepted"]=acceptance_scope(batch,probe=record["probe"])
         return rows
 
     def _switch_batch(self, batch, rows, expected, baseline):

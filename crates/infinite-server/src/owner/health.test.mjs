@@ -330,7 +330,10 @@ test('release checks separate tested content from deployment and name the failin
   const good=acceptanceSummary({...check,status:'passed',scope:'synthetic'},'v2');
   assert.match(good.title,/最近验收通过.*v2/);
   assert.match(good.detail,/隔离测试存档.*19 秒.*断线重连/);
-  for(const [stage,reason] of Object.entries({login:'登录',enter:'进图',map:'切图',
+  assert.match(good.detail,/未验证版本回退/);
+  assert.match(acceptanceSummary({...check,status:'passed',probe:'save-roundtrip-v1'},'v2').detail,
+    /原版已读回目标版存档/);
+  for(const [stage,reason] of Object.entries({login:'登录',enter:'进图',map:'切图',rollback:'保留现用版本',
     reconnect:'重连',save:'读回',resume:'恢复',changed:'发生变化'})) {
     const result=acceptanceSummary({...check,status:'failed',stage},'v2');
     assert.match(result.title,/未通过/);

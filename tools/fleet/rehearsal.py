@@ -130,13 +130,16 @@ def confirm(call,state,root,header):
     require(expected==setup["backupId"],"演练历史不符")
 
 
-def worker(node,players=False,preview_fd=None):
+def worker(node,players=False,preview_fd=None,*,backup=False):
     temporary=preview_fd is not None
     lifetime=225 if temporary else TIMEOUT
     stage=20
     def step(value):
         nonlocal stage
-        stage=value
+        # A failure even before the old program is ready belongs to
+        # the reverse compatibility check, not the initial target boot.
+        if stage!=36:
+            stage=value
 
     @contextmanager
     def server(binary,first):
@@ -147,7 +150,9 @@ def worker(node,players=False,preview_fd=None):
         if temporary:
             require(first and not root.parent.exists() and binary=="/launch","预发布必须从空目录启动")
         else:
-            require(bool(header)==(not players or not Path("/previous").is_file()),"缺少受检备份或原版程序")
+            require(bool(header)==(not players or backup),"备份来源不符")
+            if players:
+                require(Path("/previous").is_file(),"缺少受检原版程序")
         count=int(header.split()[3]) if header else 4
         require(2<=count<=8 and (root/"membership").exists()!=first,"演练目录状态异常")
         cmd=[binary,"--partitioned","--node",str(node),"--data",str(data),
@@ -200,7 +205,7 @@ def worker(node,players=False,preview_fd=None):
             preview.serve(preview_fd,server,step,"memory" if ram else "disk")
             ready=time.monotonic_ns()
         elif players:
-            acceptance.journey(node,step,server)
+            acceptance.journey(node,step,server,backup)
             ready=time.monotonic_ns()
         else:
             with server("/launch",True):
@@ -235,8 +240,9 @@ def namespace(mode,arg):
             mode,str(arg)]
 
 
-def boot(root,node,*,players=False):
-    cmd=namespace("--players" if players else "--worker",node)
+def boot(root,node,*,players=False,backup=False):
+    mode="--roundtrip-backup" if backup else "--roundtrip"
+    cmd=namespace(mode if players else "--worker",node)
     with subprocess.Popen(cmd,cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL,env=ENV,start_new_session=True) as proc:
         try:
@@ -358,6 +364,6 @@ def schedule(config,host,defer,notify):
 if __name__=="__main__":
     if len(sys.argv)==3 and sys.argv[1]=="--preview":
         raise SystemExit(worker(1,True,int(sys.argv[2])))
-    if len(sys.argv)!=3 or sys.argv[1] not in ("--worker","--players"):
+    if len(sys.argv)!=3 or sys.argv[1] not in ("--worker","--roundtrip","--roundtrip-backup"):
         raise SystemExit("Start the private web controller to schedule rehearsals.")
-    raise SystemExit(worker(int(sys.argv[2]),sys.argv[1]=="--players"))
+    raise SystemExit(worker(int(sys.argv[2]),sys.argv[1]!="--worker",backup=sys.argv[1]=="--roundtrip-backup"))
