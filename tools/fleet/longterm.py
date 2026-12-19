@@ -63,7 +63,9 @@ def quiet_hour():
 
 
 def guard(drill=False):
-    monitor=capacity.admit()
+    # A scheduled boot can wait for a longer quiet interval. Keep ordinary
+    # pulls responsive so foreground load does not widen the backup window.
+    monitor=capacity.admit(cpu_limit=35,interval=2) if drill else capacity.admit()
     if capacity.memory()<(3072 if drill else 1536):
         raise capacity.Deferred("memory")
     return monitor

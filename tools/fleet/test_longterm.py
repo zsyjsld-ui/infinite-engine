@@ -283,6 +283,21 @@ class LongHistory(unittest.TestCase):
             with self.assertRaises(capacity.Deferred):
                 store.start_watch()
 
+    def test_drill_waits_for_spare_cpu_without_delaying_normal_pulls(self):
+        with patch("capacity.memory",return_value=4096),patch("capacity.pressure",return_value=0), \
+                patch("capacity.ticks") as ticks,patch("time.sleep") as sleep:
+            ticks.side_effect=[(100*i,35*i,0,0) for i in range(4)]
+            with self.assertRaises(capacity.Deferred) as caught:
+                longterm.guard(drill=True)
+            self.assertEqual(caught.exception.report["reason"],"cpu")
+            self.assertEqual([args[0] for args,_ in sleep.call_args_list],[2,2,2])
+            ticks.side_effect=[(0,0,0,0),(100,42,0,0),(200,76,0,0)]
+            self.assertEqual(longterm.guard(drill=True).streak,0)
+            ticks.side_effect=[(0,0,0,0),(100,42,0,0)]
+            sleep.reset_mock()
+            self.assertEqual(longterm.guard().streak,0)
+            sleep.assert_called_once_with(.35)
+
     def test_host_memory_floor_differs_between_pulls_and_drills(self):
         with patch("capacity.admit",return_value="quiet"),patch("capacity.memory") as memory:
             memory.return_value=1535

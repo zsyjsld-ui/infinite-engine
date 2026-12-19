@@ -106,7 +106,7 @@ class Watch:
         self.last=None
         self.streak=0
 
-    def sample(self,running=False):
+    def sample(self,running=False,*,cpu_limit=75):
         try:
             free=memory()
             need=STOP_MIB if running else START_MIB
@@ -129,7 +129,7 @@ class Watch:
             reason=None
             if 100*steal>=12*total:
                 reason="steal"
-            elif 100*used>=(85 if running else 75)*total:
+            elif 100*used>=(85 if running else cpu_limit)*total:
                 reason="cpu"
             self.streak=self.streak+1 if reason else 0
             if self.streak>=3:
@@ -139,14 +139,14 @@ class Watch:
             raise Deferred("measurement") from error
 
 
-def admit():
+def admit(*,cpu_limit=75,interval=.35):
     guard=Watch()
     guard.sample()
     while True:
         # A single quiet interval is sufficient. The third busy interval
         # raises Deferred instead of waiting while a recovery point ages.
-        time.sleep(.35)
-        if not guard.sample():
+        time.sleep(interval)
+        if not guard.sample(cpu_limit=cpu_limit):
             return guard
 
 
