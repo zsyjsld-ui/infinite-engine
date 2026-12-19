@@ -128,6 +128,9 @@ fn restart_recovers_only_fixed_numeric_records_even_if_exit_interrupted_capture(
         let log = RunLog::new(Component::Server, Some(dir.clone()));
         assert!(log.wait_for_writer(Duration::from_secs(2)));
         log.record("custom", &[("private", 999)]);
+        // record() deliberately skips a busy history lock. Finish the
+        // previous writer's snapshot before injecting the only trigger.
+        assert!(log.wait_for_writer(Duration::from_secs(2)));
         log.record("drain_retry", &[("elapsedMs", 5200), ("private", 123)]);
         assert!(log.wait_for_writer(Duration::from_secs(2)));
         assert!(dir.join("incidents.v1").is_file());
