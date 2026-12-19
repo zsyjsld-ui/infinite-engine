@@ -409,7 +409,7 @@ def replicate(config,watch):
             store,cfg=open_replica(config)
             shared=cfg.get("shared")
             if shared and watch:
-                store.monitor=longterm.guard()
+                store.start_watch()
                 if longterm.quiet_hour():
                     try:
                         store.scrub(int(time.time()))

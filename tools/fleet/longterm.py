@@ -144,6 +144,12 @@ class History(Vault):
         self.next_sample=0
         self.degraded=False
 
+    def start_watch(self):
+        self.monitor=guard()
+        # Admission already sampled the CPU counters. A second read within
+        # the same scheduler tick has no denominator, even on an idle host.
+        self.next_sample=time.monotonic()+1
+
     def sample(self):
         if self.monitor and time.monotonic()>=self.next_sample:
             self.next_sample=time.monotonic()+1

@@ -265,6 +265,24 @@ class LongHistory(unittest.TestCase):
         self.assertEqual(report["points"][0][1],current["id"])
         self.assertFalse(store.load()["holds"])
 
+    def test_admission_and_scrub_must_not_sample_the_same_cpu_tick(self):
+        store=self.enable()
+        with patch("time.monotonic",return_value=10) as now,patch("longterm.guard") as admit:
+            watcher=admit.return_value
+            watcher.sample.return_value=True
+            store.start_watch()
+            store.sample()
+            now.return_value=10.999
+            store.sample()
+            watcher.sample.assert_not_called()
+            now.return_value=11
+            with self.assertRaises(capacity.Deferred):
+                store.sample()
+            watcher.sample.assert_called_once_with(running=True)
+            admit.side_effect=capacity.Deferred("io")
+            with self.assertRaises(capacity.Deferred):
+                store.start_watch()
+
     def test_host_memory_floor_differs_between_pulls_and_drills(self):
         with patch("capacity.admit",return_value="quiet"),patch("capacity.memory") as memory:
             memory.return_value=1535
