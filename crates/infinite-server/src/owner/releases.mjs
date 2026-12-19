@@ -37,6 +37,16 @@ export function backupSummary(b,now=Math.floor(Date.now()/1000)) {
   return {recent,risk:!verified && problem?problem+'暂停版本切换。':risk,transfer:parts.join(' · ')};
 }
 
+export function offsiteSummary(r,stale=false) {
+  if(!r) return '独立异地副本 · 尚无确认回执';
+  if(stale || ![r.age,r.confirmedAge,r.sent].every(n=>Number.isSafeInteger(n) && n>=0) ||
+     r.confirmedAge>r.age) return '独立异地副本 · 状态待核实，请在异地端执行 check。';
+  const point='独立异地副本 · 恢复点距今 '+duration(r.age);
+  if(r.confirmedAge>900) return point+'，超过 15 分钟未收到确认，请检查异地任务、网络和磁盘。';
+  if(r.age>900) return point+'，来源备份过旧，请检查资源服采集。';
+  return point+' · '+duration(r.confirmedAge)+'前确认 · 新传分块 '+bytes(r.sent);
+}
+
 const drillAdvice={
   transfer:'正在校验或接收异地备份，完成后自动重试。',
   host:'等待确认首机的存档历史和运行版本，请检查 SSH 和版本助手。',
@@ -292,6 +302,7 @@ export function releases({$,api,confirmChange,onLoginLimits}) {
       $('backupTransfer').textContent=transfer;
       $('backupTransfer').hidden=!transfer;
       $('backupRisk').textContent=risk;
+      $('offsiteDetail').textContent=offsiteSummary(s?.offsite,s?.stale);
       $('backupDetail').textContent=backup?.at?'上批采集开始 · '+new Date(backup.at*1000).toLocaleString()+
         ' · '+backup.lanes+' 条分线':'尚未确认完整备份';
       const distributed=storage?.hosts?.length===3;

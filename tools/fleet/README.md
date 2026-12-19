@@ -248,6 +248,74 @@ python3 /opt/infinite-fleet/vault.py export /srv/owner/rescue/alternate/recover 
 3. 在全新的管理目录、入口目录和服务数据目录按第一次开服步骤操作。初始化会先逐条验证全部文件的哈希、原历史、日志标记和快照格式，再用新密钥重建三份投票副本。任一文件损坏就停止。若中途发生磁盘故障，请保留失败目录，修复后从另一空白目录重试。正常重启沿用已建立的历史，不会再次导入。
 4. 新部署使用新的组号和登录授权。核对角色和分线，重新关联账号服务、登录、WSS 与备份，验证可恢复后再开放入口。旧扩容机器须以新身份重新登记，旧版本批次和旧管理授权不能直接复用。
 
+### 用独立主机保留第三份存档
+
+适用于以上独立分线组，包括从首机扩容的组。选一台与游戏服、资源服分开供电、存储和管理的 Linux x86-64 主机。已有异地小主机或支持演练隔离环境的 NAS 也可以。只需从异地端主动连资源服的 SSH，游戏服不会为此多传一份存档。不要让资源服挂载异地盘或持有异地登录权限。
+
+**开始前**　两端更新整套 `tools/fleet`，资源服先成功采集一批新版备份。异地端需要 Python 3.8 以上、OpenSSH 客户端、与资源服演练相同的用户及网络命名空间、可执行的私有文件系统和兼容的服务端运行库。两端校准时间。仅在私有目录保存存档和程序，磁盘加密、离线留存与权限由服主安排。
+
+1. 异地端专用普通用户配置 SSH 别名 `resource-backup`，使用专用密钥、`IdentitiesOnly yes` 和已独立核验的主机密钥。私钥只存在异地端。把公钥以如下一整行加入资源服上管理备份的账号的 `authorized_keys`，替换公钥占位内容。该固定命令只发送当前完整批次，收到落盘确认后在本机写 `offsite.json`。不要复用有管理权限的密钥。
+
+~~~text
+restrict,command="/usr/bin/python3 -I -B /opt/infinite-fleet/offsite.py --config /srv/owner/fleet.json serve" ssh-ed25519 PUBLIC_KEY
+~~~
+
+2. 异地端准备专用空目录，由上述普通用户所有，权限 0700。把可信版本的 `launch` 和该版本独立核对过的 SHA-256 带到异地端。以下从该目录执行，`GROUP` 为当前 12 位组号，`VERSION` 为完整版本摘要，`--node` 与首机号一致。程序和私有配置会留在本地，SSH 同步只接收存档。
+
+~~~sh
+cd /srv/replica
+tool=/opt/infinite-fleet/offsite.py
+python3 -I -B "$tool" init --source resource-backup --group "$GROUP" --node 1 \
+    --launch /srv/build/launch --sha256 "$VERSION"
+python3 -I -B "$tool" sync
+python3 -I -B "$tool" check
+~~~
+
+3. 通过后让该账号常驻运行 `python3 -I -B "$tool" run`。例如在异地端用如下 systemd 服务，按实际账号和挂载路径调整。服务重启后从磁盘继续。资源服更新 `web.py` 和管理页面后，在“异地备份”中单独显示独立副本的恢复点、回执时间及本轮新增分块字节数。超过 15 分钟会提示检查来源采集或异地端。回执只表示当时已校验落盘，异地开服演练结果以异地服务日志为准。此状态不参与原有的升级放行判断。
+
+~~~ini
+[Unit]
+Description=Independent save replica
+After=network-online.target
+RequiresMountsFor=/srv/replica
+
+[Service]
+User=replica
+WorkingDirectory=/srv/replica
+UMask=0077
+Nice=10
+ExecStart=/usr/bin/python3 -I -B /opt/infinite-fleet/offsite.py run
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+~~~
+
+**传输和留存**
+
+- 同步完成 5 分钟后再拉取，失败 60 秒后重试。默认对大清单和分块限速 256 KiB/s，约 2.1 Mbit/s，未计 SSH 开销。初始化可用 `--kib` 在 64–1024 之间调整。每个摘要只请求一次，已有块重新校验，断线后复用完整块。整批无变化时仅交换摘要、分块需求和确认等控制信息。单次连接最多一小时。
+- 资源服空目录、删除、数据损坏、换组、历史冲突或进度倒退都不会触发异地清空。异地端独立保留最近 8 个变化批次，以及最近 8 个有记录的小时和 8 个有记录的 UTC 日各自最早留存的批次，重叠去重，最多 24 批。无变化时更新同一份数据的来源采集时间。各批共享相同分块。新批次通过整体验证并写好双清单后才回收旧块。
+- 空间取决于变化量。除留存的数据、清单及程序外，还要容纳下载中断的分块和下一批新增量，演练前至少需要额外 2 GiB 加程序大小的空闲空间。保护异地盘本身，独立留存不能阻止拥有该盘写权限的人删库，也不能无限期保留错误业务写入之前的进度。
+- 常驻进程启动后、固定版本变更后及上次成功演练 24 小时后，用最新批次在隔离环境开服并逐线核对，失败约 15 分钟后再试。资源服失联仍尝试本地演练。升级时在异地端用 `python3 -I -B "$tool" pin --launch /srv/build/launch --sha256 "$VERSION"` 更新受信程序。新程序须通过摘要检查和最新批次演练才替换当前选择。旧程序按摘要保留，另行管理其空间。
+
+**资源服和游戏服同时丢失，或要找回误删前的角色**
+
+暂停异地同步以固定现有恢复点。从异地目录执行下列命令。无需联系原服务器。`list` 仅列批次，`check` 会校验并试开服。`recover` 自动选择最新可验证的整批存档。发生业务误删时，改用最后一行，`CUTOFF` 为误删前的 Unix 秒数，只选采集完成时间严格早于该值的批次。两个导出示例任选一个，父目录须预先建好且归当前用户所有，权限 0700。
+
+~~~sh
+cd /srv/replica
+tool=/opt/infinite-fleet/offsite.py
+python3 -I -B "$tool" list
+python3 -I -B "$tool" check
+python3 -I -B "$tool" recover /srv/rescue/recover
+python3 -I -B "$tool" recover /srv/rescue/earlier --before "$CUTOFF"
+~~~
+
+主清单损坏时可读取经过校验的副本，坏块影响的批次整批跳过。程序会报告选中时间及回退警告。隔离启动失败就停止，不再静默尝试更早进度。仅在所有分线通过开服检查和文件复核后交付全新目录。此过程不会开放公网入口。按上一节永久隔离原组，确认可接受的进度损失后，再将完整目录作为 `recover` 交给空白新首机。
+
+可丢失的数据包括最近一次成功复制的恢复点以后的写入和未提交的变更。采集、排队、同步、重试和演练均需时间，5 分钟是轮询间隔。请分开保存账号库、业务库、部署清单和必要凭据，恢复经济数据时核对相同时间段的外部交易。此工具不跨库回滚，也不在网络分区时自行启动第二个可写世界。
+
 ## 一份私有清单
 
 管理脚本和配置放在公开目录外，限制目录权限为 0700。资源下载、登录、管理使用独立系统账号。登录进程仅获得单独复制的 `login.json`，不授予 SSH 或管理密钥。资源服安装 Python 3.10+ 和 OpenSSH 客户端，将本目录放到 `/opt/infinite-fleet`。在私有工作目录创建 `fleet.json`，以下为三机投票组示例。组号看“开服组网”，每个节点编号对应可信 SSH 别名、加密组网 IP 和玩家可达的 WSS 域名。
@@ -510,6 +578,15 @@ location = /line/1/ws {
 cargo build --locked -p infinite-server --example launch
 INFINITE_TEST_LAUNCH=target/debug/examples/launch python3 -B tools/fleet/test_fleet.py -v
 ```
+
+### 独立异地备份的专项测试
+
+普通用户运行下列测试。第一项使用临时目录和本地管道。第二项需要上述隔离条件、OpenSSH 服务端和客户端，临时生成密钥，在回环地址随机端口运行一次性非特权 SSH 服务。完成两代真实存档和一次无变化同步后，关闭临时 SSH 并移除合成源目录。分别验证最新批次、指定时间之前的批次，以及主清单丢失且最新分块损坏后的回退，核对角色内容并重新登录。
+
+~~~sh
+python3 -B tools/fleet/test_offsite.py -v
+python3 -B tools/fleet/test_offsite_recovery.py target/debug/examples/launch
+~~~
 
 ### 异常退出后回退的专项测试
 

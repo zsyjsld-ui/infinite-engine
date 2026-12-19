@@ -189,6 +189,10 @@ class Board:
             result = self.data.copy()
             if self.delivery:
                 result['delivery']=self.delivery.view()
+            if self.config.get("starter"):
+                from offsite import receipt
+                root=self.folder/"backups"/self.config["group"]
+                result["offsite"]=receipt(root,self.drill_host,int(time.time()))
             if result.get("backup",{}).get("at"):
                 backup=result["backup"]
                 result["backup"]=dict(backup,age=int(time.time())-backup["at"])

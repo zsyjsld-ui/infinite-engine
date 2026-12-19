@@ -154,9 +154,22 @@ class Vault:
         require(re.fullmatch("[0-9a-f]{12}",self.group) and str(cfg.get("starter")) in cfg["nodes"],
                 "需要单机存档组")
         public=Path(cfg["public"]).resolve(strict=True)
+        self._paths(folder,public)
+
+    @classmethod
+    def replica(cls,folder,group):
+        # A separate private directory. No fleet keys or asset tree here.
+        require(re.fullmatch("[0-9a-f]{12}",group),"异地组号无效")
+        store=cls.__new__(cls)
+        store.group=group
+        store._paths(folder.resolve(strict=True),None)
+        return store
+
+    def _paths(self,folder,public):
         self.public=public
         self.root=folder/"backups"/self.group
-        require(public not in (self.root,*self.root.parents) and self.root not in public.parents and self.root.resolve()==self.root,
+        require((public is None or public not in (self.root,*self.root.parents) and self.root not in public.parents)
+                and self.root.resolve()==self.root,
                 "备份目录必须在私有位置")
         self.blocks=self.root/"blocks"
         self.blocks.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -372,38 +385,65 @@ class Vault:
             sync(self.root.parent)
             sync(self.root.parent.parent)
 
+    def _begin(self):
+        # Called by both writers under locked(). Protect the previous
+        # publication and bound the space used by interrupted downloads.
+        try:
+            saved=self.generations()
+        except Damaged:
+            # Use the exact mirrored history as a lower bound. Only a
+            # fresh verified capture may republish it for online use.
+            saved=self._read(self.mirror,for_repair=True)
+        self._prepare(saved)
+        previous=saved[0] if saved else None
+        # Retain up to one interrupted full batch, bounding both bytes
+        # and inodes even if block sizes vary. Published blocks stay pinned.
+        live={k for entry in saved for r in entry["lanes"] for k in r["blocks"]}
+        if self.mirror.exists():
+            try:
+                mirror=self._read(self.mirror)
+            except Damaged:
+                mirror=[]
+            if mirror:
+                require(previous and mirror[0]["prefix"]==previous["prefix"] and
+                        len(mirror[0]["lanes"])==len(previous["lanes"]) and
+                        all(a["seq"]<=b["seq"] for a,b in zip(mirror[0]["lanes"],previous["lanes"])),
+                        "主清单进度落后于副本，暂停备份")
+                live.update(k for entry in mirror for r in entry["lanes"] for k in r["blocks"])
+            del mirror
+        abandoned=[p for p in self.blocks.iterdir() if p.name not in live and
+                   re.fullmatch("[0-9a-f]{64}",p.name) and p.is_file()]
+        space=8*MAX_SIZE
+        for i,path in enumerate(sorted(abandoned,key=lambda p:p.stat().st_mtime,reverse=True)):
+            space-=path.stat().st_size
+            if i>=8*MAX_BLOCKS or space<0:
+                path.unlink()
+        return saved
+
+    @staticmethod
+    def _continuity(previous,item):
+        if previous:
+            require(previous.get("identity",item["identity"])==item["identity"],
+                    "分线存档历史变化，已保留旧备份")
+            for prior,row in zip(previous["lanes"],item["lanes"]):
+                # Elections may change the term, but never the committed
+                # journal mark at an unchanged sequence.
+                require(prior["seq"]!=row["seq"] or prior.get("mark",row["mark"])==row["mark"],
+                        "同一进度日志标记不一致，已保留旧备份")
+
+    def _commit(self,current):
+        sync(self.blocks)
+        with self.publication(exclusive=True):
+            self._publish(current)
+            live={k for entry in current for r in entry["lanes"] for k in r["blocks"]}
+            for path in self.blocks.iterdir():
+                if re.fullmatch("[0-9a-f]{64}",path.name) and path.name not in live and path.is_file():
+                    path.unlink()
+
     def capture(self,pull,pause=time.sleep,progress=None):
         with self.locked():
-            try:
-                saved=self.generations()
-            except Damaged:
-                # Use the exact mirrored history as a lower bound. Only a
-                # fresh verified capture may republish it for online use.
-                saved=self._read(self.mirror,for_repair=True)
-            self._prepare(saved)
+            saved=self._begin()
             previous=saved[0] if saved else None
-            # Retain up to one interrupted full batch, bounding both bytes
-            # and inodes even if block sizes vary. Published blocks stay pinned.
-            live={k for entry in saved for r in entry["lanes"] for k in r["blocks"]}
-            if self.mirror.exists():
-                try:
-                    mirror=self._read(self.mirror)
-                except Damaged:
-                    mirror=[]
-                if mirror:
-                    require(previous and mirror[0]["prefix"]==previous["prefix"] and
-                            len(mirror[0]["lanes"])==len(previous["lanes"]) and
-                            all(a["seq"]<=b["seq"] for a,b in zip(mirror[0]["lanes"],previous["lanes"])),
-                            "主清单进度落后于副本，暂停备份")
-                    live.update(k for entry in mirror for r in entry["lanes"] for k in r["blocks"])
-                del mirror
-            abandoned=[p for p in self.blocks.iterdir() if p.name not in live and
-                       re.fullmatch("[0-9a-f]{64}",p.name) and p.is_file()]
-            space=8*MAX_SIZE
-            for i,path in enumerate(sorted(abandoned,key=lambda p:p.stat().st_mtime,reverse=True)):
-                space-=path.stat().st_size
-                if i>=8*MAX_BLOCKS or space<0:
-                    path.unlink()
             item=dict(start=int(time.time()),lanes=[],sent=0,reused=0)
             started=time.monotonic()
             count=0
@@ -478,28 +518,15 @@ class Vault:
                     break
             report("verify")
             item["identity"]=self.verify(item,remember=True)
-            if previous:
-                require(previous.get("identity",item["identity"])==item["identity"],
-                        "分线存档历史变化，已保留旧备份")
-                for prior,row in zip(previous["lanes"],item["lanes"]):
-                    # Elections may change the term, but never the committed
-                    # journal mark at an unchanged sequence.
-                    require(prior["seq"]!=row["seq"] or prior.get("mark",row["mark"])==row["mark"],
-                            "同一进度日志标记不一致，已保留旧备份")
-            sync(self.blocks)
+            self._continuity(previous,item)
             item["finish"]=int(time.time())
             if previous and previous["lanes"]==item["lanes"]:
                 saved=saved[1:]
             current=[item]+saved[:KEEP-1]
-            with self.publication(exclusive=True):
-                self._publish(current)
-                live={k for entry in current for r in entry["lanes"] for k in r["blocks"]}
-                for path in self.blocks.iterdir():
-                    if re.fullmatch("[0-9a-f]{64}",path.name) and path.name not in live and path.is_file():
-                        path.unlink()
+            self._commit(current)
             return item
 
-    def _recovery(self):
+    def _recovery(self,before=None):
         # Only an explicit offline rescue can use the mirror or older data.
         # Never substitute it for a switch, a drill, or an exact generation.
         mirror=False
@@ -511,6 +538,10 @@ class Vault:
         require(entries,"尚无完整异地备份")
         head=entries[0]
         for index,item in enumerate(entries):
+            # A logical deletion can be present in a perfectly valid image.
+            # Do not include a capture spanning the requested cutoff.
+            if before is not None and item["finish"]>=before:
+                continue
             try:
                 identity=self.verify(item)
             except Damaged:
@@ -526,13 +557,14 @@ class Vault:
         with self.locked():
             return self._recovery()
 
-    def export(self,folder,generation=0,*,host=None):
+    def export(self,folder,generation=0,*,host=None,before=None):
         # Pin the selected catalogue only while copying. A concurrent capture
         # can keep downloading, and need not wait for the rehearsal to boot.
         with self.publication() if host is not None else self.locked():
+            require(before is None or generation is None,"仅离线救援允许指定截止时间")
             if generation is None:
                 require(host is None,"在线检查不能回退到其他恢复点")
-                item,index,mirror=self._recovery()
+                item,index,mirror=self._recovery(before)
                 describe(item,index,mirror)
             else:
                 entries=self.generations()

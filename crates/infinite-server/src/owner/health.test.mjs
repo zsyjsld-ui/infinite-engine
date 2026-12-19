@@ -248,7 +248,17 @@ test('map failure wins over ingress and bandwidth advice even when role storage 
   assert.equal(state({checkpoints:{count:1,blocked:0,rows:[rows[1]]}}).color,'green');
 });
 
-import {backupSummary,drillSummary,acceptanceSummary,browserSummary} from './releases.mjs';
+import {backupSummary,offsiteSummary,drillSummary,acceptanceSummary,browserSummary} from './releases.mjs';
+
+test('a new offsite receipt cannot make an old snapshot recent',()=>{
+  const ok={age:110,confirmedAge:10,sent:0};
+  assert.match(offsiteSummary(ok),/1 分 50 秒.*10 秒前确认.*0 B/);
+  assert.match(offsiteSummary({...ok,age:901}),/来源备份过旧/);
+  assert.match(offsiteSummary({...ok,age:950,confirmedAge:901}),/未收到确认/);
+  assert.match(offsiteSummary(ok,true),/待核实/);
+  assert.match(offsiteSummary({unknown:true}),/待核实/);
+  assert.match(offsiteSummary(null),/尚无/);
+});
 
 test('failed storage and damaged backup checks cannot turn green',()=>{
   for(const [reason,pattern] of [['space',/空间不足.*配额/],['damaged',/校验异常.*vault.py check/]]) {
