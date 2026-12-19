@@ -1588,6 +1588,22 @@ impl MultiRoomEdgeServer {
             ),
         >,
     {
+        self.mount_resident_world_shards_with_gates(
+            entries.into_iter().map(|(meta, spec, app)| (meta, spec, app, None)),
+        )
+    }
+
+    /// Mount a batch with optional per-shard checks before a new peer sees
+    /// its initial world state. Transport and private channels stay available.
+    pub fn mount_resident_world_shards_with_gates<I>(&self, entries: I) -> Result<Vec<u64>, String>
+    where
+        I: IntoIterator<Item = (
+            HostedWorldMapShard,
+            crate::world_worker_pool::WorldShardSpec,
+            Box<dyn crate::battle_application::BattleApplication>,
+            Option<crate::world_worker_pool::EntryGate>,
+        )>,
+    {
         if *self.shared.stopping.borrow() { return Err("edge shutting down".into()); }
         let mut retired = Vec::new();
         let mut installs = self.shared.map_installation.lock().map_err(|_| "map installation lock")?;
@@ -1595,7 +1611,7 @@ impl MultiRoomEdgeServer {
         let raw_items: Vec<_> = entries.into_iter().collect();
         let mut prepared = Vec::with_capacity(raw_items.len());
         let mut seen_keys = std::collections::BTreeSet::new();
-        for (meta, spec, app) in raw_items {
+        for (meta, spec, app, gate) in raw_items {
             let key = (meta.map_id, meta.channel_id);
             installs.check_mount(key)?;
             if !seen_keys.insert(key) {
@@ -1607,6 +1623,7 @@ impl MultiRoomEdgeServer {
             let shard_id = self.shared.allocate_shard_id()?;
             let label = format!("app-map-{}-ch-{}", meta.map_id.0, meta.channel_id.0);
             let mut shard = BattleWorldShard::from_spec(shard_id, label, spec, app)?;
+            if let Some(gate) = gate { shard.set_entry_gate(gate)?; }
             shard.set_worker_coalesce(true);
             shard.set_guard_config(self.shared.guard_config.clone());
             prepared.push((meta, shard_id, shard));

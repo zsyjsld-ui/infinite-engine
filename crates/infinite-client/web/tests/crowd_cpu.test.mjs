@@ -36,7 +36,10 @@ test('reused slots pick up live catalog, equipment, palette and model changes',(
   assert.equal(layers.length,0);
 });
 
-test('depth runs preserve full ordering with interleaved actors, sorted effects and culled actors',()=>{
+test('depth runs preserve full ordering with interleaved actors, sorted effects and culled actors',t=>{
+  // Exercise full ordering independently of host preemption during mock GL
+  // uploads. The real-time upload budget is covered by texture cache tests.
+  t.mock.method(performance, 'now', () => 0);
   const {scene,options}=crowdScene(6);
   const view=new SpriteView(makeWebGL2Mock(800,500).canvas,scene);
   const [a,b,c,d,e]=options.remotes;

@@ -331,6 +331,42 @@ async fn a_blocked_target_does_not_stop_the_source_world_during_handoff() {
 }
 
 #[test]
+fn initial_replica_waits_only_for_the_matching_admission() {
+    use infinite_runtime::ControlToken;
+    use infinite_server::world_worker_pool::{BattleWorldShard, ManagedWorldShard};
+    let mut s = BattleWorldShard::from_spec(1, "entry", world_spec(), Box::new(LocalApp(Arc::default()))).unwrap();
+    let committed = Arc::new(AtomicUsize::new(0));
+    let cursor = committed.clone();
+    s.set_entry_gate(Arc::new(move |id, token| {
+        id == 2 || cursor.load(Ordering::Acquire) as u64 == token.epoch
+    })).unwrap();
+    let enter = |s: &mut BattleWorldShard, id, epoch| {
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+        s.attach_default_player(id, ControlToken { id, epoch }, None, tx).unwrap();
+        assert!(s.build_welcome_frame(id, 1).is_ok());
+        rx
+    };
+    let mut first = enter(&mut s, 1, 41);
+    let mut other = enter(&mut s, 2, 42);
+    assert!(s.set_entry_gate(Arc::new(|_, _| true)).is_err());
+    for tick in 1..=32 {
+        s.step_tick(tick, tick * 50, 262144).unwrap();
+        assert!(first.is_empty());
+    }
+    assert!(other.try_recv().is_ok());
+    committed.store(41, Ordering::Release);
+    s.step_tick(33, 1650, 262144).unwrap();
+    assert!(first.try_recv().is_ok());
+    s.detach_player(1).unwrap();
+    let mut replacement = enter(&mut s, 1, 43);
+    s.step_tick(34, 1700, 262144).unwrap();
+    assert!(replacement.is_empty());
+    committed.store(43, Ordering::Release);
+    s.step_tick(35, 1750, 262144).unwrap();
+    assert!(replacement.try_recv().is_ok());
+}
+
+#[test]
 fn repeated_reentry_releases_perception_history_and_preserves_offline_state() {
     use infinite_runtime::ControlToken;
     use infinite_server::world_worker_pool::{BattleWorldShard, ManagedWorldShard};

@@ -533,6 +533,7 @@ impl Default for PlayerSpawnDefaults {
 }
 
 struct ShardPlayerPeer {
+    awaiting_entry: bool,
     // Dropping this session closes its transport even when other packet senders remain.
     transport_lifetime: Option<tokio::sync::oneshot::Sender<Option<crate::battle_application::ApplicationClose>>>,
     probe: Option<Arc<crate::multi_room_daemon::combat_queue::Probe>>,
@@ -590,6 +591,7 @@ pub struct BattleWorldShard {
     connection_limit: usize,
     application: Box<dyn BattleApplication>,
     players: BTreeMap<u64, ShardPlayerPeer>,
+    entry_gate: Option<EntryGate>,
     accounts: RoomAccountHandles,
     // Only live sessions whose public account differs from their runtime controller.
     account_by_controller: BTreeMap<u64, u64>,
@@ -627,7 +629,22 @@ pub struct BattleWorldShard {
     phase_ns: [u64; 3],
 }
 
+/// Optional one-shot readiness check for the initial world replica. The
+/// application owns authorization, input fencing and its admission deadline.
+/// Called on the simulation thread, so this check must never wait for IO.
+pub type EntryGate = Arc<dyn Fn(u64, ControlToken) -> bool + Send + Sync>;
+
 impl BattleWorldShard {
+    /// Set before attaching peers. Each new transport (including reentry)
+    /// waits independently. Welcome and private control traffic remain live.
+    pub fn set_entry_gate(&mut self, gate: EntryGate) -> Result<(), String> {
+        if !self.players.is_empty() {
+            return Err("install the entry gate before attaching players".into());
+        }
+        self.entry_gate = Some(gate);
+        Ok(())
+    }
+
     pub fn new(
         shard_id: u64,
         label: impl Into<String>,
@@ -694,6 +711,7 @@ impl BattleWorldShard {
             connection_limit,
             application,
             players: BTreeMap::new(),
+            entry_gate: None,
             accounts: RoomAccountHandles::default(),
             account_by_controller: BTreeMap::new(),
             retained_players: BTreeMap::new(),
@@ -1320,6 +1338,7 @@ impl BattleWorldShard {
         self.players.insert(
             account_id,
             ShardPlayerPeer {
+                awaiting_entry: self.entry_gate.is_some(),
                 transport_lifetime: None,
                 probe: None,
                 peer_inbound_tx,
@@ -1979,6 +1998,17 @@ impl ManagedWorldShard for BattleWorldShard {
             }
             peer.private_stream
                 .pump_outbound(peer.conn_id, &mut self.visibility, now_ms);
+
+            if peer.awaiting_entry {
+                if !self.entry_gate.as_ref().is_some_and(|ready| ready(acc_id, peer.token)) {
+                    self.visibility.set_map_pending(peer.conn_id, true);
+                    continue;
+                }
+                peer.awaiting_entry = false;
+                // Geometry still takes precedence. Never accidentally release
+                // a spatial baseline ahead of a multi-packet map correction.
+                self.visibility.set_map_pending(peer.conn_id, peer.geometry.epoch != cur_geo_epoch);
+            }
 
             // Broadcast `IM\x01` dynamic obstacle delta BEFORE `NB01\x83` Owner state so client
             // prediction & authority acceptance see the exact updated `CollisionMap` on the same tick!
