@@ -55,6 +55,15 @@ impl CollisionMap {
     }
     pub(super) fn connected_cell(&self,p:GridPosition)->Option<u32> {
         let home=self.raw_staggered_cell(p)?;
+        // With even row and column sizes a point strictly inside its home
+        // rectangle belongs to that cell alone. Only a seam can have ties.
+        let centre = self.nav_center(home);
+        if p.x.abs_diff(centre.x) < self.cell_size / 2
+            && p.y.abs_diff(centre.y) < self.row_height.unwrap() / 2
+        {
+            return self.cell_is_open(i64::from(home % self.width), i64::from(home / self.width))
+                .then_some(home);
+        }
         self.neighbours(home).filter(|&i|self.connected_interval(i,p,p).is_some())
             .min_by_key(|&i|{let c=self.nav_center(i);let dx=i128::from(c.x)-i128::from(p.x);let dy=i128::from(c.y)-i128::from(p.y);(dx*dx+dy*dy,i)})
     }
@@ -104,6 +113,36 @@ impl ConnectedScan {
 mod tests {
     use super::*;
     use std::num::NonZeroU32;
+    #[test]
+    fn point_queries_match_full_clipping_on_interiors_seams_and_outer_edges() {
+        let n = |v| NonZeroU32::new(v).unwrap();
+        for (x, y, w, h) in [(-9, -5, 8, 4), (i32::MIN + 3, i32::MAX - 24, 2, 6)] {
+            let origin = GridPosition { x, y };
+            let mut map = CollisionMap::new_staggered_connected(origin, n(3), n(3), n(w), n(h)).unwrap();
+            for mask in 0..512u16 {
+                for i in 0..9 {
+                    map.set_blocked(i % 3, i / 3, mask & (1 << i) != 0).unwrap();
+                }
+                for dy in -(h as i32)..3 * h as i32 {
+                    for dx in -(w as i32)..4 * w as i32 {
+                        let p = GridPosition { x: x + dx, y: y + dy };
+                        let expected = map.raw_staggered_cell(p).and_then(|home| {
+                            map.neighbours(home)
+                                .filter(|&i| map.connected_interval(i, p, p).is_some())
+                                .min_by_key(|&i| {
+                                    let c = map.nav_center(i);
+                                    let dx = i128::from(c.x) - i128::from(p.x);
+                                    let dy = i128::from(c.y) - i128::from(p.y);
+                                    (dx * dx + dy * dy, i)
+                                })
+                        });
+                        assert_eq!(map.connected_cell(p), expected, "mask={mask}, point={p:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn neighbour_stencil_matches_rational_oracle_for_all_local_patterns(){
         let n=|v|NonZeroU32::new(v).unwrap();
