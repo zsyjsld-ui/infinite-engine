@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Pull a verified fleet snapshot into an independently retained Linux vault."""
 import argparse
+import fcntl
 from contextlib import contextmanager
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -20,6 +22,8 @@ if __name__=="__main__":
 import agent
 import fleet
 import vault
+import capacity
+import longterm
 from agent import require, sha, sync
 from vault import Vault, digest, encode
 
@@ -65,6 +69,32 @@ def valid(path,key):
             and digest(path.read_bytes())==key)
 
 
+def requested(root):
+    path=root/"protect.json"
+    if not path.exists():
+        return None
+    data=json.loads(longterm.bounded_file(path,256))
+    require(re.fullmatch(longterm.ID,data["id"]),"保护请求异常")
+    return data["id"]
+
+
+@contextmanager
+def protect_lock(root):
+    with (root/"protect.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        yield
+
+
+def request_hold(root,point,view):
+    require(re.fullmatch(longterm.ID,point) and view and not view.get("unknown") and view["confirmedAge"]<=900,"异地回执不可用")
+    history=view.get("history")
+    require(history and not history["pending"] and
+            sum(kind>=8 for _,_,kind in history["points"])<longterm.MAX_HOLDS and
+            any(k==point and kind<8 for _,k,kind in history["points"]),"恢复点不可保护")
+    with protect_lock(root):
+        fleet.save(root/"protect.json",dict(id=point))
+
+
 def serve(store,incoming,out):
     # Fixed command. No remote paths, shell commands, catalogue edits or
     # delete requests. Never pin the resource host during a WAN transfer.
@@ -76,11 +106,15 @@ def serve(store,incoming,out):
     require(item.get("identity")==identity and item["finish"]<=time.time(),"请先更新资源服备份")
     raw=manifest(item)
     stamp=digest(raw)
-    hello=encode(dict(protocol="IEO1",start=item["start"],finish=item["finish"],digest=stamp))
+    hello=encode(dict(protocol="IEO1",history=1,start=item["start"],finish=item["finish"],digest=stamp))
     send(out,hello)
     request=json.loads(read(incoming,256))
     rate=request["kib"]
     require(type(rate) is int and 64<=rate<=1024,"异地备份限速异常")
+    extended=request.get("history")==1
+    if extended:
+        target=requested(store.root)
+        send(out,encode(dict(protect=target)))
     if request["have"]!=stamp:
         send(out,raw,rate)
     order=keys(item)
@@ -100,9 +134,17 @@ def serve(store,incoming,out):
     token=digest(hello+bitmap).encode()
     send(out,token)
     require(read(incoming,64)==token,"异地端未确认持久化")
-    # Only locally derived, bounded fields may reach the owner board.
-    fleet.save(store.root/"offsite.json",dict(identity=identity,at=item["start"],
-                                             confirmed=int(time.time()),sent=sent))
+    row=dict(identity=identity,at=item["start"],confirmed=int(time.time()),sent=sent)
+    if extended:
+        row["history"]=longterm.safe_view(json.loads(read(incoming,60000)),row["at"])
+    if extended and target:
+        with protect_lock(store.root):
+            fleet.save(store.root/"offsite.json",row)
+            if requested(store.root)==target:
+                (store.root/"protect.json").unlink()
+                sync(store.root)
+    else:
+        fleet.save(store.root/"offsite.json",row)
 
 
 def receipt(root,host,now):
@@ -110,13 +152,25 @@ def receipt(root,host,now):
     try:
         if not path.exists() and not path.is_symlink():
             return None
-        require(not path.is_symlink() and path.is_file() and path.stat().st_size<=512,"回执异常")
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size<=65536,"回执异常")
         row=json.loads(path.read_bytes())
         at,confirmed,sent=row["at"],row["confirmed"],row["sent"]
         require(all(type(v) is int for v in (at,confirmed,sent)) and
                 0<at<=confirmed<=now and 0<=sent<=8*vault.MAX_SIZE and
-                sha(row["identity"])==(host or {}).get("backupId"),"回执历史未确认")
-        return dict(age=now-at,confirmedAge=now-confirmed,sent=sent)
+                sha(row["identity"]),"回执历史未确认")
+        if host is None and "history" in row:
+            # An outage is when the owner most needs the last known list.
+            # Historical views never authorize a write.
+            result=dict(unknown=True)
+        else:
+            require(row["identity"]==(host or {}).get("backupId"),"回执历史未确认")
+            result=dict(age=now-at,confirmedAge=now-confirmed,sent=sent)
+        if "history" in row:
+            history=result["history"]=longterm.safe_view(row["history"],at)
+            pending=requested(root)
+            history["pending"]=next((key for _,key,kind in history["points"]
+                                     if key==pending and kind<8),None)
+        return result
     except agent.TRANSIENT+(RecursionError,):
         return dict(unknown=True)
 
@@ -159,7 +213,13 @@ def receive(store,incoming,out,kib):
         require(point["protocol"]=="IEO1","异地备份协议不匹配")
         stamp=sha(point["digest"])
         have=digest(manifest(previous)) if previous else None
-        send(out,encode(dict(have=have,kib=kib)))
+        shared=isinstance(store,longterm.History)
+        extended=shared and point.get("history")==1
+        send(out,encode(dict(have=have,kib=kib,history=int(extended))))
+        hold=None
+        if extended:
+            hold=json.loads(read(incoming,128))["protect"]
+            require(hold is None or re.fullmatch(longterm.ID,hold),"保护请求异常")
         if stamp==have:
             item=dict(prefix=previous["prefix"],identity=previous["identity"],lanes=previous["lanes"])
         else:
@@ -177,7 +237,12 @@ def receive(store,incoming,out,kib):
                 require(not prior or not size or prior==size,"同一分块长度不一致")
                 lengths[key]=prior or size
         order=list(lengths)
-        bitmap=bytes(not valid(store.blocks/key,key) for key in order)
+        bitmap=bytearray()
+        for i,key in enumerate(order):
+            if shared and i%128==0:
+                store.sample()
+            bitmap.append(not valid(store.blocks/key,key))
+        bitmap=bytes(bitmap)
         send(out,bitmap)
         sent=0
         for key,wanted in zip(order,bitmap):
@@ -193,8 +258,13 @@ def receive(store,incoming,out,kib):
         total=sum(sum(row["sizes"]) if "sizes" in row else
                   sum((store.blocks/k).stat().st_size for k in row["blocks"]) for row in item["lanes"])
         item.update(sent=sent,reused=total-sent)
-        store._commit(retained(item,saved))
+        if shared:
+            report=store.commit_received(item,hold)
+        else:
+            store._commit(retained(item,saved))
         send(out,token)
+        if extended:
+            send(out,encode(report))
         return item
 
 
@@ -235,6 +305,8 @@ def private(folder):
 
 
 def validate_config(cfg):
+    require(type(cfg.get("shared",False)) is bool and type(cfg.get("quotaGiB",200)) is int and
+            4<=cfg.get("quotaGiB",200)<=4096,"共享主机配额设置有误")
     require(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}",cfg["source"])
             and re.fullmatch("[0-9a-f]{12}",cfg["group"]) and sha(cfg["version"])
             and type(cfg["node"]) is int and 0<cfg["node"]<2**32 and
@@ -267,13 +339,24 @@ def open_replica(config):
             "请检查异地端配置及私有磁盘是否已挂载")
     cfg=json.loads(config.read_bytes())
     validate_config(cfg)
+    if cfg.get("shared"):
+        return longterm.History(config.parent,cfg),cfg
     return Vault.replica(config.parent,cfg["group"]),cfg
 
 
-def restore(store,cfg,destination=None,before=None,*,strict=False):
+def enable_shared(config,quota):
+    store,cfg=open_replica(config)
+    require(not cfg.get("shared"),"长期分层备份已启用")
+    updated=dict(cfg,shared=True,quotaGiB=quota)
+    validate_config(updated)
+    longterm.initialize(config.parent,updated,store)
+    fleet.save(config,updated)
+
+
+def restore(store,cfg,destination=None,before=None,*,strict=False,point=None):
     import rehearsal
     node=cfg["node"]
-    home=store.root.parent.parent
+    home=store.home if cfg.get("shared") else store.root.parent.parent
     source=home/cfg["version"]
     require(source.is_file() and not source.is_symlink() and source.stat().st_size<=agent.LIMIT,
             "请补齐可信的离线恢复程序")
@@ -284,7 +367,9 @@ def restore(store,cfg,destination=None,before=None,*,strict=False):
         private(parent)
         require(not destination.exists() and not destination.is_symlink()
                 and store.root.parent not in destination.parents,"请指定备份库外不存在的新目录")
-    require(shutil.disk_usage(parent).free>source.stat().st_size+2*1024**3,"恢复演练空间不足")
+    reserve=longterm.FLOOR if cfg.get("shared") else 0
+    require(shutil.disk_usage(parent).free>source.stat().st_size+2*1024**3+reserve,"恢复演练空间不足")
+    require(point is None or cfg.get("shared") and re.fullmatch(longterm.ID,point),"指定恢复点无效")
     with tempfile.TemporaryDirectory(prefix="rescue-",dir=parent) as tmp:
         jail=Path(tmp)
         start=time.monotonic_ns()
@@ -297,7 +382,7 @@ def restore(store,cfg,destination=None,before=None,*,strict=False):
         # Keep a pristine export outside the boot namespace. The verified
         # files are pinned even if the next pull finishes during this boot.
         export=jail/"recover"
-        item=store.export(export,0 if strict else None,before=before)
+        item=store.export(export,0 if strict else point,before=before)
         shutil.copytree(export,runner/"data"/f"node-{node}"/"recover")
         rehearsal.runtime(runner)
         code,ready=rehearsal.boot(runner,node)
@@ -322,6 +407,15 @@ def replicate(config,watch):
         delay=300
         try:
             store,cfg=open_replica(config)
+            shared=cfg.get("shared")
+            if shared and watch:
+                store.monitor=longterm.guard()
+                if longterm.quiet_hour():
+                    try:
+                        store.scrub(int(time.time()))
+                        store.sweep(int(time.time()))
+                    except (agent.Refused,sqlite3.Error,OSError) as exc:
+                        print("历史巡检或清理已暂停。",problem(exc),file=sys.stderr,flush=True)
             try:
                 item=pull(store,cfg)
                 age=int(time.time())-item["start"]
@@ -335,12 +429,22 @@ def replicate(config,watch):
             if not watch:
                 return
             # The independent drill must still work if the source is down.
-            if version!=cfg["version"] or time.monotonic()>=next_check:
+            due=version!=cfg["version"] or time.monotonic()>=next_check
+            if shared and due:
+                due=longterm.quiet_hour() and time.time()-store.load()["checked"]>=longterm.DAY
+                if due:
+                    longterm.guard(drill=True)
+            if due:
                 version=cfg["version"]
                 next_check=time.monotonic()+900
                 restore(store,cfg,strict=True)
+                if shared:
+                    store.mark_drill()
                 next_check=time.monotonic()+86400
-        except agent.TRANSIENT+(RecursionError,) as exc:
+        except capacity.Deferred as exc:
+            print("网站主机繁忙，已让出资源，稍后重试。",exc.report["reason"],flush=True)
+            delay=60
+        except agent.TRANSIENT+(RecursionError,sqlite3.Error) as exc:
             if not watch:
                 raise
             print("请检查异地配置与演练。",problem(exc),file=sys.stderr,flush=True)
@@ -350,7 +454,7 @@ def replicate(config,watch):
 
 def problem(exc):
     if isinstance(exc,vault.LowSpace):
-        return "备份磁盘空间不足"
+        return "备份磁盘空间或独立配额不足，请检查网站预留空间"
     if isinstance(exc,agent.Refused):
         return str(exc)
     if isinstance(exc,OSError):
@@ -370,12 +474,20 @@ def main():
     init.add_argument("--source",required=True)
     init.add_argument("--node",type=int,default=1)
     init.add_argument("--kib",type=int,default=256)
+    init.add_argument("--shared",action="store_true")
+    for setup in (init,sub.add_parser("enable-shared")):
+        setup.add_argument("--quota-gib",type=int,default=200)
+    for op in ("protect","unprotect"):
+        sub.add_parser(op).add_argument("point")
+    sub.add_parser("audit")
     for cmd in (init,sub.add_parser("pin")):
         cmd.add_argument("--launch",type=Path,required=True)
         cmd.add_argument("--sha256",required=True)
     recover=sub.add_parser("recover")
     recover.add_argument("destination",type=Path)
-    recover.add_argument("--before",type=int,help="exclusive capture finish time (Unix seconds)")
+    selection=recover.add_mutually_exclusive_group()
+    selection.add_argument("--before",type=int,help="exclusive capture finish time (Unix seconds)")
+    selection.add_argument("--point",help="exact retained point id")
     args=parser.parse_args()
     config=args.config.absolute()
     if args.op=="serve":
@@ -386,18 +498,37 @@ def main():
         private(config.parent)
         require(not any(config.parent.iterdir()),"请为独立副本准备空目录")
         cfg=dict(group=args.group,source=args.source,node=args.node,kib=args.kib,version=args.sha256)
+        validate_config(dict(cfg,quotaGiB=args.quota_gib))
         pin(config,cfg,args.launch)
+        if args.shared:
+            enable_shared(config,args.quota_gib)
         print("已保存离线恢复程序，请立即执行 sync 和 check")
+        return
+    if args.op=="enable-shared":
+        enable_shared(config,args.quota_gib)
         return
     if args.op in ("run","sync"):
         replicate(config,args.op=="run")
         return
     store,cfg=open_replica(config)
-    if args.op=="pin":
+    if args.op in ("protect","unprotect","audit"):
+        require(cfg.get("shared"),"请先启用长期备份")
+        if args.op=="audit":
+            print("完整核验通过",store.audit(),"个恢复点")
+        else:
+            store.protect(args.point,args.op=="protect")
+            print("本机恢复点保护状态已更新")
+    elif args.op=="pin":
         pin(config,dict(cfg,version=args.sha256),args.launch,store)
     elif args.op=="list":
         with store.locked():
             print("下列批次仅列清单，恢复时逐块校验")
+            if cfg.get("shared"):
+                state=store.load()
+                for row in state["rows"]:
+                    print(time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(row["start"])),
+                          row["id"],"已保护" if row["id"] in state["holds"] else "")
+                return
             try:
                 entries=store.generations()
             except vault.Damaged:
@@ -409,7 +540,7 @@ def main():
     elif args.op=="check":
         restore(store,cfg)
     elif args.op=="recover":
-        restore(store,cfg,args.destination,args.before)
+        restore(store,cfg,args.destination,args.before,point=args.point)
         print("已交付独立恢复目录，请先永久隔离旧组，再向空白新机导入")
 
 

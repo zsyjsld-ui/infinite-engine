@@ -47,6 +47,87 @@ export function offsiteSummary(r,stale=false) {
   return point+' · '+duration(r.confirmedAge)+'前确认 · 新传分块 '+bytes(r.sent);
 }
 
+const tierNames=['五分钟','小时','每日','每周','每月'];
+
+export function historyView(h,tier='',date='',chosen='') {
+  const all=h?.points||[], points=all.filter(([at,,kind])=>{
+    if(tier==='held'?kind<8:tier!=='' && (kind&7)!==Number(tier)) return false;
+    if(!date) return true;
+    const day=new Date(at*1000);
+    return [day.getFullYear(),String(day.getMonth()+1).padStart(2,'0'),
+      String(day.getDate()).padStart(2,'0')].join('-')===date;
+  });
+  const row=points.find(p=>p[1]===chosen) || (!chosen?points[0]:null);
+  const id=row?.[1],held=row?.[2]>=8;
+  const size=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GiB':bytes(n);
+  const total=h.omitted||all.length;
+  const protectedCount=all.filter(p=>p[2]>=8).length;
+  const title=total+' 个恢复点 · '+(h.omitted?'请在异地端查看列表':'已锁定 '+protectedCount+' 个');
+  const space='已用约 '+size(h.used)+' / '+size(h.cap)+' · 扣除网站预留后可再用约 '+size(h.available);
+  const command=/^[a-f0-9]{24}$/.test(id||'')?
+    'python3 -I -B /opt/infinite-fleet/offsite.py recover /srv/rescue/recover-'+id+' --point '+id:'';
+  return {points,row,held,title,space,command,full:protectedCount>=64};
+}
+
+function historyPanel($,protect) {
+  const box=$('historyBox'),tier=$('historyTier'),date=$('historyDay'),select=$('historyPoint');
+  const lock=$('historyLock'),command=$('historyCommand'),message=$('historyResult');
+  let state,busy,chosen='',group='',key='';
+  const when=at=>at?new Date(at*1000).toLocaleString():'尚无记录';
+  function update(s,waiting) {
+    state=s;
+    busy=waiting;
+    const r=s?.offsite,h=r?.history;
+    box.hidden=!h;
+    if(!h) {lock.disabled=true;return}
+    if(group!==s.group) {
+      chosen=key=tier.value=date.value=message.textContent='';
+      group=s.group;
+    }
+    const v=historyView(h,tier.value,date.value,chosen);
+    $('historyTitle').textContent='历史恢复点 · '+v.title;
+    $('historySpace').textContent=v.space;
+    $('historyVerified').textContent='上次隔离开服成功 '+when(h.checked)+' · 分批巡检完成 '+when(h.reviewed)+' · 手动全库核验完成 '+when(h.audit);
+    const warning=h.available<2147483648?'剩余空间紧张，请检查配额和网站预留。':'';
+    const alert=h.alert?'巡检发现恢复点 '+h.alert+' 异常，已暂停回收。请在异地端修复后执行 audit。':'';
+    $('historyWarning').textContent=alert+warning+(r.unknown || s.stale || r.confirmedAge>900?
+      '当前为历史回执，请在异地端确认最新状态。':'');
+    const signature=JSON.stringify(v.points);
+    if(key!==signature) {
+      key=signature;
+      select.replaceChildren(...v.points.map(([at,id,kind])=>new Option(
+        when(at)+' · '+tierNames[kind&7]+(kind>=8?' · 已锁定':'')+' · '+id.slice(0,6),id)));
+    }
+    if(v.row) select.value=chosen=v.row[1];
+    else select.selectedIndex=-1;
+    select.disabled=!v.points.length;
+    command.value=v.command;
+    $('historyCopy').disabled=!v.command;
+    const pending=h.pending===chosen;
+    lock.textContent=v.held?'已锁定':pending?'等待异地确认':'锁定恢复点';
+    lock.disabled=!!(waiting || s.busy || s.stale || r.unknown || r.confirmedAge>900 ||
+      !v.command || v.held || h.pending || v.full || h.alert===chosen);
+    $('historyHint').textContent=!v.points.length?'没有符合条件的恢复点。':
+      !v.row?'所选恢复点已不在列表中，请重新选择。':
+      h.pending?'保护请求已排队，待下一轮同步确认。':
+      v.held?'此批次不会自动过期。只能在异地端解除锁定。':
+      v.full?'已锁定 64 个恢复点，请在异地端核对。':'锁定后不随时间自动清理。';
+  }
+  tier.onchange=date.onchange=()=>{chosen=message.textContent='';update(state,busy)};
+  select.onchange=()=>{chosen=select.value;message.textContent='';update(state,busy)};
+  $('historyCopy').onclick=async()=>{
+    try {
+      await navigator.clipboard.writeText(command.value);
+      message.textContent='已复制。在异地备份目录执行，只生成新目录。';
+    } catch {
+      command.select();
+      message.textContent='请复制已选中的命令。';
+    }
+  };
+  lock.onclick=()=>{if(!lock.disabled) protect(chosen)};
+  return update;
+}
+
 const drillAdvice={
   transfer:'正在校验或接收异地备份，完成后自动重试。',
   host:'等待确认首机的存档历史和运行版本，请检查 SSH 和版本助手。',
@@ -262,6 +343,26 @@ export function releases({$,api,confirmChange,onLoginLimits}) {
       $('deliveryResult').textContent='修改未确认，请刷新后重试。';
     } finally {pending=false;render(view)}
   };
+  const history=historyPanel($,async id=>{
+    const s=view;
+    if(!s || pending || !await confirmChange('锁定历史恢复点',[
+        '编号 '+id,'异地端将在下次同步时复核并锁定。解除锁定须在异地端操作。'])) return;
+    const result=$('historyResult');
+    if(pending || view?.nonce!==s.nonce || view.group!==s.group) {
+      result.textContent='状态已变化，请重新核对。';
+      return;
+    }
+    pending=true;
+    render(s);
+    try {
+      const reply=JSON.parse(await api('releases',[s.group,s.nonce,'protect',id].join('/')));
+      ++revision;
+      result.textContent='';
+      render(reply);
+    } catch {
+      result.textContent='操作未确认，请刷新后核对。';
+    } finally {pending=false;render(view)}
+  });
   function render(s) {
     view=s;
     $('deliveryBox').hidden=!s?.delivery;
@@ -284,6 +385,7 @@ export function releases({$,api,confirmChange,onLoginLimits}) {
     }
     onLoginLimits(s?.stale?null:s?.loginLimits);
     $('backupBox').hidden=!starter;
+    history(starter?s:null,pending);
     $('drillBox').hidden=!starter || !s?.drill;
     if(starter && s?.drill) {
       const d=drillSummary(s.drill);

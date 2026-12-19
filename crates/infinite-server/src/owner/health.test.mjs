@@ -248,7 +248,21 @@ test('map failure wins over ingress and bandwidth advice even when role storage 
   assert.equal(state({checkpoints:{count:1,blocked:0,rows:[rows[1]]}}).color,'green');
 });
 
-import {backupSummary,offsiteSummary,drillSummary,acceptanceSummary,browserSummary} from './releases.mjs';
+import {backupSummary,offsiteSummary,historyView,drillSummary,acceptanceSummary,browserSummary} from './releases.mjs';
+
+test('retained points filter by local date and never change a missing recovery selection',()=>{
+  const older='a'.repeat(24),latest='b'.repeat(24);
+  const at=Math.floor(new Date(2026,11,18,15,5).getTime()/1000);
+  const h={used:1024,available:4*2**30,cap:200*2**30,points:[[at,latest,0],[at-86400,older,10]]};
+  assert.equal(historyView(h).row[1],latest);
+  assert.equal(historyView(h,'2').row[1],older);
+  assert.equal(historyView(h,'held').held,true);
+  assert.match(historyView(h,'','2026-12-17').command,new RegExp('--point '+older+'$'));
+  assert.equal(historyView(h,'0','',older).command,'');
+  assert.equal(historyView(h,'','2026-12-15').points.length,0);
+  assert.match(historyView(h).space,/200.0 GiB.*4.0 GiB/);
+  assert.equal(historyView({...h,points:[[at,'bad id',1]]}).command,'');
+});
 
 test('a new offsite receipt cannot make an old snapshot recent',()=>{
   const ok={age:110,confirmedAge:10,sent:0};

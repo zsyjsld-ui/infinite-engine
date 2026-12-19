@@ -235,6 +235,7 @@ fn release_group(body:&str)->Option<&str> {
     match op {
         "delivery" if matches!(tag,"all"|"auto") || (tag.len()<=6 && !tag.starts_with('0') &&
             tag.bytes().all(|b|b.is_ascii_digit()) && tag.parse::<u32>().is_ok_and(|n|(256..=100000).contains(&n)))=>Some(group),
+        "protect" if tag.len()==24 && tag.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))=>Some(group),
         "rollback"|"recover" if tag=="-"=>Some(group),
         "publish"|"rollout" if tag.len()<=64 && tag.as_bytes().first()?.is_ascii_alphanumeric() &&
             tag.bytes().all(|b|b.is_ascii_alphanumeric() || b"._-".contains(&b))=>Some(group),
@@ -245,10 +246,10 @@ fn release_group(body:&str)->Option<&str> {
 #[test]
 fn release_commands_never_accept_paths_or_free_form_arguments() {
     let head="123456789abc/0123456789abcdef0123456789abcdef";
-    for op in ["publish/v2.1","rollout/v2.1","recover/-","rollback/-","delivery/all","delivery/auto","delivery/2048"] {
+    for op in ["protect/0123456789abcdef01234567","publish/v2.1","rollout/v2.1","recover/-","rollback/-","delivery/all","delivery/auto","delivery/2048"] {
         assert_eq!(release_group(&format!("{head}/{op}")),Some("123456789abc"));
     }
-    for op in ["publish/..","rollout/x/y","publish/-a","rollback/v2","run/foo","publish/a b","delivery/AUTO","delivery/auto/0","delivery/0","delivery/0256","delivery/100001","delivery/+500","recover/-\\n"] {
+    for op in ["protect/0123","protect/0123456789abcdef0123456Z","unprotect/0123456789abcdef01234567","publish/..","rollout/x/y","publish/-a","rollback/v2","run/foo","publish/a b","delivery/AUTO","delivery/auto/0","delivery/0","delivery/0256","delivery/100001","delivery/+500","recover/-\\n"] {
         assert!(release_group(&format!("{head}/{op}")).is_none());
     }
 }

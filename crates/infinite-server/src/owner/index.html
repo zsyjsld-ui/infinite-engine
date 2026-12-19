@@ -59,6 +59,29 @@
           <p id="backupTransfer" class="muted"></p>
           <p id="backupRisk"></p>
           <p id="offsiteDetail"></p>
+          <details id="historyBox" hidden>
+            <summary id="historyTitle"></summary>
+            <p id="historySpace"></p>
+            <p id="historyVerified" class="muted"></p>
+            <p id="historyWarning" role="status"></p>
+            <div class="historyControls">
+              <select id="historyTier" aria-label="留存层级">
+                <option value="">全部层级</option><option value="held">已锁定</option>
+                <option value="0">五分钟</option><option value="1">小时</option>
+                <option value="2">每日</option><option value="3">每周</option><option value="4">每月</option>
+              </select>
+              <input type="date" id="historyDay" aria-label="按本地日期筛选">
+              <select id="historyPoint" aria-label="恢复时间和编号"></select>
+              <button class="btn" id="historyLock">锁定恢复点</button>
+            </div>
+            <p id="historyHint" class="muted"></p>
+            <div class="historyControls">
+              <input id="historyCommand" readonly aria-label="在异地备份目录执行的恢复命令">
+              <button class="btn" id="historyCopy">复制恢复命令</button>
+            </div>
+            <p class="muted">恢复命令在异地端校验并试开服，只导出新目录。接管前必须永久隔离旧组。</p>
+            <p id="historyResult" role="status"></p>
+          </details>
           <p class="note" id="backupTip"></p>
         </div>
       </article>

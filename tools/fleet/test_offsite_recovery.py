@@ -112,7 +112,7 @@ PermitTTY no
                 daemon.wait(timeout=5)
 
 
-def run(binary):
+def run(binary,shared=False):
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp)
@@ -128,7 +128,8 @@ def run(binary):
             upstream=vault.Vault(source/"fleet.json")
             latest,prior=upstream.generations()
             proofs=[(source/f"proof-{i}").read_bytes() for i in range(2)]
-            subprocess.run(cmd+["init","--launch",str(binary),"--sha256",agent.digest(binary),
+            options=["--shared"] if shared else []
+            subprocess.run(cmd+["init",*options,"--launch",str(binary),"--sha256",agent.digest(binary),
                            "--source","resource-test","--group",group],check=True)
             store,cfg=offsite.open_replica(config)
             with loopback(source) as env:
@@ -137,23 +138,39 @@ def run(binary):
                     subprocess.run(cmd+["sync"],env=env,timeout=60,check=True)
                     ack=json.loads((upstream.root/"offsite.json").read_bytes())
                     require(ack["at"]==entries[0]["start"],"确认时间不符")
-            head,old=store.generations()
-            require(head["sent"]==0 and head["lanes"]==latest["lanes"] and old["lanes"]==prior["lanes"],
+                    if shared and len(entries)==1:
+                        key=ack["history"]["points"][0][1]
+                        fleet.save(upstream.root/"protect.json",dict(id=key))
+            if shared:
+                state=store.load()
+                require(state["holds"]==[key] and len(state["rows"])==2,"保护请求未确认")
+                head,old=map(store.read_point,state["rows"])
+                store.audit()
+                store.sweep(int(time.time()))
+            else:
+                head,old=store.generations()
+            require(ack["sent"]==0 and head["lanes"]==latest["lanes"] and old["lanes"]==prior["lanes"],
                     "增量备份验证失败")
         require(not source.exists(),"模拟源盘仍存在")
         print("source and SSH removed, verified lanes",len(head["lanes"]),flush=True)
         subprocess.run(cmd+["pin","--launch",str(receiver/cfg["version"]),
                             "--sha256",cfg["version"]],check=True,timeout=180)
-        for name,idx in [("latest",1),("before",0),("damaged",0)]:
+        for name,idx in [("latest",1),("point" if shared else "before",0),("damaged",0)]:
             if name=="damaged":
                 unique=set(offsite.keys(head))-set(offsite.keys(old))
                 (store.blocks/next(iter(unique))).write_bytes(b"broken")
-                store.path.unlink()
+                if shared:
+                    store.load()
+                    (store.root/("series"+store.slot)).unlink()
+                else:
+                    store.path.unlink()
             dest=root/name
             dest.mkdir()
             recover=dest/"data/node-1/recover"
             recover.parent.mkdir(parents=True)
             options=["--before",str(head["finish"])] if name=="before" else []
+            if name=="point":
+                options=["--point",key]
             subprocess.run(cmd+["recover",str(recover),*options],check=True,timeout=180)
             (dest/"proof.json").write_bytes(proofs[idx])
             isolated(dest,receiver/cfg["version"],"--resume")
@@ -166,4 +183,6 @@ if __name__=="__main__":
     else:
         parser=argparse.ArgumentParser(description=__doc__)
         parser.add_argument("binary",type=Path)
-        run(parser.parse_args().binary.resolve(strict=True))
+        parser.add_argument("--shared",action="store_true")
+        args=parser.parse_args()
+        run(args.binary.resolve(strict=True),args.shared)

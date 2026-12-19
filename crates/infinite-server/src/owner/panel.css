@@ -235,6 +235,15 @@ nav{gap:4px}nav button svg{display:none}#guide>.body{padding-block:17px}
 .lane{font-size:13px;color:var(--ink);background:#ecf8f5;padding:10px;border-radius:8px;margin-top:10px}
 
 #backupBox,#releaseBox,#entryBox{margin-bottom:18px}
+#historyBox{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+#historyTitle{cursor:pointer;color:var(--green);font-weight:600}
+#historyBox p:not(:empty){margin-top:7px;overflow-wrap:anywhere}
+#historyWarning{color:#99500a}
+.historyControls{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.historyControls>*{min-width:0;max-width:100%}
+#historyPoint,#historyCommand{flex:1 1 255px}
+#historyCommand{cursor:text;font:13px monospace}
+@media(max-width:540px){.historyControls>*{flex:auto}.historyControls button{width:100%}}
 #entryRows p{display:grid;grid-template-columns:185px minmax(0,1fr);align-items:center;gap:12px;line-height:1.6}
 #entryRows p+p{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
 #entryRows .pill{justify-self:start}

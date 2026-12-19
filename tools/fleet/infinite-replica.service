@@ -1,0 +1,29 @@
+[Unit]
+Description=Independent game save archive on a shared host
+After=network-online.target
+RequiresMountsFor=/srv/replica
+ConditionPathExists=/srv/replica/history.head
+
+[Service]
+User=replica
+WorkingDirectory=/srv/replica
+ExecStart=/usr/bin/python3 -I -B /opt/infinite-fleet/offsite.py run
+UMask=0077
+Nice=10
+CPUQuota=100%
+MemoryHigh=3G
+MemoryMax=4G
+IOWeight=20
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/srv/replica
+ReadOnlyPaths=/srv/replica/history.key
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -302,11 +302,18 @@ class Board:
     def command(self, text):
         if text == "status":
             return self.snapshot()
+        require(text.count("/")==3,"管理请求格式异常")
         group, nonce, op, name = text.split("/")
         with self.lock:
             s = self.snapshot()
             require(not s["busy"] and not s.get("stale") and group==s["group"] and nonce==s["nonce"] and
                     time.monotonic()-self.at <= 60, "状态已改变")
+            if op=="protect":
+                from offsite import request_hold
+                require(self.config.get("starter"),"需要独立分线存档组")
+                request_hold(self.folder/"backups"/group,name,s.get("offsite"))
+                self.update(nonce=secrets.token_hex(16))
+                return self.snapshot()
             if op=="delivery":
                 require(self.delivery and s["delivery"]["online"],"资源服未连接")
                 self.delivery.apply(name)
@@ -388,7 +395,12 @@ class Handler(socketserver.BaseRequestHandler):
             data=self.request.makefile("rb").read(133)
             require(len(data)<=132,"请求过长")
             reply=self.server.board.command(data.decode("ascii"))
-            body=json.dumps(reply, ensure_ascii=False).encode()
+            body=json.dumps(reply,ensure_ascii=False,separators=(",",":")).encode()
+            # Keep version management available even at the portal limit.
+            if len(body)>65536 and (reply.get("offsite") or {}).get("history"):
+                history=reply["offsite"]["history"]
+                history["omitted"]=len(history.pop("points"))
+                body=json.dumps(reply,ensure_ascii=False,separators=(",",":")).encode()
         except TRANSIENT:
             body=b"busy"
         self.request.sendall(body)

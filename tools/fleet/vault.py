@@ -557,6 +557,11 @@ class Vault:
         with self.locked():
             return self._recovery()
 
+    def generation(self,index):
+        entries=self.generations()
+        require(type(index) is int and 0<=index<len(entries),"没有这次备份")
+        return entries[index]
+
     def export(self,folder,generation=0,*,host=None,before=None):
         # Pin the selected catalogue only while copying. A concurrent capture
         # can keep downloading, and need not wait for the rehearsal to boot.
@@ -567,9 +572,7 @@ class Vault:
                 item,index,mirror=self._recovery(before)
                 describe(item,index,mirror)
             else:
-                entries=self.generations()
-                require(0<=generation<len(entries),"没有这次备份")
-                item=entries[generation]
+                item=self.generation(generation)
                 identity=self.verify(item)
             if host is not None:
                 require(host["group"]==self.group and identity==host["backupId"] and
