@@ -186,6 +186,46 @@ fn wrong_mode_cannot_spend_a_grant_even_after_restart_or_lost_ack() {
 }
 
 #[test]
+fn shared_shutdown_keeps_the_receipt_through_a_slow_sync() {
+    let temp = Temp::new("slow-shutdown");
+    let home = peers(HOME);
+    let mut journal = Journal::create(&temp.0, [4; 16], Default::default()).unwrap();
+    let records = journal.records().clone();
+    journal.set_fault_hook(Some(Arc::new(|point| {
+        if point.sequence == 2 && point.stage == IoStage::AfterWrite {
+            // Outlast the former five-second shutdown deadline.
+            std::thread::sleep(Duration::from_millis(5300));
+        }
+        Ok(())
+    })));
+    let service = JournalService::start(journal, Default::default()).unwrap();
+    let hub = SharedJournalHub::from_service(service, GroupCommitCoordinator::default());
+    let mut ledger = Ledger::attach_shared(&temp.0, HOME, Default::default(), &records, &hub).unwrap();
+    let p = issue(&mut ledger).unwrap();
+    ledger.flush_batches().unwrap();
+    let start = std::time::Instant::now();
+    while ledger.poll_confirmed().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let r = receipt(&p, FAIR);
+    ledger.stage_redeem_attestation(&home, &r).unwrap();
+    assert_eq!(ledger.confirmed_balance(7).total_honor, 0);
+    assert!(!ledger.confirms_redemption(&home, &r));
+    let result = ledger.shutdown();
+    hub.shutdown().unwrap();
+    let mut recovered = temp.open();
+    assert_eq!(recovered.confirmed_balance(7).total_honor, 60);
+    assert!(recovered.confirms_redemption(&home, &r));
+    assert!(recovered.stage_redeem_attestation(&home, &r).is_err());
+    recovered.shutdown().unwrap();
+    assert!(matches!(
+        result.unwrap().as_slice(),
+        [ConfirmedSovereignEvent::SettlementCommitted { grant_id, .. }] if *grant_id == r.outbound_grant_id
+    ));
+}
+
+#[test]
 fn failed_directory_sync_does_not_publish_spendable_rewards_or_passports() {
     let temp = Temp::new("sync");
     let home = peers(HOME);
@@ -257,12 +297,10 @@ fn failed_directory_sync_does_not_publish_spendable_rewards_or_passports() {
     ledger.shutdown().unwrap();
 }
 
-#[test]
-fn uncertain_legacy_migration_cannot_start_a_shared_ledger() {
+fn legacy_balance(temp: &Temp) -> (Journal, infinite_store::Records) {
     use infinite_server::sovereign_store::TABLE_SOVEREIGN_ACCOUNT;
     use infinite_store::{RecordKey, Records};
 
-    let temp = Temp::new("migration");
     let mut balance = [0; 40];
     balance[..8].copy_from_slice(&75u64.to_le_bytes());
     let records = Records::from([(
@@ -272,9 +310,40 @@ fn uncertain_legacy_migration_cannot_start_a_shared_ledger() {
         },
         Arc::from(balance),
     )]);
-    let mut journal =
-        Journal::create_with_records(&temp.0, [4; 16], records.clone(), Default::default())
-            .unwrap();
+    let journal = Journal::create_with_records(&temp.0, [4; 16], records.clone(), Default::default())
+        .unwrap();
+    (journal, records)
+}
+
+#[test]
+fn slow_legacy_migration_waits_for_the_confirmed_balance() {
+    let temp = Temp::new("slow-migration");
+    let (mut journal, records) = legacy_balance(&temp);
+    journal.set_fault_hook(Some(Arc::new(|point| {
+        if point.stage == IoStage::BeforeDirectorySync {
+            std::thread::sleep(Duration::from_millis(5300));
+        }
+        Ok(())
+    })));
+    let service = JournalService::start(journal, Default::default()).unwrap();
+    let hub = SharedJournalHub::from_service(service, GroupCommitCoordinator::default());
+    let result = Ledger::attach_shared(&temp.0, HOME, Default::default(), &records, &hub);
+    hub.shutdown().unwrap();
+    let ledger = result.unwrap();
+    assert_eq!(ledger.confirmed_balance(7).total_currency, 75);
+    assert_eq!(ledger.confirmed_mark().sequence, 1);
+    ledger.shutdown().unwrap();
+    drop(hub);
+    let ledger = temp.open();
+    assert_eq!(ledger.confirmed_balance(7).total_currency, 75);
+    assert_eq!(ledger.confirmed_mark().sequence, 1);
+    ledger.shutdown().unwrap();
+}
+
+#[test]
+fn uncertain_legacy_migration_cannot_start_a_shared_ledger() {
+    let temp = Temp::new("migration");
+    let (mut journal, records) = legacy_balance(&temp);
     journal.set_fault_hook(Some(Arc::new(|point| {
         if point.stage == IoStage::BeforeDirectorySync {
             Err(std::io::Error::other("simulated migration sync failure"))

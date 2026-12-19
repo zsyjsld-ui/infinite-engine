@@ -716,27 +716,29 @@ fn shared_journal_hub_coalesces_business_and_sovereign_tables_into_single_wal() 
     // Poll both clients in arbitrary order: neither steals the other's completion receipt!
     let mut biz_done = false;
     let mut sov_done = false;
-    for _ in 0..100 {
+    // Bound a lost receipt without assuming a 200 ms fsync on shared storage.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
         for out in biz_client.poll_outcomes().unwrap() {
-            if out.tx_id == biz_tx {
-                assert!(out.result.is_ok());
-                biz_done = true;
-            }
+            assert_eq!(out.tx_id, biz_tx);
+            out.result.unwrap();
+            assert!(!biz_done, "duplicate business receipt");
+            biz_done = true;
         }
         for ev in sov_ledger.poll_confirmed().unwrap() {
-            if matches!(
+            assert!(matches!(
                 ev,
                 infinite_server::sovereign_store::ConfirmedSovereignEvent::PassportCommitted { .. }
-            ) {
-                sov_done = true;
-            }
+            ));
+            assert!(!sov_done, "duplicate passport receipt");
+            sov_done = true;
         }
         if biz_done && sov_done {
             break;
         }
+        assert!(std::time::Instant::now() < deadline, "business={biz_done}, passport={sov_done}");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(biz_done && sov_done);
 
     // Redeem attestation too while sharing the hub.
     let mut att = FederatedAttestationWire {
@@ -770,20 +772,19 @@ fn shared_journal_hub_coalesces_business_and_sovereign_tables_into_single_wal() 
         }])
         .unwrap();
     biz_client.flush_batches().unwrap();
-    let mut biz2_done = false;
-    for _ in 0..100 {
-        if biz_client
-            .poll_outcomes()
-            .unwrap()
-            .iter()
-            .any(|o| o.tx_id == biz_tx2 && o.result.is_ok())
-        {
-            biz2_done = true;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let receipts = biz_client.poll_outcomes().unwrap();
+        if !receipts.is_empty() {
+            assert_eq!(receipts.len(), 1);
+            let receipt = receipts.into_iter().next().unwrap();
+            assert_eq!(receipt.tx_id, biz_tx2);
+            receipt.result.unwrap();
             break;
         }
+        assert!(std::time::Instant::now() < deadline, "second business receipt missing");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(biz2_done);
 
     hub.shutdown().unwrap();
 

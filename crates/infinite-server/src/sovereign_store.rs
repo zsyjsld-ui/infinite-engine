@@ -301,12 +301,16 @@ impl LedgerStoreBackend {
             Self::Exclusive { batcher, service } => batcher.stage_for_service(changes, service),
             Self::Shared { client } => client.stage(changes),
         }
-        .map_err(|error| match error {
+        .map_err(Self::stage_error)
+    }
+
+    fn stage_error(error: StageError) -> StoreLedgerError {
+        match error {
             StageError::QueueFull => StoreLedgerError::Submit(SubmitError::Full),
             StageError::Oversize => StoreLedgerError::Submit(SubmitError::Oversize),
             StageError::Closed => StoreLedgerError::Submit(SubmitError::Closed),
             StageError::EmptyChanges | StageError::DuplicateKeyWithinTransaction => StoreLedgerError::CorruptRecord,
-        })
+        }
     }
 
     fn flush_batches(&mut self) -> Result<(usize, usize), SubmitError> {
@@ -512,12 +516,11 @@ impl DurableSovereignLedger {
         ], initial_records).map_err(|_| StoreLedgerError::Submit(SubmitError::Closed))?;
         if !migration.is_empty() {
             migration.sort_by_key(|c| c.key);
-            let mig_tx = client
-                .stage(migration)
-                .map_err(|_| StoreLedgerError::Submit(SubmitError::Full))?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mig_tx = client.stage(migration).map_err(LedgerStoreBackend::stage_error)?;
+            // Admission has succeeded. A slow sync is neither a rejection nor
+            // proof of durability. Keep this client until its receipt arrives.
             loop {
-                let _ = client.flush_batches();
+                let flush = client.flush_batches();
                 let outs = client.poll_outcomes().map_err(StoreLedgerError::Service)?;
                 if let Some(done) = outs.into_iter().find(|o| o.tx_id == mig_tx) {
                     match done.result {
@@ -525,8 +528,9 @@ impl DurableSovereignLedger {
                         Err(e) => return Err(StoreLedgerError::Journal(e)),
                     }
                 }
-                if std::time::Instant::now() >= deadline {
-                    return Err(StoreLedgerError::Submit(SubmitError::Full));
+                match flush {
+                    Ok(_) | Err(SubmitError::Full) => {}
+                    Err(error) => return Err(StoreLedgerError::Submit(error)),
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -925,13 +929,14 @@ impl DurableSovereignLedger {
         if failures.is_empty() { Ok(events) } else { Err(StoreLedgerError::CommitFailures { committed: events, failures }) }
     }
 
-    /// Gracefully flush and join the underlying `JournalService` worker thread.
+    /// Block until pending writes resolve or the store reports a terminal error.
+    /// Run off the tick thread. Shared clients must drain before the hub closes,
+    /// since dropping a client discards its inbox without cancelling its writes.
     pub fn shutdown(mut self) -> Result<Vec<ConfirmedSovereignEvent>, StoreLedgerError> {
         let mut committed = Vec::new();
         let mut failures = Vec::new();
         let mut cause = None;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !self.pending_ops.is_empty() && std::time::Instant::now() < deadline {
+        while !self.pending_ops.is_empty() {
             match self.backend.flush_batches() {
                 Ok(_) | Err(SubmitError::Full) => {}
                 Err(error) => { cause = Some(StoreLedgerError::Submit(error)); break; }
