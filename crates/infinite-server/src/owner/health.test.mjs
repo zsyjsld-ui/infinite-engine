@@ -250,6 +250,15 @@ test('map failure wins over ingress and bandwidth advice even when role storage 
 
 import {backupSummary,drillSummary,acceptanceSummary,browserSummary} from './releases.mjs';
 
+test('failed storage and damaged backup checks cannot turn green',()=>{
+  for(const [reason,pattern] of [['space',/空间不足.*配额/],['damaged',/校验异常.*vault.py check/]]) {
+    const info=backupSummary({ok:false,active:false,at:100,age:0,reason});
+    assert.equal(info.recent,false);
+    assert.match(info.risk,pattern);
+    assert.match(info.risk,/暂停版本切换/);
+  }
+});
+
 test('backup age comes from the last verified batch and progress estimates only this lane',()=>{
   const b={ok:true,active:true,at:100,age:300,transfer:{
     stage:'transfer',lane:2,count:4,sent:1024,reused:1048576,remaining:2200,rate:1024}};

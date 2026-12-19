@@ -530,6 +530,23 @@ class ReleaseTest(unittest.TestCase):
         (v.blocks/item["lanes"][0]["blocks"][0]).write_bytes(b"bad")
         sample(False)
 
+    def test_backup_board_distinguishes_storage_pressure_from_damage(self):
+        import errno
+        b=self.starter_board()
+        self.seed(b)
+        class Done(Exception):
+            pass
+        for failure,reason in ((vault.LowSpace("reserve"),"space"),
+                               (OSError(errno.ENOSPC,"full"),"space"),
+                               (OSError(errno.EDQUOT,"quota"),"space"),
+                               (vault.Damaged("checksum"),"damaged")):
+            with patch.object(vault,"tunnel"),patch.object(vault.Vault,"capture",side_effect=failure), \
+                    patch.object(web.time,"sleep",side_effect=Done),self.assertRaises(Done):
+                b.backups(None)
+            state=b.snapshot()["backup"]
+            self.assertFalse(state["ok"] or state["active"])
+            self.assertEqual(state["reason"],reason)
+
     def test_progress_never_refreshes_or_revalidates_the_previous_recovery_point(self):
         b=self.starter_board()
         _,item=self.seed(b)

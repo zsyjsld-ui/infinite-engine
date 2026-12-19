@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Opt-in release companion for an authenticated resource-host portal."""
 import argparse
+import errno
 import fcntl
 import json
 import hashlib
@@ -94,14 +95,20 @@ class Board:
         self.update(starter=self.config.get("starter"))
 
     def backups(self,portal):
-        from vault import Vault, tunnel
+        from vault import Damaged, LowSpace, Vault, tunnel
         while True:
             self.backup_active.set()
             state=dict(active=True,ok=False,at=0,lanes=0,sent=0)
             try:
                 store=Vault(self.config_path)
                 require(store.group==self.config["group"],"请重启版本服务")
-                past=store.generations()
+                try:
+                    past=store.generations()
+                except Damaged:
+                    # Keep the board red. A fresh capture may repair from
+                    # the matching mirror, never from a stale generation.
+                    past=[]
+                    state["reason"]="damaged"
                 if past:
                     state.update(at=past[0]["start"],lanes=len(past[0]["lanes"]))
                     # Never infer recoverability from the age of the directory.
@@ -109,8 +116,11 @@ class Board:
                     try:
                         store.verify(past[0])
                         state["ok"]=True
+                    except Damaged:
+                        state["reason"]="damaged"
                     except TRANSIENT:
                         pass
+                del past
                 self.update(backup=state.copy())
                 def progress(transfer):
                     # A release preflight can invalidate the previous generation
@@ -120,8 +130,14 @@ class Board:
                     state["transfer"]=transfer
                 item=store.capture(tunnel(portal),progress=progress)
                 state.update(at=item["start"],lanes=len(item["lanes"]),sent=item["sent"],ok=True)
-            except TRANSIENT:
+                state.pop("reason",None)
+            except TRANSIENT as error:
                 state["ok"]=False
+                if isinstance(error,LowSpace) or (isinstance(error,OSError) and
+                                                  error.errno in (errno.ENOSPC,errno.EDQUOT)):
+                    state["reason"]="space"
+                elif isinstance(error,Damaged):
+                    state["reason"]="damaged"
             state["active"]=False
             self.update(backup=state)
             self.backup_active.clear()

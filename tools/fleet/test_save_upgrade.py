@@ -104,6 +104,9 @@ def probe():
             print("recovered",old,"resumed",recovered,"in",round(time.monotonic()-t,2),flush=True)
             require(recovered>old,"回退后角色代次未推进")
             old=recovered
+            if write:
+                latest=store.capture(call,lambda _:None)
+                require(store.generations()==[latest,item],"未保留上一批完整备份")
 
 
 def run(previous,candidate):
@@ -127,12 +130,29 @@ def run(previous,candidate):
         host=json.loads((jail/"capture.json").read_text())
         config=dict(group=host["group"],public=str(public),nodes={"1":"local"},starter=1)
         store=vault.Vault(config,jail)
-        item=store.generations()[0]
+        generations=store.generations()
+        item,prior=generations
         point=store.point(item,host["backupId"])
         stage=acceptance.check(folder,config,db["versions"],dict(db["versions"],backup=point),1,store,host)
-        require(store.generations()==[item] and store.verify(item)==host["backupId"],"原备份发生变化")
+        require(store.generations()==generations and store.verify(item)==host["backupId"],"原备份发生变化")
         require(stage is None,f"首机版本验收失败 {stage}")
         print("starter restore and rollback passed")
+        # Damage only this synthetic vault. Boot the selected older export
+        # through the actual Rust restore path, including all four lanes.
+        pinned={key for lane in prior["lanes"] for key in lane["blocks"]}
+        changed=next(key for row in item["lanes"] for key in row["blocks"] if key not in pinned)
+        (store.blocks/changed).write_bytes(b"torn")
+        rescue=folder/"rescue"
+        rescue.mkdir()
+        shutil.copyfile(public/"releases"/db["versions"]["old"]/"launch",rescue/"launch")
+        require(agent.digest(rescue/"launch")==db["versions"]["old"],"恢复程序摘要异常")
+        (rescue/"launch").chmod(0o500)
+        recovered=store.export(rescue/"data/node-1/recover",None)
+        require(recovered==prior,"选错恢复点")
+        rehearsal.runtime(rescue)
+        code,ready=rehearsal.boot(rescue,1)
+        require(code==0 and ready and store.verify(prior)==host["backupId"],"备用恢复点无法开服")
+        print("fallback generation boot passed")
 
 
 if __name__=="__main__":

@@ -32,7 +32,9 @@ export function backupSummary(b,now=Math.floor(Date.now()/1000)) {
     }
     if(p.legacy) parts.push('旧版限速');
   }
-  return {recent,risk,transfer:parts.join(' · ')};
+  const problem=b?.reason==='space'?'资源服备份空间不足，请检查磁盘和配额，保留备份目录。':
+    b?.reason==='damaged'?'备份校验异常，请保留原文件，用 vault.py check 查找完整恢复点。':'';
+  return {recent,risk:!verified && problem?problem+'暂停版本切换。':risk,transfer:parts.join(' · ')};
 }
 
 const drillAdvice={
