@@ -48,6 +48,10 @@ test('page accepts different destination geometry and restores the ticket issuer
     if(!elements.has(id))elements.set(id,{style:{},addEventListener(){},replaceChildren(){}});
     return elements.get(id);
   };
+  // A runtime's fetch implementation can lazily compile and instantiate
+  // its own HTTP parser here. Only count the exact client bytes, and only
+  // exempt modules we actually saw compiled for another purpose.
+  const unrelated = new WeakSet();
   const wasm = globalThis.WebAssembly;
   let compiled, instances = 0;
   let wall = Date.now();
@@ -56,8 +60,17 @@ test('page accepts different destination geometry and restores the ticket issuer
   const globals={
     onTestPanel:options=>extensions.push(options),
     WebAssembly: {
-      async compile(bytes) { assert.equal(compiled, undefined); return compiled = await wasm.compile(bytes); },
+      async compile(bytes) {
+        if (!Buffer.from(bytes).equals(assets['/client.wasm'])) {
+          const module = await wasm.compile(bytes);
+          unrelated.add(module);
+          return module;
+        }
+        assert.equal(compiled, undefined);
+        return compiled = await wasm.compile(bytes);
+      },
       async instantiate(module, imports) {
+        if (unrelated.has(module)) return wasm.instantiate(module, imports);
         assert.equal(module, compiled);
         instances++;
         return wasm.instantiate(module, imports);

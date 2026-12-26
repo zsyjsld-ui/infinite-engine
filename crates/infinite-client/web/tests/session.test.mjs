@@ -111,8 +111,21 @@ test('stalled fetch aborts and a late response cannot replace the winning sessio
 test('lost WS welcome or reliable clock triggers exactly one reconnect even with datagrams',t => {
   let now = 0, expired = 0;
   t.mock.method(performance,'now',()=>now);
-  t.mock.timers.enable({apis:['setInterval']});
-  const tick = n => { for (let i=0;i<n;i++) { now+=500; t.mock.timers.tick(500); } };
+  // Older mock timers reinsert an interval that clears itself inside the
+  // callback. Drive the watchdog clock directly and verify cancellation.
+  const intervals = new Set();
+  t.mock.method(globalThis,'setInterval',(fn,period) => {
+    assert.equal(period,500);
+    intervals.add(fn);
+    return fn;
+  });
+  t.mock.method(globalThis,'clearInterval',handle => assert.ok(intervals.delete(handle)));
+  const tick = n => {
+    for (let i=0;i<n;i++) {
+      now+=500;
+      for (const fn of [...intervals]) fn();
+    }
+  };
   watchSocket(()=>expired++);
   tick(15);
   assert.equal(expired,1);
@@ -127,6 +140,7 @@ test('lost WS welcome or reliable clock triggers exactly one reconnect even with
   assert.equal(expired,2);
   const stopped = watchSocket(()=>expired++);
   stopped.stop();
+  assert.equal(intervals.size,0);
   tick(20);
   assert.equal(expired,2);
 });
