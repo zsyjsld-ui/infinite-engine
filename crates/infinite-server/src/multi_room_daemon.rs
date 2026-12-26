@@ -900,6 +900,8 @@ impl MultiRoomEdgeServer {
         group_limit: usize,
         world: Option<(Arc<crate::quorum::Fence>,Arc<crate::quorum::world::reconnect::Gate>)>,
     ) -> Result<Self, String> {
+        let mut config = config;
+        crate::node_limits::constrain(&mut config);
         let listener = TcpListener::bind(config.bind_addr)
             .await
             .map_err(|e| format!("bind {}: {e}", config.bind_addr))?;

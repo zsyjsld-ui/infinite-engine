@@ -28,6 +28,8 @@ pub mod webtransport_gateway;
 mod adaptive;
 mod capacity;
 mod deployment;
+mod node_limits;
+mod slow_frame;
 pub use deployment::DeploymentProfile;
 pub use capacity::{
     CapacityAssessment, CapacityDiagnostics, CapacityPressure, CapacityReport, QuicSummary,

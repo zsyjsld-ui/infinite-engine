@@ -1969,6 +1969,7 @@ impl ManagedWorldShard for BattleWorldShard {
         self.player_entities_scratch.clear();
         self.player_entities_scratch
             .extend(self.players.values().map(|p| p.entity));
+        let hook = Instant::now();
         self.application
             .before_step(&mut self.runtime, &self.player_entities_scratch)?;
         let simulation_start = Instant::now();
@@ -2251,6 +2252,9 @@ impl ManagedWorldShard for BattleWorldShard {
         }
 
         let completed = Instant::now();
+        crate::slow_frame::record(self.shard_id, &self.label, self.players.len(),
+            self.runtime.movement().world().len(), || self.application.boss_damage_rates().len(),
+            [t0, hook, simulation_start, publication_start, completed]);
         self.phase_ns[0] += (simulation_start - t0).as_nanos() as u64;
         self.phase_ns[1] += (publication_start - simulation_start).as_nanos() as u64;
         self.phase_ns[2] += (completed - publication_start).as_nanos() as u64;

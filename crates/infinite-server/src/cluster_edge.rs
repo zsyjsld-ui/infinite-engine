@@ -991,11 +991,22 @@ impl HybridEdgeNode {
             r_bw = r_bw.saturating_add(room.demand.egress_kbps);
             r_mem = r_mem.saturating_add(room.demand.memory_mib);
         }
+        let pooled = crate::node_limits::pooled();
+        let (mut idle_cpu, mut idle_bw) = (0_u32, 0_u32);
         for shard in self.world_map_shards.values() {
-            r_cpu = r_cpu.saturating_add(shard.demand.cpu_millicores);
-            r_bw = r_bw.saturating_add(shard.demand.egress_kbps);
-            r_mem = r_mem.saturating_add(shard.demand.memory_mib);
+            let d = &shard.demand;
+            if pooled && !d.migratable && matches!(d.archetype, GameArchetype::OpenWorldGatewayShard) {
+                idle_cpu = idle_cpu.saturating_add(d.cpu_millicores);
+                idle_bw = idle_bw.saturating_add(d.egress_kbps);
+            } else {
+                r_cpu = r_cpu.saturating_add(d.cpu_millicores);
+                r_bw = r_bw.saturating_add(d.egress_kbps);
+            }
+            r_mem = r_mem.saturating_add(d.memory_mib);
         }
+        let idle = crate::node_limits::idle_reserve(self.capacity, idle_cpu, idle_bw);
+        r_cpu = r_cpu.saturating_add(idle.0);
+        r_bw = r_bw.saturating_add(idle.1);
         for demand in self.gateway_leases.values().map(|(_, demand)| demand)
             .chain(self.migrating.values().map(|migration| &migration.demand))
         {

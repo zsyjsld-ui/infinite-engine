@@ -81,7 +81,8 @@ impl Saved {
         let input = data.parse::<Profile>().map_err(|_| 400u16)?;
         let (threads, cpu, net, margin) = input.values();
         let net = net.or(self.pending.values().2).unwrap();
-        if cpu > 1_000_000 || net > 1_000_000_000 || margin > self.ceiling {
+        if cpu > 1_000_000 || net > 1_000_000_000 || margin > self.ceiling
+            || !crate::node_limits::permitted(threads, cpu, net) {
             return Err(422);
         }
         if u64::from(net) < self.minimum_kbps || u64::from(cpu)*u64::from(margin)/10000 < self.required_cpu {
@@ -120,18 +121,21 @@ impl Prepared {
     }
 
     fn prepare(dir: impl AsRef<Path>, config: &mut UnifiedEdgeConfig, required_cpu: u64, required_net: u64) -> io::Result<Self> {
-        let bps = u64::from(config.capacity.safe_egress_watermark_bps);
+        let mut bounded = config.clone();
+        crate::node_limits::constrain(&mut bounded);
+        let bps = u64::from(bounded.capacity.safe_egress_watermark_bps);
         if bps==0 {return Err(io::Error::other("invalid egress safety margin"))}
         let minimum_kbps = (required_net*10000).div_ceil(bps);
         let id = config.node_id.0;
-        let ceiling = config.capacity.safe_cpu_watermark_bps;
+        let ceiling = bounded.capacity.safe_cpu_watermark_bps;
         fs::create_dir_all(dir.as_ref())?;
         let path = dir.as_ref().canonicalize()?.join(format!("infinite-deploy-node-{id}.toml"));
         let original = read(&path)?;
-        let mut candidate = config.clone();
+        let mut candidate = bounded;
         if let Some(text) = &original {
             text.parse::<Profile>().map_err(io::Error::other)?.apply(&mut candidate);
         }
+        crate::node_limits::constrain(&mut candidate);
         if u64::from(candidate.capacity.safe_cpu_ceiling_mcpu()) < required_cpu ||
             u64::from(candidate.capacity.total_egress_kbps) < minimum_kbps {
             return Err(io::Error::other("insufficient capacity for the configured host"));

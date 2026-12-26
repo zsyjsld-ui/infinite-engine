@@ -90,7 +90,13 @@ impl Node {
             self.egress.set_join_burst(host.admission.protecting(now));
             let total = self.work.sample(now, host.edge_transform_ns.load(Ordering::Relaxed), self.safe_mcpu);
             let effort = self.lanes.iter().fold(total, |level, lane| level.max(lane.effort));
-            let pressure = crate::machine::system::snapshot().map(|s| s.protection).unwrap_or_default();
+            let system = crate::machine::system::snapshot();
+            let pressure = system.map(|s| s.protection).unwrap_or_default();
+            if pressure.steal || effort != PackingEffort::Full
+                || system.and_then(|s| s.mean.cpu).is_some_and(|pct| pct >= 85)
+            {
+                crate::slow_frame::protect();
+            }
             self.egress.protect_combat(pressure);
             let effort = if pressure.steal && !pressure.burst && !pressure.retransmit {
                 effort.max(PackingEffort::Reduced)
@@ -436,7 +442,8 @@ fn early_window(now: u64, next_tick: u64, deadline: u64) -> bool {
     now <= next_tick && deadline.saturating_sub(now) > 6
 }
 
-fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<Node>>) {
+fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<Node>>,
+    reports: Option<std::sync::mpsc::SyncSender<crate::slow_frame::Frame>>) {
     // Sample the engine scheduler itself, including catch-up work. Never run a second tick loop.
     let mut window = TickPressure::default();
     let mut window_start = Instant::now();
@@ -485,9 +492,11 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
             std::thread::park_timeout(Duration::from_millis(delay));
             continue;
         }
+        crate::slow_frame::reset();
         let started = Instant::now();
         let turn = host.simulation_turn.lanes[index].blocking_lock();
         if *host.stopping.borrow() { break; }
+        let locked = Instant::now();
         let start = host.now_ms();
         let late = start.saturating_sub(pacer.next_ms);
         let succeeded;
@@ -500,12 +509,14 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
         let (active, delayed);
         let mut work_ns;
         let mut peaks;
+        let world;
         {
             let Ok(mut pool) = host.pool.pools[index].lock() else { break };
             pool.set_tick_pressure(pacer.health.under_pressure);
             pool.set_motion_schedule(stride, headroom, quality);
             let failures = pool.failures().len();
             // Never stamp a snapshot with a future time on an early wake.
+            world = Instant::now();
             work_ns = pool.step_isolated(wake.first_ms.min(start)).sum_shard_cpu_ns;
             peaks = pool.step_peaks;
             (active, delayed) = pool.motion_feedback();
@@ -519,6 +530,8 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
                 window.battle_phase_ns = pool.take_battle_phase_times();
             }
         }
+        let done = Instant::now();
+        let early_cost = early_ns;
         work_ns = work_ns.saturating_add(early_ns);
         host.sim_busy_us_delta.fetch_add(work_ns.div_ceil(1000), Ordering::Relaxed);
         pacer.finish(host.now_ms(), started.elapsed().as_micros() as u64 + early_ns.div_ceil(1000));
@@ -528,8 +541,11 @@ fn run(host: Arc<EdgeDaemonShared>, index: usize, period: u64, node: Arc<Mutex<N
             start, health: pacer.health, active, delayed, work_ns, peaks,
         });
         drop(turn);
-        let elapsed = started.elapsed().as_nanos() as u64;
+        let end = Instant::now();
+        let elapsed = (end - started).as_nanos() as u64;
         sequence += 1;
+        crate::slow_frame::Frame::measure(index, sequence, now.saturating_sub(due), early_cost,
+            succeeded, [started, locked, world, done, end]).observe(period, &reports);
         if let Some(tx) = host.tick_samples.get() {
             let _ = tx.send(TickSample { sequence, elapsed_us: elapsed / 1_000,
                 start_late_us: late * 1_000, succeeded });
@@ -558,14 +574,16 @@ pub(super) fn start(host: &Arc<EdgeDaemonShared>, period: u64, monitor: Monitor,
         work: Default::default(), safe_mcpu,
         packing: Default::default(), next_sample: 0, next_report: 0, pending: Default::default(),
     }));
+    let reports = crate::slow_frame::reporter();
     let mut tasks: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(count);
     for i in 0..count {
         let shared = Arc::clone(host);
         let state = Arc::clone(&node);
+        let reports = reports.clone();
         let runtime = tokio::runtime::Handle::current();
         let task = std::thread::Builder::new().name(format!("world-coordinator-{i}")).spawn(move || {
             let _runtime = runtime.enter();
-            run(shared, i, period, state);
+            run(shared, i, period, state, reports);
         });
         match task {
             Ok(t) => tasks.push(t),
