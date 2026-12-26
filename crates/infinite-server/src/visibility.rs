@@ -567,6 +567,12 @@ impl BattleVisibility{
    +self.active_indices.iter().filter_map(|&i|self.slots[i as usize].as_ref()).map(|s|s.writer.retained_capacity()).sum::<usize>()
  }
  pub fn poll(&mut self,now_ms:u64,budget:&mut NetworkBudget)->Result<NetworkReport,NetworkError>{
+  self.poll_inner(now_ms,budget,false)
+ }
+ pub(crate) fn continue_ordered_frames(&mut self,now_ms:u64,budget:&mut NetworkBudget)->Result<NetworkReport,NetworkError>{
+  self.poll_inner(now_ms,budget,true)
+ }
+ fn poll_inner(&mut self,now_ms:u64,budget:&mut NetworkBudget,finish_only:bool)->Result<NetworkReport,NetworkError>{
   let coalesce = self.worker_coalesce;
   if !coalesce && !self.dirty_staged.is_empty() { self.flush_coalesced(); }
   let combat_frame=self.frame.get_or_insert_with(||infinite_core::CombatFrame::new_milliseconds(NonZeroU32::new(4096).unwrap()));
@@ -578,7 +584,9 @@ impl BattleVisibility{
    if s.writer.map_pending{return WriteProgress::WouldBlock;}
    s.writer.write(part,id.index,dirty,coalesce)
   };
-  if let Some(frame)=&self.components{
+  if finish_only {
+   self.net.continue_ordered_frames(now_ms,budget,&mut self.notices,write)
+  }else if let Some(frame)=&self.components{
    self.net.poll_with_shared_spatial_components(now_ms,combat_frame.motion_frame(),frame,budget,&mut self.notices,write)
   }else{
    self.net.poll_with_motion(now_ms,combat_frame.motion_frame(),budget,&mut self.notices,write)

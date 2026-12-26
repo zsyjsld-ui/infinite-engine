@@ -2108,21 +2108,30 @@ impl ManagedWorldShard for BattleWorldShard {
                 bytes: 512 * 1024,
             };
             // Each of the three channels can consume a length and a body
-            // write. Allow a full tour without increasing the byte/work caps.
-            let tours = if self.visibility.full_combat_tour() { 6 } else { 4 };
-            for _ in 0..tours {
+            // write. Keep both the tour count and the shared byte/work caps.
+            let full_tour = self.visibility.full_combat_tour();
+            let tours = if full_tour { 6 } else { 4 };
+            let queued_feedback = self.visibility.fanout().1 != 0;
+            for turn in 0..=tours {
                 if net_budget.work == 0 || net_budget.bytes == 0 {
                     break;
                 }
-                let r = self
-                    .visibility
-                    .poll(now_ms, &mut net_budget)
-                    .map_err(|e| format!("visibility poll: {e:?}"))?;
+                let r = if turn == tours {
+                    self.visibility.continue_ordered_frames(now_ms, &mut net_budget)
+                } else {
+                    self.visibility.poll(now_ms, &mut net_budget)
+                }.map_err(|e| format!("visibility poll: {e:?}"))?;
                 failed.extend(self.visibility.notices().iter().map(|notice| notice.connection));
                 writes += r.writes;
-                // A channel may finish preparation with no changes. Let
-                // the other ready channels take their turns in this step.
-                if r.writes == 0 && (tours == 4 || r.prepared == 0) {
+                // If the fourth poll wrote a prefix, don't leave its body
+                // blocking the next attack for another tick. One bounded
+                // continuation only, with no new frames or retries.
+                if turn + 1 == tours && (full_tour || !queued_feedback || r.writes == r.packets) {
+                    break;
+                }
+                // Preparing an unchanged component can rotate the cursor
+                // without writing. Don't strand a hit behind that empty turn.
+                if r.writes == 0 && (r.prepared == 0 || (!full_tour && !queued_feedback)) {
                     break;
                 }
             }

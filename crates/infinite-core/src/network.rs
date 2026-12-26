@@ -236,8 +236,11 @@ impl CombatConnections {
             focus=target;
             // An already due packet remains eligible under backpressure.
             p.observed=urgent || waiting || frame.serial()%3==0;
-        } else if !p.motion_datagram && p.components.is_some() && p.next_channel==1
+        } else if (!p.motion_datagram || (prioritize && !limited))
+            && p.components.is_some() && p.next_channel==1
             && owner.is_some_and(|id|p.sender.personal_feedback(id)) {
+            // With datagrams, promote only when the motion budget allows
+            // opponent priority. Keep normal rotation on a constrained link.
             // Before crowd pacing engages, IS + IP may consume all four
             // writes. Start with personal IC, then motion. Leave a due IP
             // turn intact, and never interrupt partial writes or retries.
@@ -315,27 +318,33 @@ impl CombatConnections {
     /// Payload is framed by a four-byte LE length. No assumption that a write is
     /// a packet. A partial retry must finish even if its ACK arrives midway.
     pub fn poll(&mut self,now:u64,budget:&mut NetworkBudget,notices:&mut Vec<NetworkNotice>,mut write:impl FnMut(ConnectionId,&[u8])->WriteProgress)->Result<NetworkReport,NetworkError>{
-        self.poll_channels(now,None,None,budget,notices,&mut write)
+        self.poll_channels(now,None,None,budget,notices,&mut write,false)
     }
     /// Supply the latest shared movement frame. Movement state may coalesce
     /// while ACK is pending; ordered combat events remain on their own channel.
     /// Channel turns alternate at complete frame boundaries, never within one.
     pub fn poll_with_motion(&mut self,now:u64,frame:&crate::SpatialFrame,budget:&mut NetworkBudget,notices:&mut Vec<NetworkNotice>,mut write:impl FnMut(ConnectionId,&[u8])->WriteProgress)->Result<NetworkReport,NetworkError>{
-        self.poll_channels(now,Some(frame),None,budget,notices,&mut write)
+        self.poll_channels(now,Some(frame),None,budget,notices,&mut write,false)
     }
     /// Shares the same byte/work budget and writer across IC, IS and IP. A
     /// started frame keeps exclusive ownership until its final byte, including
     /// when an ACK arrives during a retransmission. Unstarted ready channels
     /// rotate, including an encode that discovers no changed snapshot.
     pub fn poll_with_components(&mut self,now:u64,frame:&crate::ComponentFrame,budget:&mut NetworkBudget,notices:&mut Vec<NetworkNotice>,mut write:impl FnMut(ConnectionId,&[u8])->WriteProgress)->Result<NetworkReport,NetworkError>{
-        self.poll_channels(now,Some(frame.motion_frame()),Some(frame),budget,notices,&mut write)
+        self.poll_channels(now,Some(frame.motion_frame()),Some(frame),budget,notices,&mut write,false)
     }
     /// Poll IC, IS and IP while reusing an externally captured `SpatialFrame`
     /// (such as `CombatFrame::motion_frame()`) for both IS and IP visibility.
     pub fn poll_with_shared_spatial_components(&mut self,now:u64,spatial:&crate::SpatialFrame,frame:&crate::ComponentFrame,budget:&mut NetworkBudget,notices:&mut Vec<NetworkNotice>,mut write:impl FnMut(ConnectionId,&[u8])->WriteProgress)->Result<NetworkReport,NetworkError>{
-        self.poll_channels(now,Some(spatial),Some(frame),budget,notices,&mut write)
+        self.poll_channels(now,Some(spatial),Some(frame),budget,notices,&mut write,false)
     }
-    fn poll_channels(&mut self,now:u64,frame:Option<&crate::SpatialFrame>,components:Option<&crate::ComponentFrame>,budget:&mut NetworkBudget,notices:&mut Vec<NetworkNotice>,write:&mut impl FnMut(ConnectionId,&[u8])->WriteProgress)->Result<NetworkReport,NetworkError>{
+    /// Write at most one more fragment of each started frame on stream-only
+    /// peers. Datagram pacing, unstarted frames and outstanding ACKs are
+    /// unaffected. Use the same remaining visit and byte budget as poll.
+    pub fn continue_ordered_frames(&mut self,now:u64,budget:&mut NetworkBudget,notices:&mut Vec<NetworkNotice>,mut write:impl FnMut(ConnectionId,&[u8])->WriteProgress)->Result<NetworkReport,NetworkError>{
+        self.poll_channels(now,None,None,budget,notices,&mut write,true)
+    }
+    fn poll_channels(&mut self,now:u64,frame:Option<&crate::SpatialFrame>,components:Option<&crate::ComponentFrame>,budget:&mut NetworkBudget,notices:&mut Vec<NetworkNotice>,write:&mut impl FnMut(ConnectionId,&[u8])->WriteProgress,finish_only:bool)->Result<NetworkReport,NetworkError>{
         if now<self.now{return Err(NetworkError::TimeReversed);}if budget.work>MAX_NETWORK_WORK{return Err(NetworkError::InvalidBudget);}self.now=now;notices.clear();let mut r=NetworkReport::default();
         let mut reliable = self.config;
         if self.ordered {
@@ -349,6 +358,8 @@ impl CombatConnections {
             let index=self.cursor%self.slots.len();self.cursor=(index+1)%self.slots.len();budget.work-=1;r.visited+=1;
             let slot=&mut self.slots[index];let id=ConnectionId{index:index as u32,generation:slot.generation};let Some(p)=slot.peer.as_mut()else{continue;};if !p.attached{continue;}
             let combat_partial=p.window.as_ref().map_or_else(||p.offset>0&&p.offset<p.total(),|w|w.offset()>0);
+            if finish_only && (p.motion_datagram || (!combat_partial && !p.motion.as_ref().is_some_and(MotionPeer::partial)
+                && !p.components.as_ref().is_some_and(ComponentPeer::partial))) { continue; }
             let motion_timeout=p.motion.as_ref().and_then(|m|m.timeout(now,self.config));
             let combat_timeout=p.window.as_ref().map_or_else(||p.first_sent.is_some_and(|t|now.saturating_sub(t)>=self.config.ack_timeout_ms),|w|w.timed_out(now,self.config.ack_timeout_ms));
             let component_timeout=p.components.as_ref().and_then(|c|c.timeout(now,self.config));
@@ -372,7 +383,7 @@ impl CombatConnections {
                 sender.combat_waiting = p.first_sent.is_some_and(|at| now.saturating_sub(at) >= self.config.retry_ms / 2);
                 let before=r.packets;if let Some(kind)=p.motion.as_mut().unwrap().poll(frame,now,self.config,budget,&mut r,|part|write(id,part)){p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});}if r.packets>before{p.prefer_motion=false;}if !p.motion.as_ref().unwrap().partial(){p.next_channel=2;}continue;}
             p.next_channel=1;
-            if p.window.is_some(){let before=r.packets;poll_window(p,id,now,reliable,budget,&mut r,notices,write);if r.packets>before{p.prefer_motion=true;}continue;}
+            if p.window.is_some(){let before=r.packets;poll_window(p,id,now,reliable,budget,&mut r,notices,write,!finish_only);if r.packets>before{p.prefer_motion=true;}continue;}
             let reason=if p.first_sent.is_some_and(|t|now.saturating_sub(t)>=self.config.ack_timeout_ms){Some(NetworkNoticeKind::AckTimeout)}
                 else if p.blocked_since.is_some_and(|t|now.saturating_sub(t)>=self.config.blocked_timeout_ms){Some(NetworkNoticeKind::BlockedTimeout)}else{None};
             if let Some(kind)=reason{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});continue;}
@@ -399,10 +410,10 @@ impl CombatConnections {
     }
 }
 
-fn poll_window(p:&mut Peer,id:ConnectionId,now:u64,config:NetworkConfig,budget:&mut NetworkBudget,r:&mut NetworkReport,notices:&mut Vec<NetworkNotice>,write:&mut impl FnMut(ConnectionId,&[u8])->WriteProgress){
+fn poll_window(p:&mut Peer,id:ConnectionId,now:u64,config:NetworkConfig,budget:&mut NetworkBudget,r:&mut NetworkReport,notices:&mut Vec<NetworkNotice>,write:&mut impl FnMut(ConnectionId,&[u8])->WriteProgress,allow_stage:bool){
     let window=p.window.as_mut().unwrap();let reason=if window.timed_out(now,config.ack_timeout_ms){Some(NetworkNoticeKind::AckTimeout)}else if p.blocked_since.is_some_and(|t|now.saturating_sub(t)>=config.blocked_timeout_ms){Some(NetworkNoticeKind::BlockedTimeout)}else{None};
     if let Some(kind)=reason{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind});return;}if budget.bytes==0{return;}
-    if p.observed&&(p.dirty||p.sender.queued_events()>0)&&!window.is_full(){r.prepared+=1;match window.stage(&mut p.sender){Ok(_)=>p.dirty=false,Err(error)=>{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind:NetworkNoticeKind::EncodeFailed(error)});return;}}}
+    if allow_stage&&p.observed&&(p.dirty||p.sender.queued_events()>0)&&!window.is_full(){r.prepared+=1;match window.stage(&mut p.sender){Ok(_)=>p.dirty=false,Err(error)=>{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind:NetworkNoticeKind::EncodeFailed(error)});return;}}}
     r.retries+=usize::from(window.select(now,config));let Some(packet)=window.packet()else{r.waiting+=usize::from(window.len()>0);return;};let offset=window.offset();let prefix=(packet.len()as u32).to_le_bytes();let part=if offset<4{&prefix[offset..]}else{&packet[offset-4..]};let part=&part[..part.len().min(config.quantum_bytes).min(budget.bytes)];
     match write(id,part){WriteProgress::Written(n)if n>0&&n<=part.len()=>{budget.bytes-=n;r.bytes+=n;r.writes+=1;p.blocked_since=None;r.packets+=usize::from(window.advance(n,now));},WriteProgress::WouldBlock|WriteProgress::Written(0)=>{r.blocked+=1;p.blocked_since.get_or_insert(now);},result=>{p.detach();r.detached+=1;notices.push(NetworkNotice{connection:id,kind:if result==WriteProgress::Disconnected{NetworkNoticeKind::Disconnected}else{NetworkNoticeKind::InvalidWriter}});}}
 }
@@ -431,4 +442,68 @@ fn owner_protection_is_dense_only_and_does_not_follow_a_reused_slot() {
     let replacement = net.connect().unwrap();
     assert!(!net.peer(replacement).unwrap().protect_owner);
     assert!(net.status(a).is_err());
+}
+
+#[test]
+fn feedback_continuation_respects_cursor_framing_budget_and_transport() {
+    use crate::{GridPosition, World};
+    for depth in [1, 4] {
+        let mut net = CombatConnections::with_window(1, NetworkConfig::default(), depth).unwrap();
+        let a = net.connect().unwrap();
+        let b = net.connect().unwrap();
+        net.set_motion_datagram_mode(b, true).unwrap();
+        let mut world = World::default();
+        world.spawn(GridPosition::default()).unwrap();
+        let view = ViewRect { min: GridPosition::default(), max: GridPosition { x: 8, y: 8 } };
+        let mut frame = CombatFrame::new(std::num::NonZeroU32::new(16).unwrap());
+        world.advance_tick().unwrap();
+        frame.capture(&world, &[]).unwrap();
+        for id in [a, b] { net.observe(id, &frame, view).unwrap(); }
+        let mut notices = Vec::new();
+        let mut wire = Vec::new();
+        let first = net.poll(0, &mut NetworkBudget { work: 2, bytes: 4096 }, &mut notices, |id, data| {
+            assert_eq!(data.len(), 4);
+            if id == a { wire.extend_from_slice(&data[..2]); }
+            WriteProgress::Written(2)
+        }).unwrap();
+        assert_eq!((first.writes, first.packets), (2, 0));
+        let fresh = net.connect().unwrap();
+        world.advance_tick().unwrap();
+        frame.capture(&world, &[]).unwrap();
+        // A new observation must not stage another packet during continuation.
+        for id in [a, fresh] { net.observe(id, &frame, view).unwrap(); }
+        let mut budget = NetworkBudget { work: 1, bytes: 2 };
+        let prefix = net.continue_ordered_frames(1, &mut budget, &mut notices, |id, data| {
+            assert_eq!(id, a);
+            wire.extend_from_slice(data);
+            WriteProgress::Written(data.len())
+        }).unwrap();
+        assert_eq!((budget.work, budget.bytes, wire.len()), (0, 0, 4));
+        assert_eq!((prefix.writes, prefix.packets, prefix.prepared), (1, 0, 0));
+        let mut budget = NetworkBudget { work: 2, bytes: 4096 };
+        let skipped = net.continue_ordered_frames(2, &mut budget, &mut notices, |_, _| {
+            panic!("continued a datagram peer or started a fresh frame")
+        }).unwrap();
+        assert_eq!((skipped.visited, skipped.writes, budget.bytes), (2, 0, 4096));
+        let mut budget = NetworkBudget { work: 3, bytes: 4096 };
+        let blocked = net.continue_ordered_frames(3, &mut budget, &mut notices, |id, _| {
+            assert_eq!(id, a);
+            WriteProgress::WouldBlock
+        }).unwrap();
+        assert_eq!((blocked.blocked, blocked.prepared, budget.bytes), (1, 0, 4096));
+        let mut budget = NetworkBudget { work: 3, bytes: 4096 };
+        let body = net.continue_ordered_frames(4, &mut budget, &mut notices, |id, data| {
+            assert_eq!(id, a);
+            wire.extend_from_slice(data);
+            WriteProgress::Written(data.len())
+        }).unwrap();
+        assert_eq!((body.writes, body.packets, body.prepared), (1, 1, 0));
+        assert_eq!(u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize, wire.len() - 4);
+        assert_eq!(budget.bytes, 4096 - body.bytes);
+        let mut budget = NetworkBudget { work: 3, bytes: 4096 };
+        let idle = net.continue_ordered_frames(500, &mut budget, &mut notices, |_, _| {
+            panic!("started or retried a frame outside the regular tour")
+        }).unwrap();
+        assert_eq!((idle.retries, idle.prepared, idle.writes, notices.len()), (0, 0, 0, 0));
+    }
 }

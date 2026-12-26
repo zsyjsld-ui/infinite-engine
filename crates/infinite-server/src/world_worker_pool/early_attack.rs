@@ -259,6 +259,79 @@ mod tests {
     }
 
     #[test]
+    fn personal_hit_reaches_both_clients_in_its_simulation_step() {
+        use infinite_client::battle::{BattleClient, Update};
+        use infinite_core::CombatFeedbackKind;
+
+        // Vary which channel was last served before the hit. There is no
+        // packet loss, backpressure or pending acknowledgement on this link.
+        for (attack_at, datagrams) in (3..=9).flat_map(|t| [(t, false), (t, true)]) {
+            let n = |v| NonZeroU32::new(v).unwrap();
+            let asset = || MapAsset {
+                map: CollisionMap::new(GridPosition::default(), n(16), n(16), n(256)).unwrap(),
+                hash: [3; 32],
+            };
+            let mut spec = WorldShardSpec::new(asset());
+            spec.default_attack.windup_ms = 0;
+            let mut map = BattleWorldShard::from_spec(1, "pk", spec, Box::new(App(false))).unwrap();
+            map.set_worker_coalesce(true);
+            let mut clients = Vec::new();
+            for id in 1..=3 {
+                let (tx, rx) = mpsc::channel(64);
+                let token = ControlToken { id, epoch: 6 + id };
+                let (entity, ..) = map.attach_default_player(id, token, None, tx).unwrap();
+                let mut client = BattleClient::new(asset());
+                if datagrams {
+                    map.set_peer_datagram_mode(id, true).unwrap();
+                    client.set_datagram_mode(true);
+                }
+                client.receive(&map.build_welcome_frame(id, 1).unwrap(), 0).unwrap();
+                clients.push((entity, client, rx, map.peer_inbound_sender(id).unwrap()));
+            }
+            let target = clients[1].0;
+            let mut hits = [0; 2];
+            for tick in 1..=attack_at + 2 {
+                if tick > 1 {
+                    let mut send = |i: usize, input| {
+                        let (_, client, _, tx) = &mut clients[i];
+                        let cmd = client.command(client.movement().sent_sequence() + 1, input).unwrap();
+                        client.commit(&cmd, tick * 50_000).unwrap();
+                        tx.try_send(cmd).unwrap();
+                    };
+                    if tick == attack_at {
+                        send(0, BattleInput::Attack(target));
+                    }
+                    let x = if tick % 2 == 0 { 32766 } else { -32766 };
+                    send(2, BattleInput::Move(Input::Direction { x, y: 0 }));
+                }
+                map.step_tick(tick, tick * 50, 1024).unwrap();
+                for (i, (_, client, rx, tx)) in clients.iter_mut().enumerate() {
+                    while let Ok(frame) = rx.try_recv() {
+                        let (updates, ack) = client.receive_coalesced(&frame, tick * 50_000).unwrap();
+                        if let Some(ack) = ack { tx.try_send(ack).unwrap(); }
+                        for update in updates {
+                            if let Update::Combat(batch) = update {
+                                for event in batch.events {
+                                    if i < 2 && matches!(event.kind, CombatFeedbackKind::Hit { damage: 10, .. }) {
+                                        assert_eq!(event.target, target);
+                                        hits[i] += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let walker = &clients[2].1;
+                assert_eq!(walker.metadata().unwrap().received, tick - 1);
+                let hp = map.runtime.movement().world().health(target).unwrap().current;
+                let expected = u32::from(tick >= attack_at);
+                assert_eq!(hp, 100 - 10 * expected, "attack {attack_at} step {tick}");
+                assert_eq!(hits, [expected; 2], "attack {attack_at} step {tick} datagrams {datagrams}");
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_step_can_release_one_new_attack_before_observer_frames() {
         use infinite_protocol::bundle::{BundleError, visit_coalesced_subframes};
         for (pressured, datagrams) in [(true, false), (false, true), (false, false)] {
