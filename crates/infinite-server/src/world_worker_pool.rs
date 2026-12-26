@@ -157,10 +157,18 @@ struct ShardOwnerGate {
     last: Option<(ActorView, Owner)>,
     last_sample_ms: u64,
     last_priority_ms: Option<u64>,
-    follow_reversal: bool,
+    reversal_origin: Option<GridPosition>,
+    last_reversal_ms: Option<u64>,
 }
 
 impl ShardOwnerGate {
+    fn advanced(view: ActorView, origin: GridPosition) -> bool {
+        let Input::Direction { x, y } = view.input else { return false };
+        let dx = i64::from(view.position.x) - i64::from(origin.x);
+        let dy = i64::from(view.position.y) - i64::from(origin.y);
+        i64::from(x) * dx + i64::from(y) * dy > 0
+    }
+
     // Only a new attack intent, never an idle refresh, movement or a
     // replay. Bound extra sealed writes independently for each session.
     fn priority_attack(&self, owner: Owner, now_ms: u64) -> bool {
@@ -195,10 +203,14 @@ impl ShardOwnerGate {
         if comparable != old {
             return true;
         }
-        // If the first reverse step cancelled an unseen old step, sample the
-        // next displacement once. Never bypass congestion or lease handling.
-        if self.follow_reversal && !delayed && !queued && view.tick.0 > old.tick.0
-            && view.position != old.position {
+        // A changed coordinate can still be behind the player's last visible
+        // position. Spend a bounded extra sample only once it crosses that point.
+        if view.tick.0 > old.tick.0
+            && self.reversal_origin.is_some_and(|origin| Self::advanced(view, origin))
+            && ((!delayed && !queued)
+                || (now_ms.saturating_sub(self.last_sample_ms) >= if delayed { 100 } else { 50 }
+                    && self.last_reversal_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 200)))
+        {
             return true;
         }
         // Only thin periodic samples after all semantic changes, input
@@ -215,18 +227,23 @@ impl ShardOwnerGate {
     fn published(&mut self, view: ActorView, owner: Owner, now_ms: u64) {
         // Track only accepted samples. A denied write must not consume this
         // opportunity or advance the baseline for the next compact state.
-        self.follow_reversal = self.last.is_some_and(|(old, _)| {
-            if view.intent_seq <= old.intent_seq || view.phase != Phase::Running
-                || old.phase != Phase::Running || view.epoch != old.epoch
-                || view.motion_revision != old.motion_revision {
-                return false;
+        self.reversal_origin = self.last.and_then(|(old, _)| {
+            if view.phase != Phase::Running || old.phase != Phase::Running
+                || view.epoch != old.epoch || view.motion_revision != old.motion_revision {
+                return None;
             }
             let (Input::Direction { x: a, y: b }, Input::Direction { x, y }) =
-                (old.input, view.input) else { return false };
-            let (x, y) = (i64::from(x), i64::from(y));
-            let dx = i64::from(view.position.x) - i64::from(old.position.x);
-            let dy = i64::from(view.position.y) - i64::from(old.position.y);
-            x * i64::from(a) + y * i64::from(b) < 0 && x * dx + y * dy <= 0
+                (old.input, view.input) else { return None };
+            if view.intent_seq == old.intent_seq && view.input == old.input {
+                let origin = self.reversal_origin?;
+                if Self::advanced(view, origin) {
+                    self.last_reversal_ms = Some(now_ms);
+                }
+                return None;
+            }
+            let reversed = i64::from(x) * i64::from(a) + i64::from(y) * i64::from(b) < 0;
+            (reversed && view.intent_seq > old.intent_seq && !Self::advanced(view, old.position))
+                .then_some(old.position)
         });
         self.last_sample_ms = now_ms;
         self.last = Some((view, owner));
@@ -3002,12 +3019,34 @@ mod dispatch_tests {
         view.processed_seq = 2;
         view.intent_seq = 2;
         assert!(gate.due(view, owner, false, false, 1050));
+        // Two unseen steps and integer rounding can also leave one whole
+        // step to recover after the ACK. Don't spend the follow-up too early.
+        let mut behind = ShardOwnerGate::default();
+        behind.published(gate.last.unwrap().0, owner, 1000);
+        let mut recovering = view;
+        recovering.position.x = 81;
+        behind.published(recovering, owner, 1050);
+        recovering.tick = Tick(13);
+        recovering.position.x = 1;
+        assert!(!behind.due(recovering, owner, false, true, 1100));
+        recovering.tick = Tick(14);
+        recovering.position.x = -79;
+        assert!(behind.due(recovering, owner, true, true, 1150));
+        behind.published(recovering, owner, 1150);
+        assert!(behind.reversal_origin.is_none());
+
         gate.published(view, owner, 1050);
         view.tick = Tick(13);
         assert!(!gate.due(view, owner, false, false, 1075));
         view.position.x = -79;
         assert!(!gate.due(view, owner, true, false, 1075));
         assert!(!gate.due(view, owner, false, true, 1075));
+        assert!(gate.due(view, owner, false, true, 1100));
+        assert!(!gate.due(view, owner, true, true, 1100));
+        assert!(gate.due(view, owner, true, true, 1150));
+        gate.last_reversal_ms = Some(1025);
+        assert!(!gate.due(view, owner, true, true, 1150));
+        assert!(gate.due(view, owner, true, true, 1225));
         assert!(gate.due(view, owner, false, false, 1075));
         assert!(gate.due(view, owner, false, false, 1075));
         gate.published(view, owner, 1075);

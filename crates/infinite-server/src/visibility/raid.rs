@@ -12,7 +12,7 @@ impl BossDamageRate {
     }
 }
 
-const MAX_BOSSES: usize = 32;
+pub(super) const MAX_BOSSES: usize = 32;
 struct Entry {
     target: EntityId,
     last: HealthState,
@@ -23,7 +23,7 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Samples {
     entries: Vec<Entry>,
-    samples: Vec<(EntityId, bool)>,
+    pub(super) samples: Vec<(EntityId, bool)>,
 }
 
 impl Samples {

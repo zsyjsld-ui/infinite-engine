@@ -233,12 +233,14 @@ struct BattleWriterSlot {
 }
 
 mod raid;
+mod focus;
 pub use raid::BossDamageRate;
 
 /// Explicit IC v9 + IS subscription. Capture once from a sealed battle world;
 /// a slow connection's failed observation is reported individually for recovery.
 pub struct BattleVisibility{
  raid:raid::Samples,
+ focus:focus::Focus,
  crowd:Option<bool>,
  sample_observers:bool,
  share_views:bool,
@@ -268,7 +270,7 @@ impl BattleVisibility{
  fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
   let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
   Ok(Self{
-   raid:raid::Samples::default(),crowd:None,sample_observers:true,share_views:true,motion_priority:false,motion_headroom:true,motion_quality:crate::MotionQuality::Balanced,recent_combat:0,pressure_combat:false,link_busy:false,coordinate_stride:1,private_stride:1,
+   raid:raid::Samples::default(),focus:focus::Focus::default(),crowd:None,sample_observers:true,share_views:true,motion_priority:false,motion_headroom:true,motion_quality:crate::MotionQuality::Balanced,recent_combat:0,pressure_combat:false,link_busy:false,coordinate_stride:1,private_stride:1,
    fanout:(0,0),
    frame:None,
    net,
@@ -542,10 +544,14 @@ impl BattleVisibility{
    (self.under_pressure || self.link_busy || self.motion_quality==crate::MotionQuality::Economy
     || (self.pressure_combat && self.motion_quality!=crate::MotionQuality::Detail));
   let busy=self.pressure_combat;
-  let samples=self.raid.advance(battle,rates);
+  let explicit=self.raid.advance(battle,rates).len();
+  if self.sample_observers && self.crowd!=Some(false) && self.active_indices.len()>=48 {
+   self.focus.collect(battle,&mut self.raid.samples);
+  }
   if let Some(frame)=&mut self.components{battle.publish_components().map_err(|_|NetworkError::InvalidConfig)?;frame.capture_components_only(battle.movement().world())?;}
   for &idx in &self.active_indices{
    if let Some(s)=self.slots[idx as usize].as_ref(){
+    let samples=if s.full_detail { &self.raid.samples[..explicit] } else { &self.raid.samples[..] };
     let protect=s.protect_owner && self.crowd!=Some(false);
     let crowd=self.crowd.unwrap_or_else(||protect || self.recent_combat>0 && (busy ||
      samples.iter().any(|&(id,_)|battle.movement().world().position(id).is_ok_and(|p|s.view.contains(p)))));
