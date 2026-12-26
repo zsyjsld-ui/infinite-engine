@@ -157,6 +157,7 @@ struct ShardOwnerGate {
     last: Option<(ActorView, Owner)>,
     last_sample_ms: u64,
     last_priority_ms: Option<u64>,
+    follow_reversal: bool,
 }
 
 impl ShardOwnerGate {
@@ -194,6 +195,12 @@ impl ShardOwnerGate {
         if comparable != old {
             return true;
         }
+        // If the first reverse step cancelled an unseen old step, sample the
+        // next displacement once. Never bypass congestion or lease handling.
+        if self.follow_reversal && !delayed && !queued && view.tick.0 > old.tick.0
+            && view.position != old.position {
+            return true;
+        }
         // Only thin periodic samples after all semantic changes, input
         // acknowledgements and expiring direction leases have been handled.
         // A scheduler stall can make a few simulation ticks span several
@@ -206,6 +213,21 @@ impl ShardOwnerGate {
     }
 
     fn published(&mut self, view: ActorView, owner: Owner, now_ms: u64) {
+        // Track only accepted samples. A denied write must not consume this
+        // opportunity or advance the baseline for the next compact state.
+        self.follow_reversal = self.last.is_some_and(|(old, _)| {
+            if view.intent_seq <= old.intent_seq || view.phase != Phase::Running
+                || old.phase != Phase::Running || view.epoch != old.epoch
+                || view.motion_revision != old.motion_revision {
+                return false;
+            }
+            let (Input::Direction { x: a, y: b }, Input::Direction { x, y }) =
+                (old.input, view.input) else { return false };
+            let (x, y) = (i64::from(x), i64::from(y));
+            let dx = i64::from(view.position.x) - i64::from(old.position.x);
+            let dy = i64::from(view.position.y) - i64::from(old.position.y);
+            x * i64::from(a) + y * i64::from(b) < 0 && x * dx + y * dy <= 0
+        });
         self.last_sample_ms = now_ms;
         self.last = Some((view, owner));
     }
@@ -2872,6 +2894,55 @@ mod dispatch_tests {
         assert!(!pressure.active(7400));
         for t in (7600..=8600).step_by(200) { pressure.observe(t, 120); }
         assert!(!pressure.active(8600));
+    }
+
+    #[test]
+    fn hidden_direction_reversal_gets_one_uncongested_position_sample() {
+        use infinite_core::Tick;
+        let mut view = ActorView {
+            controller: 1, entity: EntityId { index: 1, generation: 1 }, epoch: 1,
+            received_seq: 1, processed_seq: 1, intent_seq: 1,
+            tick: Tick(10), position: GridPosition::default(), phase: Phase::Running, speed: 3200,
+            input: Input::Direction { x: 32766, y: 0 }, direction_remainder: Default::default(),
+            arrival_radius: 80, lease_left: 20, motion_revision: 0, catchup_backlog_us: 0,
+        };
+        let owner = Owner { retired: 1, received: 1, intent: 1, target: None, phase: infinite_runtime::BattlePhase::Idle };
+        let mut gate = ShardOwnerGate::default();
+        gate.published(view, owner, 1000);
+        // One unseen step east cancels the first westward step. The direction
+        // is acknowledged immediately, but rounding leaves one unit of drift.
+        view.tick = Tick(11);
+        view.position.x = 80;
+        assert!(!gate.due(view, owner, false, false, 1025));
+        view.tick = Tick(12);
+        view.position.x = 1;
+        view.input = Input::Direction { x: -32766, y: 0 };
+        view.received_seq = 2;
+        view.processed_seq = 2;
+        view.intent_seq = 2;
+        assert!(gate.due(view, owner, false, false, 1050));
+        gate.published(view, owner, 1050);
+        view.tick = Tick(13);
+        assert!(!gate.due(view, owner, false, false, 1075));
+        view.position.x = -79;
+        assert!(!gate.due(view, owner, true, false, 1075));
+        assert!(!gate.due(view, owner, false, true, 1075));
+        assert!(gate.due(view, owner, false, false, 1075));
+        assert!(gate.due(view, owner, false, false, 1075));
+        gate.published(view, owner, 1075);
+        view.tick = Tick(14);
+        view.position.x = -160;
+        assert!(!gate.due(view, owner, false, false, 1100));
+        // A reversal already showing progress needs no extra sample.
+        view.input = Input::Direction { x: 32766, y: 0 };
+        view.position.x = 0;
+        view.received_seq = 3;
+        view.processed_seq = 3;
+        view.intent_seq = 3;
+        gate.published(view, owner, 1100);
+        view.tick = Tick(15);
+        view.position.x = 80;
+        assert!(!gate.due(view, owner, false, false, 1125));
     }
 
     #[test]
