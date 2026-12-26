@@ -277,6 +277,10 @@ pub trait BattleApplication:Send{
     /// `BattleWorldShard` automatically assigns monotonic `(epoch, stream_id, seq)`, coalesces into `ITB2`,
     /// and reliably retransmits unacknowledged frames until `CombinedAck::private_ib01_seq` arrives.
     fn drain_private_deltas(&mut self, _account: u64, _out: &mut Vec<PrivateDeltaEnvelope>) {}
+    /// Opt in to short, bounded pacing of large non-urgent updates when
+    /// many receivers are backed up. The default preserves immediate delivery.
+    /// Eligibility is advisory. Snapshots are exempt and FIFO is preserved.
+    fn private_bulk(&self, _delta: &PrivateDeltaEnvelope) -> bool { false }
 
     /// Dispatch a request for the account admitted with this controller. Custom hosts may allocate different IDs.
     fn account_request(&mut self, runtime: &mut BattleRuntime, _account: u64, token: infinite_runtime::ControlToken,

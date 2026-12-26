@@ -100,6 +100,10 @@ pub trait RealmV1: Send {
     ) -> Result<(), u8>;
     fn observe(&mut self, runtime: &BattleRuntime) -> Result<(), String>;
     fn drain_private_deltas(&mut self, account: u64, out: &mut Vec<PrivateDeltaEnvelope>);
+    /// Opt in to short, bounded pacing of large non-urgent updates when
+    /// many receivers are backed up. The default preserves immediate delivery.
+    /// Eligibility is advisory. Snapshots are exempt and FIFO is preserved.
+    fn private_bulk(&self, _delta: &PrivateDeltaEnvelope) -> bool { false }
     fn projections(&self) -> &[OwnerProjection];
 }
 
@@ -267,6 +271,9 @@ macro_rules! bind_realm_v1 {
                     out: &mut Vec<PrivateDeltaEnvelope>,
                 ) {
                     <$app as $crate::application_v1::RealmV1>::drain_private_deltas(self, account, out)
+                }
+                fn private_bulk(&self, delta: &PrivateDeltaEnvelope) -> bool {
+                    <$app as $crate::application_v1::RealmV1>::private_bulk(self, delta)
                 }
                 fn projections(&self) -> &[OwnerProjection] {
                     <$app as $crate::application_v1::RealmV1>::projections(self)

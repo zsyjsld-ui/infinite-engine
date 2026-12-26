@@ -335,6 +335,9 @@ struct PeerPrivateStream {
     next_seq: u64,
     acked_seq: u64,
     retry_ms: u64,
+    feedback: private_traffic::Feedback,
+    release_ms: u64,
+    bulk_until: u64,
     unacked: VecDeque<UnackedPrivateDelta>,
     pending: VecDeque<PrivateDeltaEnvelope>,
 }
@@ -347,6 +350,9 @@ impl PeerPrivateStream {
             next_seq: 1,
             acked_seq: 0,
             retry_ms: PRIVATE_RETRANSMIT_MS,
+            feedback: private_traffic::Feedback::default(),
+            release_ms: 0,
+            bulk_until: 0,
             unacked: VecDeque::new(),
             pending: VecDeque::new(),
         }
@@ -366,6 +372,7 @@ impl PeerPrivateStream {
         // retries. Bound both the response to spikes and the recovery time.
         self.retry_ms = now_ms.saturating_sub(first).saturating_mul(2)
             .clamp(PRIVATE_RETRANSMIT_MS, MAX_PRIVATE_RETRANSMIT_MS);
+        self.feedback.acknowledge(first, now_ms);
         self.acked_seq = seq;
         while self.unacked.front().is_some_and(|f| f.seq <= seq) {
             self.unacked.pop_front();
@@ -373,11 +380,21 @@ impl PeerPrivateStream {
     }
 
     fn queue_envelope(&mut self, env: PrivateDeltaEnvelope) -> Result<(), PrivateQueueError> {
+        self.enqueue(env, false)
+    }
+
+    fn enqueue(&mut self, env: PrivateDeltaEnvelope, bulk: bool) -> Result<(), PrivateQueueError> {
         if env.payload.len() > infinite_protocol::bundle::MAX_PRIVATE_DELTA_PAYLOAD_BYTES {
             return Err(PrivateQueueError::PayloadTooLarge);
         }
         if self.pending.len() >= MAX_PENDING_PRIVATE_DELTAS {
             return Err(PrivateQueueError::PendingOverflow);
+        }
+        // A follow-up to an already paced batch shares its deadline.
+        // Neither restart the timer nor release a burst an entire tick
+        // early. An urgent reply lifts the hold without skipping any data.
+        if !bulk || env.flags != 0 {
+            self.release_ms = 0;
         }
         self.pending.push_back(env);
         Ok(())
@@ -391,6 +408,8 @@ impl PeerPrivateStream {
     ) {
         let retry_ms = if !self.unacked.is_empty() && visibility.motion_delayed(conn_id, now_ms) {
             MAX_PRIVATE_RETRANSMIT_MS
+        } else if self.bulk_until > now_ms {
+            self.feedback.retry_interval(self.retry_ms, now_ms)
         } else {
             self.retry_ms
         };
@@ -406,6 +425,9 @@ impl PeerPrivateStream {
                     return;
                 }
             }
+        }
+        if now_ms < self.release_ms {
+            return;
         }
         while self.unacked.len() < MAX_UNACKED_PRIVATE_DELTAS {
             let Some(env) = self.pending.pop_front() else {
@@ -595,6 +617,7 @@ pub(crate) const DEFAULT_RECONNECT_GRACE: std::time::Duration = std::time::Durat
 
 mod archive;
 mod early_attack;
+mod private_traffic;
 pub use archive::{OfflineArchive, OfflineArchiveStats};
 pub(crate) use archive::{ArchiveImage, ArchiveLookup, ArchiveRead};
 
@@ -637,6 +660,8 @@ pub struct BattleWorldShard {
     player_entities_scratch: Vec<EntityId>,
     map_diff_scratch: Vec<(u32, u32, bool)>,
     owner_inner_scratch: Vec<u8>,
+    private_traffic: private_traffic::Shared,
+    bulk: private_traffic::Bulk,
     burst_pressure: bool,
     delayed_motion_players: usize,
     private_delta_scratch: Vec<PrivateDeltaEnvelope>,
@@ -751,6 +776,8 @@ impl BattleWorldShard {
             player_entities_scratch: Vec::new(),
             map_diff_scratch: Vec::new(),
             owner_inner_scratch: Vec::new(),
+            private_traffic: private_traffic::Shared::default(),
+            bulk: private_traffic::Bulk::default(),
             burst_pressure: false,
             delayed_motion_players: 0,
             private_delta_scratch: Vec::new(),
@@ -1045,6 +1072,8 @@ impl BattleWorldShard {
             self.player_entities_scratch = Vec::new();
             self.owner_inner_scratch = Vec::new();
             self.private_delta_scratch = Vec::new();
+            self.bulk = private_traffic::Bulk::default();
+            self.private_traffic = private_traffic::Shared::default();
         }
         Ok(())
     }
@@ -1762,6 +1791,7 @@ impl ManagedWorldShard for BattleWorldShard {
             + self.player_entities_scratch.capacity() * std::mem::size_of::<EntityId>()
             + self.map_diff_scratch.capacity() * std::mem::size_of::<(u32, u32, bool)>()
             + self.owner_inner_scratch.capacity()
+            + self.bulk.retained_bytes()
             + self.private_delta_scratch.capacity() * std::mem::size_of::<PrivateDeltaEnvelope>();
         std::mem::size_of::<Self>()
             + self.label.capacity()
@@ -1995,8 +2025,27 @@ impl ManagedWorldShard for BattleWorldShard {
         let quorum = self.players.len().div_ceil(8).max(3);
         let shared_delay = self.players.values().filter(|p| p.pressure.active(now_ms))
             .nth(quorum - 1).is_some();
+        let private_busy = self.private_traffic.update(
+            now_ms,
+            self.players.len(),
+            self.players.values()
+                .filter(|p| !p.awaiting_entry && p.pending_map.is_none()
+                    && p.geometry.epoch == cur_geo_epoch && p.private_stream.bulk_until > now_ms)
+                .map(|p| {
+                    let stream = &p.private_stream;
+                    (&stream.feedback, stream.unacked.front().and_then(|f| f.first_sent_ms))
+                }),
+        );
+        self.visibility.set_private_stride(self.private_traffic.stride(now_ms));
+        self.bulk.begin_tick();
         let mut private_overflow_accounts = Vec::new();
         for (&acc_id, peer) in self.players.iter_mut() {
+            let settled = !peer.awaiting_entry && peer.pending_map.is_none()
+                && peer.geometry.epoch == cur_geo_epoch && peer.private_stream.acked_seq != 0;
+            if !settled {
+                peer.private_stream.release_ms = 0;
+                peer.private_stream.bulk_until = 0;
+            }
             // Drain & reliably stage/retransmit private `IB01` business deltas (`<= 64 KiB`)
             // with bounded `pending` spillover (`1024`) and immediate next-tick backpressure retry!
             peer.private_stream
@@ -2004,10 +2053,27 @@ impl ManagedWorldShard for BattleWorldShard {
             self.private_delta_scratch.clear();
             self.application
                 .drain_private_deltas(acc_id, &mut self.private_delta_scratch);
+            let eligible = |env: &PrivateDeltaEnvelope| env.flags == 0 && self.application.private_bulk(env);
+            if settled && self.private_delta_scratch.iter().any(eligible) {
+                peer.private_stream.bulk_until = now_ms.saturating_add(2_000);
+            }
+            let bulk = if private_busy && settled && peer.private_stream.bulk_until > now_ms
+                && peer.private_stream.pending.is_empty()
+            {
+                private_traffic::suffix(&self.private_delta_scratch, eligible)
+            } else { None };
+            let mut staged = None;
             let mut overflowed = false;
-            for env in self.private_delta_scratch.drain(..) {
+            for (i, env) in self.private_delta_scratch.drain(..).enumerate() {
+                if let Some((_, bytes)) = bulk.filter(|(start, _)| *start == i) {
+                    if i != 0 {
+                        peer.private_stream.pump_outbound(peer.conn_id, &mut self.visibility, now_ms);
+                    }
+                    if peer.private_stream.pending.is_empty() { staged = Some(bytes); }
+                }
+                let keep = peer.private_stream.release_ms > now_ms && eligible(&env);
                 if matches!(
-                    peer.private_stream.queue_envelope(env),
+                    peer.private_stream.enqueue(env, keep),
                     Err(PrivateQueueError::PendingOverflow)
                 ) {
                     overflowed = true;
@@ -2018,8 +2084,11 @@ impl ManagedWorldShard for BattleWorldShard {
                 private_overflow_accounts.push(acc_id);
                 continue;
             }
-            peer.private_stream
-                .pump_outbound(peer.conn_id, &mut self.visibility, now_ms);
+            if let Some(bytes) = staged {
+                self.bulk.stage(acc_id, bytes);
+            } else {
+                peer.private_stream.pump_outbound(peer.conn_id, &mut self.visibility, now_ms);
+            }
 
             if peer.awaiting_entry {
                 if !self.entry_gate.as_ref().is_some_and(|ready| ready(acc_id, peer.token)) {
@@ -2113,6 +2182,14 @@ impl ManagedWorldShard for BattleWorldShard {
                 }
             }
         }
+        self.bulk.schedule(now_ms, |account, release_ms| {
+            if let Some(peer) = self.players.get_mut(&account) {
+                peer.private_stream.release_ms = release_ms;
+                if release_ms <= now_ms {
+                    peer.private_stream.pump_outbound(peer.conn_id, &mut self.visibility, now_ms);
+                }
+            }
+        });
         for acc_id in private_overflow_accounts {
             self.detach_player(acc_id)?;
         }

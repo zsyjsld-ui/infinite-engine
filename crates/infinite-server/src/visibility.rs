@@ -248,6 +248,7 @@ pub struct BattleVisibility{
  recent_combat:u8,
  pressure_combat:bool,
  link_busy:bool,
+ coordinate_stride:u8,private_stride:u8,
  fanout:(usize,usize),
  frame:Option<infinite_core::CombatFrame>,net:CombatConnections,
  slots:Vec<Option<BattleWriterSlot>>,active_indices:Vec<u32>,dirty_staged:Vec<u32>,
@@ -267,7 +268,7 @@ impl BattleVisibility{
  fn configured(first_stream:u64,connections:usize,combat:infinite_core::CombatSyncConfig)->Result<Self,NetworkError>{
   let net=CombatConnections::new_treatments_milliseconds(first_stream,NetworkConfig{connections,combat,quantum_bytes:16384,retry_backoff:true,..NetworkConfig::default()})?;
   Ok(Self{
-   raid:raid::Samples::default(),crowd:None,sample_observers:true,share_views:true,motion_priority:false,motion_headroom:true,motion_quality:crate::MotionQuality::Balanced,recent_combat:0,pressure_combat:false,link_busy:false,
+   raid:raid::Samples::default(),crowd:None,sample_observers:true,share_views:true,motion_priority:false,motion_headroom:true,motion_quality:crate::MotionQuality::Balanced,recent_combat:0,pressure_combat:false,link_busy:false,coordinate_stride:1,private_stride:1,
    fanout:(0,0),
    frame:None,
    net,
@@ -336,7 +337,14 @@ impl BattleVisibility{
  pub(crate) fn motion_delayed(&self,id:ConnectionId,now:u64)->bool{self.net.motion_delayed(id,now)}
  pub(crate) fn set_coordinate_stride(&mut self, ticks:u8) {
   self.link_busy=ticks>1;
-  self.net.set_coordinate_stride(ticks);
+  self.coordinate_stride=ticks.max(1);
+  self.net.set_coordinate_stride(self.coordinate_stride.max(self.private_stride));
+ }
+ // Keep a short-lived private queue separate from the host pressure latch.
+ // This does not disable early owner replies or change combat sampling.
+ pub(crate) fn set_private_stride(&mut self,ticks:u8) {
+  self.private_stride=ticks.max(1);
+  self.net.set_coordinate_stride(self.coordinate_stride.max(self.private_stride));
  }
  /// None enables crowd presentation in combat under pressure or with a visible sampled boss.
  /// The density threshold always applies to reduced motion detail.
@@ -671,7 +679,11 @@ mod split_tests {
   v.set_motion_headroom(true);
   v.set_coordinate_stride(2);
   assert!(!v.flush_attack_reply(id));
+  v.set_private_stride(4);
+  assert!(!v.flush_attack_reply(id)); // Private pressure never loosens a host limit.
   v.set_coordinate_stride(1);
+  assert_eq!(v.private_stride,4);
+  assert!(!v.link_busy); // Private pressure alone still permits immediate attack ACKs.
   v.set_map_pending(id,true);
   assert!(!v.flush_attack_reply(id));
   v.set_map_pending(id,false);
